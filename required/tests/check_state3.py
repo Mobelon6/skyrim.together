@@ -2789,14 +2789,15 @@ assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.v
 assert 'ObserveStructureNative(apThis,stackArgument)' in city_vm
 assert 'ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest' in city_vm
 assert 'EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")' in city_vm
-assert 'c.Structure&&exterior.StructureDone!=c.Id()' in city_client
+assert '(c.Structure||c.Interior())&&exterior.StructureDone!=c.Id()' in city_client
 
 # Execute actual readback and dispatch argument construction against small
 # native stubs. This does not execute the game's scripts or VM ABI.
-structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(', 'struct ExteriorArguments')
+structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(', 'struct InteriorArguments')
+interior_args=extract('client/Games/Misc/BSScript.cpp','struct InteriorArguments final', '// Only the native room-1')
 structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
 run('structural stage readback and original master argument order',headers+'''
-namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3;};}
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0;bool Interior()const{return Room!=0;}};}
 namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
 struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
 struct Ref{bool disabled=true;int count=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void*){return count;}} marker,holding,player;
@@ -2810,7 +2811,7 @@ namespace BSScript{
  struct IFunctionArguments{struct Statement{Variable values[6];Variable* vars=values;uint32_t size=0,capacity=6;void SetSize(uint32_t n){size=n;}};
  virtual ~IFunctionArguments()=default;virtual bool Prepare(Statement&)const noexcept=0;};
 }
-'''+structure_stages+structure_read+'''
+'''+structure_stages+interior_args+structure_read+'''
 int main(){
  using E=Workbench::ExteriorState;HomeLumber::Exterior e;
  assert(Workbench::ReadExterior(e)==E::Missing);
@@ -2824,5 +2825,52 @@ int main(){
  StructureArguments args(1,e);BSScript::IFunctionArguments::Statement out;
  assert(args.Prepare(out)&&out.size==6&&out.vars[0].value==1&&out.vars[1].value==47&&
         out.vars[2].none&&out.vars[3].value==2&&out.vars[4].value==3&&out.vars[5].value==0);
+ resolved=true;e.Structure=false;e.Room=3;marker.disabled=true;holding.count=0;player.count=0;
+ assert(Workbench::ReadExterior(e)==E::Missing);
+ marker.disabled=false;assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ holding.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
+ marker.disabled=true;assert(Workbench::ReadExterior(e)==E::Unknown);
+ InteriorArguments interior(2,e);assert(interior.Prepare(out)&&out.size==4&&out.vars[0].value==2&&
+    out.vars[1].value==47&&out.vars[2].none&&out.vars[3].value==3);
 }
 ''')
+
+
+# No per-furniture catalog: the room, variant, native list index and recipe
+# determine identity. Receipts for other rooms may have the same token/index.
+run('Hearthfire interior room/variant identity, shared revision and reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-interior-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ const L::Exterior outside{11,7,plot.EstateQuest,0x100,2,0x200};
+ const L::Exterior a{11,7,plot.EstateQuest,0x101,2,0x201,false,47,0,0,1,1};
+ const L::Exterior b{11,7,plot.EstateQuest,0x101,2,0x202,false,47,0,0,1,2};
+ const L::Exterior room{11,7,plot.EstateQuest,0x101,2,0x203,false,47,0,0,12,0};
+ assert(L::DecodeExterior(outside.Encode())==outside&&L::DecodeExterior(a.Encode())==a&&L::DecodeExterior(b.Encode())==b&&L::DecodeExterior(room.Encode())==room);
+ assert(a.RoomListIndex()==0&&b.RoomListIndex()==1&&room.RoomListIndex()==12);
+ assert(a.RoomEnableProperty()=="Room01AEnableList"&&b.RoomEnableProperty()=="Room01BEnableList"&&room.RoomEnableProperty()=="Room12EnableList");
+ assert(L::PublishExterior(j,outside)&&L::PublishExterior(j,a)&&L::PublishExterior(j,b)&&L::PublishExterior(j,room));
+ auto head=j.Current();assert(L::PublishExterior(j,b)&&j.Current()==head);
+ auto bad=a;bad.Token++;assert(!L::PublishExterior(j,bad));
+ bad=room;bad.Variant=1;assert(!L::Valid(bad));
+ bad=a;bad.Variant=0;assert(!L::Valid(bad));
+ bad=room;bad.Room=13;assert(!L::Valid(bad));
+ auto stock=L::Read(j);assert(stock&&stock->Count==20&&stock->Revision==head.Revision&&stock->ExteriorBuilds.size()==4&&*stock->FindExterior(b)==b);
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ stock=L::Read(reopened);assert(stock&&*stock->FindExterior(a)==a&&*stock->FindExterior(room)==room);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("BuildHouseInteriorPart")' in city_vm
+assert 'ConstructionArrayEntry(vm,building,"RoomMasterLists",e.RoomListIndex(),0x5B)' in city_vm
+assert 'ConstructionArrayEntry(vm,house,"RoomHoldingChests",e.RoomListIndex(),61)' in city_vm
+assert 'ObserveInteriorNative(apThis,stackArgument)' in city_vm
+assert 'else if(exterior.InteriorSeen==c.Id())exterior.StructureDone=c.Id();' in city_client
+assert 'c.Interior()&&!exterior.InteriorDone.contains(c.Id())' in city_client
+assert 'Workbench::FinishInteriorContext(c)' in city_client
