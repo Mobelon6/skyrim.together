@@ -2587,7 +2587,7 @@ assert 'CityHomeClient::OperationForDialogue(opt->quest->formID,info)' in (code/
 # HOME-02: actual estate catalog admission + existing shared/personal ledger.
 # The same plot account spans its original house and basement; a hidden or
 # unlisted reference never becomes a network storage account.
-run('Hearthfire ordinary storage: native binding, one shared stock, personal account and restart',headers+'''
+run('Hearthfire ordinary storage: native binding, one shared stock, personal account and restart',headers+r'''
 #include <TradeLedger.h>
 #include <filesystem>
 #include <cstdlib>
