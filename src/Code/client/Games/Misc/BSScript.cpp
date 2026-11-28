@@ -27,6 +27,7 @@
 #include <HomeLumber.h>
 #include <Games/Overrides.h>
 #include <Forms/TESBoundObject.h>
+#include <Forms/BGSListForm.h>
 #include <Services/CityHomeClient.h>
 #include <Services/Workbench.h>
 #include <Forms/TESObjectCELL.h>
@@ -926,13 +927,108 @@ struct ExteriorBinding
     TESObjectREFR* Holding{};
     TESBoundObject* Token{};
     bool InTrigger{};
+    TESQuest* Quest{};
+    uint64_t MasterHandle{};
+    uint32_t Location{};
 };
+// Read an original VMAD object-array entry. The local property variable
+// retains the VM reference while reading; do not modify VM arrays.
+void* ConstructionArrayEntry(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name,
+    uint32_t index,uint32_t type)
+{
+    BSScript::Variable list;list.type=BSScript::Variable::kEmpty;list.data.pObj=nullptr;
+    if(!vm->GetPropertyValue(bound.Value,name,list)||list.type<=BSScript::Variable::kMax||
+        !(list.type&1)||!list.data.pObj)return nullptr;
+    const auto* bytes=reinterpret_cast<const uint8_t*>(list.data.pObj);
+    uint32_t size{};std::memcpy(&size,bytes+0x10,sizeof(size));
+    if(!size||size>1024||index>=size)return nullptr;
+    static_assert(sizeof(BSScript::Variable)==0x10);
+    return ExteriorObject(vm->GetObjectHandlePolicy(),
+        reinterpret_cast<const BSScript::Variable*>(bytes+0x20)+index,type);
+}
+bool ExactInt(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name,uint32_t expected)
+{
+    BSScript::Variable value;
+    return vm->GetPropertyValue(bound.Value,name,value)&&value.type==BSScript::Variable::kInteger&&
+        value.data.i>=0&&static_cast<uint32_t>(value.data.i)==expected;
+}
+bool EmptyProperty(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name)
+{
+    BSScript::Variable value;
+    return vm->GetPropertyValue(bound.Value,name,value)&&!value.GetObject();
+}
+bool StructureRecipe(BSScript::IVirtualMachine* vm,BoundScript& recipe,const HomeLumber::Exterior& e)
+{
+    BSScript::Variable layout;
+    // The source event also removes mutually exclusive tokens. Do not
+    // skip that behavior for a replaceable plan or workbench operation.
+    return ExactInt(vm,recipe,"ID",e.PartId)&&ExactInt(vm,recipe,"FinishRoomID",e.Finish)&&
+        ExactInt(vm,recipe,"StartRoomID",e.Start)&&
+        vm->GetPropertyValue(recipe.Value,"bDisableAdditionLayouts",layout)&&
+        layout.type==BSScript::Variable::kBoolean&&!layout.data.b&&
+        EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2");
+}
+struct StructureObservation
+{
+    uint32_t Plot{},Token{},Part{},Finish{},Start{};uint64_t Epoch{};
+};
+std::optional<StructureObservation> ObserveStructureNative(BSScript::NativeFunctionBase* function,void* argument)
+{
+    if(!argument||!World::Exists()||World::Get().IsLoadingSave()||
+        !function->GetName().AsAscii()||_stricmp(function->GetName().AsAscii(),"SetValue")||
+        !function->GetObjectTypeName().AsAscii()||_stricmp(function->GetObjectTypeName().AsAscii(),"GlobalVariable"))return {};
+    auto* stack=*static_cast<DragonStackView**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* update=native?native->Previous:nullptr;
+    auto* master=update?update->Previous:nullptr;
+    auto* source=master?master->Previous:nullptr;
+    // UpdateLogCount follows the complete structural/room/family effects
+    // in the original master script. Not a generic EnableNoWait hook.
+    if(!ExteriorFrame(update,"BYOHHouseBuildingScript","UpdateLogCount",0)||
+        !ExteriorFrame(master,"BYOHHouseBuildingScript","BuildHousePart",6)||
+        native->Parent!=update->Parent||update->Parent!=master->Parent)return {};
+    auto* game=GameVM::Get();auto* policy=game&&game->virtualMachine&&!game->inactive?
+        game->virtualMachine->GetObjectHandlePolicy():nullptr;
+    auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if(!policy||!dlc||!dlc->IsLoaded()||dlc->IsLite())return {};
+    auto* quest=static_cast<TESQuest*>(ExteriorObject(policy,&master->Self,questFormType));
+    if(!quest||quest->formID!=dlc->GetFormId(0x305D)||
+        ExteriorObject(policy,&update->Self,questFormType)!=quest)return {};
+    auto integer=[&](uint32_t i,uint32_t max)->std::optional<uint32_t>{
+        const auto* v=ExteriorArg(master,i);
+        if(!v||v->type!=BSScript::Variable::kInteger||v->data.i<0||uint32_t(v->data.i)>max)return {};
+        return static_cast<uint32_t>(v->data.i);
+    };
+    const auto location=integer(0,2),part=integer(1,INT32_MAX),finish=integer(3,12),start=integer(4,12);
+    const auto* layout=ExteriorArg(master,5);
+    if(!location||!part||!finish||!start||!layout||layout->type!=BSScript::Variable::kBoolean||layout->data.b)return {};
+    const auto* formArg=ExteriorArg(master,2);
+    if(!formArg)return {};
+    uint32_t tokenId=0;
+    if(formArg->GetObject())
+    {
+        if(!ExteriorFrame(source,"BYOHBuildingObjectScript","OnContainerChanged",2)||
+            source->Parent!=master->Parent)return {};
+        const auto* token=static_cast<TESForm*>(ExteriorObject(policy,formArg,32));
+        const auto* old=ExteriorArg(source,1);
+        if(!token||ExteriorObject(policy,&source->Self,32)!=token||!old||old->GetObject()||
+            !PlayerCharacter::Get()||DragonFrameActor(ExteriorArg(source,0))!=PlayerCharacter::Get())return {};
+        tokenId=token->formID&0xFFFFFFu;
+        if(!tokenId||dlc->GetFormId(tokenId)!=token->formID)return {};
+    }
+    // A replay supplies None to the verified master ID lookup. It can
+    // acknowledge only the corresponding outstanding client dispatch.
+    return StructureObservation{HomeCityPurchase::Plots[*location].EstateQuest,tokenId,*part,*finish,*start,
+        ScriptedTravelEpoch()};
+}
 // CommonLibSSE-NG Array.h: size 0x10, immutable VMAD element array at
 // 0x20, Variable size 0x10. The retained property value owns the array.
 // Only inspect the exact static ExteriorEnableList; no arbitrary array writes.
-bool ResolveExterior(const HomeLumber::Exterior& e,ExteriorBinding& out)
+bool ResolveConstruction(HomeLumber::Exterior& e,ExteriorBinding& out,bool describe=false)
 {
-    if(!HomeLumber::Valid(e))return false;
+    if(!describe&&!HomeLumber::Valid(e))return false;
+    if(describe&&(!e.Structure||!HomeCityPurchase::PlotByQuest(e.Plot)||!e.Token||e.Token>0xFFFFFFu||
+        e.PartId>INT32_MAX||e.Finish>12||e.Start>12))return false;
     auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
     auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
     auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
@@ -946,18 +1042,36 @@ bool ResolveExterior(const HomeLumber::Exterior& e,ExteriorBinding& out)
     if(!token||!handle||!vm->FindBoundObject(handle,"BYOHHouseScript",house.Value)||
         !house.Value||house.Value->GetHandle()!=handle)return false;
     const auto th=policy->GetHandleForObject(32,form);
-    if(!th||!vm->FindBoundObject(th,"BYOHBuildingObjectExteriorScript",recipe.Value)||
+    const auto* recipeScript=e.Structure?"BYOHBuildingObjectScript":"BYOHBuildingObjectExteriorScript";
+    if(!th||!vm->FindBoundObject(th,recipeScript,recipe.Value)||
         !recipe.Value||recipe.Value->GetHandle()!=th||ScriptPropertyForm(vm,recipe,"myself",32)!=form||
         ScriptPropertyForm(vm,recipe,"BYOHHouseBuilding",questFormType)!=master)return false;
-    BSScript::Variable list;list.type=BSScript::Variable::kEmpty;list.data.pObj=nullptr;
-    if(!vm->GetPropertyValue(house.Value,"ExteriorEnableList",list)||
-        list.type<=BSScript::Variable::kMax||!(list.type&1)||!list.data.pObj)return false;
-    const auto* bytes=reinterpret_cast<const uint8_t*>(list.data.pObj);
-    uint32_t size{};std::memcpy(&size,bytes+0x10,sizeof(size));
-    if(!size||size>128||e.Index>=size)return false;
-    static_assert(sizeof(BSScript::Variable)==0x10);
-    auto* element=reinterpret_cast<const BSScript::Variable*>(bytes+0x20)+e.Index;
-    auto* marker=static_cast<TESObjectREFR*>(ExteriorObject(policy,element,61));
+    uint64_t masterHandle{};uint32_t location{};
+    if(e.Structure)
+    {
+        BoundScript building;
+        masterHandle=HouseHandle(vm,master);
+        if(!masterHandle||!vm->FindBoundObject(masterHandle,"BYOHHouseBuildingScript",building.Value)||
+            !building.Value||building.Value->GetHandle()!=masterHandle||!StructureRecipe(vm,recipe,e))return false;
+        while(location<HomeCityPurchase::Plots.size()&&HomeCityPurchase::Plots[location].EstateQuest!=e.Plot)++location;
+        if(location>=HomeCityPurchase::Plots.size()||
+            ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest)return false;
+        auto* list=static_cast<BGSListForm*>(ScriptPropertyForm(vm,building,"BuildingMasterList",0x5B));
+        if(!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+            !list->ArrayOfForms.length||list->ArrayOfForms.length>1024)return false;
+        uint32_t index=0;
+        while(index<list->ArrayOfForms.length&&list->ArrayOfForms[index]!=form)++index;
+        if(index==list->ArrayOfForms.length||(!describe&&e.Index!=index))return false;
+        if(describe)e.Index=index;
+    }
+    auto* marker=static_cast<TESObjectREFR*>(ConstructionArrayEntry(vm,house,
+        e.Structure?"EnableList":"ExteriorEnableList",e.Index,61));
+    if(describe)
+    {
+        if(!marker||marker->IsTemporary()||marker->IsDeleted())return false;
+        e.Marker=marker->formID&0xFFFFFFu;
+        if(!HomeLumber::Valid(e))return false;
+    }
     auto* holding=static_cast<TESObjectREFR*>(ScriptPropertyForm(vm,house,"HouseHoldingChest",61));
     const auto gh=ScriptPropertyHandle(vm,house,"HouseCraftingTrigger");
     if(!marker||marker->formID!=dlc->GetFormId(e.Marker)||marker->IsDeleted()||!holding||holding->IsDeleted()||
@@ -965,8 +1079,31 @@ bool ResolveExterior(const HomeLumber::Exterior& e,ExteriorBinding& out)
         !trigger.Value||trigger.Value->GetHandle()!=gh)return false;
     BSScript::Variable active;active.type=BSScript::Variable::kEmpty;active.data.pObj=nullptr;
     if(!vm->GetPropertyValue(trigger.Value,"bPlayerInTrigger",active)||active.type!=BSScript::Variable::kBoolean)return false;
-    out={vm,handle,marker,holding,token,active.data.b};return true;
+    out={vm,handle,marker,holding,token,active.data.b,quest,masterHandle,location};return true;
 }
+bool ResolveExterior(const HomeLumber::Exterior& e,ExteriorBinding& out)
+{auto copy=e;return ResolveConstruction(copy,out);}
+bool StructureStages(const HomeLumber::Exterior& e,const ExteriorBinding& b)
+{
+    return b.Quest&&b.Quest->IsStageReached(120)&&(!e.Start||b.Quest->IsStageReached(130))&&
+        (!e.Finish||b.Quest->IsStageReached(static_cast<uint16_t>(1000+10*e.Finish)));
+}
+struct StructureArguments final:BSScript::IFunctionArguments
+{
+    int32_t Location,Part,Finish,Start;
+    StructureArguments(uint32_t location,const HomeLumber::Exterior& e):
+        Location(static_cast<int32_t>(location)),Part(static_cast<int32_t>(e.PartId)),
+        Finish(static_cast<int32_t>(e.Finish)),Start(static_cast<int32_t>(e.Start)){}
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out)const noexcept override
+    {
+        out.SetSize(6);if(!out.vars||out.size!=6||out.capacity<6)return false;
+        out.vars[0].Set(Location);out.vars[1].Set(Part);
+        // Original GetFormListIndex has an explicit ID lookup when form=None.
+        out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(false);
+        return true;
+    }
+};
 struct ExteriorArguments final:BSScript::IFunctionArguments
 {
     int32_t Index;
@@ -979,14 +1116,29 @@ struct ExteriorArguments final:BSScript::IFunctionArguments
     }
 };
 }
+bool Workbench::DescribeStructure(HomeLumber::Exterior& e) noexcept
+{
+    try {ExteriorBinding b;return ResolveConstruction(e,b,true);}
+    catch (...) {return false;}
+}
 Workbench::ExteriorState Workbench::ReadExterior(const HomeLumber::Exterior& e) noexcept
 {
     try
     {
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
         if(!player||!ResolveExterior(e,b))return ExteriorState::Unknown;
-        if(b.Marker->IsDisabled())return ExteriorState::Missing;
         const auto count=b.InTrigger?player->GetItemCountInInventory(b.Token):b.Holding->GetItemCountInInventory(b.Token);
+        if(e.Structure)
+        {
+            // A later original build can disable an earlier piece. The
+            // original recipe token and required native stages persist.
+            if(count>0)return StructureStages(e,b)?ExteriorState::Complete:ExteriorState::Unknown;
+            if(!b.Marker->IsDisabled())return StructureStages(e,b)?ExteriorState::NeedsToken:ExteriorState::Unknown;
+            // Do not increment a room completion counter twice.
+            if(e.Finish&&b.Quest->IsStageReached(static_cast<uint16_t>(1000+10*e.Finish)))return ExteriorState::Unknown;
+            return ExteriorState::Missing;
+        }
+        if(b.Marker->IsDisabled())return ExteriorState::Missing;
         return count>0?ExteriorState::Complete:ExteriorState::NeedsToken;
     }
     catch (...) {return ExteriorState::Unknown;}
@@ -997,6 +1149,13 @@ bool Workbench::DispatchExterior(const HomeLumber::Exterior& e) noexcept
     {
         ExteriorBinding b;
         if(!ResolveExterior(e,b)||!b.Marker->IsDisabled())return false;
+        if(e.Structure)
+        {
+            if(ReadExterior(e)!=ExteriorState::Missing)return false;
+            auto* storage=Memory::Allocate(sizeof(StructureArguments));if(!storage)return false;
+            BSFixedString scope("BYOHHouseBuildingScript"),method("BuildHousePart");void* callback=nullptr;
+            return b.Vm->DispatchMethodCall2(b.MasterHandle,scope,method,::new(storage) StructureArguments(b.Location,e),callback);
+        }
         auto* storage=Memory::Allocate(sizeof(ExteriorArguments));if(!storage)return false;
         BSFixedString scope("BYOHHouseScript"),method("BuildHouseExteriorPart");void* callback=nullptr;
         return b.Vm->DispatchMethodCall2(b.Handle,scope,method,::new(storage) ExteriorArguments(e.Index),callback);
@@ -1008,7 +1167,8 @@ bool Workbench::RestoreExteriorToken(const HomeLumber::Exterior& e) noexcept
     try
     {
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
-        if(!player||!ResolveExterior(e,b)||b.Marker->IsDisabled())return false;
+        if(!player||!ResolveExterior(e,b)||b.Marker->IsDisabled()||
+            (e.Structure&&!StructureStages(e,b)))return false;
         // The native recipe is hidden by the original token. Insert it into
         // this plot's own holding chest first: its OnContainerChanged then
         // cannot initiate construction. A transfer to the player has a
@@ -1103,6 +1263,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     try {physical=ObservePhysicalCall(apThis,stackArgument);} catch (...) {}
     std::optional<ExteriorObservation> exterior;
     try {exterior=ObserveExteriorNative(apThis,stackArgument);} catch (...) {}
+    std::optional<StructureObservation> structure;
+    try {structure=ObserveStructureNative(apThis,stackArgument);} catch (...) {}
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
     if(physical&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         ObserveQuestPhysicalEffect(physical->Form,physical->Instance,physical->Stage,physical->Effect,physical->Epoch);
@@ -1110,6 +1272,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
         ObserveScriptedTravel(std::move(*move));
     if(exterior&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         World::Get().GetRunner().Queue([e=*exterior]{Workbench::ObserveExterior(e.Plot,e.Token,e.Index,e.Marker,e.Epoch);});
+    if(structure&&result==BSScript::CallResult::kCompleted)
+        World::Get().GetRunner().Queue([e=*structure]{Workbench::ObserveStructure(e.Plot,e.Token,e.Part,e.Finish,e.Start,e.Epoch);});
     bool paid=false;
     if (dragon&&!suppress&&result==BSScript::CallResult::kCompleted&&World::Exists()&&!World::Get().IsLoadingSave())
     {
@@ -1171,6 +1335,7 @@ bool Workbench::Construction(const TESObjectREFR* ref) noexcept
     catch (...) {return false;}
 }
 #else
+bool Workbench::DescribeStructure(HomeLumber::Exterior&) noexcept {return false;}
 Workbench::ExteriorState Workbench::ReadExterior(const HomeLumber::Exterior&) noexcept {return ExteriorState::Unknown;}
 bool Workbench::DispatchExterior(const HomeLumber::Exterior&) noexcept {return false;}
 bool Workbench::RestoreExteriorToken(const HomeLumber::Exterior&) noexcept {return false;}

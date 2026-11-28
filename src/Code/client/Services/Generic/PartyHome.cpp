@@ -397,7 +397,7 @@ struct ExteriorTrack
     uint64_t Epoch{},Campaign{},Character{};
     uint32_t Revision{};
     std::vector<HomeLumber::Exterior> Pending;
-    std::string Dispatched;
+    std::string Dispatched,StructureDone;
     Clock::time_point Next{};
     bool Ready{},Conflict{};
 };
@@ -1719,15 +1719,26 @@ void UpdateExterior(World& world)
         if(state==E::Complete)
         {
             if(exterior.Dispatched==c.Id())
-            {exterior.Dispatched.clear();exteriorBusy.store(false,std::memory_order_release);}
+            {
+                if(c.Structure&&exterior.StructureDone!=c.Id())return;
+                exterior.Dispatched.clear();exterior.StructureDone.clear();
+                exteriorBusy.store(false,std::memory_order_release);
+            }
             continue;
         }
         if(state==E::Unknown)return;
         if(state==E::NeedsToken)
         {
             exteriorBusy.store(true,std::memory_order_release);
+            // Do not create the structural token while original room
+            // effects are still running, or infer success from an old marker.
+            if(c.Structure&&exterior.StructureDone!=c.Id())
+            {
+                if(exterior.Dispatched!=c.Id())conflict();
+                return;
+            }
             if(Workbench::RestoreExteriorToken(c))
-            {exterior.Dispatched.clear();exteriorBusy.store(false,std::memory_order_release);}
+            {exterior.Dispatched.clear();exterior.StructureDone.clear();exteriorBusy.store(false,std::memory_order_release);}
             return;
         }
         if(!exterior.Dispatched.empty())return; // do not re-dispatch accepted async VM call
@@ -2119,6 +2130,31 @@ void ObserveEstateConstruction(World& world)
 }
 }
 
+void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint32_t finish,uint32_t start,uint64_t epoch) noexcept
+{
+    try
+    {
+        if(epoch!=ScriptedTravelEpoch()||epoch!=exterior.Epoch||!exterior.Character)return;
+        if(!token)
+        {
+            if(exterior.Dispatched.empty())return;
+            const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+            if(!stock)return;
+            for(const auto& c:stock->ExteriorBuilds)
+                if(c.Structure&&c.Id()==exterior.Dispatched&&c.Plot==plot&&c.PartId==part&&
+                    c.Finish==finish&&c.Start==start)
+                {exterior.StructureDone=c.Id();return;}
+            return;
+        }
+        if(!workbench.Started||!workbench.Construction||!workbench.Nonce)return;
+        HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,0,0,true,part,finish,start};
+        if(!Workbench::DescribeStructure(c))return;
+        for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
+        exterior.Pending.push_back(c);exterior.Ready=false;
+        exteriorBusy.store(true,std::memory_order_release);
+    }
+    catch (...) {exterior.Conflict=true;exterior.Ready=false;}
+}
 void Workbench::ObserveExterior(uint32_t plot,uint32_t token,uint32_t index,uint32_t marker,uint64_t epoch) noexcept
 {
     try

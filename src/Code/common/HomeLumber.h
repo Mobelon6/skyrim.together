@@ -15,21 +15,33 @@ struct Exterior
 {
     uint64_t Character{},Lease{};
     uint32_t Plot{},Token{},Index{},Marker{};
+    // Permanent structural pieces use the same receipt and lease route.
+    // The existing exterior encoding remains unchanged.
+    bool Structure{};
+    uint32_t PartId{},Finish{},Start{};
     bool operator==(const Exterior&) const=default;
     std::string Id()const
-    {return "home-exterior-"+std::to_string(Plot)+"-"+std::to_string(Token);}
+    {return std::string(Structure?"home-structure-":"home-exterior-")+std::to_string(Plot)+"-"+std::to_string(Token);}
     std::string Encode()const
     {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
-        std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker);}
+        std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker)+
+        (Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):"");}
 };
 inline bool Valid(const Exterior& c)
 {return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
-    c.Index<128&&c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker;}
+    c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker&&
+    (c.Structure?(c.Index<1024&&c.PartId<=INT32_MAX&&c.Finish<=12&&c.Start<=12):
+        (c.Index<128&&!c.PartId&&!c.Finish&&!c.Start));}
 inline std::optional<Exterior> DecodeExterior(std::string_view raw)
 {
     Exterior c;std::string extra;std::istringstream in{std::string(raw)};
-    if(!(in>>c.Character>>c.Lease>>c.Plot>>c.Token>>c.Index>>c.Marker)||in>>extra||
-        !Valid(c)||c.Encode()!=raw)return {};
+    if(!(in>>c.Character>>c.Lease>>c.Plot>>c.Token>>c.Index>>c.Marker))return {};
+    if(in>>extra)
+    {
+        if(extra!="structure"||!(in>>c.PartId>>c.Finish>>c.Start)||in>>extra)return {};
+        c.Structure=true;
+    }
+    if(!Valid(c)||c.Encode()!=raw)return {};
     return c;
 }
 struct Change
@@ -67,7 +79,7 @@ struct State
     {
         if(!Valid(c)||FindExterior(c))return false;
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&(old.Index==c.Index||old.Marker==c.Marker))return false;
+            if(old.Plot==c.Plot&&((old.Structure==c.Structure&&old.Index==c.Index)||old.Marker==c.Marker))return false;
         ExteriorBuilds.push_back(c);return true;
     }
     bool Has(const Change& c)const

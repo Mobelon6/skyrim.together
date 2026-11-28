@@ -2755,3 +2755,74 @@ int main(){
 }
 ''')
 assert 'exterior.Revision=stock->Revision;' in city_client
+
+
+# Reuse the same journal/lease route for permanent structural pieces,
+# including finishing a room. Old exterior encodings remain canonical.
+run('Hearthfire structural receipt compatibility, identity and replay revision',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-structure-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ const L::Exterior old{11,7,plot.EstateQuest,0x100,2,0x200};
+ const L::Exterior part{11,7,plot.EstateQuest,0x101,2,0x201,true,47,2,0};
+ const L::Exterior later{11,7,plot.EstateQuest,0x102,154,0x202,true,80,0,3};
+ assert(L::DecodeExterior(old.Encode())==old&&L::DecodeExterior(part.Encode())==part&&L::DecodeExterior(later.Encode())==later);
+ assert(L::PublishExterior(j,old)&&L::PublishExterior(j,part)&&L::PublishExterior(j,later));
+ auto head=j.Current();assert(L::PublishExterior(j,part)&&j.Current()==head);
+ auto bad=part;bad.Token++;assert(!L::PublishExterior(j,bad));
+ bad=part;bad.Finish=13;assert(!L::Valid(bad));
+ bad=part;bad.Structure=false;assert(!L::Valid(bad));
+ auto stock=L::Read(j);assert(stock&&stock->Count==20&&stock->Revision==head.Revision&&stock->ExteriorBuilds.size()==3);
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ stock=L::Read(reopened);assert(stock&&stock->ExteriorBuilds[0]==old&&stock->ExteriorBuilds[1]==part&&stock->ExteriorBuilds[2]==later);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("BuildHousePart")' in city_vm
+assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(false);' in city_vm
+assert 'ObserveStructureNative(apThis,stackArgument)' in city_vm
+assert 'ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest' in city_vm
+assert 'EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")' in city_vm
+assert 'c.Structure&&exterior.StructureDone!=c.Id()' in city_client
+
+# Execute actual readback and dispatch argument construction against small
+# native stubs. This does not execute the game's scripts or VM ABI.
+structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(', 'struct ExteriorArguments')
+structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
+run('structural stage readback and original master argument order',headers+'''
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3;};}
+namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
+struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
+struct Ref{bool disabled=true;int count=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void*){return count;}} marker,holding,player;
+struct PlayerCharacter{static Ref* Get(){return &player;}};
+struct ExteriorBinding{TESQuest* Quest{};Ref* Marker{};Ref* Holding{};void* Token{};bool InTrigger{};};
+bool resolved=true,inTrigger=false;
+bool ResolveExterior(const HomeLumber::Exterior&,ExteriorBinding& b){b={&quest,&marker,&holding,nullptr,inTrigger};return resolved;}
+namespace Memory{void Free(void* p){::operator delete(p);}}
+namespace BSScript{
+ struct Variable{int value=-1;bool none=false;void Set(int v){value=v;none=false;}void Clear(){none=true;}};
+ struct IFunctionArguments{struct Statement{Variable values[6];Variable* vars=values;uint32_t size=0,capacity=6;void SetSize(uint32_t n){size=n;}};
+ virtual ~IFunctionArguments()=default;virtual bool Prepare(Statement&)const noexcept=0;};
+}
+'''+structure_stages+structure_read+'''
+int main(){
+ using E=Workbench::ExteriorState;HomeLumber::Exterior e;
+ assert(Workbench::ReadExterior(e)==E::Missing);
+ marker.disabled=false;assert(Workbench::ReadExterior(e)==E::Unknown);
+ quest.stages={120,130,1020};assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ holding.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
+ marker.disabled=true;assert(Workbench::ReadExterior(e)==E::Complete); // later native replacement
+ holding.count=0;assert(Workbench::ReadExterior(e)==E::Unknown); // never repeat a room finish
+ inTrigger=true;player.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
+ resolved=false;assert(Workbench::ReadExterior(e)==E::Unknown);
+ StructureArguments args(1,e);BSScript::IFunctionArguments::Statement out;
+ assert(args.Prepare(out)&&out.size==6&&out.vars[0].value==1&&out.vars[1].value==47&&
+        out.vars[2].none&&out.vars[3].value==2&&out.vars[4].value==3&&out.vars[5].value==0);
+}
+''')
