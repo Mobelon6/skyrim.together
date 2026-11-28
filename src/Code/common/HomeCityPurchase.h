@@ -20,6 +20,7 @@ struct House
     // the original house CELL, Variable is the exact native TIF class.
     uint32_t Parent{},Marker{},OldMarker{};
     bool Hide{},Hearthfire{};
+    uint32_t EstateQuest{},SiteMarker{}; // plot purchase, not a CELL or city decoration
     uint32_t Property()const noexcept{return Parent?Parent:Cell;}
 };
 inline constexpr std::array<House,5> Houses{{
@@ -62,12 +63,34 @@ inline constexpr std::array<House,26> Furniture{{
     {DecorId(0xF726C,false),0,1012333,0xF726C,"Fragment_1","TIF__000F726C",92024,914578,0,true,false},
     {DecorId(0x3D97,true),0,1012336,0x3D97,"Fragment_1","BYOH_TIF__01003D97",92024,914579,0,false,true}
 }};
+// The three original land quests and site markers, plugin-local IDs.
+// The paid stage is 100; the corresponding QF invokes BuyProperty.
+// Keep operation IDs distinct from physical cells and decoration INFOs.
+inline constexpr uint16_t PlotPurchaseStage=100;
+inline constexpr uint32_t Logs=0x300E, InitialPlotLogs=20;
+inline constexpr uint32_t PlotId(uint32_t quest) noexcept{return 0x20000000u|quest;}
+inline constexpr std::array<House,3> Plots{{
+    {PlotId(0x305E),0,0,0,"Fragment_1","BYOH_QF_BYOHHouseFalkreath_0100305E",0,0,0,false,true,0x305E,0x307B},
+    {PlotId(0xBE09),0,0,0,"Fragment_1","BYOH_QF_BYOHHouseHjaalmarch_0100BE09",0,0,0,false,true,0xBE09,0xA50E},
+    {PlotId(0x10BEE),0,0,0,"Fragment_1","BYOH_QF_BYOHHousePale_01010BEE",0,0,0,false,true,0x10BEE,0xC3C6}
+}};
+inline const House* PlotByQuest(uint32_t local) noexcept
+{for(const auto& p:Plots)if(p.EstateQuest==local)return &p;return nullptr;}
+// Known native TIFs whose only operation is GetOwningQuest().SetStage(100).
+// Admission additionally requires one of the three exact original quests.
+inline bool PlotPurchaseInfo(uint32_t local) noexcept
+{
+    constexpr std::array<uint32_t,9> infos{0x300A,0x8A4,0x3DBA,0xC2E,0x3000,0xBE03,0x1770B,0x8A5,0xC55};
+    for(auto id:infos)if(id==local)return true;
+    return false;
+}
 inline constexpr auto All=[]
 {
-    std::array<const House*,Houses.size()+Furniture.size()> all{};
+    std::array<const House*,Houses.size()+Furniture.size()+Plots.size()> all{};
     size_t i=0;
     for(const auto& h:Houses)all[i++]=&h;
     for(const auto& h:Furniture)all[i++]=&h;
+    for(const auto& p:Plots)all[i++]=&p;
     return all;
 }();
 inline const House* Find(uint32_t id) noexcept
@@ -86,7 +109,7 @@ inline std::string Key(uint32_t id)
 {
     const auto* h=Find(id);
     if(!h)return {};
-    return TradeProperties::FormKey{h->Hearthfire?"hearthfires.esm":"skyrim.esm",h->Parent?h->Info:h->Cell}.Encode();
+    return TradeProperties::FormKey{h->Hearthfire?"hearthfires.esm":"skyrim.esm",h->EstateQuest?h->EstateQuest:h->Parent?h->Info:h->Cell}.Encode();
 }
 inline const House* FromKey(std::string_view key)
 {
@@ -94,7 +117,7 @@ inline const House* FromKey(std::string_view key)
     if(!f||f->Encode()!=key)return nullptr;
     for(const auto* h:All)
         if(f->Plugin==(h->Hearthfire?"hearthfires.esm":"skyrim.esm")&&
-            f->Local==(h->Parent?h->Info:h->Cell))return h;
+            f->Local==(h->EstateQuest?h->EstateQuest:h->Parent?h->Info:h->Cell))return h;
     return nullptr;
 }
 enum class Phase:uint8_t { Free, Reserved, Purchased };
@@ -177,13 +200,26 @@ inline bool Publish(CampaignJournal::Journal& journal,const Change& c)
         "home-city-purchase-v1",c.Encode()})==CampaignJournal::Result::Committed;
 }
 
+// The purchase record itself authorizes exactly one starter grant per plot.
+// This is the initial credit, not the current stock after buying/building.
+inline std::optional<uint32_t> InitialLogs(const CampaignJournal::Journal& journal)
+{
+    uint32_t count=0;
+    for(const auto& p:Plots)
+    {
+        const auto state=Read(journal,p.Cell);
+        if(!state)return {};
+        if(state->Status==Phase::Purchased)count+=InitialPlotLogs;
+    }
+    return count;
+}
 // Only the new, acquired physical property can enter the ordinary STR
 // inventory route. Never merge historical per-owner ledger balances into it.
 // This does not enable the STR server option or make snapshots durable.
 inline bool NativeContainerRoute(const CampaignJournal::Journal& journal,uint32_t cell)
 {
     const auto* house=Find(cell);
-    if(!house||house->Parent)return false;
+    if(!house||house->Parent||house->EstateQuest)return false;
     const auto state=Read(journal,cell);
     if(!state||state->Status!=Phase::Purchased)return false;
     const auto legacy=HomeRegistry::Read(journal);

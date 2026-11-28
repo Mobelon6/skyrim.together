@@ -21,7 +21,7 @@ inline std::optional<Address> Decode(std::string_view value)
     if(sep==std::string_view::npos||!TradeProperties::Number(rest.substr(0,sep),a.Cell))return {};
     const auto* house=HomeCityPurchase::Find(a.Cell);
     auto key=TradeProperties::DecodeForm(rest.substr(sep+1));
-    if(!house||house->Parent||!key||!key->Valid())return {};
+    if(!house||house->Parent||house->EstateQuest||!key||!key->Valid())return {};
     a.Ref=*key;
     return a.Encode()==value?std::optional<Address>{a}:std::nullopt;
 }

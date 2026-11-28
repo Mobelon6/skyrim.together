@@ -17,6 +17,11 @@ uint32_t RuntimeInfo(uint32_t operation) noexcept;
 bool NativeReady() noexcept;
 // Resolve the exact runtime INFO through its original plugin, never a fixed DLC slot.
 uint32_t OperationForInfo(uint32_t info) noexcept;
+uint32_t OperationForDialogue(uint32_t quest,uint32_t info) noexcept;
+uint32_t PlotQuestId(uint32_t operation) noexcept;
+bool ManagedPlotQuest(uint32_t quest) noexcept;
+uint32_t PlotPrice(uint32_t operation) noexcept;
+void PlotStageDone(uint32_t quest,uint16_t stage,uint64_t epoch) noexcept;
 uint32_t ChargeContext() noexcept;
 bool SkipCharge(uint32_t cell) noexcept;
 void ObservedDebit(uint32_t cell,uint32_t amount,uint64_t epoch) noexcept;

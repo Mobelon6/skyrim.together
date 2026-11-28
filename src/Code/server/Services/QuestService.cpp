@@ -11,6 +11,8 @@
 #include <ScriptedTravel.h>
 #include <QuestPhysicalStage.h>
 #include <QuestRunMember.h>
+#include <HomeCityPurchase.h>
+#include <HomeEstateConstruction.h>
 #include <sstream>
 #include <Messages/RequestInventoryChanges.h>
 
@@ -544,6 +546,15 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     // Do not admit a city's paid HousePurchase stage into the ordinary
     // campaign quest journal, including messages from an older client.
     // The local number alone is not enough: another plugin can reuse it.
+    if (HomeEstateConstruction::SharedMode()&&HomeCityPurchase::PlotByQuest(message.Id.BaseId))
+    {
+        try
+        {
+            if(CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Disabled&&
+                QuestKey(m_world,message.Id)==TradeProperties::FormKey{"hearthfires.esm",message.Id.BaseId}.Encode())return;
+        }
+        catch (...) {return;}
+    }
     if (message.Id.BaseId==0xA7B33)
     {
         try

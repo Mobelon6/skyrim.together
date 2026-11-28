@@ -149,15 +149,15 @@ bool MenuTopicManager::ResumeQuestTurnIn(uint32_t target,uint32_t info,uint32_t 
 bool MenuTopicManager::ResumeCityHomePurchase(uint32_t target,uint32_t info) noexcept
 {
     const auto* npc=TESObjectREFR::GetByHandle(speaker.handle.iBits);
-    if(!IsDialogueOpen()||!pOptions||!npc||npc->formID!=target||!CityHomeClient::OperationForInfo(info))return false;
+    if(!IsDialogueOpen()||!pOptions||!npc||npc->formID!=target)return false;
     int index=-1;
     for(auto* opt:*pOptions)
     {
         ++index;
-        if(opt&&opt->quest&&opt->quest->formID==HomeCityPurchase::Quest&&
-            opt->info&&opt->info->formID==info&&opt->text)
+        if(opt&&opt->quest&&opt->info&&opt->info->formID==info&&opt->text&&
+            CityHomeClient::OperationForDialogue(opt->quest->formID,info))
         {
-            World::Get().GetRunner().Trigger(PlayerDialogueEvent(opt->text,speaker.handle.iBits,info,HomeCityPurchase::Quest));
+            World::Get().GetRunner().Trigger(PlayerDialogueEvent(opt->text,speaker.handle.iBits,info,opt->quest->formID));
             TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index);
             return true; // native invocation was attempted; never retry blindly
         }

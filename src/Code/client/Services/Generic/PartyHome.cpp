@@ -1510,6 +1510,8 @@ struct CityPending
     Clock::time_point Deadline{},Next{};
     int64_t GoldBefore{};
     bool NativeTif{};
+    int64_t LogsBefore{-1};
+    bool PlotDone{};
 };
 CityPending cityPending;
 std::set<uint32_t> cityAttempted;
@@ -1530,6 +1532,7 @@ void RefreshCityEpoch()
 }
 uint32_t CityPrice(const City::House& house)
 {
+    if(house.EstateQuest)return CityHomeClient::PlotPrice(house.Cell);
     const auto* form=TESForm::GetById(house.Price);
     if(!form||static_cast<unsigned>(form->formType)!=9)return 0;
     const auto value=static_cast<const TESGlobal*>(form)->f;
@@ -1541,8 +1544,15 @@ int64_t CityGold()
     auto* p=PlayerCharacter::Get();auto* gold=TESForm::GetById(City::Gold);
     return p&&gold?p->GetItemCountInInventory(gold):0;
 }
+int64_t CityLogs()
+{
+    auto* player=PlayerCharacter::Get();
+    auto* logs=TESForm::GetById(CatalogForm({"hearthfires.esm",City::Logs}));
+    return player&&logs?player->GetItemCountInInventory(logs):-1;
+}
 bool CityHasKey(const City::House& house)
 {
+    if(house.EstateQuest)return CityHomeClient::ReadNative(house.Cell)==CityHomeClient::Local::Owned;
     const auto* property=City::Find(house.Property());
     auto* p=PlayerCharacter::Get();auto* key=property?TESForm::GetById(property->Key):nullptr;
     return p&&key&&p->GetItemCountInInventory(key)>0;
@@ -1554,6 +1564,14 @@ bool CityDebitConfirmed(const CityPending& p,const City::House& house)
     // selected operation + new marker readback + exact native gold delta is
     // also sufficient if the VM did not expose a persistent INFO handle.
     return p.Paid==p.Cost||(house.Parent&&!p.Paid&&p.GoldBefore-CityGold()==p.Cost);
+}
+bool CityPurchaseEffects(const CityPending& p,const City::House& house)
+{
+    if(!CityHasKey(house))return false;
+    // The native stage event is emitted after its single fragment has run.
+    // The +20 on both clients is a local view of ONE journal starter credit,
+    // not two contributions. Shared stock mutations are a separate step.
+    return !house.EstateQuest||(p.PlotDone&&p.LogsBefore>=0&&CityLogs()==p.LogsBefore+City::InitialPlotLogs);
 }
 bool SendCity(World& world,const CampaignAccess::Identity& id,const City::State& state,
     uint32_t cell,uint32_t cost,City::Action action)
@@ -1575,7 +1593,7 @@ void UpdateCityHomes(World& world)
     {
         const auto* house=City::Find(cityPending.Cell);
         const bool finished=house&&CityHomeClient::ReadNative(cityPending.Cell)==CityHomeClient::Local::Owned&&
-            CityHasKey(*house)&&CityDebitConfirmed(cityPending,*house);
+            CityPurchaseEffects(cityPending,*house)&&CityDebitConfirmed(cityPending,*house);
         // Native execution can finish even if the transport is lost. Never
         // keep the save guard armed merely because a journal ACK is delayed.
         if(finished)
@@ -1612,7 +1630,7 @@ void UpdateCityHomes(World& world)
         const auto local=CityHomeClient::ReadNative(p.Cell);
         if(p.Started)
         {
-            if(local==CityHomeClient::Local::Owned&&CityHasKey(*house))
+            if(local==CityHomeClient::Local::Owned&&CityPurchaseEffects(p,*house))
             {
                 const bool validDebit=CityDebitConfirmed(p,*house);
                 if(!validDebit)
@@ -1653,8 +1671,9 @@ void UpdateCityHomes(World& world)
         {SendCity(world,*identity,*state,p.Cell,state->Cost,City::Action::Cancel);ClearCityPending();return;}
         auto* menu=MenuTopicManager::Get();
         p.Started=true;p.Deadline=now+30s;p.GoldBefore=CityGold();
+        if(house->EstateQuest)p.LogsBefore=CityLogs();
         cityActiveEpoch.store(cityEpoch,std::memory_order_release);
-        if(!menu||!menu->ResumeCityHomePurchase(p.Target,p.Info))
+        if((house->EstateQuest&&p.LogsBefore<0)||!menu||!menu->ResumeCityHomePurchase(p.Target,p.Info))
         {SendCity(world,*identity,*state,p.Cell,state->Cost,City::Action::Cancel);ClearCityPending();}
         return;
     }
@@ -1685,6 +1704,11 @@ void UpdateCityHomes(World& world)
             house.Cell,0,0,state->Cost,state->Revision,0,true,true,waive,false,now+30s,now+1s};
         cityAttempted.insert(house.Cell);
         cityPending.GoldBefore=CityGold();
+        if(house.EstateQuest)
+        {
+            cityPending.LogsBefore=CityLogs();
+            if(cityPending.LogsBefore<0){ClearCityPending();return;}
+        }
         cityActiveEpoch.store(cityEpoch,std::memory_order_release);
         if(waive)cityWaive.store(house.Cell,std::memory_order_release);
         if(house.Parent)
@@ -1857,12 +1881,40 @@ uint32_t CityHomeClient::OperationForInfo(uint32_t info) noexcept
             return op.Cell;
     return 0;
 }
+uint32_t CityHomeClient::PlotQuestId(uint32_t operation) noexcept
+{
+    const auto* plot=City::Find(operation);
+    return plot&&plot->EstateQuest?CatalogForm({"hearthfires.esm",plot->EstateQuest}):0;
+}
+bool CityHomeClient::ManagedPlotQuest(uint32_t quest) noexcept
+{
+    if(!quest||!HomeEstateConstruction::SharedMode()||CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled)return false;
+    for(const auto& plot:City::Plots)if(PlotQuestId(plot.Cell)==quest)return true;
+    return false;
+}
+uint32_t CityHomeClient::OperationForDialogue(uint32_t quest,uint32_t info) noexcept
+{
+    if(quest==City::Quest)return OperationForInfo(info);
+    for(const auto& plot:City::Plots)
+        if(quest&&quest==PlotQuestId(plot.Cell))
+        {
+            const auto local=info&0xFFFFFFu;
+            if(info&&City::PlotPurchaseInfo(local)&&CatalogForm({"hearthfires.esm",local})==info)return plot.Cell;
+        }
+    return 0;
+}
+void CityHomeClient::PlotStageDone(uint32_t quest,uint16_t stage,uint64_t epoch) noexcept
+{
+    if(stage==City::PlotPurchaseStage&&epoch==cityEpoch&&epoch==ScriptedTravelEpoch()&&
+        cityPending.Started&&PlotQuestId(cityPending.Cell)==quest&&quest)
+        cityPending.PlotDone=true;
+}
 bool CityHomeClient::DeferPurchase(uint32_t quest,uint32_t info,uint32_t target) noexcept
 {
     try
     {
-        if(quest!=City::Quest||!HomeEstateConstruction::SharedMode())return false;
-        const auto* house=City::Find(OperationForInfo(info));if(!house)return false;
+        if(!HomeEstateConstruction::SharedMode())return false;
+        const auto* house=City::Find(OperationForDialogue(quest,info));if(!house)return false;
         if(CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled)return false;
         auto& world=World::Get();RefreshCityEpoch();
         auto identity=CampaignAccess::Current(world);

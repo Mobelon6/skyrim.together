@@ -176,6 +176,8 @@ enum class BSTEventResult{kOk};
 template<class T> struct EventDispatcher{};
 struct TESQuestStageItemDoneEvent{uint32_t formId;uint16_t stageId;};
 void QuestRewardStageDone(uint32_t,uint16_t) noexcept {}
+uint64_t ScriptedTravelEpoch(){return 1;}
+namespace CityHomeClient{bool ManagedPlotQuest(uint32_t){return false;}void PlotStageDone(uint32_t,uint16_t,uint64_t){}}
 TESForm* TESForm::GetById(uint32_t id){return id==2?&quest:nullptr;}
 struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}};
 struct Party{bool leader=true;bool IsLeader(){return leader;}};
@@ -1984,6 +1986,7 @@ namespace CampaignAccess{
  CampaignReplication::Link::Mode current=CampaignReplication::Link::Mode::Disabled;
  auto Mode(){return current;}
 }
+namespace CityHomeClient{bool ManagedPlotQuest(uint32_t){return false;}}
 struct TESQuest{uint32_t formID;struct Stages{bool empty=false;bool Empty()const{return empty;}} stages;};
 struct QuestService{static bool IsNonSyncableQuest(TESQuest*);};
 '''+house_filter+'''
@@ -2540,3 +2543,42 @@ assert 'vm->SetPropertyValue(exhaustion.Value,"playerSleeping",sleeping)' in sle
 assert 'BSFixedString method("DecreaseExhaustion");' in sleep_vm
 assert 'survival?survivalScript:"PlayerSleepQuestScript"' in sleep_vm
 print('PASS targeted shared sleep clock and native SurvivalMode bonus wiring',flush=True)
+
+
+# HOME-01: original plot purchase records also define a single starter credit.
+# This exercises the real durable reservation/confirmation and reopening, not
+# native stage execution, the installed PEX, or subsequent log-stock mutations.
+run('Hearthfire plot purchase and initial shared log credits',headers+'''
+#include <HomeCityPurchase.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-plot-purchase-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& a=C::Plots[0];const auto& b=C::Plots[1];const auto& c=C::Plots[2];
+ assert(C::PlotByQuest(0x305E)==&a&&C::PlotByQuest(0xBE09)==&b&&C::PlotByQuest(0x10BEE)==&c);
+ assert(!C::PlotByQuest(0x0300305E)&&!C::PlotPurchaseInfo(0x1234)&&C::PlotPurchaseInfo(0x300A));
+ assert(C::InitialLogs(j)==0);
+ for(const auto& p:C::Plots){assert(C::FromKey(C::Key(p.Cell))==&p);assert(!C::NativeContainerRoute(j,p.Cell));}
+ assert(C::Publish(j,{a.Cell,0,5000,11,C::Action::Reserve}));
+ auto s=C::Read(j,a.Cell);assert(s&&C::InitialLogs(j)==0);
+ assert(!C::Publish(j,{a.Cell,s->Revision,5000,22,C::Action::Reserve}));
+ assert(!C::Publish(j,{a.Cell,s->Revision,5000,22,C::Action::Confirm}));
+ assert(C::Publish(j,{a.Cell,s->Revision,5000,11,C::Action::Confirm}));
+ assert(C::InitialLogs(j)==20&&!C::Publish(j,{a.Cell,s->Revision,5000,11,C::Action::Confirm}));
+ assert(C::Publish(j,{b.Cell,0,5000,22,C::Action::Reserve}));
+ auto t=C::Read(j,b.Cell);assert(t&&C::Publish(j,{b.Cell,t->Revision,5000,22,C::Action::Cancel}));
+ assert(C::InitialLogs(j)==20);
+ t=C::Read(j,b.Cell);assert(t&&C::Publish(j,{b.Cell,t->Revision,5000,22,C::Action::Reserve}));
+ t=C::Read(j,b.Cell);assert(t&&C::Publish(j,{b.Cell,t->Revision,5000,22,C::Action::Confirm}));
+ assert(C::InitialLogs(j)==40);
+ CampaignJournal::Journal reload;assert(reload.Open(root,17,"test",false));assert(C::InitialLogs(reload)==40);
+ assert(!C::NativeContainerRoute(reload,a.Cell)&&C::Read(reload,a.Cell)->Buyer==11&&C::Read(reload,b.Cell)->Buyer==22);
+ std::filesystem::remove_all(root);
+}
+''',('-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')))
+assert 'quest->ScriptSetStage(HomeCityPurchase::PlotPurchaseStage)' in city_vm
+assert 'if(const auto plot=PlotCharge(caller,policy))return plot;' in city_vm
+assert 'p.PlotDone&&p.LogsBefore>=0&&CityLogs()==p.LogsBefore+City::InitialPlotLogs' in city_client
+assert 'CityHomeClient::PlotStageDone(questFormId,stage,epoch)' in (code/'client/Services/Generic/QuestService.cpp').read_text()
+assert 'CityHomeClient::OperationForDialogue(opt->quest->formID,info)' in (code/'client/Games/Misc/MenuTopicManager.cpp').read_text()

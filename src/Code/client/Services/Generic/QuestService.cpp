@@ -10,6 +10,7 @@
 #include <Services/QuestPhysicalStageClient.h>
 #include <Services/ScriptedTravelClient.h>
 #include <Services/CampaignAccess.h>
+#include <Services/CityHomeClient.h>
 #include <deque>
 #include <tuple>
 #include <Services/ImguiService.h>
@@ -623,8 +624,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
     m_world.GetRunner().Queue(
-        [this, questFormId = apEvent->formId, stage = apEvent->stageId]()
+        [this, questFormId = apEvent->formId, stage = apEvent->stageId, epoch=ScriptedTravelEpoch()]()
         {
+            CityHomeClient::PlotStageDone(questFormId,stage,epoch);
             FinishPhysicalQuestStage(m_world,questFormId,stage);
             QuestRewardStageDone(questFormId,stage);
             auto it = m_heldStages.find(questFormId);
@@ -1024,6 +1026,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
+    if(CityHomeClient::ManagedPlotQuest(formId))return;
     auto deferred = m_afterHeldStages.find(formId);
     if (deferred != m_afterHeldStages.end())
     {
@@ -1224,6 +1227,8 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
 
 bool QuestService::IsNonSyncableQuest(TESQuest* apQuest)
 {
+    // Estate quests have their own paid purchase and construction route.
+    if(apQuest&&CityHomeClient::ManagedPlotQuest(apQuest->formID))return true;
     // HousePurchase has one repeatable, location-conditional stage 10 for
     // five different paid transactions. A generic SetStage on the peer can
     // buy the wrong house or charge again. Housing needs the actual operation,

@@ -265,6 +265,51 @@ bool FrameIsHouseQuest(const DragonFrameView* frame,BSScript::IObjectHandlePolic
     return h&&policy->HandleIsType(questFormType,h)&&policy->IsHandleObjectAvailable(h)&&
         policy->GetObjectForHandle(questFormType,h)==HouseQuest();
 }
+// Resolve the original estate quest and its already bound native script.
+// The engine owns its properties; never fabricate the VMAD or a plot object.
+TESQuest* PlotQuest(const HomeCityPurchase::House& plot)
+{return Cast<TESQuest>(TESForm::GetById(CityHomeClient::PlotQuestId(plot.Cell)));}
+bool PlotBound(const HomeCityPurchase::House& plot,BSScript::IVirtualMachine* vm,TESQuest* quest,BoundScript& bound)
+{
+    if(!plot.EstateQuest||!quest||quest->IsStopped()||quest->GetStageItemCount(HomeCityPurchase::PlotPurchaseStage)!=1)return false;
+    const auto h=HouseHandle(vm,quest);
+    return h&&vm->FindBoundObject(h,"BYOHHouseScript",bound.Value)&&bound.Value&&bound.Value->GetHandle()==h;
+}
+uint32_t PlotCharge(DragonFrameView* caller, BSScript::IObjectHandlePolicy* policy)
+{
+    if(!caller||!caller->Function||!policy)return 0;
+    const auto* script=caller->Function->GetObjectTypeName().AsAscii();
+    const auto* name=caller->Function->GetName().AsAscii();
+    if(!script||!name||_stricmp(script,"BYOHHouseScript")||_stricmp(name,"BuyProperty")||
+        caller->Function->GetParamCount()!=0)return 0;
+    const auto* prior=caller->Previous;
+    if(!prior||prior->Parent!=caller->Parent||!prior->Function)return 0;
+    auto* self=caller->Self.GetObject();auto* fragment=prior->Self.GetObject();
+    const auto h=self?self->GetHandle():0;
+    if(!h||!fragment||fragment->GetHandle()!=h||!policy->HandleIsType(questFormType,h)||
+        !policy->IsHandleObjectAvailable(h))return 0;
+    const auto* owner=static_cast<const TESQuest*>(policy->GetObjectForHandle(questFormType,h));
+    const auto* f=prior->Function->GetObjectTypeName().AsAscii();
+    const auto* m=prior->Function->GetName().AsAscii();
+    if(!owner||!f||!m)return 0;
+    for(const auto& plot:HomeCityPurchase::Plots)
+        if(owner==PlotQuest(plot)&&!_stricmp(f,plot.Variable)&&!_stricmp(m,plot.Fragment))return plot.Cell;
+    return 0;
+}
+CityHomeClient::Local ReadPlot(const HomeCityPurchase::House& plot)
+{
+    using L=CityHomeClient::Local;
+    auto* game=GameVM::Get();auto* quest=PlotQuest(plot);
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    BoundScript bound;
+    if(!vm||!PlotBound(plot,vm,quest,bound))return L::Unknown;
+    BSScript::Variable value;
+    if(!vm->GetPropertyValue(bound.Value,"bOwnProperty",value)||value.type!=BSScript::Variable::kBoolean)return L::Unknown;
+    const bool stage=quest->IsStageReached(HomeCityPurchase::PlotPurchaseStage);
+    if(value.data.b&&stage)return L::Owned;
+    if(!value.data.b&&!stage)return L::Unowned;
+    return L::Partial;
+}
 // Exact native REFR operations used by the non-replaceable TIF fragments.
 struct DecorRefs{TESObjectREFR* Marker{};TESObjectREFR* Old{};};
 DecorRefs CityDecorRefs(const HomeCityPurchase::House& house)
@@ -309,6 +354,7 @@ uint32_t CityCharge(void* stackArgument)
     const auto* script=caller->Function->GetObjectTypeName().AsAscii();
     const auto* name=caller->Function->GetName().AsAscii();
     if(!script||!name)return 0;
+    if(const auto plot=PlotCharge(caller,policy))return plot;
     // INFO (0x4C), actual bound script + original plugin identity. This
     // observes the buyer's genuine TIF payment, not any unrelated debit.
     constexpr uint32_t infoType=0x4C;
@@ -343,11 +389,34 @@ uint32_t CityCharge(void* stackArgument)
     return f&&method&&!_stricmp(f,houseFragments)&&!_stricmp(method,house->Fragment)?house->Cell:0;
 }
 }
+uint32_t CityHomeClient::PlotPrice(uint32_t operation) noexcept
+{
+    try
+    {
+        const auto* plot=HomeCityPurchase::Find(operation);
+        auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+        if(!plot||!plot->EstateQuest||!vm)return 0;
+        auto* quest=PlotQuest(*plot);
+        BoundScript bound;
+        if(!PlotBound(*plot,vm,quest,bound))return 0;
+        BSScript::Variable value;
+        if(!vm->GetPropertyValue(bound.Value,"BYOHHPCost",value))return 0;
+        auto* obj=value.GetObject();auto* policy=vm->GetObjectHandlePolicy();
+        const auto h=obj?obj->GetHandle():0;
+        const auto* price=policy&&h&&policy->HandleIsType(9,h)&&policy->IsHandleObjectAvailable(h)?
+            static_cast<const TESGlobal*>(policy->GetObjectForHandle(9,h)):nullptr;
+        if(!price||static_cast<unsigned>(price->formType)!=9||!std::isfinite(price->f)||
+            price->f<1.f||double(price->f)>INT32_MAX)return 0;
+        return static_cast<uint32_t>(price->f);
+    }
+    catch (...) {return 0;}
+}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t id) noexcept
 {
     try
     {
         const auto* house=HomeCityPurchase::Find(id);
+        if(house&&house->EstateQuest)return ReadPlot(*house);
         if(house&&house->Parent)
             return ReadNative(house->Parent)==Local::Owned?ReadCityDecor(*house):Local::Unknown;
         auto* gameVM=GameVM::Get();auto* quest=HouseQuest();
@@ -418,6 +487,17 @@ bool CityHomeClient::DispatchNative(uint32_t id) noexcept
     try
     {
         const auto* house=HomeCityPurchase::Find(id);
+        if(house&&house->EstateQuest)
+        {
+            auto* quest=PlotQuest(*house);
+            if(!quest||ReadPlot(*house)!=Local::Unowned||!PlotPrice(id))return false;
+            // Execute the paid native stage, including charter alias,
+            // ownership, objectives, initial site/map and starter logs.
+            // A dispatched stage must not be blindly repeated on a false
+            // immediate readback; wait for its stage-item completion event.
+            quest->ScriptSetStage(HomeCityPurchase::PlotPurchaseStage);
+            return true;
+        }
         if(house&&house->Parent)
             return ReadNative(house->Parent)==Local::Owned&&ApplyCityDecor(*house);
         auto* gameVM=GameVM::Get();auto* quest=HouseQuest();
@@ -867,6 +947,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
 #else
 uint32_t CityHomeClient::ChargeContext() noexcept {return 0;}
 bool CityHomeClient::NativeReady() noexcept {return false;}
+uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t) noexcept {return TifDispatch::Unavailable;}
