@@ -7,7 +7,31 @@
 // from the actual purchase receipt. Other mutations are signed deltas.
 namespace HomeLumber
 {
-inline constexpr uint32_t Operation=13;
+inline constexpr uint32_t Operation=13, ExteriorOperation=14;
+// A native exterior build, not a bitmap. All IDs are HearthFires.esm local;
+// the index is the actual argument of BYOHHouseScript.BuildHouseExteriorPart.
+// The native lease links the result to the builder's existing stock debits.
+struct Exterior
+{
+    uint64_t Character{},Lease{};
+    uint32_t Plot{},Token{},Index{},Marker{};
+    bool operator==(const Exterior&) const=default;
+    std::string Id()const
+    {return "home-exterior-"+std::to_string(Plot)+"-"+std::to_string(Token);}
+    std::string Encode()const
+    {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
+        std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker);}
+};
+inline bool Valid(const Exterior& c)
+{return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
+    c.Index<128&&c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker;}
+inline std::optional<Exterior> DecodeExterior(std::string_view raw)
+{
+    Exterior c;std::string extra;std::istringstream in{std::string(raw)};
+    if(!(in>>c.Character>>c.Lease>>c.Plot>>c.Token>>c.Index>>c.Marker)||in>>extra||
+        !Valid(c)||c.Encode()!=raw)return {};
+    return c;
+}
 struct Change
 {
     uint64_t Character{};
@@ -32,6 +56,20 @@ struct State
 {
     uint32_t Revision{},Count{},Plots{};
     std::map<uint64_t,Change> Last;
+    std::vector<Exterior> ExteriorBuilds;
+    const Exterior* FindExterior(const Exterior& c)const
+    {
+        for(const auto& old:ExteriorBuilds)
+            if(old.Plot==c.Plot&&old.Token==c.Token)return &old;
+        return nullptr;
+    }
+    bool ApplyExterior(const Exterior& c)
+    {
+        if(!Valid(c)||FindExterior(c))return false;
+        for(const auto& old:ExteriorBuilds)
+            if(old.Plot==c.Plot&&(old.Index==c.Index||old.Marker==c.Marker))return false;
+        ExteriorBuilds.push_back(c);return true;
+    }
     bool Has(const Change& c)const
     {
         const auto it=Last.find(c.Character);
@@ -78,6 +116,15 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
             const auto c=Decode(row.Payload);
             if(!c||row.Id!=c->Id()||!Apply(s,*c,revision))return {};
         }
+        else if(row.Kind=="home-exterior-v1")
+        {
+            const auto c=DecodeExterior(row.Payload);
+            if(!c||row.Id!=c->Id())return {};
+            const auto* plot=HomeCityPurchase::PlotByQuest(c->Plot);
+            const auto found=plots.find(plot->Cell);
+            if(found==plots.end()||found->second.Status!=HomeCityPurchase::Phase::Purchased||
+                !s.ApplyExterior(*c))return {};
+        }
     }
     return s;
 }
@@ -85,6 +132,20 @@ inline bool Recorded(const CampaignJournal::Journal& j,const Change& c)
 {
     const auto* row=j.Find(c.Id());
     return row&&row->Kind=="home-lumber-v1"&&row->Payload==c.Encode();
+}
+inline bool RecordedExterior(const CampaignJournal::Journal& j,const Exterior& c)
+{
+    const auto* row=j.Find(c.Id());
+    return row&&row->Kind=="home-exterior-v1"&&row->Payload==c.Encode();
+}
+inline bool PublishExterior(CampaignJournal::Journal& j,const Exterior& c)
+{
+    if(!Valid(c))return false;
+    if(j.Find(c.Id()))return RecordedExterior(j,c);
+    auto s=Read(j);const auto* plot=HomeCityPurchase::PlotByQuest(c.Plot);
+    const auto p=HomeCityPurchase::Read(j,plot->Cell);
+    if(!s||!p||p->Status!=HomeCityPurchase::Phase::Purchased||!s->ApplyExterior(c))return false;
+    return j.Append(j.Current(),{c.Id(),"home-exterior-v1",c.Encode()})==CampaignJournal::Result::Committed;
 }
 inline bool Publish(CampaignJournal::Journal& j,const Change& c)
 {
@@ -95,3 +156,4 @@ inline bool Publish(CampaignJournal::Journal& j,const Change& c)
     return j.Append(head,{c.Id(),"home-lumber-v1",c.Encode()})==CampaignJournal::Result::Committed;
 }
 }
+

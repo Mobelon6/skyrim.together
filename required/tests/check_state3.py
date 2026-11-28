@@ -2685,3 +2685,39 @@ assert 'if(building)return;' in city_client
 assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("UpdateLogCount")' in city_vm
 assert 'seats.HoldsConstruction' in (code/'server/Services/PartyHome.cpp').read_text()
 assert 'Workbench::LumberBusy()' in (code/'client/Games/SaveLoad.cpp').read_text()
+
+
+# Actual journal: a native exterior operation is not another resource debit.
+run('Hearthfire exterior native receipt: plot admission, stable identity, duplicate and reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-exterior-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& other=C::Plots[1];
+ const L::Exterior e{11,7,plot.EstateQuest,0x100,2,0x200};
+ assert(L::DecodeExterior(e.Encode())==e&&!L::DecodeExterior(e.Encode()+" "));
+ assert(!L::PublishExterior(j,e));
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ assert(L::Publish(j,{11,1,-2,7}));
+ const auto before=j.Current();assert(L::PublishExterior(j,e));
+ const auto after=j.Current();assert(after.Revision==before.Revision+1);
+ assert(L::PublishExterior(j,e)&&j.Current()==after&&L::RecordedExterior(j,e));
+ auto bad=e;bad.Marker++;assert(!L::PublishExterior(j,bad));
+ bad=e;bad.Token++;assert(!L::PublishExterior(j,bad)); // same native index
+ bad=e;bad.Plot=other.EstateQuest;assert(!L::PublishExterior(j,bad));
+ bad=e;bad.Index=128;assert(!L::Valid(bad));
+ auto stock=L::Read(j);assert(stock&&stock->Count==18&&stock->ExteriorBuilds.size()==1&&*stock->FindExterior(e)==e);
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ stock=L::Read(reopened);assert(stock&&stock->Count==18&&*stock->FindExterior(e)==e);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'ObserveExteriorNative(apThis,stackArgument)' in city_vm
+assert 'BSFixedString scope("BYOHHouseScript"),method("BuildHouseExteriorPart")' in city_vm
+assert 'b.Holding->AddObjectToContainer(b.Token,nullptr,1,nullptr)' in city_vm
+assert 'b.Holding->RemoveItem(b.Token,1,ITEM_REMOVE_REASON::kRemove,nullptr,player)' in city_vm
+assert 'HomeLumber::PublishExterior(link.Journal,*c)' in (code/'server/Services/PartyHome.cpp').read_text()
+assert 'UpdateExterior(m_world)' in city_client

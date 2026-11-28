@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+namespace HomeLumber {struct Exterior;}
 struct TESObjectREFR;
 namespace Workbench
 {
@@ -10,6 +11,13 @@ bool Construction(const TESObjectREFR*) noexcept;
 // Native master quest updates the existing globals and visible log piles.
 bool RefreshLumberCount() noexcept;
 bool LumberBusy() noexcept;
+// Native exterior effect and hidden recipe token, resolved from the original
+// bound house scripts. Unknown is never treated as proof of completion.
+enum class ExteriorState {Unknown, Missing, NeedsToken, Complete};
+ExteriorState ReadExterior(const HomeLumber::Exterior&) noexcept;
+bool DispatchExterior(const HomeLumber::Exterior&) noexcept;
+bool RestoreExteriorToken(const HomeLumber::Exterior&) noexcept;
+void ObserveExterior(uint32_t plot,uint32_t token,uint32_t index,uint32_t marker,uint64_t epoch) noexcept;
 bool OrdinaryRoute(const TESObjectREFR*) noexcept;
 bool Owns(const TESObjectREFR*) noexcept;
 // Called only for a local, non-replayed ordinary activation.

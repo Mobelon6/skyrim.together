@@ -392,6 +392,18 @@ bool LumberGrant(uint32_t revision,uint32_t count);
 bool LumberSettled();
 void UpdateLumber(World&);
 std::atomic_bool lumberBusy{};
+struct ExteriorTrack
+{
+    uint64_t Epoch{},Campaign{},Character{};
+    std::vector<HomeLumber::Exterior> Pending;
+    std::string Dispatched;
+    Clock::time_point Next{};
+    bool Ready{},Conflict{};
+};
+ExteriorTrack exterior;
+std::atomic_bool exteriorBusy{};
+bool ExteriorSettled(){return exterior.Pending.empty()&&!exterior.Conflict&&!exteriorBusy.load(std::memory_order_acquire);}
+void UpdateExterior(World&);
 bool WorkbenchContext(World& world,PlayerCharacter& player,TESObjectREFR& object,bool construction) noexcept
 {
     auto* cell=player.GetParentCellEx();
@@ -439,7 +451,7 @@ bool RequestWorkbench(World& world,TESObjectREFR& object,PlayerCharacter& player
     if (!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
         (!construction&&!Workbench::OrdinaryRoute(&object))) return false;
     if (workbench.Nonce) return true; // one pending or active native use per player
-    if(construction&&!LumberReady())
+    if(construction&&(!LumberReady()||!exterior.Ready||!ExteriorSettled()))
     {Utils::ShowHudMessage("Общий запас брёвен ещё обновляется.");return true;}
     if (!WorkbenchContext(world,player,object,construction)||!NativeStanding(world,player)) return true;
     const auto root=NativeFormKey(player.GetParentCellEx()->formID),ref=NativeFormKey(object.formID);
@@ -537,7 +549,7 @@ void UpdateWorkbench(World& world)
         return;
     }
     if (!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now)&&
-        (!workbench.Construction||LumberSettled()))
+        (!workbench.Construction||(LumberSettled()&&ExteriorSettled())))
     {ReleaseWorkbench(world);return;}
     if (workbench.Await&&now>=workbench.Deadline) workbench.Await=0;
     if(workbench.Construction&&now>=workbench.Expires)
@@ -1648,6 +1660,81 @@ bool LocalPlotsMatch(const HomeLumber::State& stock,uint64_t campaign)
     }
     return count==stock.Plots;
 }
+void UpdateExterior(World& world)
+{
+    const auto epoch=ScriptedTravelEpoch();
+    if(exterior.Epoch!=epoch)
+    {exterior={};exterior.Epoch=epoch;exteriorBusy.store(false,std::memory_order_release);}
+    if(!HomeEstateConstruction::SharedMode()||world.IsLoadingSave()||!CampaignAccess::GameReady()||
+        CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready)return;
+    const auto id=CampaignAccess::LocalIdentity(world);
+    if(!id)return;
+    if(exterior.Campaign!=id->Save.Campaign||exterior.Character!=id->Save.Character)
+    {
+        exterior={};exterior.Epoch=epoch;exterior.Campaign=id->Save.Campaign;exterior.Character=id->Save.Character;
+        exteriorBusy.store(false,std::memory_order_release);
+    }
+    const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+    if(!stock)return;
+    auto conflict=[]{
+        if(!exterior.Conflict)Utils::ShowHudMessage("Не удалось подтвердить наружную постройку.");
+        exterior.Conflict=true;exterior.Ready=false;
+    };
+    if(exterior.Conflict)return;
+    if(!exterior.Pending.empty())
+    {
+        exterior.Ready=false;exteriorBusy.store(true,std::memory_order_release);
+        const auto& c=exterior.Pending.front();
+        if(const auto* old=stock->FindExterior(c))
+        {
+            if(*old!=c){conflict();return;}
+            exterior.Pending.erase(exterior.Pending.begin());exterior.Next={};
+            if(exterior.Pending.empty())exteriorBusy.store(false,std::memory_order_release);
+            return;
+        }
+        if(!workbench.Started||!workbench.Construction||workbench.Nonce!=c.Lease)
+        {conflict();return;}
+        if(Workbench::ReadExterior(c)!=Workbench::ExteriorState::Complete)return;
+        if(Clock::now()<exterior.Next||!world.GetTransport().IsOnline())return;
+        exterior.Next=Clock::now()+1s;
+        RequestPartyHome req;auto& e=req.Event;
+        e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
+        e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
+        e.Root=TradeProperties::FormKey{"hearthfires.esm",c.Plot}.Encode().c_str();
+        e.AccessOp=HomeLumber::ExteriorOperation;e.Visible=c.Encode().c_str();
+        world.GetTransport().Send(req);return;
+    }
+    if(workbench.Nonce)return;
+    exterior.Ready=false;
+    // Do not touch the native inventory/VM during the player's own build,
+    // a plot purchase, or until original local plot ownership is established.
+    if(cityPending.Cell||!LocalPlotsMatch(*stock,exterior.Campaign))return;
+    for(const auto& c:stock->ExteriorBuilds)
+    {
+        using E=Workbench::ExteriorState;
+        const auto state=Workbench::ReadExterior(c);
+        if(state==E::Complete)
+        {
+            if(exterior.Dispatched==c.Id())
+            {exterior.Dispatched.clear();exteriorBusy.store(false,std::memory_order_release);}
+            continue;
+        }
+        if(state==E::Unknown)return;
+        if(state==E::NeedsToken)
+        {
+            exteriorBusy.store(true,std::memory_order_release);
+            if(Workbench::RestoreExteriorToken(c))
+            {exterior.Dispatched.clear();exteriorBusy.store(false,std::memory_order_release);}
+            return;
+        }
+        if(!exterior.Dispatched.empty())return; // do not re-dispatch accepted async VM call
+        exteriorBusy.store(true,std::memory_order_release);
+        if(Workbench::DispatchExterior(c))exterior.Dispatched=c.Id();
+        else exteriorBusy.store(false,std::memory_order_release);
+        return;
+    }
+    exterior.Ready=true;exteriorBusy.store(false,std::memory_order_release);
+}
 void UpdateLumber(World& world)
 {
     const auto epoch=ScriptedTravelEpoch();
@@ -2028,8 +2115,22 @@ void ObserveEstateConstruction(World& world)
 }
 }
 
+void Workbench::ObserveExterior(uint32_t plot,uint32_t token,uint32_t index,uint32_t marker,uint64_t epoch) noexcept
+{
+    try
+    {
+        if(epoch!=ScriptedTravelEpoch()||epoch!=exterior.Epoch||!exterior.Character||
+            !workbench.Started||!workbench.Construction||!workbench.Nonce)return;
+        HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,index,marker};
+        if(!HomeLumber::Valid(c))return;
+        for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
+        exterior.Pending.push_back(c);exterior.Ready=false;
+        exteriorBusy.store(true,std::memory_order_release);
+    }
+    catch (...) {exterior.Conflict=true;exterior.Ready=false;}
+}
 bool Workbench::LumberBusy() noexcept
-{return lumberBusy.load(std::memory_order_acquire);}
+{return lumberBusy.load(std::memory_order_acquire)||exteriorBusy.load(std::memory_order_acquire);}
 bool CityHomeClient::Busy() noexcept
 {
     return cityActiveEpoch.load(std::memory_order_acquire)==ScriptedTravelEpoch()&&
@@ -2507,6 +2608,7 @@ void OverlayService::UpdateHomes() noexcept
     if (auto* p=PlayerCharacter::Get();!p || !p->GetParentCellEx() || p->GetParentCellEx()->formID!=lockContext.Cell ||
         !CampaignAccess::GameReady() || !m_transport.IsOnline()) lockContext={};
     UpdateSeat(m_world);
+    try {UpdateExterior(m_world);} catch (...) {exterior.Conflict=true;exterior.Ready=false;}
     try {UpdateLumber(m_world);} catch (...) {LumberConflict();}
     try {UpdateWorkbench(m_world);} catch (...) {ReleaseWorkbench(m_world);}
     try {UpdateCityHomes(m_world);} catch (...) {spdlog::warn("STM city house update failed");}
