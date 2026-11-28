@@ -31,6 +31,37 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
         SendTimeResync(false);
         return;
     }
+    const auto now=RestAdmission::Now();
+    if(m_restLease.Ticket)
+    {
+        bool live=false;
+        if(m_restLease.Live(now))
+            for(auto* candidate:m_world.GetPlayerManager())
+                if(candidate->GetCharacter()&&m_world.GetPartyService().GetPlayerParty(candidate)&&
+                    m_restLease.Matches(candidate->GetId(),uint64_t(candidate->GetConnectionId()),m_restLease.Ticket))
+                {live=true;break;}
+        if(!live)m_restLease={};
+    }
+    const auto owner=player->GetId();
+    const auto connection=uint64_t(player->GetConnectionId());
+    if(request.Admission)
+    {
+        if(request.Admission==1&&request.Ticket&&!request.StartSleep&&!request.Slept)
+        {
+            ServerTimeSettings notice;
+            notice.timeModel=m_dateTime.m_timeModel;notice.Generation=m_restGeneration;
+            notice.SleepPhase=3;notice.Source=owner;notice.Ticket=request.Ticket;
+            notice.AdmissionGranted=m_restLease.Acquire(now,owner,connection,request.Ticket);
+            player->Send(notice);
+        }
+        else if(request.Admission==2&&m_restLease.Matches(owner,connection,request.Ticket))
+        {m_restLease={};m_sleepCohorts.erase(owner);}
+        return;
+    }
+    // Existing unhooked/native-script paths may report rest without a ticket,
+    // but never compete with a reserved normal menu.
+    if(request.Ticket?!m_restLease.Matches(owner,connection,request.Ticket):m_restLease.Ticket!=0)
+    {SendTimeResync(false);return;}
     const auto& cell=player->GetCellComponent();
     if(request.StartSleep)
     {
@@ -61,7 +92,11 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
     if (!std::isfinite(target.Time) || target.Time < 0 || target.Time >= 24 ||
         target.Month >= 12 || !target.Day || target.Day > DateTime::GetNumberOfDaysByMonthIndex(target.Month) ||
         target.Year > 9999)
+    {
+        if(request.Ticket)m_restLease={};
+        m_sleepCohorts.erase(player->GetId());
         return;
+    }
     const auto& current = m_dateTime.m_timeModel;
     const auto dayIndex = [](const TimeModel& date) {
         int64_t days = int64_t(date.Year) * 365 + date.Day;
@@ -76,6 +111,7 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
         m_dateTime.m_timeModel = target;
         m_dateTime.m_timeModel.TimeScale = scale;
         const auto completed=m_restGeneration++;
+        m_restLease={};
         const auto it=m_sleepCohorts.find(player->GetId());
         SleepCohort cohort;
         if(request.Slept&&it!=m_sleepCohorts.end()&&it->second.Connection==uint64_t(player->GetConnectionId())&&it->second.Bed==request.Bed)
@@ -99,6 +135,7 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
         }
         return;
     }
+    if(request.Ticket)m_restLease={};
     m_sleepCohorts.erase(player->GetId());
     SendTimeResync(false);
 }
@@ -127,7 +164,7 @@ void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 
     if (playerHasFurthestTime)
     {
-        ++m_restGeneration;m_sleepCohorts.clear();
+        ++m_restGeneration;m_sleepCohorts.clear();m_restLease={};
         // Note that this doesn't set timescale because the server config should set that.
         if (!m_timeSetFromFirstPlayer)
         {
@@ -162,7 +199,7 @@ bool CalendarService::SetTime(int aHours, int aMinutes, float aScale) noexcept
         minutes = floor(minutes * 100) / 1000;
         m_dateTime.m_timeModel.Time = static_cast<float>(aHours) + minutes;
 
-        ++m_restGeneration;m_sleepCohorts.clear();
+        ++m_restGeneration;m_sleepCohorts.clear();m_restLease={};
         SendTimeResync();
 
         GameServer::Get()->GetWorld().GetScriptService().HandleSetTime(aHours, aMinutes, aScale);
@@ -181,7 +218,7 @@ bool CalendarService::SetDate(int aDay, int aMonth, float aYear) noexcept
             m_dateTime.m_timeModel.Day = aDay;
             m_dateTime.m_timeModel.Month = aMonth;
             m_dateTime.m_timeModel.Year = aYear;
-            ++m_restGeneration;m_sleepCohorts.clear();
+            ++m_restGeneration;m_sleepCohorts.clear();m_restLease={};
         SendTimeResync();
             return true;
         }

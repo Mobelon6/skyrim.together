@@ -8,6 +8,7 @@ void ServerTimeSettings::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
     aWriter.WriteBits(SleepPhase,2);
     aWriter.WriteBits(Source,32);
     Bed.Serialize(aWriter);
+    aWriter.WriteBits(Ticket,32);aWriter.WriteBits(AdmissionGranted,1);
 }
 
 void ServerTimeSettings::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -22,4 +23,7 @@ void ServerTimeSettings::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
     SleepPhase=static_cast<uint8_t>(phase);
     Source=static_cast<uint32_t>(source);
     Bed.Deserialize(aReader);
+    uint64_t ticket{},granted{};
+    aReader.ReadBits(ticket,32);aReader.ReadBits(granted,1);
+    Ticket=static_cast<uint32_t>(ticket);AdmissionGranted=granted!=0;
 }

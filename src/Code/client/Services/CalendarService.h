@@ -21,6 +21,7 @@ public:
     ~CalendarService();
 
     static bool AllowGameTick() noexcept;
+    bool TryConfirmRest() noexcept;
 
 private:
     BSTEventResult OnEvent(const TESActivateEvent*,const EventDispatcher<TESActivateEvent>*) override;
@@ -42,6 +43,7 @@ private:
     float m_fadeTimer = 0.f;
     static bool s_gameClockLocked;
     static bool s_restMenuOpen;
+    static bool s_restConfirmed;
     float m_restStartDays{};
     TimeModel m_restStartTime;
     uint32_t m_generation{},m_restStartGeneration{},m_lastLocalSleepGeneration=UINT32_MAX;
@@ -57,6 +59,11 @@ private:
     };
     SleepGrant m_sleepGrant;
     void ResetRestTracking() noexcept;
+    void ReleaseRestAdmission() noexcept;
+    void RenewRestAdmission() noexcept;
+    uint32_t m_restTicket{},m_nextRestTicket{};
+    uint64_t m_admissionSent{},m_admissionUntil{},m_admissionNext{};
+    bool m_restInvalidated{};
 
     uint64_t m_lastTick = 0;
     uint64_t m_lastLogTick = 0;

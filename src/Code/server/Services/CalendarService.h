@@ -3,6 +3,7 @@
 #include <Events/PacketEvent.h>
 #include <DateTime.h>
 #include <Structs/GameId.h>
+#include <RestAdmission.h>
 #include <map>
 #include <vector>
 
@@ -53,6 +54,7 @@ private:
         std::vector<SleepPeer> Peers;
     };
     uint32_t m_restGeneration{};
+    RestAdmission::Lease m_restLease;
     std::map<uint32_t,SleepCohort> m_sleepCohorts;
     DateTime m_dateTime;
     uint64_t m_lastTick = 0;

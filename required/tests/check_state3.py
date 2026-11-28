@@ -1414,6 +1414,7 @@ int main(){
 rest=extract('server/Services/CalendarService.cpp','void CalendarService::OnRest(', 'void CalendarService::OnUpdate(')
 days=extract('common/DateTime.cpp','const uint32_t cDayLengthArray','void DateTime::Update(')
 run('rest generations, single authoritative arrival and scoped sleep cohort',headers+'''
+#include <RestAdmission.h>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -1421,8 +1422,8 @@ run('rest generations, single authoritative arrival and scoped sleep cohort',hea
 struct TimeModel{float TimeScale=20.f,Time=12.f;uint32_t Year=201,Month=0,Day=1;};
 struct DateTime{TimeModel m_timeModel;static uint32_t GetNumberOfDaysByMonthIndex(int);};
 struct GameId{uint32_t ModId{},BaseId{};explicit operator bool()const{return BaseId!=0;}bool operator==(const GameId&)const=default;};
-struct RequestRestTime{TimeModel Arrival;uint32_t Generation{};GameId Bed{};bool StartSleep{},Slept{};};
-struct ServerTimeSettings{TimeModel timeModel;uint32_t Generation{},Source{};uint8_t SleepPhase{};GameId Bed{};};
+struct RequestRestTime{TimeModel Arrival;uint32_t Generation{};GameId Bed{};bool StartSleep{},Slept{};uint32_t Ticket{};uint8_t Admission{};};
+struct ServerTimeSettings{TimeModel timeModel;uint32_t Generation{},Source{};uint8_t SleepPhase{};GameId Bed{};uint32_t Ticket{};bool AdmissionGranted{};};
 struct CellIdComponent{GameId Cell{0,10},WorldSpaceId{};};
 struct Vec3{float x{},y{},z{};};
 namespace glm{float distance(Vec3 a,Vec3 b){return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));}}
@@ -1434,11 +1435,11 @@ struct Player{uint32_t id{};uint64_t conn=1,epoch=1;bool party=true,character=tr
 };
 template<class T>struct PacketEvent{Player* pPlayer;T Packet;};
 struct Party{std::vector<Player*> Members;};
-struct World{Party party;std::map<uint32_t,MovementComponent> movement;World& GetPartyService(){return *this;}Party* GetPlayerParty(Player* p){return p->party?&party:nullptr;}template<class T>T* try_get(uint32_t id){auto it=movement.find(id);return it==movement.end()?nullptr:&it->second;}};
+struct World{Party party;std::map<uint32_t,MovementComponent> movement;World& GetPartyService(){return *this;}Party* GetPlayerParty(Player* p){return p->party?&party:nullptr;}const auto& GetPlayerManager()const{return party.Members;}template<class T>T* try_get(uint32_t id){auto it=movement.find(id);return it==movement.end()?nullptr:&it->second;}};
 struct CalendarService{
  struct SleepPeer{uint32_t Id{};uint64_t Connection{},Location{};};
  struct SleepCohort{uint64_t Connection{};GameId Bed{},Cell{};std::vector<SleepPeer> Peers;};
- uint32_t m_restGeneration{};std::map<uint32_t,SleepCohort> m_sleepCohorts;
+ uint32_t m_restGeneration{};RestAdmission::Lease m_restLease;std::map<uint32_t,SleepCohort> m_sleepCohorts;
  World m_world;DateTime m_dateTime;int broadcasts=0,commits=0;void SendTimeResync(bool rest){++broadcasts;if(rest)++commits;}
  void OnRest(const PacketEvent<RequestRestTime>&)noexcept;
 };
@@ -1463,8 +1464,41 @@ int main(){
  s.OnRest({&a,{{1.f,9.f,202,0,1},1,bed,false,true}});assert(s.commits==2&&b.messages.size()==3);
  s.OnRest({&a,{{1.f,10.f,202,0,1},2}});assert(s.commits==3&&b.messages.size()==3);
  b.party=false;s.OnRest({&b,{{1.f,11.f,202,0,1},3}});assert(s.commits==3);
+
+ // Actual server route: contenders in the same generation, no unadmitted
+ // native result, same-owner renewal, stale ticket, cancellation, disconnect.
+ b.party=true;a.messages.clear();b.messages.clear();
+ auto reserve=[&](Player& p,uint32_t ticket,uint32_t generation){
+   s.OnRest({&p,{arrival,generation,{},false,false,ticket,1}});
+   return p.messages.back().SleepPhase==3&&p.messages.back().AdmissionGranted;
+ };
+ assert(reserve(a,10,3)&&!reserve(b,11,3));
+ assert(reserve(a,10,3)&&!reserve(a,12,3));
+ s.OnRest({&b,{{1.f,11.f,202,0,1},3,bed,false,true,11,0}});
+ assert(s.commits==3&&s.m_restLease.Ticket==10);
+ s.OnRest({&b,{{1.f,11.f,202,0,1},3}});
+ assert(s.commits==3&&s.m_restLease.Ticket==10);
+ s.OnRest({&a,{arrival,3,{},false,false,9,2}});assert(s.m_restLease.Ticket==10);
+ s.OnRest({&a,{arrival,3,{},false,false,10,2}});assert(!s.m_restLease.Ticket);
+ assert(reserve(b,11,3));
+ ++b.conn;assert(reserve(a,12,3)); // stale connection no longer owns admission
+ s.OnRest({&a,{arrival,3,bed,true,false,12,0}});
+ s.OnRest({&a,{{1.f,12.f,202,0,1},3,bed,false,true,12,0}});
+ assert(s.commits==4&&s.m_restGeneration==4&&!s.m_restLease.Ticket);
+ s.OnRest({&b,{{1.f,13.f,202,0,1},3,bed,false,true,11,0}});
+ assert(s.commits==4);
+ assert(reserve(b,13,4));
+ s.m_restLease.Expires=0;
+ assert(reserve(a,14,4));
+ // A late/duplicate response cannot authorize a different generation or
+ // a second callback once local confirmation has occurred.
+ assert(RestAdmission::CanConfirm(100,14,101,4,4,false));
+ assert(!RestAdmission::CanConfirm(101,14,101,4,4,false));
+ assert(!RestAdmission::CanConfirm(100,0,101,4,4,false));
+ assert(!RestAdmission::CanConfirm(100,14,101,4,5,false));
+ assert(!RestAdmission::CanConfirm(100,14,101,4,4,true));
 }
-''')
+''',['-I'+str(code/'common')])
 
 
 # Verify the approved weather policy against real client handlers, including
@@ -2461,3 +2495,14 @@ assert 'if(innTarget&&!InnRentalClient::RentedRoom' in shared_trade_client
 assert 'if(innPending||!sharedOpening' in shared_trade_client
 assert 'InnRentalClient::LocalVariable(pActor)' in (code/'client/Services/Generic/ActorValueService.cpp').read_text()
 assert 'InnRentalClient::LocalVariable(this)' in (code/'client/Games/Skyrim/Actor.cpp').read_text()
+
+# Wire the gate to the actual registered OK callback, not a post-sleep event.
+rest_client=(code/'client/Services/Generic/CalendarService.cpp').read_text()
+assert 'std::strcmp(name,"OK")==0' in rest_client
+assert 'inner.Process(method,&ConfirmRest)' in rest_client
+assert 'TryConfirmRest())return;' in rest_client
+assert 'return !s_gameClockLocked || (s_restMenuOpen&&s_restConfirmed);' in rest_client
+assert 'if(!submitted)ReleaseRestAdmission();' in rest_client
+assert 'm_restInvalidated=true;ReleaseRestAdmission();HideRestMenu();' in rest_client
+assert 'request.Ticket=m_restTicket;' in rest_client
+print('PASS rest admission native callback wiring and cancellation',flush=True)

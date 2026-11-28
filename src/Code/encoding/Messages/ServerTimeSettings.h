@@ -19,7 +19,8 @@ struct ServerTimeSettings final : ServerMessage
     bool operator==(const ServerTimeSettings& achRhs) const noexcept
     {
         return GetOpcode() == achRhs.GetOpcode() && timeModel == achRhs.timeModel && RestCompleted == achRhs.RestCompleted &&
-            Generation==achRhs.Generation && SleepPhase==achRhs.SleepPhase && Source==achRhs.Source && Bed==achRhs.Bed;
+            Generation==achRhs.Generation && SleepPhase==achRhs.SleepPhase && Source==achRhs.Source && Bed==achRhs.Bed &&
+            Ticket==achRhs.Ticket && AdmissionGranted==achRhs.AdmissionGranted;
     }
 
     bool operator!=(const ServerTimeSettings& achRhs) const noexcept
@@ -30,7 +31,10 @@ struct ServerTimeSettings final : ServerMessage
     TimeModel timeModel;
     bool RestCompleted{};
     uint32_t Generation{},Source{};
-    // 0 = clock update; 1 = snapshot local eligibility; 2 = grant personal sleep effects.
+    // 0 = clock update; 1 = snapshot local eligibility; 2 = grant personal sleep effects;
+    // 3 = rest admission response for the current menu ticket.
     uint8_t SleepPhase{};
     GameId Bed{0,0};
+    uint32_t Ticket{};
+    bool AdmissionGranted{};
 };

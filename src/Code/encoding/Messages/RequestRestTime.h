@@ -13,6 +13,9 @@ struct RequestRestTime final : ClientMessage
     uint32_t Generation{};
     GameId Bed{0,0};
     bool StartSleep{}, Slept{};
+    uint32_t Ticket{};
+    // 0 = native observation/result; 1 = acquire/renew; 2 = release.
+    uint8_t Admission{};
     void SerializeRaw(Buffer::Writer& writer) const noexcept override
     {
         Arrival.Serialize(writer);
@@ -20,6 +23,7 @@ struct RequestRestTime final : ClientMessage
         Bed.Serialize(writer);
         writer.WriteBits(StartSleep,1);
         writer.WriteBits(Slept,1);
+        writer.WriteBits(Ticket,32);writer.WriteBits(Admission,2);
     }
     void DeserializeRaw(Buffer::Reader& reader) noexcept override
     {
@@ -31,5 +35,8 @@ struct RequestRestTime final : ClientMessage
         Bed.Deserialize(reader);
         reader.ReadBits(start,1);reader.ReadBits(slept,1);
         StartSleep=start!=0;Slept=slept!=0;
+        uint64_t ticket{},admission{};
+        reader.ReadBits(ticket,32);reader.ReadBits(admission,2);
+        Ticket=static_cast<uint32_t>(ticket);Admission=static_cast<uint8_t>(admission);
     }
 };
