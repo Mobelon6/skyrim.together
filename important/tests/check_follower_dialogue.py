@@ -7,6 +7,9 @@ src = (root / "Misc/MenuTopicManager.cpp").read_text()
 cond = (root / "Skyrim/Components/TESCondition.h").read_text().split("#pragma once")[1]
 selection = src[src.index("namespace\n{"):src.index("static TiltedPhoques::Initializer")]
 common = (root.parent.parent / "common").resolve()
+home = (root.parent / "Services/Generic/PartyHome.cpp").read_text()
+plot_lookup = home[home.index("uint32_t CityHomeClient::OperationForInfo("):home.index("bool CityHomeClient::ManagedPlotQuest(")]
+plot_lookup += home[home.index("uint32_t CityHomeClient::OperationForDialogue("):home.index("void CityHomeClient::PlotStageDone(")]
 mocks = r"""
 #include <cassert>
 #include <QuestPickupPermit.h>
@@ -25,7 +28,20 @@ TESObjectREFR* TESObjectREFR::pick=nullptr;
 struct PlayerCharacter:TESObjectREFR{static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}};
 struct TESQuest:TESForm{};
 static bool defer=false;
-namespace CityHomeClient { bool defer=false; uint32_t OperationForInfo(uint32_t info) noexcept {auto* op=HomeCityPurchase::FromInfo(info);return op?op->Cell:0;} bool DeferPurchase(uint32_t quest,uint32_t info,uint32_t npc) noexcept {return defer&&quest==HomeCityPurchase::Quest&&OperationForInfo(info)&&npc==10;} }
+namespace City=HomeCityPurchase;
+// Model only the runtime plugin resolver; exercise the real lookup bodies.
+uint32_t CatalogForm(const TradeProperties::FormKey& key){
+    return key.Plugin=="hearthfires.esm"&&key.Valid()?0x07000000u|key.Local:0;
+}
+namespace CityHomeClient {
+ bool defer=false;
+ uint32_t OperationForInfo(uint32_t) noexcept;
+ uint32_t PlotQuestId(uint32_t) noexcept;
+ uint32_t OperationForDialogue(uint32_t,uint32_t) noexcept;
+ bool DeferPurchase(uint32_t quest,uint32_t info,uint32_t npc) noexcept {
+     return defer&&OperationForDialogue(quest,info)&&npc==10;
+ }
+}
 bool DeferSharedQuestTurnIn(uint32_t quest,uint32_t item,uint32_t npc,uint32_t info) noexcept{return defer&&quest==100&&item==200&&npc==10&&info==49;}
 struct TESTopicInfo:TESForm{TESForm* parentTopic{};TESCondition conditions;};
 struct MenuTopicManager{struct Opt{const char* text;TESTopicInfo* info;TESForm* quest{};};std::vector<Opt*>* pOptions;Handle speaker;bool menuOpen{};
@@ -93,11 +109,29 @@ int main(){
  info.formID=HomeCityPurchase::Furniture[0].Info;CityHomeClient::defer=true;
  assert(!HookPlayDialogueOption(m,0)&&played==5);
  assert(m->ResumeCityHomePurchase(10,info.formID)&&played==6);
+ // The actual plot lookup honors the owning quest and the runtime plugin slot.
+ for(const auto& plot:City::Plots){
+     quest.formID=CityHomeClient::PlotQuestId(plot.Cell);
+     assert(quest.formID==(0x07000000u|plot.EstateQuest));
+     info.formID=0x0700300A;
+     assert(CityHomeClient::OperationForDialogue(quest.formID,info.formID)==plot.Cell);
+     assert(!CityHomeClient::OperationForDialogue(quest.formID,0x0800300A));
+     assert(!CityHomeClient::OperationForDialogue(0x08000000u|plot.EstateQuest,info.formID));
+     assert(!CityHomeClient::OperationForDialogue(quest.formID,0x07001234));
+     const int before=played;const auto sent=w.sent.size();
+     assert(!HookPlayDialogueOption(m,0)&&played==before&&w.sent.size()==sent);
+     info.formID=0x0800300A;
+     assert(!m->ResumeCityHomePurchase(10,info.formID)&&played==before);
+     info.formID=0x0700300A;
+     assert(m->ResumeCityHomePurchase(10,info.formID)&&played==before+1);
+     assert(w.sent.back().quest==quest.formID&&w.sent.back().info==info.formID);
+ }
+ assert(!CityHomeClient::OperationForDialogue(0,0x0700300A));
 }
 """
 with tempfile.TemporaryDirectory() as folder:
     binary = Path(folder, "follower")
     cpp = mocks.replace("struct TESTopicInfo:", cond+"\nstruct TESTopicInfo:")
-    subprocess.run(["g++","-std=c++20","-I",str(common),"-x","c++","-","-o",binary],input=cpp+selection+checks,text=True,check=True)
+    subprocess.run(["g++","-std=c++20","-I",str(common),"-x","c++","-","-o",binary],input=cpp+plot_lookup+selection+checks,text=True,check=True)
     subprocess.run([binary],check=True)
 print("PASS actual response predicates and native dispatch: empty/full slot, foreign follower, unrelated conditions, stale grants, single playback")
