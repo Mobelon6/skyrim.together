@@ -25,6 +25,7 @@
 #include <Games/Memory.h>
 #include <HomeCityPurchase.h>
 #include <Services/CityHomeClient.h>
+#include <Services/Workbench.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESGlobal.h>
@@ -944,7 +945,39 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     if (tracked) FinishNativeDragonAward(dragon,paid);
     return result;
 }
+bool Workbench::Construction(const TESObjectREFR* ref) noexcept
+{
+    try
+    {
+        if(!ref||!ref->baseForm||static_cast<uint32_t>(ref->baseForm->formType)!=40||
+            ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled())return false;
+        auto* mods=ModManager::Get();
+        auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+        if(!dlc||!dlc->IsLoaded())return false;
+        // Verified vanilla drafting-table base, including first activation
+        // before a script object is available. The runtime plugin slot varies.
+        if(ref->baseForm->formID==dlc->GetFormId(0x305B))return true;
+        auto* game=GameVM::Get();
+        auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+        auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+        constexpr uint32_t refrType=61,questType=static_cast<uint32_t>(FormType::QuestItem);
+        const auto h=policy?policy->GetHandleForObject(refrType,ref):0;
+        if(!h||!policy->HandleIsType(refrType,h)||!policy->IsHandleObjectAvailable(h)||
+            policy->GetObjectForHandle(refrType,h)!=ref)return false;
+        const auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(0x305D)));
+        if(!master)return false;
+        for(const auto* script:{"BYOHWorkbenchScript","BYOHHouseTrophyBaseScript"})
+        {
+            BoundScript bound;
+            if(vm->FindBoundObject(h,script,bound.Value)&&bound.Value&&bound.Value->GetHandle()==h&&
+                ScriptPropertyForm(vm,bound,"BYOHHouseBuilding",questType)==master)return true;
+        }
+        return false;
+    }
+    catch (...) {return false;}
+}
 #else
+bool Workbench::Construction(const TESObjectREFR*) noexcept {return false;}
 uint32_t CityHomeClient::ChargeContext() noexcept {return 0;}
 bool CityHomeClient::NativeReady() noexcept {return false;}
 uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}

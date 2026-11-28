@@ -5,6 +5,8 @@ namespace Workbench
 {
 // Native FURN WorkBenchData, not a catalog of FormIDs or ordinary seats.
 bool IsStandard(const TESObjectREFR*) noexcept;
+// Main-thread recognition of the native Hearthfire construction script.
+bool Construction(const TESObjectREFR*) noexcept;
 bool OrdinaryRoute(const TESObjectREFR*) noexcept;
 bool Owns(const TESObjectREFR*) noexcept;
 // Called only for a local, non-replayed ordinary activation.

@@ -10,6 +10,7 @@ namespace HomeSeatLeases
 using Clock=std::chrono::steady_clock;
 // Public furniture is session-scoped, not part of the durable home journal.
 inline constexpr uint32_t WorkbenchOperation=11, WorkbenchScope=UINT32_MAX;
+inline constexpr uint32_t ConstructionScope=UINT32_MAX-1, ConstructionFlag=1;
 inline constexpr bool IsWorkbenchType(uint8_t type) noexcept {return type>=1&&type<=7;}
 struct Usage
 {
@@ -27,7 +28,7 @@ struct Claim
     uint32_t Player{},Slot{},Cell{};
     std::string Ref;
     uint32_t CellMod{};
-    uint64_t Location{};
+    uint64_t Location{},Group{}; // Group is assigned by the server, not the client.
     bool operator==(const Claim&) const=default;
 };
 struct Lease {Claim Who;Clock::time_point Until;};
@@ -43,7 +44,11 @@ struct Table
     {
         if (!c.Campaign||!c.Character||!c.Nonce||!c.Slot||!c.Cell||c.Ref.empty()||action>2) return false;
         Prune(now,[](const Claim&){return true;});
-        const Key key{c.Campaign,c.Slot,c.Ref};
+        const bool construction=c.Slot==ConstructionScope;
+        if(construction!=bool(c.Group))return false;
+        // The real reference remains in Who for renew/release identity.
+        // Only the contention key is common to all construction stations.
+        const Key key{construction?c.Group:c.Campaign,c.Slot,construction?std::string{}:c.Ref};
         auto it=Seats.find(key);
         if (action==0)
         {

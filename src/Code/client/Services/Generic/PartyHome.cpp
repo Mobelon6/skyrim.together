@@ -377,20 +377,23 @@ struct WorkbenchRequest
     uint32_t Form{},Cell{},Await{};
     std::string Root,Ref;
     uint8_t Unk{};
-    bool DefaultProcessing{},Started{},Warned{};
+    bool DefaultProcessing{},Started{},Warned{},Construction{};
     Clock::time_point Deadline{},Next{},Expires{};
     HomeSeatLeases::Usage Use;
 };
 WorkbenchRequest workbench;
 uint64_t workbenchNonce{};
 
-bool WorkbenchContext(World& world,PlayerCharacter& player,TESObjectREFR& object) noexcept
+bool WorkbenchContext(World& world,PlayerCharacter& player,TESObjectREFR& object,bool construction) noexcept
 {
     auto* cell=player.GetParentCellEx();
     auto* target=object.GetParentCellEx();
     if (!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
         world.IsLoadingSave()||!CampaignAccess::GameReady()||!cell||!cell->IsAttached()||
-        !target||!target->IsAttached()||!Workbench::OrdinaryRoute(&object)||
+        !target||!target->IsAttached()||(!construction&&!Workbench::OrdinaryRoute(&object))||
+        (construction&&(object.IsTemporary()||object.IsDeleted()||object.IsDisabled()||
+            !HomeEstateConstruction::SharedMode()||CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready||
+            HomeInstance::ProjectionForm(target->formID)||HomeInstance::PrivateCell(target->formID)||HomeInstance::NativeGuestCell(target->formID)))||
         HomeInstance::PrivateCell(cell->formID)||HomeInstance::NativeGuestCell(cell->formID)||
         HomeInstance::ProjectionForm(cell->formID)||
         (cell!=target&&(!cell->worldspace||cell->worldspace!=target->worldspace))) return false;
@@ -402,6 +405,7 @@ bool SendWorkbench(World& world,uint32_t action)
     if (!workbench.Nonce||!world.GetTransport().IsOnline()) return false;
     RequestPartyHome request;auto& e=request.Event;
     e.AccessOp=HomeSeatLeases::WorkbenchOperation;e.AccessGuest=workbench.Nonce;
+    e.House=workbench.Construction?HomeSeatLeases::ConstructionFlag:0;
     e.AccessRight=action;e.Root=workbench.Root.c_str();e.Visible=workbench.Ref.c_str();
     if (!world.GetTransport().Send(request)) return false;
     if (action) {workbench.Await=action;workbench.Deadline=Clock::now()+4s;}
@@ -409,21 +413,30 @@ bool SendWorkbench(World& world,uint32_t action)
 }
 void ReleaseWorkbench(World& world)
 {
+    if(workbench.Started&&workbench.Construction)
+        if(auto* ui=UI::Get())ui->CloseCraftingMenu();
     if (workbench.Nonce) SendWorkbench(world,0);
     workbench={};
 }
 bool RequestWorkbench(World& world,TESObjectREFR& object,PlayerCharacter& player,uint8_t unk,bool processing)
 {
+    const bool construction=HomeEstateConstruction::SharedMode()&&
+        CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Disabled&&Workbench::Construction(&object);
+    if(construction&&(!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
+        CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready))
+    {
+        Utils::ShowHudMessage("Строительство: ожидается связь с кампанией.");return true;
+    }
     if (!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
-        !Workbench::OrdinaryRoute(&object)) return false;
+        (!construction&&!Workbench::OrdinaryRoute(&object))) return false;
     if (workbench.Nonce) return true; // one pending or active native use per player
-    if (!WorkbenchContext(world,player,object)||!NativeStanding(world,player)) return true;
+    if (!WorkbenchContext(world,player,object,construction)||!NativeStanding(world,player)) return true;
     const auto root=NativeFormKey(player.GetParentCellEx()->formID),ref=NativeFormKey(object.formID);
-    if (!root||!ref) return false; // no stable shared reference: keep native behavior
+    if (!root||!ref) return construction; // never bypass the group lease for recognized construction
     if (!++workbenchNonce) ++workbenchNonce;
     workbench.Nonce=workbenchNonce;workbench.Form=object.formID;
     workbench.Cell=player.GetParentCellEx()->formID;workbench.Root=root->Encode();workbench.Ref=ref->Encode();
-    workbench.Unk=unk;workbench.DefaultProcessing=processing;
+    workbench.Unk=unk;workbench.DefaultProcessing=processing;workbench.Construction=construction;
     if (!SendWorkbench(world,1))
     {
         workbench={};Utils::ShowHudMessage("Не удалось проверить занятость станка.");
@@ -433,7 +446,7 @@ bool RequestWorkbench(World& world,TESObjectREFR& object,PlayerCharacter& player
 bool WorkbenchCurrent(World& world,PlayerCharacter* player,TESObjectREFR* object) noexcept
 {
     return player&&object&&player->GetParentCellEx()&&
-        player->GetParentCellEx()->formID==workbench.Cell&&WorkbenchContext(world,*player,*object);
+        player->GetParentCellEx()->formID==workbench.Cell&&WorkbenchContext(world,*player,*object,workbench.Construction);
 }
 bool ObservedWorkbenchUse(PlayerCharacter& player,TESObjectREFR& object)
 {
@@ -450,6 +463,7 @@ void WorkbenchReply(World& world,const PartyHome& e)
 {
     if (!workbench.Nonce||!workbench.Await||e.AccessGuest!=workbench.Nonce||
         e.AccessRevision!=workbench.Await||e.Owner!=world.GetTransport().GetLocalPlayerId()||
+        e.House!=(workbench.Construction?HomeSeatLeases::ConstructionFlag:0)||
         std::string_view(e.Root.data(),e.Root.size())!=workbench.Root||
         std::string_view(e.Visible.data(),e.Visible.size())!=workbench.Ref||e.AccessRight>1||
         Clock::now()>=workbench.Deadline) return;
@@ -458,7 +472,15 @@ void WorkbenchReply(World& world,const PartyHome& e)
     {
         if (!workbench.Started)
         {
-            workbench={};Utils::ShowHudMessage("Станок пока занят");
+            const bool construction=workbench.Construction;
+            workbench={};
+            if(construction)Utils::ShowHudMessage("Другой игрок занимается строительством");
+            else Utils::ShowHudMessage("Станок пока занят");
+        }
+        else if(workbench.Construction)
+        {
+            ReleaseWorkbench(world);
+            Utils::ShowHudMessage("Связь со строительством потеряна.");
         }
         else
         {
@@ -499,6 +521,8 @@ void UpdateWorkbench(World& world)
     if (!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now))
     {ReleaseWorkbench(world);return;}
     if (workbench.Await&&now>=workbench.Deadline) workbench.Await=0;
+    if(workbench.Construction&&now>=workbench.Expires)
+    {ReleaseWorkbench(world);Utils::ShowHudMessage("Связь со строительством потеряна.");return;}
     if (now>=workbench.Expires&&!workbench.Warned)
     {workbench.Warned=true;Utils::ShowHudMessage("Связь с бронью станка потеряна. Завершите работу.");}
     if (!workbench.Await&&now>=workbench.Next)

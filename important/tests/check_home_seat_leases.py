@@ -43,6 +43,28 @@ int main()
     assert(publicSeats.Change(0,different,now));
     assert(publicSeats.Change(1,y,now));
     assert(!publicSeats.Change(2,x,now));
+    Table building;
+    Claim draft{1,1,101,5,0,ConstructionScope,10,"draft",0,7,9};
+    Claim interior{1,2,102,7,1,ConstructionScope,11,"interior",3,8,9};
+    auto foreign=interior;foreign.Group=10;foreign.Character=3;foreign.Player=2;foreign.Connection=103;
+    auto forge=interior;forge.Slot=WorkbenchScope;forge.Group=0;forge.Ref="forge";
+    assert(building.Change(1,draft,now));
+    assert(!building.Change(1,interior,now)); // different cell and bench, same group
+    assert(building.Change(1,foreign,now)); // distinct group
+    assert(building.Change(1,forge,now)); // ordinary forge stays available
+    assert(!building.Change(0,interior,now));
+    auto otherRef=draft;otherRef.Ref="interior";
+    assert(!building.Change(2,otherRef,now)); // identity still includes actual ref
+    auto forgedGroup=draft;forgedGroup.Group=0;
+    assert(!building.Change(1,forgedGroup,now));
+    assert(building.Change(2,draft,now+std::chrono::seconds(5)));
+    assert(building.Change(0,forge,now));
+    assert(building.Change(0,draft,now+std::chrono::seconds(6)));
+    assert(building.Change(1,interior,now+std::chrono::seconds(7)));
+    building.Prune(now+std::chrono::seconds(8),[](const Claim& c){return c.Connection!=102;});
+    assert(building.Change(1,draft,now+std::chrono::seconds(9)));
+    assert(!building.Change(2,interior,now+std::chrono::seconds(10)));
+    assert(building.Change(1,interior,now+std::chrono::seconds(40)));
     Usage use;use.Grace=now+std::chrono::seconds(10);
     assert(use.Keep(false,now)); // engine entry animation
     assert(use.Keep(true,now+std::chrono::seconds(2)));
@@ -90,3 +112,15 @@ assert "workbench.Use.Keep(ObservedWorkbenchUse" in req
 assert "UpdateWorkbench(m_world)" in client and "ReleaseWorkbench(m_world)" in client
 assert "Workbench::OrdinaryRoute(furniture)" in interp
 print("PASS ordinary workbench contention, usage lifecycle, canonical routing and native activation wiring")
+
+# Verify the existing native route, group scope, and loss-of-lease closure.
+vm=(up/"Code/client/Games/Misc/BSScript.cpp").read_text()
+assert 'Workbench::Construction(&object)' in req
+assert 'BYOHWorkbenchScript' in vm and 'BYOHHouseTrophyBaseScript' in vm
+assert 'ScriptPropertyForm(vm,bound,"BYOHHouseBuilding",questType)==master' in vm
+assert 'construction?uint64_t(*party)+1:0' in public
+assert 'uint64_t(*p->GetParty().JoinedPartyId)+1!=c.Group' in public
+assert 'Другой игрок занимается строительством' in req
+assert 'workbench.Construction&&now>=workbench.Expires' in req
+assert 'ui->CloseCraftingMenu()' in client
+print("PASS group construction scope across distinct stations, ordinary forge, stale release, disconnect and expiry")

@@ -45,10 +45,13 @@ std::optional<GameId> WorkbenchForm(World& world,std::string_view raw)
 }
 void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
 {
-    if (e.Owner||e.House||e.Campaign||e.Character||e.SaveRevision||e.SaveTag||
+    if (e.Owner||e.House>HomeSeatLeases::ConstructionFlag||e.Campaign||e.Character||e.SaveRevision||e.SaveTag||
         !e.Profile.empty()||!e.Credential.empty()||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||
         e.AccessRevision||!e.AccessGuest||e.AccessRight>2||e.Root.size()>220||
         e.Visible.empty()||e.Visible.size()>220) return;
+    const bool construction=e.House==HomeSeatLeases::ConstructionFlag;
+    if(construction&&(!HomeEstateConstruction::SharedMode()||
+        CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready))return;
     static HomeSeatLeases::Table seats;
     const auto now=Clock::now();
     seats.Prune(now,[&](const HomeSeatLeases::Claim& c)
@@ -56,6 +59,8 @@ void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
         auto* p=world.GetPlayerManager().GetById(c.Player);
         if (!p||uint64_t(p->GetConnectionId())!=c.Connection||!p->GetCharacter()||
             !world.GetPartyService().GetPlayerParty(p)||p->LocationEpoch()!=c.Location) return false;
+        if(c.Group&&(!p->GetParty().JoinedPartyId||
+            uint64_t(*p->GetParty().JoinedPartyId)+1!=c.Group))return false;
         const auto& loc=p->GetCellComponent();
         return !loc.HasExteriorEstate()&&!HomeScope::Private(loc.Cell.ModId)&&
             loc.Cell.ModId==c.CellMod&&loc.Cell.BaseId==c.Cell;
@@ -68,12 +73,17 @@ void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
     // Separate in-memory table for ordinary shared references. The authenticated
     // live connection/player and its location epoch are the temporary identity;
     // no campaign admission, property registration or durable record is needed.
+    const auto party=owner.GetParty().JoinedPartyId;
+    if(!party)return;
+    // Use the stable server party ID, not its mutable leader or the
+    // requested reference/cell. Ordinary workbench scope is unchanged.
     HomeSeatLeases::Claim claim{1,uint64_t(owner.GetId())+1,uint64_t(owner.GetConnectionId()),
-        e.AccessGuest,owner.GetId(),HomeSeatLeases::WorkbenchScope,cell->BaseId,
-        std::string(e.Visible.data(),e.Visible.size()),cell->ModId,owner.LocationEpoch()};
+        e.AccessGuest,owner.GetId(),construction?HomeSeatLeases::ConstructionScope:HomeSeatLeases::WorkbenchScope,cell->BaseId,
+        std::string(e.Visible.data(),e.Visible.size()),cell->ModId,owner.LocationEpoch(),
+        construction?uint64_t(*party)+1:0};
     const bool granted=seats.Change(e.AccessRight,claim,now);
     NotifyPartyHome reply;auto& r=reply.Event;
-    r.Owner=owner.GetId();r.Root=e.Root;r.Visible=e.Visible;
+    r.Owner=owner.GetId();r.Root=e.Root;r.Visible=e.Visible;r.House=e.House;
     r.AccessOp=HomeSeatLeases::WorkbenchOperation;r.AccessGuest=e.AccessGuest;
     r.AccessRevision=e.AccessRight;r.AccessRight=granted?1u:0u;
     owner.Send(reply);

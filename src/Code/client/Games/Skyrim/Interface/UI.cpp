@@ -88,6 +88,17 @@ void UI::SetObserverMenu(bool open)
         enqueue.Get()(*queue.Get(), name, open ? UIMessage::kShow : UIMessage::kHide, nullptr);
 }
 
+void UI::CloseCraftingMenu()
+{
+    static const BSFixedString name("Crafting Menu");
+    if(!GetMenuOpen(name))return;
+    // Same native queue as SetObserverMenu; only close crafting.
+    POINTER_SKYRIMSE(void*, queue, 400445);
+    using Message = void(void*, const BSFixedString&, UIMessage::UI_MESSAGE_TYPE, void*);
+    POINTER_SKYRIMSE(Message, enqueue, 13631);
+    if (*queue.Get()) enqueue.Get()(*queue.Get(),name,UIMessage::kHide,nullptr);
+}
+
 void UI::CloseAllMenus()
 {
     TP_THIS_FUNCTION(TUI_CloseAll, void, const UI);

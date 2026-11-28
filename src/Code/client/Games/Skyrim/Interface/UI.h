@@ -46,6 +46,7 @@ public:
     bool BlocksPartyHud() const;
     bool IsUnpausedMenuOpen() const;
     void CloseAllMenus();
+    void CloseCraftingMenu();
     void DebugLogAllMenus();
 
     IMenu* FindMenuByName(const BSFixedString& acName);
