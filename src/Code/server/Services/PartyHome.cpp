@@ -14,6 +14,7 @@
 #include <HomeResidents.h>
 #include <HomeObjects.h>
 #include <HomeSeatLeases.h>
+#include <HomeLumber.h>
 #include <Services/HomeVisit.h>
 #include <chrono>
 #include <map>
@@ -43,16 +44,20 @@ std::optional<GameId> WorkbenchForm(World& world,std::string_view raw)
                 return GameId(entry.id,key->Local);
     return {};
 }
+HomeSeatLeases::Table seats;
 void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
 {
     if (e.Owner||e.House>HomeSeatLeases::ConstructionFlag||e.Campaign||e.Character||e.SaveRevision||e.SaveTag||
-        !e.Profile.empty()||!e.Credential.empty()||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||
+        !e.Profile.empty()||!e.Credential.empty()||e.SnapshotDigest>UINT32_MAX||e.SnapshotPart||e.SnapshotParts||
         e.AccessRevision||!e.AccessGuest||e.AccessRight>2||e.Root.size()>220||
         e.Visible.empty()||e.Visible.size()>220) return;
     const bool construction=e.House==HomeSeatLeases::ConstructionFlag;
+    if(e.SnapshotDigest&&(!construction||e.AccessRight!=1))return;
     if(construction&&(!HomeEstateConstruction::SharedMode()||
-        CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready))return;
-    static HomeSeatLeases::Table seats;
+        CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready||
+        !CampaignAccess::Character(owner)))return;
+    const auto stock=construction?HomeLumber::Read(CampaignAccess::Authority().Journal):std::nullopt;
+    if(construction&&!stock)return;
     const auto now=Clock::now();
     seats.Prune(now,[&](const HomeSeatLeases::Claim& c)
     {
@@ -81,11 +86,13 @@ void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
         e.AccessGuest,owner.GetId(),construction?HomeSeatLeases::ConstructionScope:HomeSeatLeases::WorkbenchScope,cell->BaseId,
         std::string(e.Visible.data(),e.Visible.size()),cell->ModId,owner.LocationEpoch(),
         construction?uint64_t(*party)+1:0};
-    const bool granted=seats.Change(e.AccessRight,claim,now);
+    const bool stale=construction&&e.AccessRight==1&&(!stock->Plots||stock->Revision!=e.SnapshotDigest);
+    const bool granted=!stale&&seats.Change(e.AccessRight,claim,now);
     NotifyPartyHome reply;auto& r=reply.Event;
     r.Owner=owner.GetId();r.Root=e.Root;r.Visible=e.Visible;r.House=e.House;
     r.AccessOp=HomeSeatLeases::WorkbenchOperation;r.AccessGuest=e.AccessGuest;
-    r.AccessRevision=e.AccessRight;r.AccessRight=granted?1u:0u;
+    r.AccessRevision=e.AccessRight;r.AccessRight=stale?2u:granted?1u:0u;
+    if(construction&&e.AccessRight==1&&granted){r.SnapshotDigest=stock->Revision;r.SnapshotPart=stock->Count;}
     owner.Send(reply);
 }
 }
@@ -154,6 +161,22 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
                     static_cast<uint32_t>(e.AccessGuest),character,
                     static_cast<HomeCityPurchase::Action>(e.AccessRight)});
                 return;
+            }
+            if(e.AccessOp==HomeLumber::Operation)
+            {
+                if(!shared||e.House||e.Owner||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||
+                    e.AccessRevision||e.AccessGuest||e.AccessRight||
+                    root->Plugin!="hearthfires.esm"||root->Local!=HomeCityPurchase::Logs||
+                    !owner->GetCharacter()||!owner->GetParty().JoinedPartyId)return;
+                const auto c=HomeLumber::Decode({e.Visible.data(),e.Visible.size()});
+                const auto character=CampaignAccess::Character(*owner);
+                if(!c||!character||c->Character!=character||character!=e.Character)return;
+                // A delivered receipt is idempotent even if the native menu
+                // has since closed. A new debit requires the current lease.
+                if(HomeLumber::Recorded(link.Journal,*c))return;
+                if(c->Delta<0&&!seats.HoldsConstruction(uint64_t(*owner->GetParty().JoinedPartyId)+1,
+                    owner->GetId(),uint64_t(owner->GetConnectionId()),c->Lease,owner->LocationEpoch(),Clock::now()))return;
+                HomeLumber::Publish(link.Journal,*c);return;
             }
             if (shared&&e.AccessOp!=10) return; // no private registration/visit in transition campaign
             if (e.AccessOp==9||e.AccessOp==10)

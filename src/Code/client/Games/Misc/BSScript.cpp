@@ -945,6 +945,25 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     if (tracked) FinishNativeDragonAward(dragon,paid);
     return result;
 }
+bool Workbench::RefreshLumberCount() noexcept
+{
+    try
+    {
+        auto* manager=ModManager::Get();
+        auto* dlc=manager?manager->GetByName("HearthFires.esm"):nullptr;
+        auto* quest=dlc&&dlc->IsLoaded()?Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(0x305D))):nullptr;
+        auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+        if(!quest||quest->IsStopped()||!vm)return false;
+        const auto handle=HouseHandle(vm,quest);BoundScript bound;
+        if(!handle||!vm->FindBoundObject(handle,"BYOHHouseBuildingScript",bound.Value)||
+            !bound.Value||bound.Value->GetHandle()!=handle)return false;
+        auto* storage=Memory::Allocate(sizeof(EmptyHouseArguments));
+        if(!storage)return false;
+        BSFixedString scope("BYOHHouseBuildingScript"),method("UpdateLogCount");void* callback=nullptr;
+        return vm->DispatchMethodCall2(handle,scope,method,::new(storage) EmptyHouseArguments(),callback);
+    }
+    catch (...) {return false;}
+}
 bool Workbench::Construction(const TESObjectREFR* ref) noexcept
 {
     try
@@ -977,6 +996,7 @@ bool Workbench::Construction(const TESObjectREFR* ref) noexcept
     catch (...) {return false;}
 }
 #else
+bool Workbench::RefreshLumberCount() noexcept {return false;}
 bool Workbench::Construction(const TESObjectREFR*) noexcept {return false;}
 uint32_t CityHomeClient::ChargeContext() noexcept {return 0;}
 bool CityHomeClient::NativeReady() noexcept {return false;}

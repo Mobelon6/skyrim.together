@@ -2642,3 +2642,46 @@ int main(){
 assert 'CampaignAccess::NativeSharedStorage(*address)' in shared_trade_client
 assert 'HomeSharedStorage::InRoom(address,room)' in shared_trade_server
 assert 'HomeSharedStorage::Route(j,*selected)' in shared_trade_server
+
+
+# HOME-01: actual journal stock from purchased plots and signed receipts.
+run('Hearthfire lumber: starter credit, concurrent gains, serialized debit, retries and reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-lumber-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& a=C::Plots[0];const auto& b=C::Plots[1];
+ assert(L::Read(j)->Count==0&&!L::Publish(j,{11,1,10,0}));
+ auto buy=[&](uint32_t plot,uint64_t buyer){
+   assert(C::Publish(j,{plot,0,5000,buyer,C::Action::Reserve}));
+   const auto s=C::Read(j,plot);assert(s&&C::Publish(j,{plot,s->Revision,5000,buyer,C::Action::Confirm}));
+ };
+ buy(a.Cell,11);assert(L::Read(j)->Count==20);
+ const L::Change gain{11,1,20,0}, other{22,1,10,0};
+ assert(L::Publish(j,gain)&&L::Publish(j,other));
+ assert(L::Read(j)->Count==50&&L::Read(j)->Has(gain));
+ assert(L::Publish(j,gain)&&L::Read(j)->Count==50);
+ assert(!L::Publish(j,{11,1,21,0})&&!L::Publish(j,{11,3,1,0}));
+ assert(!L::Publish(j,{11,2,-1,0})&&!L::Publish(j,{11,2,1,7}));
+ const L::Change debit{11,2,-50,7};
+ assert(L::Publish(j,debit)&&L::Read(j)->Count==0);
+ assert(!L::Publish(j,{22,2,-1,8})&&L::Publish(j,debit));
+ buy(b.Cell,22);assert(L::Read(j)->Count==20);
+ assert(L::Publish(j,{22,2,-5,9})&&L::Read(j)->Count==15);
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ auto state=L::Read(reopened);assert(state&&state->Count==15&&state->Plots==2&&state->Next(11)==3&&state->Next(22)==3);
+ assert(L::Recorded(reopened,debit)&&L::Publish(reopened,debit)&&L::Read(reopened)->Count==15);
+ assert(L::Decode(gain.Encode())==gain&&!L::Decode(gain.Encode()+" "));
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'lumber.Armed=false' in city_client
+assert 'LumberGrant(static_cast<uint32_t>(e.SnapshotDigest),e.SnapshotPart)' in city_client
+assert 'ScopedInventoryOverride suppress;' in city_client
+assert 'CityLogs()==count&&Workbench::RefreshLumberCount()' in city_client
+assert 'if(building)return;' in city_client
+assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("UpdateLogCount")' in city_vm
+assert 'seats.HoldsConstruction' in (code/'server/Services/PartyHome.cpp').read_text()
+assert 'Workbench::LumberBusy()' in (code/'client/Games/SaveLoad.cpp').read_text()

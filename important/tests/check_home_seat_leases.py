@@ -49,6 +49,10 @@ int main()
     auto foreign=interior;foreign.Group=10;foreign.Character=3;foreign.Player=2;foreign.Connection=103;
     auto forge=interior;forge.Slot=WorkbenchScope;forge.Group=0;forge.Ref="forge";
     assert(building.Change(1,draft,now));
+    assert(building.HoldsConstruction(9,0,101,5,7,now));
+    assert(!building.HoldsConstruction(9,0,101,6,7,now));
+    assert(!building.HoldsConstruction(9,0,101,5,8,now));
+    assert(!building.HoldsConstruction(9,0,101,5,7,now+std::chrono::seconds(30)));
     assert(!building.Change(1,interior,now)); // different cell and bench, same group
     assert(building.Change(1,foreign,now)); // distinct group
     assert(building.Change(1,forge,now)); // ordinary forge stays available

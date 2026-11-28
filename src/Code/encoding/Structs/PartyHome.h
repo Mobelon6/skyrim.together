@@ -12,7 +12,10 @@ struct PartyHome
     // AccessOp 11: ephemeral workbench lease. House=0 ordinary, 1 Hearthfire
     // construction (one lease per server party). Root/Visible are real canonical
     // CELL/REFR keys; AccessGuest nonce, AccessRight action/result, AccessRevision
-    // echoes the action. No campaign or snapshot fields. Same wire layout.
+    // echoes the action. Construction acquire carries stock revision in
+    // SnapshotDigest; grant echoes revision/count in SnapshotDigest/Part;
+    // result 2 means stale stock. No campaign or other snapshot fields.
+    // AccessOp 13: authenticated HomeLumber change in Visible. Same wire layout.
     uint32_t AccessOp{}, AccessRevision{}, AccessRight{};
     uint64_t AccessGuest{};
     TiltedPhoques::String Profile{}, Credential{}, Root{};

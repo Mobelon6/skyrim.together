@@ -3,6 +3,9 @@
 #include <Services/HomeInstance.h>
 #include <Services/Workbench.h>
 #include <HomeSeatLeases.h>
+#include <HomeLumber.h>
+#include <Games/Overrides.h>
+#include <Forms/TESBoundObject.h>
 #include <Events/ActivateEvent.h>
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
@@ -383,7 +386,12 @@ struct WorkbenchRequest
 };
 WorkbenchRequest workbench;
 uint64_t workbenchNonce{};
-
+bool LumberReady();
+uint32_t LumberRevision();
+bool LumberGrant(uint32_t revision,uint32_t count);
+bool LumberSettled();
+void UpdateLumber(World&);
+std::atomic_bool lumberBusy{};
 bool WorkbenchContext(World& world,PlayerCharacter& player,TESObjectREFR& object,bool construction) noexcept
 {
     auto* cell=player.GetParentCellEx();
@@ -406,6 +414,7 @@ bool SendWorkbench(World& world,uint32_t action)
     RequestPartyHome request;auto& e=request.Event;
     e.AccessOp=HomeSeatLeases::WorkbenchOperation;e.AccessGuest=workbench.Nonce;
     e.House=workbench.Construction?HomeSeatLeases::ConstructionFlag:0;
+    if(workbench.Construction&&action==1)e.SnapshotDigest=LumberRevision();
     e.AccessRight=action;e.Root=workbench.Root.c_str();e.Visible=workbench.Ref.c_str();
     if (!world.GetTransport().Send(request)) return false;
     if (action) {workbench.Await=action;workbench.Deadline=Clock::now()+4s;}
@@ -430,6 +439,8 @@ bool RequestWorkbench(World& world,TESObjectREFR& object,PlayerCharacter& player
     if (!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
         (!construction&&!Workbench::OrdinaryRoute(&object))) return false;
     if (workbench.Nonce) return true; // one pending or active native use per player
+    if(construction&&!LumberReady())
+    {Utils::ShowHudMessage("Общий запас брёвен ещё обновляется.");return true;}
     if (!WorkbenchContext(world,player,object,construction)||!NativeStanding(world,player)) return true;
     const auto root=NativeFormKey(player.GetParentCellEx()->formID),ref=NativeFormKey(object.formID);
     if (!root||!ref) return construction; // never bypass the group lease for recognized construction
@@ -465,16 +476,17 @@ void WorkbenchReply(World& world,const PartyHome& e)
         e.AccessRevision!=workbench.Await||e.Owner!=world.GetTransport().GetLocalPlayerId()||
         e.House!=(workbench.Construction?HomeSeatLeases::ConstructionFlag:0)||
         std::string_view(e.Root.data(),e.Root.size())!=workbench.Root||
-        std::string_view(e.Visible.data(),e.Visible.size())!=workbench.Ref||e.AccessRight>1||
+        std::string_view(e.Visible.data(),e.Visible.size())!=workbench.Ref||e.AccessRight>(workbench.Construction?2u:1u)||
         Clock::now()>=workbench.Deadline) return;
     const auto action=workbench.Await;workbench.Await=0;
-    if (!e.AccessRight)
+    if(e.AccessRight!=1)
     {
         if (!workbench.Started)
         {
             const bool construction=workbench.Construction;
             workbench={};
-            if(construction)Utils::ShowHudMessage("Другой игрок занимается строительством");
+            if(construction&&e.AccessRight==2)Utils::ShowHudMessage("Общий запас брёвен ещё обновляется.");
+            else if(construction)Utils::ShowHudMessage("Другой игрок занимается строительством");
             else Utils::ShowHudMessage("Станок пока занят");
         }
         else if(workbench.Construction)
@@ -496,10 +508,16 @@ void WorkbenchReply(World& world,const PartyHome& e)
     const auto now=Clock::now();
     workbench.Expires=now+25s;workbench.Next=now+5s;
     if (action==2) return;
+    if(workbench.Construction&&(e.SnapshotDigest>UINT32_MAX||
+        !LumberGrant(static_cast<uint32_t>(e.SnapshotDigest),e.SnapshotPart)))
+    {
+        ReleaseWorkbench(world);Utils::ShowHudMessage("Общий запас брёвен ещё обновляется.");return;
+    }
     if (!NativeStanding(world,*player)) {ReleaseWorkbench(world);return;}
     // Use the original activation arguments. Activate bypasses HookActivate,
     // so publish the same ordinary STR event after successful native activation.
     workbench.Started=true;workbench.Use.Grace=now+10s;
+    if(workbench.Construction)lumberBusy.store(true,std::memory_order_release);
     if (!object->Activate(player,workbench.Unk,nullptr,1,workbench.DefaultProcessing))
     {ReleaseWorkbench(world);return;}
     world.GetRunner().Trigger(ActivateEvent(object,player,nullptr,1,workbench.DefaultProcessing,
@@ -518,7 +536,8 @@ void UpdateWorkbench(World& world)
         {ReleaseWorkbench(world);Utils::ShowHudMessage("Не удалось проверить занятость станка.");}
         return;
     }
-    if (!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now))
+    if (!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now)&&
+        (!workbench.Construction||LumberSettled()))
     {ReleaseWorkbench(world);return;}
     if (workbench.Await&&now>=workbench.Deadline) workbench.Await=0;
     if(workbench.Construction&&now>=workbench.Expires)
@@ -1574,6 +1593,139 @@ int64_t CityLogs()
     auto* logs=TESForm::GetById(CatalogForm({"hearthfires.esm",City::Logs}));
     return player&&logs?player->GetItemCountInInventory(logs):-1;
 }
+// The native count is the recipe-facing projection. Sample actual changes,
+// not inventory events (COBJ consumption can bypass those events).
+struct LumberTrack
+{
+    uint64_t Epoch{},Campaign{},Character{},DebitLease{};
+    uint32_t Revision{},Balance{};
+    int64_t Last{},Unsent{};
+    std::optional<HomeLumber::Change> Pending;
+    Clock::time_point Next{};
+    bool Armed{},Conflict{};
+};
+LumberTrack lumber;
+bool LumberSettled()
+{return !lumber.Conflict&&!lumber.Pending&&!lumber.Unsent&&(!lumber.Armed||CityLogs()==lumber.Last);}
+bool LumberReady()
+{
+    return lumber.Epoch==ScriptedTravelEpoch()&&lumber.Armed&&!cityPending.Cell&&LumberSettled()&&
+        lumber.Last==lumber.Balance;
+}
+uint32_t LumberRevision(){return lumber.Revision;}
+bool LumberGrant(uint32_t revision,uint32_t count)
+{return LumberReady()&&lumber.Revision==revision&&lumber.Balance==count;}
+bool ProjectLumber(uint32_t count)
+{
+    auto* player=PlayerCharacter::Get();
+    auto* item=Cast<TESBoundObject>(TESForm::GetById(CatalogForm({"hearthfires.esm",City::Logs})));
+    const auto old=CityLogs();
+    if(!player||!item||old<0||old>INT32_MAX)return false;
+    if(old==count)return true;
+    ScopedInventoryOverride suppress;
+    const auto delta=int64_t(count)-old;
+    if(delta>0)player->AddObjectToContainer(item,nullptr,static_cast<int32_t>(delta),nullptr);
+    else player->RemoveItem(item,static_cast<int32_t>(-delta),ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+    // Refresh on both directions: the native removal event is not guaranteed.
+    return CityLogs()==count&&Workbench::RefreshLumberCount();
+}
+void LumberConflict()
+{
+    if(!lumber.Conflict)Utils::ShowHudMessage("Не удалось сверить общий запас брёвен.");
+    lumber.Conflict=true;
+}
+bool LocalPlotsMatch(const HomeLumber::State& stock,uint64_t campaign)
+{
+    unsigned count=0;
+    for(const auto& plot:City::Plots)
+    {
+        const auto state=CampaignAccess::CityHome(campaign,plot.Cell);
+        if(!state)return false;
+        const auto local=CityHomeClient::ReadNative(plot.Cell);
+        if(state->Status==City::Phase::Purchased)
+        {if(local!=CityHomeClient::Local::Owned)return false;++count;}
+        else if(local==CityHomeClient::Local::Owned||local==CityHomeClient::Local::Partial)return false;
+    }
+    return count==stock.Plots;
+}
+void UpdateLumber(World& world)
+{
+    const auto epoch=ScriptedTravelEpoch();
+    if(lumber.Epoch!=epoch)
+    {lumber={};lumber.Epoch=epoch;lumberBusy.store(false,std::memory_order_release);}
+    if(!HomeEstateConstruction::SharedMode()||world.IsLoadingSave()||
+        !CampaignAccess::GameReady()||CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready)return;
+    const bool building=workbench.Started&&workbench.Construction;
+    // Keep sampling through native menu exit and temporary network loss.
+    const auto id=CampaignAccess::LocalIdentity(world);
+    if(!id)return;
+    if(lumber.Campaign!=id->Save.Campaign||lumber.Character!=id->Save.Character)
+    {
+        lumber={};lumber.Epoch=epoch;lumber.Campaign=id->Save.Campaign;lumber.Character=id->Save.Character;
+    }
+    const auto stock=CampaignAccess::Lumber(lumber.Campaign);
+    if(!stock)return;
+    const auto actual=CityLogs();
+    if(actual<0||actual>INT32_MAX)return;
+    // Starter grants (including native replay) are accounted by the plot
+    // purchase record, never inferred as a fresh acquisition on either PC.
+    if(cityPending.Cell&&City::Find(cityPending.Cell)->EstateQuest)
+    {
+        if(lumber.Pending||lumber.Unsent||building){LumberConflict();return;}
+        lumber.Armed=false;return;
+    }
+    if(lumber.Conflict)return;
+    if(lumber.Armed&&actual!=lumber.Last)
+    {
+        const auto delta=actual-lumber.Last;
+        if(delta<0)
+        {
+            if(!building||!workbench.Nonce||
+                (lumber.DebitLease&&lumber.DebitLease!=workbench.Nonce))
+            {LumberConflict();return;}
+            lumber.DebitLease=workbench.Nonce;
+        }
+        lumber.Unsent+=delta;lumber.Last=actual;
+        if(lumber.Unsent>INT32_MAX||lumber.Unsent< -INT32_MAX){LumberConflict();return;}
+    }
+    if(lumber.Pending)
+    {
+        if(stock->Has(*lumber.Pending))lumber.Pending.reset();
+        else if(stock->Next(lumber.Character)!=lumber.Pending->Sequence)
+        {LumberConflict();return;}
+    }
+    if(!lumber.Pending&&lumber.Unsent)
+    {
+        const auto sequence=stock->Next(lumber.Character);
+        if(!sequence){LumberConflict();return;}
+        const auto delta=static_cast<int32_t>(lumber.Unsent);
+        if(delta<0&&!lumber.DebitLease){LumberConflict();return;}
+        lumber.Pending=HomeLumber::Change{lumber.Character,sequence,delta,delta<0?lumber.DebitLease:0};
+        lumber.Unsent=0;lumber.DebitLease=0;lumber.Next={};
+    }
+    lumberBusy.store(building||lumber.Pending.has_value()||lumber.Unsent!=0,std::memory_order_release);
+    if(lumber.Pending)
+    {
+        if(!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty())return;
+        if(lumber.Pending->Delta<0&&(!building||lumber.Pending->Lease!=workbench.Nonce))
+        {LumberConflict();return;}
+        const auto now=Clock::now();
+        if(now<lumber.Next)return;
+        lumber.Next=now+1s;
+        RequestPartyHome req;auto& e=req.Event;
+        e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
+        e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
+        e.Root=TradeProperties::FormKey{"hearthfires.esm",City::Logs}.Encode().c_str();
+        e.AccessOp=HomeLumber::Operation;e.Visible=lumber.Pending->Encode().c_str();
+        world.GetTransport().Send(req);return;
+    }
+    if(building)return; // don't replace counts under an open crafting menu
+    if(!stock->Plots||!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
+        !LocalPlotsMatch(*stock,lumber.Campaign))
+    {lumber.Armed=false;return;}
+    if(!ProjectLumber(stock->Count)){LumberConflict();return;}
+    lumber.Armed=true;lumber.Last=stock->Count;lumber.Balance=stock->Count;lumber.Revision=stock->Revision;
+}
 bool CityHasKey(const City::House& house)
 {
     if(house.EstateQuest)return CityHomeClient::ReadNative(house.Cell)==CityHomeClient::Local::Owned;
@@ -1693,6 +1845,8 @@ void UpdateCityHomes(World& world)
         if(state->Cost!=p.Cost||local!=CityHomeClient::Local::Unowned||
             CityPrice(*house)!=p.Cost||CityGold()<p.Cost||now>=p.Deadline)
         {SendCity(world,*identity,*state,p.Cell,state->Cost,City::Action::Cancel);ClearCityPending();return;}
+        if(house->EstateQuest&&(!LumberSettled()||(workbench.Started&&workbench.Construction)))return;
+        if(house->EstateQuest)lumber.Armed=false;
         auto* menu=MenuTopicManager::Get();
         p.Started=true;p.Deadline=now+30s;p.GoldBefore=CityGold();
         if(house->EstateQuest)p.LogsBefore=CityLogs();
@@ -1719,6 +1873,8 @@ void UpdateCityHomes(World& world)
             continue;
         }
         if(local!=CityHomeClient::Local::Unowned)continue;
+        if(house.EstateQuest&&(!LumberSettled()||(workbench.Started&&workbench.Construction)))continue;
+        if(house.EstateQuest)lumber.Armed=false;
         const bool waive=state->Buyer!=identity->Save.Character;
         // A payer restoring an ESS before acquisition must pay once in
         // that ESS. Do not retry an already-applied or partially paid save.
@@ -1872,6 +2028,8 @@ void ObserveEstateConstruction(World& world)
 }
 }
 
+bool Workbench::LumberBusy() noexcept
+{return lumberBusy.load(std::memory_order_acquire);}
 bool CityHomeClient::Busy() noexcept
 {
     return cityActiveEpoch.load(std::memory_order_acquire)==ScriptedTravelEpoch()&&
@@ -1944,6 +2102,8 @@ bool CityHomeClient::DeferPurchase(uint32_t quest,uint32_t info,uint32_t target)
         auto identity=CampaignAccess::Current(world);
         if(!identity||!world.GetPartyService().IsInParty()||!NativeReady()||world.IsLoadingSave())
         {Utils::ShowHudMessage("Покупка общего дома пока недоступна.");return true;}
+        if(house->EstateQuest&&(!LumberSettled()||(workbench.Started&&workbench.Construction)))
+        {Utils::ShowHudMessage("Дождитесь обновления общего запаса брёвен.");return true;}
         if(cityPending.Cell||cityAttempted.contains(house->Cell))
         {Utils::ShowHudMessage("Дождитесь завершения покупки дома.");return true;}
         const auto state=CampaignAccess::CityHome(identity->Save.Campaign,house->Cell);
@@ -2347,6 +2507,7 @@ void OverlayService::UpdateHomes() noexcept
     if (auto* p=PlayerCharacter::Get();!p || !p->GetParentCellEx() || p->GetParentCellEx()->formID!=lockContext.Cell ||
         !CampaignAccess::GameReady() || !m_transport.IsOnline()) lockContext={};
     UpdateSeat(m_world);
+    try {UpdateLumber(m_world);} catch (...) {LumberConflict();}
     try {UpdateWorkbench(m_world);} catch (...) {ReleaseWorkbench(m_world);}
     try {UpdateCityHomes(m_world);} catch (...) {spdlog::warn("STM city house update failed");}
     try {ObserveEstateConstruction(m_world);} catch (...) {constructionTrack={};}

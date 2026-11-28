@@ -259,6 +259,11 @@ std::optional<HomeCityPurchase::State> CampaignAccess::CityHome(uint64_t campaig
     return HomeCityPurchase::Read(campaignLink.Journal,cell);
 }
 
+std::optional<HomeLumber::State> CampaignAccess::Lumber(uint64_t campaign)
+{
+    if(Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign)return {};
+    return HomeLumber::Read(campaignLink.Journal);
+}
 bool CampaignAccess::NativeSharedCityHome(uint32_t cell)
 {
     if(Mode()!=CampaignReplication::Link::Mode::Ready||!HomeEstateConstruction::SharedMode())return false;

@@ -7,6 +7,9 @@ namespace Workbench
 bool IsStandard(const TESObjectREFR*) noexcept;
 // Main-thread recognition of the native Hearthfire construction script.
 bool Construction(const TESObjectREFR*) noexcept;
+// Native master quest updates the existing globals and visible log piles.
+bool RefreshLumberCount() noexcept;
+bool LumberBusy() noexcept;
 bool OrdinaryRoute(const TESObjectREFR*) noexcept;
 bool Owns(const TESObjectREFR*) noexcept;
 // Called only for a local, non-replayed ordinary activation.
