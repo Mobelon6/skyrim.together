@@ -2704,6 +2704,8 @@ int main(){
  assert(L::Publish(j,{11,1,-2,7}));
  const auto before=j.Current();assert(L::PublishExterior(j,e));
  const auto after=j.Current();assert(after.Revision==before.Revision+1);
+ // Even a build without a lumber debit changes the admission revision.
+ assert(L::Read(j)->Revision==after.Revision&&L::Read(j)->Count==18);
  assert(L::PublishExterior(j,e)&&j.Current()==after&&L::RecordedExterior(j,e));
  auto bad=e;bad.Marker++;assert(!L::PublishExterior(j,bad));
  bad=e;bad.Token++;assert(!L::PublishExterior(j,bad)); // same native index
@@ -2711,7 +2713,9 @@ int main(){
  bad=e;bad.Index=128;assert(!L::Valid(bad));
  auto stock=L::Read(j);assert(stock&&stock->Count==18&&stock->ExteriorBuilds.size()==1&&*stock->FindExterior(e)==e);
  CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
- stock=L::Read(reopened);assert(stock&&stock->Count==18&&*stock->FindExterior(e)==e);
+ stock=L::Read(reopened);assert(stock&&stock->Count==18&&stock->Revision==after.Revision&&*stock->FindExterior(e)==e);
+ assert(L::Publish(reopened,{11,2,-1,8})&&L::Read(reopened)->Count==17);
+ assert(L::Read(reopened)->Revision==reopened.Current().Revision);
  std::filesystem::remove_all(root);
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
@@ -2721,3 +2725,33 @@ assert 'b.Holding->AddObjectToContainer(b.Token,nullptr,1,nullptr)' in city_vm
 assert 'b.Holding->RemoveItem(b.Token,1,ITEM_REMOVE_REASON::kRemove,nullptr,player)' in city_vm
 assert 'HomeLumber::PublishExterior(link.Journal,*c)' in (code/'server/Services/PartyHome.cpp').read_text()
 assert 'UpdateExterior(m_world)' in city_client
+
+
+# Admission checks the real local readiness function, not merely a simulated
+# balance. An asynchronously imported build can advance the stock revision
+# before the native replay/readback catches up.
+construction_ready=extract('client/Services/Generic/PartyHome.cpp',
+    'bool LumberReady()\n{','bool ProjectLumber(')
+run('construction admission requires applied effects at the exact stock revision',headers+'''
+struct {uint64_t Epoch=1,Campaign=11,Character=22;uint32_t Revision=8,Balance=20;int64_t Last=20;bool Armed=true;} lumber;
+struct {uint64_t Epoch=1,Campaign=11,Character=22;uint32_t Revision=8;bool Ready=true;} exterior;
+struct {uint32_t Cell=0;} cityPending;
+uint64_t ScriptedTravelEpoch(){return 1;}
+bool lumberSettled=true,exteriorSettled=true;
+bool LumberSettled(){return lumberSettled;}
+bool ExteriorSettled(){return exteriorSettled;}
+'''+construction_ready+'''
+int main(){
+ assert(LumberReady()&&LumberGrant(8,20));
+ lumber.Revision=9; // remote construction cost no logs, but its effect is new
+ assert(!LumberReady()&&!LumberGrant(9,20)&&!LumberGrant(8,20));
+ exterior.Revision=9;exterior.Ready=false;
+ assert(!LumberReady());
+ exterior.Ready=true;assert(LumberReady()&&LumberGrant(9,20)&&!LumberGrant(8,20));
+ exteriorSettled=false;assert(!LumberGrant(9,20));exteriorSettled=true;
+ exterior.Character=33;assert(!LumberReady());exterior.Character=22;
+ exterior.Epoch=2;assert(!LumberReady());exterior.Epoch=1;
+ assert(LumberReady());
+}
+''')
+assert 'exterior.Revision=stock->Revision;' in city_client

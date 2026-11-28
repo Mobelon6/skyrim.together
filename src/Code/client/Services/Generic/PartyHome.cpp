@@ -395,6 +395,7 @@ std::atomic_bool lumberBusy{};
 struct ExteriorTrack
 {
     uint64_t Epoch{},Campaign{},Character{};
+    uint32_t Revision{};
     std::vector<HomeLumber::Exterior> Pending;
     std::string Dispatched;
     Clock::time_point Next{};
@@ -1622,7 +1623,9 @@ bool LumberSettled()
 bool LumberReady()
 {
     return lumber.Epoch==ScriptedTravelEpoch()&&lumber.Armed&&!cityPending.Cell&&LumberSettled()&&
-        lumber.Last==lumber.Balance;
+        lumber.Last==lumber.Balance&&exterior.Ready&&ExteriorSettled()&&
+        exterior.Epoch==lumber.Epoch&&exterior.Campaign==lumber.Campaign&&
+        exterior.Character==lumber.Character&&exterior.Revision==lumber.Revision;
 }
 uint32_t LumberRevision(){return lumber.Revision;}
 bool LumberGrant(uint32_t revision,uint32_t count)
@@ -1733,6 +1736,7 @@ void UpdateExterior(World& world)
         else exteriorBusy.store(false,std::memory_order_release);
         return;
     }
+    exterior.Revision=stock->Revision;
     exterior.Ready=true;exteriorBusy.store(false,std::memory_order_release);
 }
 void UpdateLumber(World& world)

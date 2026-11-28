@@ -124,6 +124,9 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
             const auto found=plots.find(plot->Cell);
             if(found==plots.end()||found->second.Status!=HomeCityPurchase::Phase::Purchased||
                 !s.ApplyExterior(*c))return {};
+            // A zero-log craft also changes what the next builder must have
+            // applied. The lease revision covers both stock and build effects.
+            s.Revision=revision;
         }
     }
     return s;
