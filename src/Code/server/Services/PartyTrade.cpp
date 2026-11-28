@@ -121,11 +121,11 @@ std::optional<HomeSnapshot::Ref> HomeContainer(TradeLedger& ledger,World& world,
     {
         if(!HomeEstateConstruction::SharedMode()||h.Connection!=player.GetId()||
             h.Character!=CampaignAccess::Character(player)||!player.GetCharacter()||
-            cell.WorldSpaceId||HomeScope::Private(cell.Cell.ModId)||cell.Cell.BaseId!=h.SharedCell||
-            InventoryEvidence::CanonicalPlugin(Plugin(world,cell.Cell.ModId))!="skyrim.esm"||
+            cell.WorldSpaceId||HomeScope::Private(cell.Cell.ModId)||
             !world.GetPartyService().GetPlayerParty(&player))return {};
         const HomeSharedStorage::Address address{h.SharedCell,h.Ref};
-        if(ledger.PersonalState(address).Revision!=h.AssignmentRevision)return {};
+        const TradeProperties::FormKey room{InventoryEvidence::CanonicalPlugin(Plugin(world,cell.Cell.ModId)),cell.Cell.BaseId};
+        if(!HomeSharedStorage::InRoom(address,room)||ledger.PersonalState(address).Revision!=h.AssignmentRevision)return {};
         auto row=ledger.SharedContainer(address,h.Character);
         const auto* movement=world.try_get<MovementComponent>(*player.GetCharacter());
         if(!row||!movement)return {};
@@ -396,13 +396,15 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                 (!part&&(e.Count||!e.Variant.empty()))||
                 (part&&(!e.Count||e.Count>HomeSnapshot::MaxParts||e.Peer>=e.Count)))return;
             const auto& cell=p.GetCellComponent();
-            if(cell.WorldSpaceId||HomeScope::Private(cell.Cell.ModId)||
-                InventoryEvidence::CanonicalPlugin(Plugin(m_world,cell.Cell.ModId))!="skyrim.esm")return;
+            if(cell.WorldSpaceId||HomeScope::Private(cell.Cell.ModId))return;
             const auto character=CampaignAccess::Character(p);
-            HomeSharedStorage::Address address{cell.Cell.BaseId,
-                {InventoryEvidence::CanonicalPlugin(Plugin(m_world,e.Item.ModId)),e.Item.BaseId}};
+            const TradeProperties::FormKey room{InventoryEvidence::CanonicalPlugin(Plugin(m_world,cell.Cell.ModId)),cell.Cell.BaseId};
+            const TradeProperties::FormKey ref{InventoryEvidence::CanonicalPlugin(Plugin(m_world,e.Item.ModId)),e.Item.BaseId};
+            const auto& catalog=HomeEstateCatalog::Host();
+            const auto selected=HomeSharedStorage::FromRoom(room,ref,catalog?&*catalog:nullptr);
             auto& j=link.Journal;
-            if(!HomeCityPurchase::NativeContainerRoute(j,address.Cell)||!address.Ref.Valid()||!character)return;
+            if(!selected||!character||!HomeSharedStorage::Route(j,*selected))return;
+            const auto& address=*selected;
             if(!HomeSharedStorage::Read(j,address))
             {
                 std::string_view bytes(e.Text.data(),e.Text.size());

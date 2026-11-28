@@ -1949,8 +1949,12 @@ bool NativeTrade::IsSharedContainer(const TESObjectREFR* object) noexcept
         const auto* cell=const_cast<TESObjectREFR*>(object)->GetParentCellEx();
         if(!cell||cell->worldspace||HomeInstance::PrivateCell(cell->formID)||HomeInstance::NativeGuestCell(cell->formID))return false;
         const auto* house=HomeCityPurchase::Find(cell->formID);
-        return house&&!house->Parent&&(mode!=CampaignReplication::Link::Mode::Ready||
-            CampaignAccess::NativeSharedCityHome(cell->formID));
+        if(house&&!house->Parent&&!house->EstateQuest)
+            return mode!=CampaignReplication::Link::Mode::Ready||CampaignAccess::NativeSharedCityHome(cell->formID);
+        const auto room=PropertyKey(cell->formID),ref=PropertyKey(object->formID),base=PropertyKey(object->baseForm->formID);
+        const auto& catalog=HomeEstateCatalog::Host();
+        const auto address=room&&ref&&base?HomeSharedStorage::FromRoom(*room,*ref,catalog?&*catalog:nullptr,&*base):std::nullopt;
+        return address&&(mode!=CampaignReplication::Link::Mode::Ready||CampaignAccess::NativeSharedStorage(*address));
     }
     catch (...) {return false;}
 }
@@ -2182,7 +2186,8 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
         auto* player=PlayerCharacter::Get();
         auto* cell=object->GetParentCellEx();
         if(!player||!cell||player->GetParentCellEx()!=cell||object->IsDisabled()||object->IsDeleted()||
-            !CampaignAccess::NativeSharedCityHome(cell->formID)||!CampaignAccess::TradeEnabled()||
+            CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready||
+            (!HomeCityPurchase::Find(cell->formID)&&!NativeAllowed(object))||!CampaignAccess::TradeEnabled()||
             !NativeEnabled()||!m_transport.IsOnline()||!w.Load(m_world)||!Ready(w)||session||m_active||sharedOpening)
         {pollAt={};Utils::ShowHudMessage("Общий сундук: ожидается журнал имущества.");return true;}
         PartyTrade request{TradeOp::HomeOpen,0,0,w.Cursor(),0,w.Stream()};

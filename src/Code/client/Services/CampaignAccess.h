@@ -8,6 +8,7 @@
 #include <HomePlacement.h>
 #include <HomeEstateConstruction.h>
 #include <HomeCityPurchase.h>
+#include <HomeSharedStorage.h>
 struct World;
 namespace CampaignAccess
 {
@@ -38,6 +39,7 @@ std::optional<HomeEstateConstruction::Record> EstateConstruction(uint64_t campai
 std::optional<HomeEstateConstruction::Record> SharedEstateConstruction(uint64_t campaign,const std::string& plot);
 std::optional<HomeCityPurchase::State> CityHome(uint64_t campaign,uint32_t cell);
 bool NativeSharedCityHome(uint32_t cell);
+bool NativeSharedStorage(const HomeSharedStorage::Address&);
 std::optional<std::string> EstateRoomShape(uint64_t campaign,uint32_t slot,const std::string& root);
 bool HomeCanModify(uint64_t campaign,uint32_t slot,uint64_t character);
 bool ConfirmReceipt(World&, uint64_t stream, uint64_t savedStream, uint32_t cursor, uint32_t receipt,

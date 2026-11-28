@@ -1,6 +1,7 @@
 #pragma once
 #include "HomeCityPurchase.h"
 #include "HomeSnapshot.h"
+#include "HomeEstateCatalog.h"
 
 // Reuse the campaign trade receipts; a shared account is keyed by the
 // original property and original reference, never by a character/instance.
@@ -21,9 +22,71 @@ inline std::optional<Address> Decode(std::string_view value)
     if(sep==std::string_view::npos||!TradeProperties::Number(rest.substr(0,sep),a.Cell))return {};
     const auto* house=HomeCityPurchase::Find(a.Cell);
     auto key=TradeProperties::DecodeForm(rest.substr(sep+1));
-    if(!house||house->Parent||house->EstateQuest||!key||!key->Valid())return {};
+    if(!house||house->Parent||!key||!key->Valid())return {};
     a.Ref=*key;
     return a.Encode()==value?std::optional<Address>{a}:std::nullopt;
+}
+// City account IDs remain unchanged; an estate uses its purchase ID
+// for the entire house/basement, never a runtime plugin slot.
+inline const HomeEstateCatalog::Estate* Estate(const Address& a,const HomeEstateCatalog::Catalog& catalog)
+{
+    const auto* plot=HomeCityPurchase::Find(a.Cell);
+    if(!plot||!plot->EstateQuest)return nullptr;
+    const auto it=catalog.Estates.find(HomeCityPurchase::Key(a.Cell));
+    return it==catalog.Estates.end()?nullptr:&it->second;
+}
+inline const HomeEstateCatalog::StorageBinding* Binding(const Address& a,const HomeEstateCatalog::Catalog& catalog)
+{
+    const auto* estate=Estate(a,catalog);
+    if(!estate)return nullptr;
+    const auto it=estate->Storage.find(a.Ref.Encode());
+    return it==estate->Storage.end()?nullptr:&it->second;
+}
+inline std::optional<Address> FromRoom(const TradeProperties::FormKey& room,const TradeProperties::FormKey& ref,
+                                      const HomeEstateCatalog::Catalog* catalog,const TradeProperties::FormKey* base=nullptr)
+{
+    if(!room.Valid()||!ref.Valid())return {};
+    if(room.Plugin=="skyrim.esm")
+        if(const auto* house=HomeCityPurchase::Find(room.Local);house&&!house->Parent&&!house->EstateQuest)
+            return Address{house->Cell,ref};
+    if(!catalog)return {};
+    const auto* estate=catalog->ForRoom(room.Encode());
+    const auto* plot=estate?HomeCityPurchase::FromKey(estate->Quest):nullptr;
+    if(!plot||!plot->EstateQuest)return {};
+    const Address a{plot->Cell,ref};
+    const auto* binding=Binding(a,*catalog);
+    if(!binding||binding->Room!=room.Encode()||(base&&binding->Base!=base->Encode()))return {};
+    return a;
+}
+inline bool InRoom(const Address& a,const TradeProperties::FormKey& room)
+{
+    const auto& catalog=HomeEstateCatalog::Host();
+    const auto found=FromRoom(room,a.Ref,catalog?&*catalog:nullptr);
+    return found&&found->Cell==a.Cell;
+}
+inline bool Route(const CampaignJournal::Journal& j,const Address& a)
+{
+    const auto* house=HomeCityPurchase::Find(a.Cell);
+    if(!house||house->Parent||!a.Ref.Valid())return false;
+    if(!house->EstateQuest)return HomeCityPurchase::NativeContainerRoute(j,a.Cell);
+    const auto& catalog=HomeEstateCatalog::Host();
+    const auto* estate=catalog?Estate(a,*catalog):nullptr;
+    if(!estate||!Binding(a,*catalog))return false;
+    const auto state=HomeCityPurchase::Read(j,a.Cell);
+    if(!state||state->Status!=HomeCityPurchase::Phase::Purchased)return false;
+    const auto legacy=HomeRegistry::Read(j);
+    if(!legacy)return false;
+    for(const auto& old:*legacy)if(estate->Rooms.count(old.Root.Encode()))return false;
+    return true;
+}
+inline bool MatchesBase(const Address& a,const TradeProperties::FormKey& base)
+{
+    const auto* house=HomeCityPurchase::Find(a.Cell);
+    if(!house||house->Parent)return false;
+    if(!house->EstateQuest)return true;
+    const auto& catalog=HomeEstateCatalog::Host();
+    const auto* binding=catalog?Binding(a,*catalog):nullptr;
+    return binding&&binding->Base==base.Encode();
 }
 inline std::optional<HomeSnapshot::Ref> Validate(const Address& a,std::string_view bytes)
 {
@@ -81,13 +144,14 @@ inline std::optional<HomeSnapshot::Ref> Read(const CampaignJournal::Journal& j,c
 }
 inline bool Seed(CampaignJournal::Journal& j,const Address& a,std::string_view bytes)
 {
-    if(!Decode(a.Encode())||!HomeCityPurchase::NativeContainerRoute(j,a.Cell))return false;
+    if(!Decode(a.Encode())||!Route(j,a))return false;
     if(Read(j,a))return true;
     const auto account=a.Encode();
     // Never repair a bad committed marker by replacing its balance.
     for(const auto& op:j.Operations())
         if(MarkerKind(op.Kind)&&op.Payload.starts_with(account+"\n"))return false;
-    if(!Validate(a,bytes))return false;
+    const auto row=Validate(a,bytes);
+    if(!row||!MatchesBase(a,row->Base))return false;
     const auto head=j.Current();
     if(head.Revision==UINT32_MAX)return false;
     const auto payload=account+"\n"+std::string(bytes);

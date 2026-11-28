@@ -32,11 +32,13 @@ inline bool Contains(const Polygon& p,double x,double y) noexcept
         if (Cross(p[i],p[(i+1)%p.size()],x,y)<0) return false;
     return true;
 }
+struct StorageBinding {std::string Room,Base;};
 struct Estate
 {
     std::string Quest,Main,World,Table,Marker;
     std::set<std::string> Rooms;
     std::map<std::string,std::string> Construction;
+    std::map<std::string,StorageBinding> Storage; // original, ordinary container bindings
     std::map<std::string,Polygon> CandidateRegions;
     bool ContainsCandidate(const std::string& world,double x,double y) const noexcept
     {
@@ -91,6 +93,14 @@ inline std::optional<Catalog> Read(std::istream& input)
                 !result.RoomEstate.emplace(room,quest).second) return {};
             found->second.Rooms.insert(room);
         }
+        else if (tag=='S')
+        {
+            std::string quest,room,ref,base;
+            if (!(row>>quest>>room>>ref>>base)||row>>extra||!Key(room)||!Key(ref)||!Key(base)) return {};
+            auto found=result.Estates.find(quest);
+            if (found==result.Estates.end()||found->second.Storage.size()>=2048||
+                !found->second.Rooms.count(room)||!found->second.Storage.emplace(ref,StorageBinding{room,base}).second) return {};
+        }
         else if (tag=='C')
         {
             std::string quest,ref,base;
@@ -117,13 +127,15 @@ inline std::optional<Catalog> Read(std::istream& input)
         else return {};
     }
     if (input.bad()||result.Estates.empty()) return {};
-    std::set<std::string> construction;
+    std::set<std::string> construction,storage;
     for (const auto& [_,e]:result.Estates)
     {
         if (!e.Rooms.count(e.Main)||(!e.CandidateRegions.empty()&&!e.CandidateRegions.count("main"))) return {};
         if (!e.Construction.empty()&&(!e.Construction.count(e.Marker)||!e.Construction.count(e.Table))) return {};
         for (const auto& [ref,base]:e.Construction)
             if (!construction.insert(ref).second||result.RoomEstate.count(ref)) return {};
+        for (const auto& [ref,binding]:e.Storage)
+            if (!storage.insert(ref).second||result.RoomEstate.count(ref)||!e.Rooms.count(binding.Room)) return {};
     }
     return result;
 }

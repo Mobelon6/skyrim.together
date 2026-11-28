@@ -51,6 +51,23 @@ assert not a["runtime_ready"] and e["approved_boundary"] is None and e["approved
 assert e["construction"] == sorted(stable(n) for n in (10, 11, 13))
 assert e["construction_missing"] == [stable(13)]
 complete = catalog(rows + [ref(13, 21, world)])
+# The existing winning-profile collector admits a normal interior chest,
+# but not script/token stock, a foreign-owned chest or deleted/moved refs.
+stock_rows = rows + [
+    rec(b"CONT", 30, {b"MODL": b"chest.nif\\0"}),
+    rec(b"CONT", 31, {b"MODL": b"chest.nif\\0", b"VMAD": b"x"}),
+    ref(40, 30, ctx(4)), ref(41, 31, ctx(4)),
+    ref(42, 30, ctx(4), VMAD=b"x"),
+    ref(43, 30, ctx(4), XOWN=u(123)),
+    ref(44, 30, ctx(4)), ref(44, 30, ctx(4), flags=32),
+    ref(45, 30, ctx(4)), ref(45, 30, world),
+]
+stock = catalog(stock_rows)
+assert ec.storage_candidates(stock, stock["estates"][0]) == [(stable(4), stable(40), stable(30))]
+stock["estates"][0]["properties"]["Room01RemodelDisableList"] = [{"key": stable(40), "alias":65535}]
+assert not ec.storage_candidates(stock, stock["estates"][0])
+stock["estates"][0]["properties"].pop("Room01RemodelDisableList")
+assert " ".join(("S", stable(1), stable(4), stable(40), stable(30))) in ec.compact_index(stock).splitlines()
 ci = ec.compact_index(complete).splitlines()
 assert {line for line in ci if line.startswith("C ")} == {
     " ".join(("C", stable(1), stable(n), stable(b))) for n,b in ((6,20),(7,21),(10,21),(13,21))}

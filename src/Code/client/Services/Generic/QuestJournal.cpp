@@ -265,6 +265,12 @@ bool CampaignAccess::NativeSharedCityHome(uint32_t cell)
     return HomeCityPurchase::NativeContainerRoute(campaignLink.Journal,cell);
 }
 
+bool CampaignAccess::NativeSharedStorage(const HomeSharedStorage::Address& address)
+{
+    return Mode()==CampaignReplication::Link::Mode::Ready&&HomeEstateConstruction::SharedMode()&&
+        HomeSharedStorage::Route(campaignLink.Journal,address);
+}
+
 bool CampaignAccess::TradeEnabled()
 {
     using Mode=CampaignReplication::Link::Mode;

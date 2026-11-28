@@ -212,7 +212,7 @@ public:
     // 0 unavailable, 1 assign, 2 release. No mutation by this query.
     uint32_t PersonalAction(uint64_t character,const HomeSharedStorage::Address& address)
     {
-        if(!authority||!Stream()||!character||!HomeCityPurchase::NativeContainerRoute(*authority,address.Cell))return 0;
+        if(!authority||!Stream()||!character||!HomeSharedStorage::Route(*authority,address))return 0;
         const auto current=PersonalState(address);
         const bool assign=!current.Owner;
         return CanSwitchPersonal(character,address,current.Revision,assign,authority->Operations().size()+1)?
@@ -222,7 +222,7 @@ public:
                         uint32_t expected,bool assign,uint32_t stockVersion)
     {
         if(!authority||!Stream()||stockVersion!=last||
-            !HomeCityPurchase::NativeContainerRoute(*authority,address.Cell)||
+            !HomeSharedStorage::Route(*authority,address)||
             !CanSwitchPersonal(character,address,expected,assign,authority->Operations().size()+1))return false;
         // The one durable P record both changes the assignment and discards
         // the old COMMON balance. It never credits a backpack or personal stock.
@@ -234,11 +234,11 @@ public:
     }
     std::optional<HomeSnapshot::Ref> SharedContainer(const HomeSharedStorage::Address& address,uint64_t character=0)
     {
-        if(!authority||!Stream()||!HomeCityPurchase::NativeContainerRoute(*authority,address.Cell))return {};
+        if(!authority||!Stream()||!HomeSharedStorage::Route(*authority,address))return {};
         const auto current=PersonalState(address);
         if(current.Owner&&current.Owner!=character)return {};
         auto row=HomeSharedStorage::Read(*authority,address);
-        if(!row)return {};
+        if(!row||!HomeSharedStorage::MatchesBase(address,row->Base))return {};
         auto* items=LoadHome(current.Owner?PersonalAccount(character):address.Encode(),authority->Operations().size()+1);
         if(!items)return {};
         row->Items.clear();

@@ -185,10 +185,11 @@ def collect(reader, unpack):
                 "teleport": key_text(form(d, resolve, b"XTEL")),
                 "teleport_pose": floats(xt[4:28], 6) if len(xt) == 32 else None,
                 "teleport_flags": unpack(xt[28:]) if len(xt) == 32 else None,
+                "owner": key_text(form(d, resolve, b"XOWN")),
                 "fields": sorted(k.decode() for k in d)}
 
     # Last record wins, including deletion and relocation. Keep all parent edges,
-    # but only retain detailed rows for seeds and estate-interior teleport doors.
+    # retain detailed rows for seeds and all original estate-interior references.
     for kind, key, flags, ctx, resolve, read in reader({b"REFR", b"ACHR"}):
         k = stable(key)
         refs.pop(k, None)
@@ -200,7 +201,7 @@ def collect(reader, unpack):
         if parent:
             parents[k] = parent
         cell = key_text(group_key(ctx, resolve, unpack, {6, 8, 9, 10}))
-        if k in seed_keys or (cell in interior_keys and b"XTEL" in d):
+        if k in seed_keys or (cell in interior_keys and kind == b"REFR"):
             refs[k] = ref_row(kind, flags, ctx, resolve, d)
     initial = set(refs)
     extra = {v[f] for v in refs.values() for f in ("parent", "teleport") if v[f]}
@@ -350,6 +351,30 @@ def spatial_candidate(catalog, estate):
             "door_arrivals": arrivals, "safe_arrival": None}
 
 
+def storage_candidates(catalog, estate):
+    """Stable ordinary interior containers only; leave script-managed stock native."""
+    excluded = set()
+    for name, values in estate["properties"].items():
+        name = name.casefold()
+        # Construction visibility arrays are allowed; remodel and other quest
+        # properties can move contents or hold tokens/material deliveries.
+        if ("enablelist" not in name and "disablelist" not in name) or "remodel" in name:
+            excluded.update(v["key"] for v in values if v["alias"] == 65535 and v["key"])
+    allowed_owners = {None, stable(("skyrim.esm", 7)), stable(("skyrim.esm", 3505))}
+    result = []
+    for key, row in sorted(catalog["refs"].items()):
+        base = catalog["bases"].get(row["base"], {})
+        if (row["kind"] != "REFR" or row["cell"] not in estate["interiors"] or
+                not key.startswith(HF.encode().hex() + ".") or key in excluded or
+                base.get("kind") != "CONT" or base.get("scripted") or not base.get("model") or
+                "VMAD" in row["fields"] or "XTEL" in row["fields"] or
+                ("XOWN" in row["fields"] and (not row["owner"] or row["owner"] not in allowed_owners)) or
+                not row["pose"]):
+            continue
+        result.append((row["cell"], key, row["base"]))
+    return result
+
+
 def compact_index(catalog):
     """One owner-independent estate identity with provisional spatial proposals."""
     rows = ["STM-ESTATE-INDEX 1"]
@@ -363,6 +388,9 @@ def compact_index(catalog):
         rows.append(" ".join(("E", e["key"], e["house"], table["world"],
                               e["drafting_table"], e["site_marker"])))
         rows.extend(" ".join(("I", e["key"], room)) for room in sorted(rooms))
+        e["ordinary_storage"] = storage_candidates(catalog, e)
+        rows.extend(" ".join(("S", e["key"], room, ref, base))
+                    for room, ref, base in e["ordinary_storage"])
         # Diagnostic bounds of original anchor points, NOT terrain/mesh bounds.
         poses = [table["pose"]]
         poses.extend(catalog["refs"][k]["pose"] for k in e["construction"]

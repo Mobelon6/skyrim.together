@@ -2582,3 +2582,63 @@ assert 'if(const auto plot=PlotCharge(caller,policy))return plot;' in city_vm
 assert 'p.PlotDone&&p.LogsBefore>=0&&CityLogs()==p.LogsBefore+City::InitialPlotLogs' in city_client
 assert 'CityHomeClient::PlotStageDone(questFormId,stage,epoch)' in (code/'client/Services/Generic/QuestService.cpp').read_text()
 assert 'CityHomeClient::OperationForDialogue(opt->quest->formID,info)' in (code/'client/Games/Misc/MenuTopicManager.cpp').read_text()
+
+
+# HOME-02: actual estate catalog admission + existing shared/personal ledger.
+# The same plot account spans its original house and basement; a hidden or
+# unlisted reference never becomes a network storage account.
+run('Hearthfire ordinary storage: native binding, one shared stock, personal account and restart',headers+'''
+#include <TradeLedger.h>
+#include <filesystem>
+#include <cstdlib>
+namespace C=HomeCityPurchase;namespace S=HomeSharedStorage;namespace E=HomeEstateCatalog;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-estate-stock-check";
+ std::filesystem::remove_all(root);std::filesystem::create_directories(root);
+ auto key=[](uint32_t id){return TradeProperties::FormKey{"hearthfires.esm",id};};
+ const auto& plot=C::Plots[0];auto room=key(0x2FEC),basement=key(0x4849),ref=key(0x888),ref2=key(0x889),base=key(0x999);
+ const auto q=C::Key(plot.Cell);std::ostringstream catalog;
+ catalog<<"STM-ESTATE-INDEX 1\nE "<<q<<" "<<room.Encode()<<" "<<TradeProperties::FormKey{"skyrim.esm",0x3C}.Encode()<<" "<<key(0x3063).Encode()<<" "<<key(0x307B).Encode()<<"\n"
+ <<"I "<<q<<" "<<room.Encode()<<"\nI "<<q<<" "<<basement.Encode()<<"\n"
+ <<"S "<<q<<" "<<room.Encode()<<" "<<ref.Encode()<<" "<<base.Encode()<<"\n"
+ <<"S "<<q<<" "<<basement.Encode()<<" "<<ref2.Encode()<<" "<<base.Encode()<<"\n";
+ {std::ofstream f(root/"CoopEstateIndex.txt");f<<catalog.str();}
+ assert(setenv("STM_CAMPAIGN_ROOT",root.c_str(),1)==0);
+ const auto& cat=E::Host();assert(cat);
+ auto a=S::FromRoom(room,ref,&*cat,&base),b=S::FromRoom(basement,ref2,&*cat,&base);
+ assert(a&&b&&a->Cell==plot.Cell&&b->Cell==plot.Cell);
+ auto wrong=key(0x998);
+ assert(!S::FromRoom(room,ref2,&*cat)&&!S::FromRoom(basement,ref,&*cat)&&!S::FromRoom(room,ref,&*cat,&wrong));
+ assert(!S::FromRoom(room,key(0x777),&*cat)&&!S::FromRoom(room,ref,nullptr));
+ assert(S::InRoom(*a,room)&&!S::InRoom(*a,basement));
+ CampaignJournal::Journal j;assert(j.Open(root/"journal",17,"test",true));
+ HomeSnapshot::Ref r;r.Key=ref;r.Base=base;r.Type=28;r.Inventory=1;r.Scale=100;
+ const TradeProperties::FormKey clay{"hearthfires.esm",0x1234};
+ r.Items.push_back({clay,2,{}});
+ HomeSnapshot::State seed;seed.Refs.push_back(r);
+ assert(!S::Seed(j,*a,seed.Encode()));
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(p&&C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ assert(S::Route(j,*a)&&!S::Route(j,{plot.Cell,key(0x777)}));
+ seed.Refs[0].Base=wrong;assert(!S::Seed(j,*a,seed.Encode()));
+ seed.Refs[0].Base=base;assert(S::Seed(j,*a,seed.Encode()));
+ seed.Refs[0].Key=ref2;seed.Refs[0].Items.clear();assert(S::Seed(j,*b,seed.Encode()));
+ TradeLedger ledger(j,17);assert(ledger.Stream()==17);
+ assert(ledger.CommitShared(11,*a,clay,"",1,0,0)&&ledger.Ack("11",1));
+ assert(ledger.SharedContainer(*a,22)->Items[0].Count==1);
+ assert(ledger.SwitchPersonal(11,*a,0,true,ledger.HomeStockVersion()));
+ assert(!ledger.SharedContainer(*a,22)&&ledger.SharedContainer(*a,11)->Items.empty());
+ assert(!ledger.SwitchPersonal(11,*b,0,true,ledger.HomeStockVersion())); // one personal point per estate
+ assert(ledger.CommitShared(11,*a,clay,"",-1,1,1)&&ledger.Ack("11",2));
+ CampaignJournal::Journal reload;assert(reload.Open(root/"journal",17,"test",false));
+ TradeLedger after(reload,17);
+ assert(after.Stream()==17&&after.SharedContainer(*a,11)->Items[0].Count==1&&!after.SharedContainer(*a,22));
+ assert(after.SharedContainer(*b,22)->Items.empty());
+ assert(HomeRegistry::Register(reload,22,basement));
+ assert(!S::Route(reload,*a)&&!S::Route(reload,*b)); // never import old per-owner stock
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'CampaignAccess::NativeSharedStorage(*address)' in shared_trade_client
+assert 'HomeSharedStorage::InRoom(address,room)' in shared_trade_server
+assert 'HomeSharedStorage::Route(j,*selected)' in shared_trade_server
