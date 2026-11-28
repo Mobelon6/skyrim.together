@@ -56,6 +56,8 @@ private:
         uint32_t Generation{},Source{},Cell{};
         GameId Bed{0,0};
         bool Eligible{},Ready{};
+        TimeModel Start;
+        uint8_t Hours{};
     };
     SleepGrant m_sleepGrant;
     void ResetRestTracking() noexcept;

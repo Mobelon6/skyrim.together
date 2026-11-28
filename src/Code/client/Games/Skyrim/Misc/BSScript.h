@@ -199,7 +199,7 @@ struct BSScript
         virtual void sub_1D();
         virtual void sub_1E();
         virtual void sub_1F();
-        virtual void sub_20();
+        virtual bool SetPropertyValue(Object*& aObject,const char* aProperty,Variable& aValue); // SE/AE 0x20
         virtual bool GetPropertyValue(Object*& aObject,const char* aProperty,Variable& aResult); // SE/AE 0x21
         virtual void sub_22();
         virtual void sub_23();

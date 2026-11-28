@@ -19,6 +19,7 @@
 #include <VersionDb.h>
 #include <Utils.h>
 #include <RestAdmission.h>
+#include <RestSleepPolicy.h>
 #include <cstring>
 
 namespace
@@ -216,20 +217,33 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
     }
     if(acMessage.SleepPhase==1)
     {
-        if(acMessage.Generation!=m_generation||m_lastLocalSleepGeneration==m_generation)return;
+        if(acMessage.Generation!=m_generation||m_lastLocalSleepGeneration==m_generation||
+            !RestSleepPolicy::Valid(acMessage.timeModel,DateTime::GetNumberOfDaysByMonthIndex))return;
         auto* bed=Cast<TESObjectREFR>(TESForm::GetById(m_world.GetModSystem().GetGameId(acMessage.Bed)));
         const auto* player=PlayerCharacter::Get();
         auto* cell=player?player->GetParentCellEx():nullptr;
         if(!cell||cell->worldspace||!InnRentalClient::CanSleepAt(bed))return;
         m_sleepGrant={acMessage.Generation,acMessage.Source,cell->formID,acMessage.Bed,true,false};
+        m_sleepGrant.Start=acMessage.timeModel;
         return;
     }
     if(acMessage.SleepPhase==2)
     {
+        // The targeted arrival must be processed before the general phase-0
+        // broadcast so Survival can mark the native sleep flag before advancing time.
+        if(!acMessage.RestCompleted||acMessage.Generation!=m_generation)return;
         if(m_sleepGrant.Eligible&&!m_sleepGrant.Ready&&m_sleepGrant.Generation==acMessage.Generation&&
             m_sleepGrant.Source==acMessage.Source&&m_sleepGrant.Bed==acMessage.Bed&&
-            m_generation==acMessage.Generation+1&&m_lastLocalSleepGeneration!=acMessage.Generation)
-            m_sleepGrant.Ready=true;
+            m_lastLocalSleepGeneration!=acMessage.Generation)
+        {
+            m_sleepGrant.Hours=RestSleepPolicy::Duration(m_sleepGrant.Start,acMessage.timeModel,
+                DateTime::GetNumberOfDaysByMonthIndex);
+            m_sleepGrant.Ready=m_sleepGrant.Hours!=0;
+        }
+        ServerTimeSettings arrival;
+        arrival.timeModel=acMessage.timeModel;arrival.Generation=acMessage.Generation+1;
+        arrival.RestCompleted=true;
+        OnTimeUpdate(arrival);
         return;
     }
     if(acMessage.SleepPhase!=0)return;
@@ -241,8 +255,7 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
         // this chooser; do not treat its clock adjustment as a second sleep.
         m_restInvalidated=true;ReleaseRestAdmission();HideRestMenu();
     }
-    if(m_sleepGrant.Eligible&&m_generation!=m_sleepGrant.Generation&&m_generation!=m_sleepGrant.Generation+1)
-        m_sleepGrant={};
+    PersonalSleepEffect effect;
     if (acMessage.RestCompleted&&m_generation!=previous)
     {
         // Advance elapsed days only by the part the local engine has not already applied.
@@ -258,6 +271,21 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
             if (local.Month < 12 && local.Day && local.Day <= 31)
             {
                 const float days = DateTime(acMessage.timeModel).GetTimeInDays() - DateTime(local).GetTimeInDays();
+                const auto grant=m_sleepGrant;
+                if(grant.Ready&&grant.Generation==previous&&m_generation==grant.Generation+1&&
+                    m_lastLocalSleepGeneration!=grant.Generation&&m_world.GetPartyService().IsInParty()&&
+                    days>=-0.01f&&days<=1.01f)
+                {
+                    auto* player=PlayerCharacter::Get();
+                    auto* cell=player?player->GetParentCellEx():nullptr;
+                    auto* bed=Cast<TESObjectREFR>(TESForm::GetById(m_world.GetModSystem().GetGameId(grant.Bed)));
+                    if(cell&&!cell->worldspace&&cell->formID==grant.Cell&&InnRentalClient::CanSleepAt(bed))
+                    {
+                        effect=PreparePersonalSleepBonus(grant.Hours);
+                        if(effect.Kind==RestSleepPolicy::Mode::Unavailable)
+                            spdlog::warn("STM: eligible shared sleep has no verified local bonus handler");
+                    }
+                }
                 if (days > 0 && days <= 1.01f)
                     clock->GameDaysPassed->f += days;
             }
@@ -265,6 +293,7 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
         m_fadeTimer = kTransitionSpeed;
         m_lastTick = m_world.GetTick();
     }
+    if(m_generation!=previous)m_sleepGrant={};
     // disable the game clock
     ToggleGameClock(false);
     m_onlineTime.m_timeModel.TimeScale = acMessage.timeModel.TimeScale;
@@ -282,6 +311,8 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& acMessage) noexcept
         m_onlineTime.m_timeModel.Month = m_offlineTime.m_timeModel.Month;
         m_onlineTime.m_timeModel.Year = m_offlineTime.m_timeModel.Year;
     }
+    if(effect.Kind!=RestSleepPolicy::Mode::Unavailable&&!DispatchPersonalSleepBonus(effect))
+        spdlog::warn("STM: local sleep-effect dispatch failed");
 }
 
 void CalendarService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -436,17 +467,5 @@ void CalendarService::HandleUpdate(const UpdateEvent& aEvent) noexcept
         }
         else
             pGameTime->GameHour->f = m_onlineTime.m_timeModel.Time;
-        if(m_sleepGrant.Ready)
-        {
-            const auto grant=m_sleepGrant;m_sleepGrant={};
-            auto* player=PlayerCharacter::Get();
-            auto* cell=player?player->GetParentCellEx():nullptr;
-            auto* bed=Cast<TESObjectREFR>(TESForm::GetById(m_world.GetModSystem().GetGameId(grant.Bed)));
-            if(player&&!player->IsDead()&&cell&&cell->formID==grant.Cell&&bed&&!bed->IsDeleted()&&!bed->IsDisabled()&&
-                bed->GetParentCellEx()==cell&&glm::distance(glm::vec3(player->position),glm::vec3(bed->position))<=420.f&&
-                std::abs(player->position.z-bed->position.z)<=128.f&&m_world.GetPartyService().IsInParty()&&
-                m_generation==grant.Generation+1&&m_lastLocalSleepGeneration!=grant.Generation)
-                DispatchPersonalSleepBonus();
-        }
     }
 }

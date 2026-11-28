@@ -9,6 +9,7 @@
 #include <Messages/ServerTimeSettings.h>
 #include <Messages/RequestRestTime.h>
 #include <cmath>
+#include <RestSleepPolicy.h>
 
 #include "Game/Player.h"
 
@@ -65,14 +66,15 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
     const auto& cell=player->GetCellComponent();
     if(request.StartSleep)
     {
-        if(request.Slept||!request.Bed||!cell.Cell||cell.WorldSpaceId) return;
+        if(request.Slept||!request.Bed||!cell.Cell||cell.WorldSpaceId||
+            !RestSleepPolicy::Valid(request.Arrival,DateTime::GetNumberOfDaysByMonthIndex)) return;
         const auto* movement=m_world.try_get<MovementComponent>(*player->GetCharacter());
         if(!movement||m_sleepCohorts.count(player->GetId()))return;
         SleepCohort cohort;
         cohort.Connection=uint64_t(player->GetConnectionId());
-        cohort.Bed=request.Bed;cohort.Cell=cell.Cell;
+        cohort.Bed=request.Bed;cohort.Cell=cell.Cell;cohort.Start=request.Arrival;
         ServerTimeSettings notice;
-        notice.timeModel=m_dateTime.m_timeModel;notice.Generation=m_restGeneration;
+        notice.timeModel=cohort.Start;notice.Generation=m_restGeneration;
         notice.SleepPhase=1;notice.Source=player->GetId();notice.Bed=request.Bed;
         for(auto* peer:party->Members)
         {
@@ -114,10 +116,10 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
         m_restLease={};
         const auto it=m_sleepCohorts.find(player->GetId());
         SleepCohort cohort;
-        if(request.Slept&&it!=m_sleepCohorts.end()&&it->second.Connection==uint64_t(player->GetConnectionId())&&it->second.Bed==request.Bed)
+        if(request.Slept&&it!=m_sleepCohorts.end()&&it->second.Connection==uint64_t(player->GetConnectionId())&&
+            it->second.Bed==request.Bed&&RestSleepPolicy::Duration(it->second.Start,target,DateTime::GetNumberOfDaysByMonthIndex))
             cohort=std::move(it->second);
         m_sleepCohorts.clear();
-        SendTimeResync(true);
         // Only a peer present in the same room at native sleep start, with
         // unchanged connection/location, may consume the local eligibility snapshot.
         for(auto* peer:party->Members)
@@ -129,10 +131,13 @@ void CalendarService::OnRest(const PacketEvent<RequestRestTime>& event) noexcept
                     peer->GetCellComponent().WorldSpaceId)continue;
                 ServerTimeSettings notice;
                 notice.timeModel=m_dateTime.m_timeModel;notice.Generation=completed;
-                notice.SleepPhase=2;notice.Source=player->GetId();notice.Bed=cohort.Bed;
+                // One targeted authoritative arrival carries both the completed
+                // sleep and its clock change, before the ordinary reliable clock broadcast.
+                notice.SleepPhase=2;notice.RestCompleted=true;notice.Source=player->GetId();notice.Bed=cohort.Bed;
                 peer->Send(notice);
             }
         }
+        SendTimeResync(true);
         return;
     }
     if(request.Ticket)m_restLease={};

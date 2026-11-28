@@ -27,6 +27,8 @@
 #include <Services/CityHomeClient.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESFaction.h>
+#include <Forms/TESGlobal.h>
+#include <Games/TES.h>
 
 TP_THIS_FUNCTION(TRegisterPapyrusFunction, void, BSScript::IVirtualMachine, NativeFunction*);
 TP_THIS_FUNCTION(TBindEverythingToScript, void, BSScript::IVirtualMachine*);
@@ -639,22 +641,130 @@ struct SleepBonusArguments final:BSScript::IFunctionArguments
     }
 };
 }
-bool DispatchPersonalSleepBonus() noexcept
+namespace
+{
+constexpr const char* survivalPlugin="ccQDRSSE001-SurvivalMode.esl";
+constexpr const char* survivalScript="Survival_NeedExhaustion";
+constexpr const char* survivalAliasScript="Survival_ExhaustionSleepDetection";
+constexpr uint32_t globalType=9; // CommonLibSSE-NG FormType::Global (GLOB)
+struct SurvivalSleepArguments final:BSScript::IFunctionArguments
+{
+    explicit SurvivalSleepArguments(float amount):Amount(amount){}
+    float Amount;
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out) const noexcept override
+    {
+        out.SetSize(2);
+        if(!out.vars||out.size!=2||out.capacity<2)return false;
+        out.vars[0].Set(Amount);
+        out.vars[1].Set(true); // the admitted shared sleep is indoors
+        return true;
+    }
+};
+uint64_t ScriptPropertyHandle(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name)
+{
+    BSScript::Variable value;
+    if(!vm->GetPropertyValue(bound.Value,name,value))return 0;
+    auto* object=value.GetObject();
+    return object?object->GetHandle():0;
+}
+void* ScriptPropertyForm(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name,uint32_t type)
+{
+    auto* policy=vm->GetObjectHandlePolicy();
+    const auto h=ScriptPropertyHandle(vm,bound,name);
+    return policy&&h&&policy->HandleIsType(type,h)&&policy->IsHandleObjectAvailable(h)?
+        policy->GetObjectForHandle(type,h):nullptr;
+}
+TESGlobal* SurvivalEnabledGlobal(const Mod* mod)
+{
+    // Plugin-local 0x826 is Survival_ModeEnabled, corroborated by the
+    // Starfrost-Widgets native reader. Runtime plugin ID is never hardcoded.
+    auto* form=mod&&mod->IsLoaded()?TESForm::GetById(mod->GetFormId(0x826)):nullptr;
+    return form&&static_cast<uint32_t>(form->formType)==globalType?static_cast<TESGlobal*>(form):nullptr;
+}
+}
+PersonalSleepEffect PreparePersonalSleepBonus(uint8_t hours) noexcept
+{
+    // Resolve only the installed game's official survival quest, its bound
+    // script and PlayerAlias. Do not copy fatigue, rates or bonuses from the host.
+    try
+    {
+        if(!hours||hours>24)return {};
+        auto* manager=ModManager::Get();
+        if(!manager)return {};
+        auto* mod=manager->GetByName(survivalPlugin);
+        auto* enabled=SurvivalEnabledGlobal(mod);
+        const auto mode=RestSleepPolicy::Select(mod&&mod->IsLoaded(),enabled!=nullptr,enabled?enabled->f:0.f);
+        if(mode==RestSleepPolicy::Mode::Vanilla)return {mode,0,0};
+        if(mode!=RestSleepPolicy::Mode::Survival)return {};
+        auto* game=GameVM::Get();
+        auto* player=PlayerCharacter::Get();
+        if(!game||!game->virtualMachine||game->inactive||!player)return {};
+        auto* vm=game->virtualMachine;
+        const auto mask=mod->IsLite()?0xFFFFF000u:0xFF000000u;
+        TESQuest* found{};
+        BoundScript exhaustion;
+        for(auto* q:manager->quests)
+        {
+            if(!q||q->IsStopped()||(q->formID&mask)!=(mod->GetFormId(0)&mask))continue;
+            const auto handle=HouseHandle(vm,q);
+            BoundScript candidate;
+            if(!handle||!vm->FindBoundObject(handle,survivalScript,candidate.Value)||
+                !candidate.Value||candidate.Value->GetHandle()!=handle)continue;
+            if(found)return {}; // ambiguous binding; never call an arbitrary script
+            found=q;exhaustion.Value=candidate.Value;candidate.Value=nullptr;
+        }
+        if(!found)return {};
+        const auto aliasHandle=ScriptPropertyHandle(vm,exhaustion,"PlayerAlias");
+        BoundScript alias;
+        if(!aliasHandle||!vm->FindBoundObject(aliasHandle,survivalAliasScript,alias.Value)||
+            !alias.Value||alias.Value->GetHandle()!=aliasHandle)return {};
+        if(ScriptPropertyForm(vm,alias,"PlayerRef",static_cast<uint32_t>(Actor::Type))!=player||
+            ScriptPropertyForm(vm,alias,"Survival_ModeEnabled",globalType)!=enabled)return {};
+        auto* rate=static_cast<TESGlobal*>(ScriptPropertyForm(vm,alias,"Survival_ExhaustionRestorePerHour",globalType));
+        float amount{};
+        if(!rate||!RestSleepPolicy::RestoreAmount(hours,rate->f,amount))return {};
+        // This is the native OnSleepStart flag, set before GameDaysPassed
+        // advances so the native exhaustion update treats the interval as rest.
+        // OnSleepStop's stale lastSleepStartTime is deliberately not reused.
+        BSScript::Variable sleeping;
+        if(!vm->GetPropertyValue(exhaustion.Value,"playerSleeping",sleeping)||sleeping.type!=BSScript::Variable::kBoolean)return {};
+        if(!sleeping.data.b)
+        {
+            sleeping.Set(true);
+            if(!vm->SetPropertyValue(exhaustion.Value,"playerSleeping",sleeping))return {};
+        }
+        return {mode,found->formID,amount};
+    }
+    catch (...) {return {};}
+}
+bool DispatchPersonalSleepBonus(PersonalSleepEffect effect) noexcept
 {
     // Do not broadcast sleep events: DBEntranceQuest and other story
     // listeners must only see the initiating native sleep.
     try
     {
+        const bool survival=effect.Kind==RestSleepPolicy::Mode::Survival;
+        if(!survival&&effect.Kind!=RestSleepPolicy::Mode::Vanilla)return false;
         auto* game=GameVM::Get();
-        auto* quest=Cast<TESQuest>(TESForm::GetById(0xFC1A2));
+        auto* quest=Cast<TESQuest>(TESForm::GetById(survival?effect.Quest:0xFC1A2));
         if(!game||!game->virtualMachine||game->inactive||!quest||quest->IsStopped())return false;
         auto* vm=game->virtualMachine;
         const auto handle=HouseHandle(vm,quest);
         BoundScript object;
-        constexpr const char* script="PlayerSleepQuestScript";
+        const char* script=survival?survivalScript:"PlayerSleepQuestScript";
         if(!handle||!vm->FindBoundObject(handle,script,object.Value)||!object.Value||object.Value->GetHandle()!=handle)return false;
-        BSFixedString scope(script),method("OnSleepStop");
+        BSFixedString scope(script);
         void* callback=nullptr;
+        if(survival)
+        {
+            if(!std::isfinite(effect.Amount)||effect.Amount<0.f)return false;
+            auto* storage=Memory::Allocate(sizeof(SurvivalSleepArguments));
+            if(!storage)return false;
+            BSFixedString method("DecreaseExhaustion");
+            return vm->DispatchMethodCall2(handle,scope,method,::new(storage) SurvivalSleepArguments(effect.Amount),callback);
+        }
+        BSFixedString method("OnSleepStop");
         auto* storage=Memory::Allocate(sizeof(SleepBonusArguments));
         if(!storage)return false;
         return vm->DispatchMethodCall2(handle,scope,method,::new(storage) SleepBonusArguments(),callback);
@@ -765,7 +875,8 @@ uint16_t NativeUniqueRewardStage() noexcept {return 0;}
 uint32_t NativeUniqueRewardInstance() noexcept {return 0;}
 uint32_t NativeQuestRemovalQuest() noexcept {return 0;}
 bool DispatchScriptedSleep(uint32_t,const std::string&,float,float) noexcept {return false;}
-bool DispatchPersonalSleepBonus() noexcept {return false;}
+PersonalSleepEffect PreparePersonalSleepBonus(uint8_t) noexcept {return {};}
+bool DispatchPersonalSleepBonus(PersonalSleepEffect) noexcept {return false;}
 bool DragonAwardHookReady() noexcept {return false;}
 void ResetCampaignDragonAwards() noexcept {}
 void RefreshCampaignDragonAwards() noexcept {}

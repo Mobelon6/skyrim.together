@@ -1415,6 +1415,7 @@ rest=extract('server/Services/CalendarService.cpp','void CalendarService::OnRest
 days=extract('common/DateTime.cpp','const uint32_t cDayLengthArray','void DateTime::Update(')
 run('rest generations, single authoritative arrival and scoped sleep cohort',headers+'''
 #include <RestAdmission.h>
+#include <RestSleepPolicy.h>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -1423,7 +1424,7 @@ struct TimeModel{float TimeScale=20.f,Time=12.f;uint32_t Year=201,Month=0,Day=1;
 struct DateTime{TimeModel m_timeModel;static uint32_t GetNumberOfDaysByMonthIndex(int);};
 struct GameId{uint32_t ModId{},BaseId{};explicit operator bool()const{return BaseId!=0;}bool operator==(const GameId&)const=default;};
 struct RequestRestTime{TimeModel Arrival;uint32_t Generation{};GameId Bed{};bool StartSleep{},Slept{};uint32_t Ticket{};uint8_t Admission{};};
-struct ServerTimeSettings{TimeModel timeModel;uint32_t Generation{},Source{};uint8_t SleepPhase{};GameId Bed{};uint32_t Ticket{};bool AdmissionGranted{};};
+struct ServerTimeSettings{TimeModel timeModel;uint32_t Generation{},Source{};uint8_t SleepPhase{};GameId Bed{};uint32_t Ticket{};bool AdmissionGranted{},RestCompleted{};};
 struct CellIdComponent{GameId Cell{0,10},WorldSpaceId{};};
 struct Vec3{float x{},y{},z{};};
 namespace glm{float distance(Vec3 a,Vec3 b){return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));}}
@@ -1438,7 +1439,7 @@ struct Party{std::vector<Player*> Members;};
 struct World{Party party;std::map<uint32_t,MovementComponent> movement;World& GetPartyService(){return *this;}Party* GetPlayerParty(Player* p){return p->party?&party:nullptr;}const auto& GetPlayerManager()const{return party.Members;}template<class T>T* try_get(uint32_t id){auto it=movement.find(id);return it==movement.end()?nullptr:&it->second;}};
 struct CalendarService{
  struct SleepPeer{uint32_t Id{};uint64_t Connection{},Location{};};
- struct SleepCohort{uint64_t Connection{};GameId Bed{},Cell{};std::vector<SleepPeer> Peers;};
+ struct SleepCohort{uint64_t Connection{};GameId Bed{},Cell{};TimeModel Start;std::vector<SleepPeer> Peers;};
  uint32_t m_restGeneration{};RestAdmission::Lease m_restLease;std::map<uint32_t,SleepCohort> m_sleepCohorts;
  World m_world;DateTime m_dateTime;int broadcasts=0,commits=0;void SendTimeResync(bool rest){++broadcasts;if(rest)++commits;}
  void OnRest(const PacketEvent<RequestRestTime>&)noexcept;
@@ -1449,13 +1450,15 @@ int main(){
  s.m_world.party.Members={&a,&b,&c};s.m_world.movement={{1,{}},{2,{{50,0,0}}},{3,{}}};
  s.m_dateTime.m_timeModel={20.f,23.f,201,11,31};
  TimeModel arrival{99.f,7.f,202,0,1};GameId bed{0,50};
- s.OnRest({&a,{arrival,0,bed,true,false}});
+ const auto firstStart=s.m_dateTime.m_timeModel;
+ s.OnRest({&a,{firstStart,0,bed,true,false}});
  assert(b.messages.size()==1&&b.messages[0].SleepPhase==1&&c.messages.empty());
  s.OnRest({&a,{arrival,0,bed,true,false}});assert(b.messages.size()==1);
  s.OnRest({&a,{arrival,0,bed,false,true}});
  assert(s.m_dateTime.m_timeModel.Day==1&&s.m_dateTime.m_timeModel.Year==202&&s.m_dateTime.m_timeModel.Time==7.f);
  assert(s.m_dateTime.m_timeModel.TimeScale==20.f&&s.commits==1&&s.m_restGeneration==1);
- assert(b.messages.size()==2&&b.messages.back().SleepPhase==2&&b.messages.back().Generation==0);
+ assert(b.messages.size()==2&&b.messages.back().SleepPhase==2&&b.messages.back().Generation==0&&b.messages.back().RestCompleted);
+ assert(RestSleepPolicy::Duration(b.messages[0].timeModel,b.messages[1].timeModel,DateTime::GetNumberOfDaysByMonthIndex)==8);
  s.OnRest({&b,{{1.f,9.f,202,0,1},0,bed,false,true}});
  assert(s.m_dateTime.m_timeModel.Time==7.f&&s.commits==1&&b.messages.size()==2);
  s.OnRest({&a,{{1.f,8.f,202,0,3},1}});assert(s.commits==1);
@@ -1482,7 +1485,7 @@ int main(){
  s.OnRest({&a,{arrival,3,{},false,false,10,2}});assert(!s.m_restLease.Ticket);
  assert(reserve(b,11,3));
  ++b.conn;assert(reserve(a,12,3)); // stale connection no longer owns admission
- s.OnRest({&a,{arrival,3,bed,true,false,12,0}});
+ s.OnRest({&a,{s.m_dateTime.m_timeModel,3,bed,true,false,12,0}});
  s.OnRest({&a,{{1.f,12.f,202,0,1},3,bed,false,true,12,0}});
  assert(s.commits==4&&s.m_restGeneration==4&&!s.m_restLease.Ticket);
  s.OnRest({&b,{{1.f,13.f,202,0,1},3,bed,false,true,11,0}});
@@ -1497,6 +1500,20 @@ int main(){
  assert(!RestAdmission::CanConfirm(100,0,101,4,4,false));
  assert(!RestAdmission::CanConfirm(100,14,101,4,5,false));
  assert(!RestAdmission::CanConfirm(100,14,101,4,4,true));
+ // The exact native start/arrival difference, including a year boundary.
+ assert(RestSleepPolicy::Duration(firstStart,arrival,DateTime::GetNumberOfDaysByMonthIndex)==8);
+ assert(!RestSleepPolicy::Duration(arrival,firstStart,DateTime::GetNumberOfDaysByMonthIndex));
+ assert(!RestSleepPolicy::Duration(firstStart,TimeModel{20.f,1.f,202,1,1},DateTime::GetNumberOfDaysByMonthIndex));
+ assert(!RestSleepPolicy::Duration(firstStart,TimeModel{20.f,7.3f,202,0,1},DateTime::GetNumberOfDaysByMonthIndex));
+ using Mode=RestSleepPolicy::Mode;
+ assert(RestSleepPolicy::Select(false,false,0)==Mode::Vanilla);
+ assert(RestSleepPolicy::Select(true,true,0)==Mode::Vanilla);
+ assert(RestSleepPolicy::Select(true,true,1)==Mode::Survival);
+ assert(RestSleepPolicy::Select(true,false,0)==Mode::Unavailable);
+ assert(RestSleepPolicy::Select(true,true,2)==Mode::Unavailable);
+ float amount{};assert(RestSleepPolicy::RestoreAmount(8,12.5f,amount)&&amount==100.f);
+ assert(!RestSleepPolicy::RestoreAmount(0,12.5f,amount)&&!RestSleepPolicy::RestoreAmount(25,12.5f,amount));
+ assert(!RestSleepPolicy::RestoreAmount(8,-1.f,amount)&&!RestSleepPolicy::RestoreAmount(8,std::numeric_limits<float>::infinity(),amount));
 }
 ''',['-I'+str(code/'common')])
 
@@ -2506,3 +2523,20 @@ assert 'if(!submitted)ReleaseRestAdmission();' in rest_client
 assert 'm_restInvalidated=true;ReleaseRestAdmission();HideRestMenu();' in rest_client
 assert 'request.Ticket=m_restTicket;' in rest_client
 print('PASS rest admission native callback wiring and cancellation',flush=True)
+
+# Shared sleep routes one targeted authoritative arrival before the general clock
+# message and uses the actual native mode's own effect handler, never global sleep events.
+sleep_server=(code/'server/Services/CalendarService.cpp').read_text()
+sleep_vm=(code/'client/Games/Misc/BSScript.cpp').read_text()
+sleep_client=(code/'client/Services/Generic/CalendarService.cpp').read_text()
+assert 'notice.SleepPhase=2;notice.RestCompleted=true' in sleep_server
+assert sleep_server.index('notice.SleepPhase=2;notice.RestCompleted=true') < sleep_server.index('SendTimeResync(true);')
+assert 'm_generation==grant.Generation+1' in sleep_client
+assert sleep_client.index('effect=PreparePersonalSleepBonus(grant.Hours)') < sleep_client.index('clock->GameDaysPassed->f += days;') < sleep_client.index('!DispatchPersonalSleepBonus(effect)')
+assert 'OnTimeUpdate(arrival);' in sleep_client
+assert 'ScriptPropertyHandle(vm,exhaustion,"PlayerAlias")' in sleep_vm
+assert 'ScriptPropertyForm(vm,alias,"PlayerRef"' in sleep_vm
+assert 'vm->SetPropertyValue(exhaustion.Value,"playerSleeping",sleeping)' in sleep_vm
+assert 'BSFixedString method("DecreaseExhaustion");' in sleep_vm
+assert 'survival?survivalScript:"PlayerSleepQuestScript"' in sleep_vm
+print('PASS targeted shared sleep clock and native SurvivalMode bonus wiring',flush=True)

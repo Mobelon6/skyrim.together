@@ -51,6 +51,7 @@ private:
     {
         uint64_t Connection{};
         GameId Bed{0,0},Cell{0,0};
+        TimeModel Start;
         std::vector<SleepPeer> Peers;
     };
     uint32_t m_restGeneration{};

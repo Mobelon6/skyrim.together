@@ -31,7 +31,8 @@ struct ServerTimeSettings final : ServerMessage
     TimeModel timeModel;
     bool RestCompleted{};
     uint32_t Generation{},Source{};
-    // 0 = clock update; 1 = snapshot local eligibility; 2 = grant personal sleep effects;
+    // 0 = clock update; 1 = sleep start (timeModel is the start); 2 = targeted
+    // completed sleep/clock arrival (Generation is the completed generation);
     // 3 = rest admission response for the current menu ticket.
     uint8_t SleepPhase{};
     GameId Bed{0,0};
