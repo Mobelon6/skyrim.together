@@ -14,6 +14,7 @@
 #include <RescuePotionPolicy.h>
 #include <Misc/InventoryEntry.h>
 #include <HomeEstateConstruction.h>
+#include <HomeLumber.h>
 #include <HomeChestHud.h>
 #include <HomeInn.h>
 #include <Services/InnRentalClient.h>
@@ -461,6 +462,44 @@ using AddFn=void(TESObjectREFR*,TESBoundObject*,ExtraDataList*,int32_t,TESObject
 RemoveFn* previousPlayerRemove{};
 AddFn* previousPlayerAdd{};
 void** guardedPlayerTable{};
+// TrueHUD's ConstructibleObjectMenu call site and Lau2_SKSEFunctions'
+// 1.6.1170 story craft hook identify AE function 51369. Use the actual
+// Windows unwind bounds, never a guessed byte range or recipe catalogue.
+struct CraftFunctionRange {uintptr_t Begin{},End{};};
+std::optional<CraftFunctionRange> CraftRange()
+{
+    if(VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0")return {};
+    const auto address=reinterpret_cast<uintptr_t>(Address<void>(51369));
+    DWORD64 image{};
+    const auto* entry=address?RtlLookupFunctionEntry(address,&image,nullptr):nullptr;
+    if(!entry||image!=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))||
+        image+entry->BeginAddress!=address||entry->EndAddress<=entry->BeginAddress)return {};
+    return CraftFunctionRange{address,image+entry->EndAddress};
+}
+bool InNativeConstructionCraft()
+{
+    const auto range=CraftRange();
+    if(!range)return false;
+    void* frames[32]{};
+    const auto size=CaptureStackBackTrace(0,32,frames,nullptr);
+    // Papyrus native removals nested under a crafting call are not COBJ
+    // ingredient consumption (e.g. moving the hidden construction token).
+    const auto papyrus=reinterpret_cast<uintptr_t>(Address<void>(104651));
+    for(unsigned i=0;i<size;++i)
+    {
+        const auto ip=reinterpret_cast<uintptr_t>(frames[i]);
+        if(ip>=range->Begin&&ip<range->End)return true;
+        DWORD64 image{};
+        const auto* entry=RtlLookupFunctionEntry(ip,&image,nullptr);
+        if(papyrus&&entry&&image+entry->BeginAddress==papyrus)return false;
+    }
+    return false;
+}
+using CraftCounts=std::map<std::string,int64_t>;
+std::optional<CraftCounts> CaptureCraftCounts(TESObjectREFR&,TESBoundObject&);
+void RecordCraftDebit(uint64_t,TESObjectREFR&,TESBoundObject&,int64_t,
+                      const std::optional<CraftCounts>&,int32_t) noexcept;
+thread_local bool insideCraftDebit{};
 BSPointerHandle<TESObjectREFR>* GuardPlayerRemove(TESObjectREFR* from,BSPointerHandle<TESObjectREFR>* result,
     TESBoundObject* item,int32_t count,ITEM_REMOVE_REASON reason,ExtraDataList* extra,TESObjectREFR* to,
     const NiPoint3* drop,const NiPoint3* rotate)
@@ -472,12 +511,27 @@ BSPointerHandle<TESObjectREFR>* GuardPlayerRemove(TESObjectREFR* from,BSPointerH
         if (result) result->handle.iBits=0;
         return result;
     }
-    return previousPlayerRemove(from,result,item,count,reason,extra,to,drop,rotate);
+    const auto lease=Workbench::MaterialObservationLease();
+    if(!lease||insideCraftDebit||from!=PlayerCharacter::Get()||!item||count<=0||to||
+        reason!=ITEM_REMOVE_REASON::kRemove||ScopedInventoryOverride::IsOverriden()||
+        !InNativeConstructionCraft())
+        return previousPlayerRemove(from,result,item,count,reason,extra,to,drop,rotate);
+    const auto before=from->GetItemCountInInventory(item);
+    std::optional<CraftCounts> variants;
+    try{variants=CaptureCraftCounts(*from,*item);}catch(...){}
+    struct Scope{Scope(){insideCraftDebit=true;}~Scope(){insideCraftDebit=false;}} scope;
+    auto* out=previousPlayerRemove(from,result,item,count,reason,extra,to,drop,rotate);
+    RecordCraftDebit(lease,*from,*item,before,variants,count);
+    return out;
 }
 void GuardPlayerAdd(TESObjectREFR* to,TESBoundObject* item,ExtraDataList* extra,int32_t count,TESObjectREFR* from)
 {
     if (NativeTrade::BlockAdd(to,from)) return;
+    const auto lease=Workbench::MaterialObservationLease();
+    const bool craft=lease&&to==PlayerCharacter::Get()&&!from&&item&&count>0&&
+        !ScopedInventoryOverride::IsOverriden()&&InNativeConstructionCraft();
     previousPlayerAdd(to,item,extra,count,from);
+    if(craft)Workbench::ObserveMaterialActivity(lease);
 }
 bool GuardPlayer(PlayerCharacter* player)
 {
@@ -1210,6 +1264,69 @@ std::map<uint32_t,int> Pocket(World& world, PlayerCharacter& p)
     }
     return items;
 }
+// Read only the base being consumed, not the entire backpack (which may
+// contain unrelated quest objects). Preserve actual supported variants.
+std::optional<CraftCounts> CaptureCraftCounts(TESObjectREFR& object,TESBoundObject& form)
+{
+    if(!UnambiguousBase(object,form.formID))return {};
+    const int64_t total=object.GetItemCountInInventory(&form);
+    if(total<0||total>INT32_MAX)return {};
+    int64_t listed=0,special=0;
+    CraftCounts counts;
+    const auto* changes=object.GetContainerChanges();
+    if(changes&&!changes->entries)return {};
+    if(changes)
+        for(auto* row:*changes->entries)
+        {
+            if(!row||!row->form)return {};
+            if(row->form->formID!=form.formID)continue;
+            if(row->IsQuestObject())return {};
+            if(!row->dataList)continue;
+            for(auto* list:*row->dataList)
+            {
+                if(!list)continue;
+                const auto e=ReadExtra(list);
+                if(!e||e->Count<=0||(listed+=e->Count)>total)return {};
+                if(!e->Variant.empty()){counts[e->Variant]+=e->Count;special+=e->Count;}
+            }
+        }
+    if(total>special)counts[{}]=total-special;
+    return counts;
+}
+void RecordCraftDebit(uint64_t lease,TESObjectREFR& object,TESBoundObject& form,int64_t before,
+                      const std::optional<CraftCounts>& variants,int32_t requested) noexcept
+{
+    try
+    {
+        const int64_t after=object.GetItemCountInInventory(&form);
+        const auto actual=before-after;
+        if(!actual&&before>=0&&after>=0)return;
+        if(before<0||after<0||actual<=0||actual>requested)
+        {Workbench::ObserveMaterialDebit(lease,{},0,false);return;}
+        const auto key=PropertyKey(form.formID);
+        if(!key){Workbench::ObserveMaterialDebit(lease,{},0,false);return;}
+        if(key->Plugin=="hearthfires.esm"&&key->Local==HomeCityPurchase::Logs)
+        {Workbench::ObserveMaterialDebit(lease,{},static_cast<uint32_t>(actual),true);return;}
+        const auto now=CaptureCraftCounts(object,form);
+        if(!variants||!now){Workbench::ObserveMaterialDebit(lease,{},0,false);return;}
+        std::vector<HomeSnapshot::Item> used;
+        int64_t sum=0;
+        for(const auto& [variant,n]:*now)
+        {
+            const auto prior=variants->find(variant);
+            if(prior==variants->end()||n>prior->second)
+            {Workbench::ObserveMaterialDebit(lease,{},0,false);return;}
+        }
+        for(const auto& [variant,n]:*variants)
+        {
+            const auto current=now->find(variant);
+            const auto removed=n-(current==now->end()?0:current->second);
+            if(removed>0){used.push_back({*key,static_cast<uint32_t>(removed),variant});sum+=removed;}
+        }
+        Workbench::ObserveMaterialDebit(lease,used,0,sum==actual);
+    }
+    catch(...){Workbench::ObserveMaterialDebit(lease,{},0,false);}
+}
 bool Ready(const Wallet& w)
 {
     return !receiptFailure && walletReady && !nativeAwaiting && readyCursor==w.Cursor() && (!w.Stream() || readyStream==w.Stream());
@@ -1256,6 +1373,44 @@ std::optional<int64_t> ReceiptCount(World& world,PlayerCharacter& player,const L
         }
     return total-special;
 }
+
+// The caller holds the save guard and advances the ESS cursor only after
+// every debit succeeds. Preflight every item before touching the backpack.
+// Unsupported or absent stacks are not substituted with other items.
+Workbench::MaterialRecovery RecoverCraftMaterials(const std::vector<HomeSnapshot::Item>& materials)
+{
+    using R=Workbench::MaterialRecovery;
+    if(!World::Exists()||World::Get().IsLoadingSave()||!CampaignAccess::GameReady())return R::Waiting;
+    auto& world=World::Get();
+    auto* player=PlayerCharacter::Get();
+    if(!player||player->IsDead()||!player->GetNiNode()||nativeToken.load()||session)return R::Waiting;
+    if(!HomeLumber::ValidMaterials(materials))return R::Failed;
+    struct Debit {LocalItem Key;uint32_t Count;int64_t Before;TESBoundObject* Form;};
+    std::vector<Debit> debits;
+    for(const auto& item:materials)
+    {
+        auto* form=Cast<TESBoundObject>(ResolvePropertyForm(item.Base));
+        if(!form)return R::Waiting;
+        LocalItem key{form->formID,item.Variant};
+        const auto count=ReceiptCount(world,*player,key,false);
+        if(!count||*count<item.Count)return R::Waiting;
+        debits.push_back({std::move(key),item.Count,*count,form});
+    }
+    for(const auto& debit:debits)
+    {
+        const auto totalBefore=player->GetItemCountInInventory(debit.Form);
+        const auto before=ReceiptCount(world,*player,debit.Key,false);
+        if(!before||*before!=debit.Before||totalBefore<debit.Count)return R::Failed;
+        if(debit.Key.second.empty())
+            player->RemoveItem(debit.Form,static_cast<int32_t>(debit.Count),ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+        else if(!ChangeVariant(*player,debit.Key,-static_cast<int32_t>(debit.Count)))return R::Failed;
+        const auto after=ReceiptCount(world,*player,debit.Key,false);
+        if(!after||*after!=debit.Before-debit.Count||
+            player->GetItemCountInInventory(debit.Form)!=totalBefore-debit.Count)return R::Failed;
+    }
+    return R::Applied;
+}
+
 bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint32_t count,bool take)
 {
     if ((innTarget&&!InnRentalClient::RentedRoom(Cast<TESObjectREFR>(TESForm::GetById(innTarget))))||
@@ -2075,6 +2230,16 @@ bool NativeTrade::IsSharedContainer(const TESObjectREFR* object) noexcept
         return address&&(mode!=CampaignReplication::Link::Mode::Ready||CampaignAccess::NativeSharedStorage(*address));
     }
     catch (...) {return false;}
+}
+bool Workbench::MaterialObserverReady() noexcept
+{
+    try{return CraftRange().has_value()&&GuardPlayer(PlayerCharacter::Get());}
+    catch(...){return false;}
+}
+Workbench::MaterialRecovery Workbench::RecoverMaterials(const std::vector<HomeSnapshot::Item>& items) noexcept
+{
+    try{return RecoverCraftMaterials(items);}
+    catch(...){return MaterialRecovery::Failed;}
 }
 bool NativeTrade::BlockAdd(const TESObjectREFR* to,const TESObjectREFR* from) noexcept
 {

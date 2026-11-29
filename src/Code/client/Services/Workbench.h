@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <vector>
 namespace HomeLumber {struct Exterior;}
+namespace HomeSnapshot {struct Item;}
 struct TESObjectREFR;
 namespace Workbench
 {
@@ -11,6 +13,15 @@ bool Construction(const TESObjectREFR*) noexcept;
 // Native master quest updates the existing globals and visible log piles.
 bool RefreshLumberCount() noexcept;
 bool LumberBusy() noexcept;
+// Reuse the native PlayerCharacter inventory guard. Only the original
+// ConstructibleObjectMenu call stack can supply observed construction debits.
+bool MaterialObserverReady() noexcept;
+uint64_t MaterialObservationLease() noexcept;
+void ObserveMaterialDebit(uint64_t lease,const std::vector<HomeSnapshot::Item>& items,
+                          uint32_t logs,bool valid) noexcept;
+void ObserveMaterialActivity(uint64_t lease) noexcept;
+enum class MaterialRecovery {Waiting,Applied,Failed};
+MaterialRecovery RecoverMaterials(const std::vector<HomeSnapshot::Item>&) noexcept;
 // Native exterior effect and hidden recipe token, resolved from the original
 // bound house scripts. Unknown is never treated as proof of completion.
 enum class ExteriorState {Unknown, Missing, NeedsToken, Complete, Deferred};

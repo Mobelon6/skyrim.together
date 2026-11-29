@@ -140,6 +140,35 @@ inline std::optional<Change> Decode(std::string_view raw)
     if(!(in>>c.Character>>c.Sequence>>c.Delta>>c.Lease)||in>>extra||!Valid(c)||c.Encode()!=raw)return {};
     return c;
 }
+// Actual personal ingredient debits of the builder, not a recipe table.
+inline constexpr uint32_t MaxPersonalCursor=16777214u;
+inline bool ValidMaterials(const std::vector<HomeSnapshot::Item>& materials)
+{
+    if(materials.size()>4096)return false;
+    std::pair<std::string,std::string> prior;
+    for(const auto& item:materials)
+    {
+        if(!item.Base.Valid()||!item.Count||item.Count>INT32_MAX||
+            (item.Base.Plugin=="hearthfires.esm"&&item.Base.Local==HomeCityPurchase::Logs)||
+            !TradeProperties::Decode(item.Variant))return false;
+        const auto key=std::pair{item.Base.Encode(),item.Variant};
+        if(key<=prior)return false;
+        prior=key;
+    }
+    return true;
+}
+inline std::string MaterialLine(const HomeSnapshot::Item& item)
+{return item.Base.Encode()+" "+std::to_string(item.Count)+" "+(item.Variant.empty()?"-":item.Variant);}
+inline std::optional<HomeSnapshot::Item> DecodeMaterial(std::string_view raw)
+{
+    std::istringstream in{std::string(raw)};
+    std::string key,variant,extra;uint32_t count{};
+    if(!(in>>key>>count>>variant)||in>>extra)return {};
+    const auto form=TradeProperties::DecodeForm(key);
+    if(!form)return {};
+    HomeSnapshot::Item item{*form,count,variant=="-"?std::string{}:variant};
+    return ValidMaterials({item})&&MaterialLine(item)==raw?std::optional<HomeSnapshot::Item>{item}:std::nullopt;
+}
 // Commit one native workbench session, not independent spends and effects.
 struct Construction
 {
@@ -147,6 +176,9 @@ struct Construction
     uint32_t Base{},Sequence{};
     int32_t Delta{};
     std::vector<Exterior> Builds;
+    // Absent only in historical batches. Present empty is a recorded
+    // session with no observed personal debit.
+    std::optional<std::vector<HomeSnapshot::Item>> Materials{};
     std::string Id()const
     {return "home-construction-"+std::to_string(Character)+"-"+std::to_string(Base)+"-"+std::to_string(Lease);}
     std::string Encode()const
@@ -154,12 +186,17 @@ struct Construction
         std::string s=std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Base)+" "+
             std::to_string(Sequence)+" "+std::to_string(Delta)+" "+std::to_string(Builds.size());
         for(const auto& c:Builds)s+="\n"+c.Encode();
+        if(Materials)
+        {
+            s+="\nmaterials "+std::to_string(Materials->size());
+            for(const auto& item:*Materials)s+="\n"+MaterialLine(item);
+        }
         return s;
     }
     bool Valid()const
     {
         if(!Character||!Lease||!Base||Builds.empty()||Builds.size()>4096||
-            Delta==INT32_MIN||bool(Delta)!=bool(Sequence))return false;
+            Delta==INT32_MIN||bool(Delta)!=bool(Sequence)||(Materials&&!ValidMaterials(*Materials)))return false;
         for(const auto& c:Builds)if(!HomeLumber::Valid(c)||c.Character!=Character||c.Lease!=Lease)return false;
         return true;
     }
@@ -179,6 +216,18 @@ inline std::optional<Construction> DecodeConstruction(std::string_view raw)
         if(!build)return {};
         c.Builds.push_back(*build);
     }
+    if(std::getline(input,line))
+    {
+        std::istringstream materialHeader(line);size_t n{};
+        if(!(materialHeader>>extra>>n)||extra!="materials"||n>4096||materialHeader>>extra)return {};
+        c.Materials.emplace();
+        for(size_t i=0;i<n;++i)
+        {
+            if(!std::getline(input,line))return {};
+            auto item=DecodeMaterial(line);if(!item)return {};
+            c.Materials->push_back(std::move(*item));
+        }
+    }
     if(std::getline(input,line)||!c.Valid()||c.Encode()!=raw)return {};
     return c;
 }
@@ -190,6 +239,15 @@ struct State
 {
     uint32_t Revision{},Count{},Plots{},LastConstruction{};
     std::map<std::string,uint64_t> ConstructionReceipts;
+    // Per-character ordered receipts, persisted by the same construction
+    // manifest. The ESS cursor counts only batches with material evidence.
+    struct PersonalReceipt {std::string Id;std::vector<HomeSnapshot::Item> Items;};
+    std::map<uint64_t,std::vector<PersonalReceipt>> PersonalReceipts;
+    uint32_t PersonalCount(uint64_t character)const
+    {
+        const auto it=PersonalReceipts.find(character);
+        return it==PersonalReceipts.end()?0:static_cast<uint32_t>(it->second.size());
+    }
     std::map<uint64_t,Change> Last;
     std::vector<Exterior> ExteriorBuilds;
     // Preserve the order relative to ordinary native construction receipts.
@@ -292,6 +350,11 @@ inline bool ApplyConstruction(State& s,const Construction& c,uint32_t revision,
     }
     s.Revision=s.LastConstruction=revision;
     s.ConstructionReceipts.emplace(c.Id(),HomeSnapshot::Digest(c.Encode()));
+    if(c.Materials)
+    {
+        if(s.PersonalCount(c.Character)>=MaxPersonalCursor)return false;
+        s.PersonalReceipts[c.Character].push_back({c.Id(),*c.Materials});
+    }
     return true;
 }
 inline std::optional<Construction> ReadConstruction(const CampaignJournal::Journal& j,

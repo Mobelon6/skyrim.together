@@ -3400,3 +3400,102 @@ assert 'if(e.AccessOp==HomeLumber::ExteriorOperation)return;' in (code/'server/S
 assert 'stock->ConstructionReceipts.find(c.Id())' in city_client
 assert 'workbench.Interrupted=true;workbench.Closing=true;' in city_client
 print('PASS atomic construction journal and interrupted-session protection (native completion still requires game test)',flush=True)
+
+
+run('personal construction materials: canonical atomic receipts, author scope, legacy and restart',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace L=HomeLumber;namespace C=HomeCityPurchase;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-native-craft-materials";std::filesystem::remove_all(root);
+ CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& p=C::Plots[0];assert(C::Publish(j,{p.Cell,0,5000,11,C::Action::Reserve}));
+ auto owned=C::Read(j,p.Cell);assert(owned&&C::Publish(j,{p.Cell,owned->Revision,5000,11,C::Action::Confirm}));
+ auto base=L::Read(j);assert(base&&base->Count==20);
+ L::Exterior one{11,99,p.EstateQuest,0x100,0,0x200};
+ L::Construction old{11,99,base->Revision,1,-1,{one}};
+ assert(L::PublishConstruction(j,old));
+ base=L::Read(j);assert(base&&base->Count==19&&base->PersonalCount(11)==0);
+ L::Exterior two{11,100,p.EstateQuest,0x101,1,0x201};
+ L::Construction paid{11,100,base->Revision,2,-2,{two}};
+ paid.Materials=std::vector<HomeSnapshot::Item>{{{"example.esp",2},7,{}},{{"skyrim.esm",4},3,{}}};
+ const auto decoded=L::DecodeConstruction(paid.Encode());
+ assert(decoded&&decoded->Materials&&decoded->Materials->size()==2&&decoded->Encode()==paid.Encode());
+ auto bad=paid;bad.Materials->push_back(bad.Materials->front());
+ assert(!bad.Valid()&&!L::PublishConstruction(j,bad));
+ bad=paid;bad.Materials=std::vector<HomeSnapshot::Item>{{{"hearthfires.esm",C::Logs},1,{}}};
+ assert(!bad.Valid()&&!L::PublishConstruction(j,bad));
+ bad=paid;bad.Materials->front().Count=0;assert(!bad.Valid());
+ assert(L::PublishConstruction(j,paid));
+ const auto head=j.Current();assert(L::PublishConstruction(j,paid)&&j.Current()==head);
+ bad=paid;bad.Materials->front().Count=8;assert(!L::PublishConstruction(j,bad));
+ base=L::Read(j);assert(base&&base->Count==17&&base->PersonalCount(11)==1&&base->PersonalCount(22)==0);
+ assert(base->PersonalReceipts.at(11)[0].Id==paid.Id());
+ L::Exterior three{22,101,p.EstateQuest,0x102,2,0x202};
+ L::Construction free{22,101,base->Revision,0,0,{three}};
+ free.Materials.emplace();assert(L::PublishConstruction(j,free));
+ L::Exterior four{11,102,p.EstateQuest,0x103,3,0x203};
+ base=L::Read(j);L::Construction next{11,102,base->Revision,0,0,{four}};next.Materials=paid.Materials;
+ // Unfinished multipart publication must not create personal debts.
+ const auto partial=j.Current();assert(j.Append(partial,{L::ConstructionPart(partial.Revision+1,0),
+    "home-construction-part-v1",next.Encode()})==CampaignJournal::Result::Committed);
+ base=L::Read(j);assert(base&&base->PersonalCount(11)==1&&base->PersonalCount(22)==1);
+ assert(L::PublishConstruction(j,next));
+ CampaignJournal::Journal restarted;assert(restarted.Open(root,17,"test",false));
+ base=L::Read(restarted);
+ assert(base&&base->Count==17&&base->ExteriorBuilds.size()==4&&base->PersonalCount(11)==2&&base->PersonalCount(22)==1);
+ assert(base->PersonalReceipts.at(22)[0].Items.empty());
+ assert(base->PersonalReceipts.at(11)[0].Items[0].Count==7&&base->PersonalReceipts.at(11)[1].Id==next.Id());
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+
+material_replay=extract('client/Services/Generic/PartyTrade.cpp',
+    'Workbench::MaterialRecovery RecoverCraftMaterials(', '\n}\n')+'\n}\n'
+run('actual personal material recovery preflights all stacks before any mutation',headers+r'''
+#include <HomeLumber.h>
+#include <atomic>
+namespace Workbench {enum class MaterialRecovery{Waiting,Applied,Failed};}
+enum class ITEM_REMOVE_REASON{kRemove};
+struct TESBoundObject{uint32_t formID;};
+TESBoundObject a{2},b{4};
+using LocalItem=std::pair<uint32_t,std::string>;
+std::map<LocalItem,int64_t> backpack;
+uint32_t failForm{};
+int mutations{};
+struct PlayerCharacter {
+ static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}
+ bool IsDead(){return false;}void* GetNiNode(){return this;}
+ int64_t GetItemCountInInventory(TESBoundObject* f){int64_t sum=0;for(auto& [key,n]:backpack)if(key.first==f->formID)sum+=n;return sum;}
+ void RemoveItem(TESBoundObject* f,int32_t count,ITEM_REMOVE_REASON,void*,void*){
+   ++mutations;if(f->formID!=failForm)backpack[{f->formID,{}}]-=count;
+ }
+};
+struct World{static bool Exists(){return true;}static World& Get(){static World w;return w;}bool IsLoadingSave(){return false;}};
+namespace CampaignAccess{bool GameReady(){return true;}}
+std::atomic_uint32_t nativeToken{};uint32_t session{};
+TESBoundObject* ResolvePropertyForm(const TradeProperties::FormKey& key){return key.Local==2?&a:key.Local==4?&b:nullptr;}
+template<class T>T* Cast(TESBoundObject* f){return static_cast<T*>(f);}
+std::optional<int64_t> ReceiptCount(World&,PlayerCharacter&,const LocalItem& key,bool){return backpack[key];}
+bool ChangeVariant(PlayerCharacter&,const LocalItem& key,int count){++mutations;backpack[key]+=count;return true;}
+'''+material_replay+r'''
+int main(){
+ using R=Workbench::MaterialRecovery;
+ const LocalItem first{2,{}},second{4,{}};
+ const std::vector<HomeSnapshot::Item> rows{{{"example.esp",2},7,{}},{{"skyrim.esm",4},3,{}}};
+ backpack[first]=9;backpack[second]=2;
+ assert(RecoverCraftMaterials(rows)==R::Waiting&&mutations==0&&backpack[first]==9);
+ backpack[second]=3;
+ assert(RecoverCraftMaterials(rows)==R::Applied&&mutations==2&&backpack[first]==2&&backpack[second]==0);
+ assert(RecoverCraftMaterials(rows)==R::Waiting&&mutations==2);
+ backpack[first]=9;backpack[second]=3;failForm=4;
+ assert(RecoverCraftMaterials(rows)==R::Failed&&mutations==4&&backpack[first]==2&&backpack[second]==3);
+ assert(RecoverCraftMaterials({})==R::Applied);
+}
+''',['-I'+str(code/'common')])
+assert 'WritePersonalMaterialCursor(world,index,index+1)' in city_client
+assert 'RecoverMaterials(receipt.Items)' in city_client
+assert 'stock->PersonalCount(exterior.Character)' in city_client
+assert 'InNativeConstructionCraft()' in shared_trade_client
+assert 'c&&c->Materials&&c->Character==character' in (code/'server/Services/PartyHome.cpp').read_text()
+print('PASS construction material journal and exact debit preflight; actual game craft observer requires runtime validation',flush=True)

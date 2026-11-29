@@ -84,7 +84,7 @@ void ConstructionPart(Player& owner,const PartyHome& e)
     u.Until=now+std::chrono::seconds(30);
     if(u.Data.Next!=u.Data.Parts)return;
     if(u.Data.Complete())
-        if(const auto c=HomeLumber::DecodeConstruction(u.Data.Bytes);c&&c->Character==character&&
+        if(const auto c=HomeLumber::DecodeConstruction(u.Data.Bytes);c&&c->Materials&&c->Character==character&&
             c->Lease==u.Nonce&&c->Base==u.Base)
         {
             bool valid=true;

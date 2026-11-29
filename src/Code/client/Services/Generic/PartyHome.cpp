@@ -388,10 +388,17 @@ struct WorkbenchRequest
     uint64_t Epoch{};
     uint32_t BaseRevision{};
     bool Closing{},Interrupted{},Committed{};
+    uint32_t MaterialCursor{},LogsSpent{};
+    bool MaterialSeen{},MaterialInvalid{};
+    std::map<std::pair<std::string,std::string>,HomeSnapshot::Item> Materials;
     Clock::time_point Changed{};
 };
 WorkbenchRequest workbench;
 uint64_t workbenchNonce{};
+std::atomic_uint64_t materialLease{};
+std::atomic_uint32_t materialThread{};
+std::optional<uint32_t> PersonalMaterialCursor();
+bool WritePersonalMaterialCursor(World&,uint32_t expected,uint32_t next);
 bool LumberReady();
 uint32_t LumberRevision();
 bool LumberGrant(uint32_t revision,uint32_t count);
@@ -408,7 +415,7 @@ struct ExteriorTrack
     std::set<std::string> InteriorDone,TrophyApplied,Confirmed;
     std::optional<HomeLumber::Construction> Batch;
     std::string BatchBytes;
-    uint32_t UploadNext{};
+    uint32_t UploadNext{},MaterialWaiting{};
     Clock::time_point Next{};
     bool Ready{},Conflict{};
 };
@@ -446,6 +453,7 @@ bool SendWorkbench(World& world,uint32_t action)
 }
 void ReleaseWorkbench(World& world,bool settled=false)
 {
+    materialLease.store(0,std::memory_order_release);
     if(workbench.Started&&workbench.Construction)
         if(auto* ui=UI::Get())ui->CloseCraftingMenu();
     if (workbench.Nonce&&!workbench.Interrupted) SendWorkbench(world,0);
@@ -555,11 +563,27 @@ void WorkbenchReply(World& world,const PartyHome& e)
         ReleaseWorkbench(world);Utils::ShowHudMessage("Общий запас брёвен ещё обновляется.");return;
     }
     if (!NativeStanding(world,*player)) {ReleaseWorkbench(world);return;}
+    if(workbench.Construction)
+    {
+        const auto cursor=PersonalMaterialCursor();
+        if(!cursor||!Workbench::MaterialObserverReady())
+        {
+            ReleaseWorkbench(world);
+            Utils::ShowHudMessage("Строительство: недоступен учёт личных материалов.");
+            return;
+        }
+        workbench.MaterialCursor=*cursor;
+    }
     // Use the original activation arguments. Activate bypasses HookActivate,
     // so publish the same ordinary STR event after successful native activation.
     workbench.Started=true;workbench.Use.Grace=now+10s;
     workbench.Epoch=ScriptedTravelEpoch();workbench.BaseRevision=static_cast<uint32_t>(e.SnapshotDigest);workbench.Changed=now;
-    if(workbench.Construction)lumberBusy.store(true,std::memory_order_release);
+    if(workbench.Construction)
+    {
+        lumberBusy.store(true,std::memory_order_release);
+        materialThread.store(GetCurrentThreadId(),std::memory_order_relaxed);
+        materialLease.store(workbench.Nonce,std::memory_order_release);
+    }
     if (!object->Activate(player,workbench.Unk,nullptr,1,workbench.DefaultProcessing))
     {ReleaseWorkbench(world,true);return;}
     world.GetRunner().Trigger(ActivateEvent(object,player,nullptr,1,workbench.DefaultProcessing,
@@ -1704,6 +1728,32 @@ bool LocalPlotsMatch(const HomeLumber::State& stock,uint64_t campaign)
     }
     return count==stock.Plots;
 }
+// Append-only GLOB in SkyrimCoopTrade.esp, local to the loaded ESS.
+// Unlike the replica head, this is advanced only after actual payment.
+TESGlobal* PersonalMaterialGlobal()
+{
+    auto* mods=ModManager::Get();
+    auto* mod=mods?mods->GetByName("SkyrimCoopTrade.esp"):nullptr;
+    auto* form=mod&&mod->IsLoaded()?TESForm::GetById(mod->GetFormId(0x835)):nullptr;
+    return form&&static_cast<unsigned>(form->formType)==9?static_cast<TESGlobal*>(form):nullptr;
+}
+std::optional<uint32_t> PersonalMaterialCursor()
+{
+    const auto* field=PersonalMaterialGlobal();
+    if(!field||!std::isfinite(field->f)||field->f<0||
+        field->f>HomeLumber::MaxPersonalCursor||std::floor(field->f)!=field->f)return {};
+    return static_cast<uint32_t>(field->f);
+}
+bool WritePersonalMaterialCursor(World& world,uint32_t expected,uint32_t next)
+{
+    auto* field=PersonalMaterialGlobal();
+    const auto cursor=PersonalMaterialCursor();
+    const auto* setter=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
+    if(!field||!cursor||*cursor!=expected||next!=expected+1||
+        next>HomeLumber::MaxPersonalCursor||!setter)return false;
+    PapyrusFunction<void,TESGlobal,float>(setter)(field,static_cast<float>(next));
+    return PersonalMaterialCursor()==std::optional<uint32_t>{next};
+}
 void UpdateExterior(World& world)
 {
     const auto epoch=ScriptedTravelEpoch();
@@ -1732,13 +1782,22 @@ void UpdateExterior(World& world)
         exterior.Ready=false;
         if(exterior.Batch)
         {
+            if(workbench.MaterialInvalid){conflict();ReleaseWorkbench(world);return;}
             const auto& c=*exterior.Batch;
             const auto digest=HomeSnapshot::Digest(exterior.BatchBytes);
             if(CityLogs()!=lumber.Last||lumber.Unsent!=c.Delta||exterior.Pending!=c.Builds)
             {conflict();ReleaseWorkbench(world);return;}
             if(const auto old=stock->ConstructionReceipts.find(c.Id());old!=stock->ConstructionReceipts.end())
             {
-                if(old->second!=digest){conflict();return;}
+                const auto receipts=stock->PersonalReceipts.find(exterior.Character);
+                const auto index=workbench.MaterialCursor;
+                if(old->second!=digest||!c.Materials||receipts==stock->PersonalReceipts.end()||
+                    index>=receipts->second.size()||receipts->second[index].Id!=c.Id()||
+                    !WritePersonalMaterialCursor(world,index,index+1))
+                {conflict();ReleaseWorkbench(world);return;}
+                // The live builder already paid in the native craft.
+                // Only mark the payment in the ESS; never debit again.
+                materialLease.store(0,std::memory_order_release);
                 exterior.Batch.reset();exterior.BatchBytes.clear();exterior.UploadNext=0;
                 exterior.Pending.clear();exterior.InteriorDone.clear();exterior.Confirmed.clear();exterior.Next={};
                 lumber.Unsent=0;lumber.DebitLease=0;workbench.Committed=true;
@@ -1763,6 +1822,7 @@ void UpdateExterior(World& world)
             return;
         }
         if(workbench.Interrupted)return;
+        if(workbench.MaterialInvalid){conflict();ReleaseWorkbench(world);return;}
         for(const auto& c:exterior.Pending)
         {
             if(c.Lease!=workbench.Nonce){conflict();ReleaseWorkbench(world);return;}
@@ -1788,15 +1848,23 @@ void UpdateExterior(World& world)
         const auto now=Clock::now();
         if(now-workbench.Changed<1s)return;
         if(exterior.Confirmed.size()!=exterior.Pending.size()||
-            (exterior.Pending.empty()&&lumber.Unsent<0))
+            (exterior.Pending.empty()&&(lumber.Unsent<0||!workbench.Materials.empty()||workbench.LogsSpent))||
+            (!exterior.Pending.empty()&&(!workbench.MaterialSeen||
+                int64_t(workbench.LogsSpent)!=std::max<int64_t>(0,-lumber.Unsent))))
         {
             if(now-workbench.Changed>=10s){conflict();ReleaseWorkbench(world);}
             return;
         }
         if(exterior.Pending.empty()){workbench.Committed=true;return;}
+        if(stock->PersonalCount(exterior.Character)!=workbench.MaterialCursor||
+            workbench.MaterialCursor>=HomeLumber::MaxPersonalCursor||
+            PersonalMaterialCursor()!=std::optional<uint32_t>{workbench.MaterialCursor})
+        {conflict();ReleaseWorkbench(world);return;}
         const auto sequence=lumber.Unsent?stock->Next(exterior.Character):0;
         HomeLumber::Construction c{exterior.Character,workbench.Nonce,workbench.BaseRevision,sequence,
             static_cast<int32_t>(lumber.Unsent),exterior.Pending};
+        c.Materials.emplace();
+        for(const auto& [_,item]:workbench.Materials)c.Materials->push_back(item);
         if(!c.Valid()||c.Encode().size()>HomeSnapshot::MaxBytes)
         {conflict();ReleaseWorkbench(world);return;}
         exterior.BatchBytes=c.Encode();exterior.Batch=std::move(c);exterior.UploadNext=0;exterior.Next={};
@@ -1912,6 +1980,42 @@ void UpdateExterior(World& world)
         return;
     }
     if(!applyStewardBefore())return;
+    // Restore the shared buildings independently of personal payment.
+    // Only the recorded builder owes the missing payment on an older ESS.
+    const auto cursor=PersonalMaterialCursor();
+    const auto personalCount=stock->PersonalCount(exterior.Character);
+    if(!cursor)
+    {
+        if(exterior.MaterialWaiting!=UINT32_MAX)
+        {
+            exterior.MaterialWaiting=UINT32_MAX;
+            Utils::ShowHudMessage("Строительство: требуется актуальный SkyrimCoopTrade.esp.");
+        }
+        return;
+    }
+    if(*cursor>personalCount){conflict();return;}
+    if(*cursor<personalCount)
+    {
+        const auto& receipt=stock->PersonalReceipts.at(exterior.Character)[*cursor];
+        exteriorBusy.store(true,std::memory_order_release);
+        const auto result=Workbench::RecoverMaterials(receipt.Items);
+        if(result==Workbench::MaterialRecovery::Waiting)
+        {
+            exteriorBusy.store(false,std::memory_order_release);
+            if(exterior.MaterialWaiting!=*cursor+1)
+            {
+                exterior.MaterialWaiting=*cursor+1;
+                Utils::ShowHudMessage("Не хватает личных материалов для сверки строительства. Новая стройка пока недоступна.");
+            }
+            return;
+        }
+        if(result!=Workbench::MaterialRecovery::Applied||
+            !WritePersonalMaterialCursor(world,*cursor,*cursor+1))
+        {conflict();return;}
+        exterior.MaterialWaiting=0;
+        exteriorBusy.store(false,std::memory_order_release);
+        return;
+    }
     exterior.Revision=stock->Revision;
     exterior.Ready=true;exteriorBusy.store(false,std::memory_order_release);
 }
@@ -2497,6 +2601,44 @@ void Workbench::ObserveExterior(uint32_t plot,uint32_t token,uint32_t index,uint
 }
 bool Workbench::LumberBusy() noexcept
 {return lumberBusy.load(std::memory_order_acquire)||exteriorBusy.load(std::memory_order_acquire);}
+uint64_t Workbench::MaterialObservationLease() noexcept
+{
+    const auto lease=materialLease.load(std::memory_order_acquire);
+    return lease&&materialThread.load(std::memory_order_relaxed)==GetCurrentThreadId()?lease:0;
+}
+void Workbench::ObserveMaterialActivity(uint64_t lease) noexcept
+{
+    if(lease&&lease==MaterialObservationLease()&&workbench.Nonce==lease)
+    {
+        if(exterior.Batch)workbench.MaterialInvalid=true;
+        workbench.MaterialSeen=true;workbench.Changed=Clock::now();
+    }
+}
+void Workbench::ObserveMaterialDebit(uint64_t lease,const std::vector<HomeSnapshot::Item>& items,
+                                     uint32_t logs,bool valid) noexcept
+{
+    if(!lease||lease!=MaterialObservationLease()||workbench.Nonce!=lease)return;
+    try
+    {
+        ObserveMaterialActivity(lease);
+        if(!valid||exterior.Batch||logs>UINT32_MAX-workbench.LogsSpent||
+            !HomeLumber::ValidMaterials(items))
+        {workbench.MaterialInvalid=true;return;}
+        workbench.LogsSpent+=logs;
+        for(const auto& item:items)
+        {
+            const auto key=std::pair{item.Base.Encode(),item.Variant};
+            auto [it,inserted]=workbench.Materials.try_emplace(key,item);
+            if(!inserted)
+            {
+                if(item.Count>INT32_MAX-it->second.Count){workbench.MaterialInvalid=true;return;}
+                it->second.Count+=item.Count;
+            }
+        }
+        if(workbench.Materials.size()>4096)workbench.MaterialInvalid=true;
+    }
+    catch(...){workbench.MaterialInvalid=true;}
+}
 bool CityHomeClient::Busy() noexcept
 {
     return cityActiveEpoch.load(std::memory_order_acquire)==ScriptedTravelEpoch()&&
