@@ -3592,3 +3592,101 @@ object_server=(code/'server/Services/InventoryService.cpp').read_text()
 assert 'if(!pOwnerComponent&&m_world.try_get<ObjectComponent>(*it))' in object_server
 assert 'inventoryComponent.Content.AddOrRemoveEntry(appliedItem);' in object_server
 assert 'notify.Item = appliedItem;' in object_server
+
+
+drop_hook=extract('client/Games/Skyrim/Actor.cpp','void* TP_MAKE_THISCALL(HookDropObject,','void Actor::DropOrPickUpObject(')
+run('local native drop relays only actual removal and native reference',headers+r'''
+#define TP_MAKE_THISCALL(name,cls,...) name(cls* apThis, __VA_ARGS__)
+struct TESBoundObject{uint32_t formID=10;};
+struct TESObjectREFR{};
+struct ExtraDataList{};
+struct NiPoint3{};
+template<class T> struct BSPointerHandle{struct {uint32_t iBits{};} handle;};
+struct Inventory{struct Entry{uint32_t BaseId{};int32_t Count{};};};
+struct Actor{uint32_t formID=20;int64_t count=10;int actual=0,calls=0;uint32_t dropRef=0;
+ int64_t GetItemCountInInventory(TESBoundObject*){return count;}
+ void GetItemFromExtraData(Inventory::Entry&,ExtraDataList*){}};
+struct PlayerCharacter:Actor{static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}};
+namespace HomeActorProtection{bool Resident(Actor*){return false;}}
+namespace HomePlacementClient{bool block=false;bool InterceptDrop(Actor*,TESBoundObject*,ExtraDataList*,int32_t,NiPoint3*,NiPoint3*){return block;}}
+struct ScopedInventoryOverride{inline static int depth=0;ScopedInventoryOverride(){++depth;}~ScopedInventoryOverride(){--depth;}
+ static bool IsOverriden(){return depth!=0;}};
+struct ModSystem{void GetServerModId(uint32_t id,uint32_t& out){out=id;}};
+struct World{static World& Get(){static World w;return w;}ModSystem mods;ModSystem& GetModSystem(){return mods;}};
+struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop;};
+std::vector<InventoryChangeEvent> sent;
+void QuestRewardInventoryTouched(Actor*,uint32_t){}
+void QueueActorInventoryChange(InventoryChangeEvent e){sent.push_back(e);}
+void* RealDropObject(Actor* a,void* out,TESBoundObject*,ExtraDataList*,int32_t,NiPoint3*,NiPoint3*){
+ assert(ScopedInventoryOverride::IsOverriden());++a->calls;a->count-=a->actual;
+ static_cast<BSPointerHandle<TESObjectREFR>*>(out)->handle.iBits=a->dropRef;return out;}
+namespace TiltedPhoques{template<class F,class... A>auto ThisCall(F f,A... a){return f(a...);}}
+'''+drop_hook+r'''
+int main(){
+ auto* p=PlayerCharacter::Get();TESBoundObject item;BSPointerHandle<TESObjectREFR> out{};
+ auto drop=[&](int n){return HookDropObject(p,&out,&item,nullptr,n,nullptr,nullptr);};
+ assert(drop(3)==&out&&sent.empty());
+ p->actual=2;p->dropRef=12;drop(3);
+ assert(sent.size()==1&&sent.back().Item.Count==-2&&sent.back().Drop);
+ p->actual=1;p->dropRef=0;drop(1);
+ assert(sent.size()==2&&sent.back().Item.Count==-1&&!sent.back().Drop);
+ {ScopedInventoryOverride guard;drop(1);}
+ assert(sent.size()==2&&p->calls==4);
+ HomePlacementClient::block=true;out.handle.iBits=10;drop(1);
+ assert(p->calls==4&&!out.handle.iBits&&sent.size()==2);
+ HomePlacementClient::block=false;
+ assert(!HookDropObject(p,nullptr,&item,nullptr,1,nullptr,nullptr));
+ assert(HookDropObject(p,&out,nullptr,nullptr,1,nullptr,nullptr)==&out);
+ drop(INT32_MIN);drop(0);assert(p->calls==4&&sent.size()==2);
+ Actor npc;npc.actual=1;npc.dropRef=10;
+ HookDropObject(&npc,&out,&item,nullptr,1,nullptr,nullptr);
+ assert(sent.size()==3&&sent.back().Item.Count==-1&&sent.back().Drop);
+}
+''')
+
+apply_inventory=extract('client/Games/Skyrim/TESObjectREFR.cpp','void TESObjectREFR::AddOrRemoveItem(','void TESObjectREFR::UpdateItemList(')
+run('native inventory application never equips a non-actor or negates INT32_MIN',headers+r'''
+struct Inventory{struct Entry{
+ struct Id{uint32_t ModId{},BaseId{10};} BaseId;int32_t Count{};
+ bool Worn{},Left{},IsQuestItem{};};};
+struct TESForm{virtual ~TESForm()=default;uint32_t formID=10;static TESForm* GetById(uint32_t);};
+struct TESBoundObject:TESForm{} item;
+TESForm* TESForm::GetById(uint32_t id){return id==10?&item:nullptr;}
+template<class T,class U>T* Cast(U* f){return dynamic_cast<T*>(f);}
+enum class ExtraDataType{Worn,WornLeft};
+struct ExtraDataList{bool right{},left{};bool Contains(ExtraDataType t){return t==ExtraDataType::Worn?right:left;}};
+enum class ITEM_REMOVE_REASON{kRemove};
+struct TESObjectREFR:TESForm{
+ int added{},removed{},updates{},extraCalls{};ExtraDataList extra;
+ void AddOrRemoveItem(const Inventory::Entry&,bool=false) noexcept;
+ ExtraDataList* GetExtraDataFromItem(const Inventory::Entry& e){++extraCalls;extra={e.Worn,e.Left};return &extra;}
+ void AddObjectToContainer(TESBoundObject*,ExtraDataList*,int32_t n,TESObjectREFR*){added+=n;}
+ void RemoveItem(TESBoundObject*,int32_t n,ITEM_REMOVE_REASON,ExtraDataList*,TESObjectREFR*){removed+=n;}
+ bool IsItemInInventory(uint32_t){return false;}
+ void UpdateItemList(TESForm*){++updates;}
+};
+struct Actor:TESObjectREFR{struct Extension{bool IsRemotePlayer(){return false;}} extension;Extension* GetExtension(){return &extension;}};
+struct PlayerCharacter:Actor{static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}};
+struct EquipManager{int calls=0,slot=0;static EquipManager* Get(){static EquipManager m;return &m;}
+ void Equip(Actor* a,TESBoundObject*,void*,int32_t,int s,bool,bool,bool,bool){assert(a);++calls;slot=s;}};
+struct DefaultObjectManager{int rightEquipSlot=1,leftEquipSlot=2;static DefaultObjectManager& Get(){static DefaultObjectManager d;return d;}};
+struct ModSystem{uint32_t GetGameId(Inventory::Entry::Id id){return id.BaseId;}};
+struct World{static World& Get(){static World w;return w;}ModSystem mods;ModSystem& GetModSystem(){return mods;}};
+namespace CampaignReplication{struct Link{enum class Mode{Ready};};}
+namespace CampaignAccess{auto Mode(){return CampaignReplication::Link::Mode::Ready;}}
+namespace spdlog{template<class... A>void warn(A...){}template<class... A>void debug(A...){}}
+'''+apply_inventory+r'''
+int main(){
+ TESObjectREFR container;Actor actor;Inventory::Entry e;e.Count=1;e.Worn=true;
+ container.AddOrRemoveItem(e);
+ assert(container.added==1&&container.updates==1&&EquipManager::Get()->calls==0);
+ actor.AddOrRemoveItem(e);
+ assert(actor.added==1&&EquipManager::Get()->calls==1&&EquipManager::Get()->slot==1);
+ e.Worn=false;e.Left=true;actor.AddOrRemoveItem(e);
+ assert(EquipManager::Get()->calls==2&&EquipManager::Get()->slot==2);
+ e.Count=INT32_MIN;container.AddOrRemoveItem(e);
+ e.Count=0;container.AddOrRemoveItem(e);
+ assert(container.extraCalls==1&&container.updates==1&&!container.removed);
+ e.Count=-1;container.AddOrRemoveItem(e);assert(container.removed==1&&container.updates==2);
+}
+''')

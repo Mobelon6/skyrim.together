@@ -919,6 +919,7 @@ void TESObjectREFR::SetInventoryRetainingQuestItems(Inventory& aCurrentInventory
 
 void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory) noexcept
 {
+    if (!arEntry.Count || arEntry.Count==INT32_MIN) return;
     ModSystem& modSystem = World::Get().GetModSystem();
 
     uint32_t objectId = modSystem.GetGameId(arEntry.BaseId);
@@ -944,11 +945,13 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
         spdlog::debug("Adding item {:X}, count {}", pObject->formID, arEntry.Count);
         AddObjectToContainer(pObject, pExtraDataList, arEntry.Count, nullptr);
 
-        // TODO: check Actor cast first?
-        if (isWorn)
-            EquipManager::Get()->Equip(Cast<Actor>(this), pObject, nullptr, arEntry.Count, DefaultObjectManager::Get().rightEquipSlot, false, true, false, false);
-        else if (isWornLeft)
-            EquipManager::Get()->Equip(Cast<Actor>(this), pObject, nullptr, arEntry.Count, DefaultObjectManager::Get().leftEquipSlot, false, true, false, false);
+        // A container can receive entries carrying actor equipment flags.
+        // Never pass a null Actor to the native equipment manager.
+        if (isWorn || isWornLeft)
+            if (auto* actor=Cast<Actor>(this))
+                EquipManager::Get()->Equip(actor, pObject, nullptr, arEntry.Count,
+                    isWorn?DefaultObjectManager::Get().rightEquipSlot:DefaultObjectManager::Get().leftEquipSlot,
+                    false, true, false, false);
     }
     else if (arEntry.Count < 0)
     {

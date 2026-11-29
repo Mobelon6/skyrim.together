@@ -1319,13 +1319,17 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
-    if (HomeActorProtection::Resident(apThis) ||
+    if (!apResult) return nullptr;
+    auto* out=static_cast<BSPointerHandle<TESObjectREFR>*>(apResult);
+    if (!apObject || aCount<=0 || HomeActorProtection::Resident(apThis) ||
         HomePlacementClient::InterceptDrop(apThis,apObject,apExtraData,aCount,apLocation,apRotation))
     {
-        if (apResult) static_cast<BSPointerHandle<TESObjectREFR>*>(apResult)->handle.iBits=0;
+        out->handle.iBits=0;
         return apResult;
     }
-    if (apObject) QuestRewardInventoryTouched(apThis,apObject->formID);
+    if (ScopedInventoryOverride::IsOverriden())
+        return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+    QuestRewardInventoryTouched(apThis,apObject->formID);
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};
@@ -1335,15 +1339,34 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
     if (apExtraData)
         apThis->GetItemFromExtraData(item, apExtraData);
 
+    // The local native operation can fail or remove a smaller stack.
+    // Suppress its nested inventory hooks, then relay the actual debit.
+    if (apThis==PlayerCharacter::Get())
+    {
+        const auto before=apThis->GetItemCountInInventory(apObject);
+        ScopedInventoryOverride _;
+        auto* result=TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+        const auto actual=before-apThis->GetItemCountInInventory(apObject);
+        if(actual>0&&actual<=aCount)
+        {
+            item.Count=-static_cast<int32_t>(actual);
+            // Without a native dropped reference do not spawn a remote drop.
+            QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),out->handle.iBits!=0));
+        }
+        return result;
+    }
+
     QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item), true));
 
     ScopedInventoryOverride _;
-
     return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
 }
 
 void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
+    // Do not negate an unrepresentable signed count or allocate extra data
+    // for the unsupported remote pickup path.
+    if (arEntry.Count>=0 || arEntry.Count==INT32_MIN) return;
     ExtraDataList* pExtraData = GetExtraDataFromItem(arEntry);
 
     ModSystem& modSystem = World::Get().GetModSystem();
@@ -1363,7 +1386,7 @@ void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLoca
 
 void Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
-    if (HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return;
+    if (!apObject || aCount<=0 || HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return;
     spdlog::debug("Dropping object, form id: {:X}, count: {}, actor: {:X}", apObject->formID, aCount, formID);
     BSPointerHandle<TESObjectREFR> result{};
     TiltedPhoques::ThisCall(RealDropObject, this, &result, apObject, apExtraData, aCount, apLocation, apRotation);
