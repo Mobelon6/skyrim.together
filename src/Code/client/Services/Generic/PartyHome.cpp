@@ -1751,7 +1751,8 @@ bool WritePersonalMaterialCursor(World& world,uint32_t expected,uint32_t next)
     const auto* setter=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
     if(!field||!cursor||*cursor!=expected||next!=expected+1||
         next>HomeLumber::MaxPersonalCursor||!setter)return false;
-    PapyrusFunction<void,TESGlobal,float>(setter)(field,static_cast<float>(next));
+    PapyrusFunction<void,TESGlobal,float> set(setter);
+    set(field,static_cast<float>(next));
     return PersonalMaterialCursor()==std::optional<uint32_t>{next};
 }
 void UpdateExterior(World& world)

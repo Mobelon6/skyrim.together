@@ -3499,3 +3499,48 @@ assert 'stock->PersonalCount(exterior.Character)' in city_client
 assert 'InNativeConstructionCraft()' in shared_trade_client
 assert 'c&&c->Materials&&c->Character==character' in (code/'server/Services/PartyHome.cpp').read_text()
 print('PASS construction material journal and exact debit preflight; actual game craft observer requires runtime validation',flush=True)
+
+
+# Compile the production ESS cursor writer, not a string-only assertion:
+# a chained temporary call can be parsed as a declaration by C++.
+material_cursor_write=extract('client/Services/Generic/PartyHome.cpp',
+    'bool WritePersonalMaterialCursor(World& world,uint32_t expected,uint32_t next)\n{', '\n}\n')+'\n}\n'
+run('actual personal material cursor writer requires sequential verified ESS update',headers+r'''
+namespace HomeLumber {constexpr uint32_t MaxPersonalCursor=16777214u;}
+struct TESGlobal {float f{};} global;
+bool haveField=true,haveSetter=true,mutate=true;
+int calls{};
+TESGlobal* PersonalMaterialGlobal(){return haveField?&global:nullptr;}
+std::optional<uint32_t> PersonalMaterialCursor(){
+ if(!haveField)return {};
+ return static_cast<uint32_t>(global.f);
+}
+struct PapyrusService{
+ const void* Get(const char*,const char*){return haveSetter?this:nullptr;}
+};
+struct World{
+ struct Context{PapyrusService service;template<class T>T& at(){return service;}} context;
+ Context& ctx(){return context;}
+};
+template<class R,class O,class V>struct PapyrusFunction{
+ explicit PapyrusFunction(const void* ptr){assert(ptr);}
+ R operator()(O* object,V value){++calls;if(mutate)object->f=value;}
+};
+'''+material_cursor_write+r'''
+int main(){
+ World world;
+ assert(!WritePersonalMaterialCursor(world,1,2)&&calls==0);
+ assert(!WritePersonalMaterialCursor(world,0,2)&&calls==0);
+ haveSetter=false;
+ assert(!WritePersonalMaterialCursor(world,0,1)&&calls==0);
+ haveSetter=true;haveField=false;
+ assert(!WritePersonalMaterialCursor(world,0,1)&&calls==0);
+ haveField=true;
+ assert(WritePersonalMaterialCursor(world,0,1)&&global.f==1&&calls==1);
+ assert(!WritePersonalMaterialCursor(world,0,1)&&calls==1);
+ mutate=false;
+ assert(!WritePersonalMaterialCursor(world,1,2)&&global.f==1&&calls==2);
+ mutate=true;global.f=float(HomeLumber::MaxPersonalCursor);
+ assert(!WritePersonalMaterialCursor(world,HomeLumber::MaxPersonalCursor,HomeLumber::MaxPersonalCursor+1)&&calls==2);
+}
+''')
