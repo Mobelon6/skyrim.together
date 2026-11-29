@@ -15,9 +15,27 @@
 #include <Messages/DrawWeaponRequest.h>
 
 #include <Setting.h>
+#include <algorithm>
+#include <cstdint>
 namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
+
+// Match exactly the same entries as Inventory::AddOrRemoveEntry. Never
+// broadcast a debit larger than the authoritative ordinary object stock.
+int32_t BoundObjectInventoryDelta(const Inventory& current,const Inventory::Entry& item) noexcept
+{
+    if(item.Count==INT32_MIN)return 0;
+    if(item.Count>=0)return item.Count;
+    int64_t remaining=-int64_t{item.Count};
+    for(const auto& entry:current.Entries)
+    {
+        if(entry.Count<=0||!entry.CanBeMerged(item))continue;
+        remaining-=(std::min)(remaining,int64_t{entry.Count});
+        if(!remaining)break;
+    }
+    return static_cast<int32_t>(int64_t{item.Count}+remaining);
+}
 }
 
 InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -32,6 +50,8 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
 {
     auto& message = acMessage.Packet;
+    // INT32_MIN cannot be negated by the native signed count API.
+    if(!message.Item.Count||message.Item.Count==INT32_MIN)return;
 
     auto view = m_world.view<InventoryComponent>();
 
@@ -89,7 +109,13 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
 
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
-    inventoryComponent.Content.AddOrRemoveEntry(message.Item);
+    auto appliedItem=message.Item;
+    // Ordinary objects have one server-owned stock. Actors use their
+    // existing owner/epoch and native snapshot paths; do not change those.
+    if(!pOwnerComponent&&m_world.try_get<ObjectComponent>(*it))
+        appliedItem.Count=BoundObjectInventoryDelta(inventoryComponent.Content,message.Item);
+    if(!appliedItem.Count)return;
+    inventoryComponent.Content.AddOrRemoveEntry(appliedItem);
     bool sharedOriginal=false;
     if (message.QuestId && message.QuestRef && message.Item.IsQuestItem &&
         message.Item.Count != 0 && !message.Drop && acMessage.pPlayer->GetCharacter() &&
@@ -116,7 +142,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     NotifyInventoryChanges notify;
     notify.ServerId = message.ServerId;
     notify.OwnershipEpoch = message.OwnershipEpoch;
-    notify.Item = message.Item;
+    notify.Item = appliedItem;
 
     notify.Drop = bEnableItemDrops && !isRemoteNpcInteraction ? message.Drop : false;
 

@@ -778,7 +778,7 @@ int main(){
 ''', ['-I'+str(code/'common')])
 
 pickup=extract('client/Games/Skyrim/Actor.cpp','void* TP_MAKE_THISCALL(HookPickUpObject','void Actor::PickUpObject(')
-run('native quest pickup requires actual inventory increase',headers+'''
+run('native local pickup requires actual inventory increase, quest or ordinary',headers+'''
 #include <QuestPickupInventoryScope.h>
 #define TP_MAKE_THISCALL(name,cls,...) name(cls* apThis, __VA_ARGS__)
 struct Base {uint32_t formID=10;};
@@ -801,7 +801,7 @@ std::vector<InventoryChangeEvent> sent;
 void QuestRewardInventoryTouched(Actor*,uint32_t) noexcept {}
 void QueueActorInventoryChange(InventoryChangeEvent e){sent.push_back(e);}
 void* RealPickUpObject(Actor* actor,TESObjectREFR* object,int32_t,bool,float){
- if(actor==PlayerCharacter::Get()&&object->extra.quest)
+ if(actor==PlayerCharacter::Get())
     assert(QuestPickupInventory::IsNestedAdd(actor->formID,object->baseForm->formID));
  ++actor->calls;actor->count+=actor->actual;return actor;
 }
@@ -820,7 +820,17 @@ int main(){
  Actor npc;npc.actual=0;HookPickUpObject(&npc,&object,1,false,0);
  assert(sent.size()==3&&npc.calls==1);
  object.extra.quest=false;player->actual=0;HookPickUpObject(player,&object,1,false,0);
- assert(sent.size()==4&&!sent.back().Item.IsQuestItem);
+ assert(sent.size()==3); // failed ordinary pickup must not add server stock
+ player->actual=1;HookPickUpObject(player,&object,3,false,0);
+ assert(sent.size()==4&&!sent.back().Item.IsQuestItem&&sent.back().Item.Count==1&&sent.back().UpdateClients&&!sent.back().QuestId);
+ object.temporary=false;player->actual=2;HookPickUpObject(player,&object,2,false,0);
+ assert(sent.size()==5&&sent.back().Item.Count==2&&!sent.back().UpdateClients&&!sent.back().QuestId);
+ const auto calls=player->calls;
+ assert(!HookPickUpObject(player,nullptr,1,false,0));
+ TESObjectREFR invalid{nullptr};
+ assert(!HookPickUpObject(player,&invalid,1,false,0));
+ assert(!HookPickUpObject(player,&object,0,false,0));
+ assert(player->calls==calls&&sent.size()==5);
 }
 ''', ['-I'+str(code/'common')])
 
@@ -3544,3 +3554,41 @@ int main(){
  assert(!WritePersonalMaterialCursor(world,HomeLumber::MaxPersonalCursor,HomeLumber::MaxPersonalCursor+1)&&calls==2);
 }
 ''')
+
+
+object_delta=extract('server/Services/InventoryService.cpp',
+    'int32_t BoundObjectInventoryDelta(', '\n}\n')+'\n}\n'
+run('ordinary container debit relays only server-accepted quantity',headers+r'''
+namespace TiltedPhoques {
+struct Buffer { struct Reader; struct Writer; };
+using String=std::string;
+template<class T> using Vector=std::vector<T>;
+}
+#include <Structs/Inventory.h>
+'''+game_id+inventory+object_delta+r'''
+int main(){
+ Inventory inv;
+ Inventory::Entry plain;plain.BaseId={0,10};plain.Count=2;
+ auto special=plain;special.ExtraHealth=1.5f;special.Count=7;
+ inv.Entries={plain,special};
+ auto debit=plain;debit.Count=-3;
+ auto applied=debit;
+ applied.Count=BoundObjectInventoryDelta(inv,debit);
+ assert(applied.Count==-2);
+ inv.AddOrRemoveEntry(applied);
+ assert(inv.Entries.size()==1&&inv.Entries.front().CanBeMerged(special)&&inv.Entries.front().Count==7);
+ assert(BoundObjectInventoryDelta(inv,debit)==0);
+ auto deposit=plain;deposit.Count=4;
+ assert(BoundObjectInventoryDelta(inv,deposit)==4);
+ inv.AddOrRemoveEntry(deposit);
+ debit.Count=-1;assert(BoundObjectInventoryDelta(inv,debit)==-1);
+ debit.Count=INT32_MIN;assert(BoundObjectInventoryDelta(inv,debit)==0);
+ debit.Count=0;assert(BoundObjectInventoryDelta(inv,debit)==0);
+ plain.Count=INT32_MAX;inv.Entries={plain,plain,special};
+ debit.Count=-INT32_MAX;assert(BoundObjectInventoryDelta(inv,debit)==-INT32_MAX);
+}
+''',['-I'+str(code/'encoding')])
+object_server=(code/'server/Services/InventoryService.cpp').read_text()
+assert 'if(!pOwnerComponent&&m_world.try_get<ObjectComponent>(*it))' in object_server
+assert 'inventoryComponent.Content.AddOrRemoveEntry(appliedItem);' in object_server
+assert 'notify.Item = appliedItem;' in object_server

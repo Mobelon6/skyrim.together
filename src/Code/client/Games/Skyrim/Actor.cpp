@@ -1264,8 +1264,10 @@ void CaptureQuestPickup(TESObjectREFR* object,InventoryChangeEvent& event)
 
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
+    // A competing pickup may leave no usable native reference or count.
+    if (!apObject || !apObject->baseForm || aCount<=0) return nullptr;
     if (HomeActorProtection::Resident(apThis) || HomeActorProtection::PickupBlocked(apObject)) return nullptr;
-    if (apObject&&apObject->baseForm) QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
+    QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1281,13 +1283,14 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
         bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
 
-        // A quest pickup is not proven by entering the native pickup function.
-        // Confirm the actual local inventory change before publishing it.
-        // Keep the ordinary item and remote actor paths unchanged.
-        if (item.IsQuestItem && apThis == PlayerCharacter::Get())
+        // A competing pickup can fail or return fewer items than requested.
+        // Confirm the local acquisition before publishing it, using the
+        // existing nested-add suppression for ordinary and quest items.
+        // Preserve the remote actor/activation path and quest alias rules.
+        if (apThis == PlayerCharacter::Get())
         {
             InventoryChangeEvent change(apThis->formID, std::move(item), false, shouldUpdateClients);
-            CaptureQuestPickup(apObject, change);
+            if (change.Item.IsQuestItem) CaptureQuestPickup(apObject, change);
             auto* base = apObject->baseForm;
             const auto before = apThis->GetItemCountInInventory(base);
             QuestPickupInventory::Scope pickupScope(apThis->formID,base->formID);
@@ -1299,7 +1302,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
                 QueueActorInventoryChange(std::move(change));
             }
             else
-                spdlog::debug("Quest pickup not confirmed in local inventory: count delta {}", delta);
+                spdlog::debug("Pickup not confirmed in local inventory: count delta {}", delta);
             return result;
         }
 
