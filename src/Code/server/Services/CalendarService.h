@@ -4,6 +4,7 @@
 #include <DateTime.h>
 #include <Structs/GameId.h>
 #include <RestAdmission.h>
+#include <RestSleepPolicy.h>
 #include <map>
 #include <optional>
 #include <vector>
