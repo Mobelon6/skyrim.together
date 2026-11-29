@@ -2397,36 +2397,51 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
     if (e.Op==TradeOp::Receipt)
     {
         if (!e.Stream || e.Cursor!=w.Cursor()+1 || !e.Count || e.Count>9999 || !e.Item.BaseId || p->IsDead() || !p->GetNiNode()) return;
+        if (e.Peer>1) return;
+        const int count=(e.Peer?1:-1)*int(e.Count);
+        walletReady=false;
+        const int64_t checkpoint=e.BeforePlusOne?static_cast<int64_t>(e.BeforePlusOne)-1:-1;
+        if(e.Session)
+        {
+            // U receipts already consume confirmed escrow. Validate the durable
+            // operation before retiring it, even if the native item or the
+            // transient fall context is no longer available.
+            if(count<=0||!e.Variant.empty()||checkpoint<0||
+                e.BeforePlusOne>0x80000000u)return;
+            if(CampaignAccess::Mode()!=Mode::Disabled&&!CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor,
+                {e.Text.data(),e.Text.size()},e.Item.BaseId,count,checkpoint,{},e.Session))return;
+            auto& life=m_world.ctx().at<PlayerService>();
+            auto* mod=ModManager::Get()->GetByName(e.Text.c_str());
+            const auto id=mod&&mod->IsLoaded()?mod->GetFormId(e.Item.BaseId):0u;
+            const auto r=rescueReceipt;
+            const bool mayApply=id&&r.Stream==e.Stream&&r.Cursor==e.Cursor&&r.Fall==e.Session&&
+                r.Item==id&&r.Count==e.Count&&r.Before==checkpoint&&life.LocalFallenToken()==e.Session&&
+                p->actorState.IsBleedingOut();
+            // The live authorization is one-shot. Never reapply a committed
+            // effect after a disconnect, rollback, or uncertain native result.
+            rescueReceipt={};
+            const bool applied=mayApply&&ApplyRescueNative(m_world,*p,id,e.Count,checkpoint);
+            if(applied)life.ObserveRescuePotion();
+            if(!w.Write(e.Stream,e.Cursor))
+            {
+                receiptFailure=true;receiptFailureCampaign=CampaignAccess::Mode()==Mode::Ready;
+                ClearTrade();Utils::ShowHudMessage("Лечение остановлено: не удалось сохранить квитанцию. Не сохраняйте игру.");
+                return;
+            }
+            if(!applied)
+            {
+                spdlog::warn("Rescue receipt {} settled without confirmed effect; no replay or inventory credit",e.Cursor);
+                Utils::ShowHudMessage("Зелье израсходовано. Результат лечения не подтверждён.");
+            }
+            walletReady=false;pollAt={};return;
+        }
         auto* mod=ModManager::Get()->GetByName(e.Text.c_str());
         if (!mod || !mod->IsLoaded()) return;
         const auto id=mod->GetFormId(e.Item.BaseId);
         auto* form=TESForm::GetById(id);
         if (!form || !Cast<TESBoundObject>(form)) return;
-        if (e.Peer>1) return;
-        const int count=(e.Peer?1:-1)*int(e.Count);
         const LocalItem key{id,{e.Variant.data(),e.Variant.size()}};
         if (!TradeProperties::Decode(key.second)) return;
-        walletReady=false;
-        const int64_t checkpoint=e.BeforePlusOne?static_cast<int64_t>(e.BeforePlusOne)-1:-1;
-        if(e.Session)
-        {
-            if(CampaignAccess::Mode()!=Mode::Disabled&&!CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor,
-                {e.Text.data(),e.Text.size()},e.Item.BaseId,count,checkpoint,key.second,e.Session))return;
-            auto& life=m_world.ctx().at<PlayerService>();
-            const auto& r=rescueReceipt;
-            if(count<=0||!key.second.empty()||r.Stream!=e.Stream||r.Cursor!=e.Cursor||r.Fall!=e.Session||
-                r.Item!=id||r.Count!=e.Count||r.Before!=checkpoint||life.LocalFallenToken()!=e.Session||
-                !p->actorState.IsBleedingOut()||!ApplyRescueNative(m_world,*p,id,e.Count,checkpoint)||!w.Write(e.Stream,e.Cursor))
-            {
-                // A receipt with an uncertain effect outcome must not become
-                // an ordinary inventory credit or heal a different fall.
-                receiptFailure=true;receiptFailureCampaign=CampaignAccess::Mode()==Mode::Ready;
-                ClearTrade();Utils::ShowHudMessage("Лечение остановлено: результат квитанции не подтверждён.");
-                return;
-            }
-            life.ObserveRescuePotion();
-            rescueReceipt={};walletReady=false;pollAt={};return;
-        }
         if (CampaignAccess::Mode()!=Mode::Disabled)
         {
             if (!CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor,

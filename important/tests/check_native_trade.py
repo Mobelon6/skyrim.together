@@ -105,3 +105,86 @@ assert 'RescueMenuToken' not in client and 'RestoreAmount' not in client
 assert 'Send(p,{TradeOp::Error,0,e.Session,e.Cursor,0,uuid});' in server
 assert 'e.Session==rescueReceipt.Session&&e.Cursor==w.Cursor()' in client
 assert 'rescueReceipt.Cursor==w.Cursor()+1' in client
+
+
+# Compile the actual U receipt branch with a simulated VM and a saved cursor.
+# This checks settlement, not the native DrinkPotion ABI or Skyrim effects.
+import subprocess,tempfile
+u_start=client.index("        if(e.Session)\n",client.index("    if (e.Op==TradeOp::Receipt)\n"))
+u_end=client.index("        auto* mod=ModManager::Get()->GetByName(e.Text.c_str());\n        if (!mod",u_start)
+u_branch=client[u_start:u_end]
+harness=r'''
+#include <cassert>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <chrono>
+struct PlayerService {
+ uint32_t fall=37; int observed=0;
+ uint32_t LocalFallenToken(){return fall;}
+ void ObserveRescuePotion(){++observed;}
+};
+struct World {PlayerService life;World& ctx(){return *this;}template<class T>T& at(){return life;}} m_world;
+struct ActorState {bool down=true;bool IsBleedingOut(){return down;}};
+struct Player {ActorState actorState;} player;
+struct ModManager {
+ bool loaded=true;static ModManager* Get(){static ModManager m;return &m;}
+ ModManager* GetByName(const char*){return loaded?this:nullptr;}
+ bool IsLoaded(){return loaded;}uint32_t GetFormId(uint32_t id){return id;}
+};
+namespace CampaignAccess {
+ struct LinkMode{enum Type{Disabled,Ready};};
+ bool valid=true;
+ LinkMode::Type Mode(){return LinkMode::Ready;}
+ bool ConfirmReceipt(World&,uint64_t,uint64_t,uint32_t,uint32_t,std::string_view,uint32_t,int,int64_t,std::string_view,uint32_t){return valid;}
+}
+using Mode=CampaignAccess::LinkMode;
+struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};uint32_t Session{};} rescueReceipt;
+struct Wallet {uint32_t cursor{};bool writable=true;uint64_t Stream(){return 7;}uint32_t Cursor(){return cursor;}bool Write(uint64_t,uint32_t c){if(!writable)return false;cursor=c;return true;}};
+struct Event {uint64_t Stream=7;uint32_t Cursor=1,Session=37,Count=2,BeforePlusOne=1;struct {uint32_t BaseId=321;} Item;std::string Text="Skyrim.esm",Variant;};
+bool receiptFailure{},receiptFailureCampaign{},walletReady=true;
+std::chrono::steady_clock::time_point pollAt{};
+int attempts{},warnings{},clears{};bool nativeOK=true;
+bool ApplyRescueNative(World&,Player&,uint32_t,uint32_t,int64_t){++attempts;assert(!rescueReceipt.Fall);return nativeOK;}
+void ClearTrade(){++clears;rescueReceipt={};}
+namespace Utils {void ShowHudMessage(const char*){}}
+namespace spdlog {template<class...T>void warn(const char*,T...){++warnings;}}
+void deliver(const Event& e,Wallet& w){
+ if(receiptFailure||e.Cursor!=w.Cursor()+1)return;
+ auto* p=&player;const int count=int(e.Count);const int64_t checkpoint=int64_t(e.BeforePlusOne)-1;
+'''+u_branch+r'''
+ assert(false); // not an ordinary inventory receipt
+}
+void offer(uint32_t cursor){rescueReceipt={7,cursor,37,321,2,0,42};}
+int main(){
+ Wallet w;Event e;offer(1);
+ CampaignAccess::valid=false;deliver(e,w);assert(!attempts&&!w.Cursor()&&rescueReceipt.Fall);
+ CampaignAccess::valid=true;deliver(e,w);
+ assert(attempts==1&&m_world.life.observed==1&&w.Cursor()==1&&!receiptFailure&&!rescueReceipt.Fall);
+ deliver(e,w);assert(attempts==1);
+ // Lost volatile authorization: committed consumption settles, no effect.
+ e.Cursor=2;deliver(e,w);assert(w.Cursor()==2&&attempts==1&&warnings==1&&!receiptFailure);
+ // A later fall cannot receive the earlier effect.
+ e.Cursor=3;offer(3);m_world.life.fall=38;deliver(e,w);
+ assert(w.Cursor()==3&&attempts==1&&warnings==2&&!receiptFailure);
+ // Native failure is uncertain and must not be retried.
+ e.Cursor=4;offer(4);m_world.life.fall=37;nativeOK=false;deliver(e,w);
+ assert(w.Cursor()==4&&attempts==2&&warnings==3&&!receiptFailure);
+ // Missing local form does not prevent settlement of a confirmed U.
+ e.Cursor=5;offer(5);ModManager::Get()->loaded=false;deliver(e,w);
+ assert(w.Cursor()==5&&attempts==2&&warnings==4&&!receiptFailure);
+ // Genuine failure to write the cursor stays fail-closed. After loading a
+ // valid earlier ESS, lost authorization settles without repeating effects.
+ e.Cursor=6;offer(6);ModManager::Get()->loaded=true;nativeOK=true;w.writable=false;
+ deliver(e,w);assert(receiptFailure&&receiptFailureCampaign&&clears==1&&attempts==3&&w.Cursor()==5);
+ deliver(e,w);assert(attempts==3);
+ receiptFailure=receiptFailureCampaign=false;w.writable=true;deliver(e,w);
+ assert(w.Cursor()==6&&attempts==3&&warnings==5&&!receiptFailure);
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp)/"rescue.cpp";src.write_text(harness)
+    exe=Path(tmp)/"rescue"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS confirmed rescue settlement, one-shot effect, stale fall, missing form, native failure and failed checkpoint")
