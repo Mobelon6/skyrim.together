@@ -2075,7 +2075,7 @@ print('PASS city house purchase wiring (native VM/game execution requires Skyrim
 
 # Actual exact marker readback and native effect calls for ordinary decorations.
 # Not an engine or PEX test; simulate only Enable/Disable on original references.
-decor_body=extract('client/Games/Misc/BSScript.cpp','struct DecorRefs',"// Only a player's exact native RemoveItem")
+decor_body=extract('client/Games/Misc/BSScript.cpp','struct DecorRefs','uint32_t StewardCharge(DragonFrameView* caller')
 run('ordinary city furniture native marker actions and idempotence',headers+'''
 #include <HomeCityPurchase.h>
 namespace CityHomeClient{enum class Local:uint8_t{Unknown,Unowned,Owned,Partial};}

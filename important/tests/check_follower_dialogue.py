@@ -9,7 +9,7 @@ selection = src[src.index("namespace\n{"):src.index("static TiltedPhoques::Initi
 common = (root.parent.parent / "common").resolve()
 home = (root.parent / "Services/Generic/PartyHome.cpp").read_text()
 plot_lookup = home[home.index("uint32_t CityHomeClient::OperationForInfo("):home.index("bool CityHomeClient::ManagedPlotQuest(")]
-plot_lookup += home[home.index("uint32_t CityHomeClient::OperationForDialogue("):home.index("void CityHomeClient::PlotStageDone(")]
+plot_lookup += home[home.index("namespace\n{\nstd::optional<uint32_t> StewardDialogueRoom("):home.index("void CityHomeClient::PlotStageDone(")]
 mocks = r"""
 #include <cassert>
 #include <QuestPickupPermit.h>
@@ -37,9 +37,15 @@ namespace CityHomeClient {
  bool defer=false;
  uint32_t OperationForInfo(uint32_t) noexcept;
  uint32_t PlotQuestId(uint32_t) noexcept;
- uint32_t OperationForDialogue(uint32_t,uint32_t) noexcept;
+ uint32_t OperationForDialogue(uint32_t,uint32_t,uint32_t=0) noexcept;
+ // Model the live steward alias resolver only; execute the production
+ // master quest, INFO, runtime slot and target routing above.
+ uint32_t StewardOperation(uint32_t target,uint32_t room) noexcept {
+     const auto* order=target==10?City::StewardOrder(City::Plots[0].EstateQuest,room):nullptr;
+     return order?order->Cell:0;
+ }
  bool DeferPurchase(uint32_t quest,uint32_t info,uint32_t npc) noexcept {
-     return defer&&OperationForDialogue(quest,info)&&npc==10;
+     return defer&&OperationForDialogue(quest,info,npc)&&npc==10;
  }
 }
 bool DeferSharedQuestTurnIn(uint32_t quest,uint32_t item,uint32_t npc,uint32_t info) noexcept{return defer&&quest==100&&item==200&&npc==10&&info==49;}
@@ -127,6 +133,20 @@ int main(){
      assert(w.sent.back().quest==quest.formID&&w.sent.back().info==info.formID);
  }
  assert(!CityHomeClient::OperationForDialogue(0,0x0700300A));
+ // A steward response must bind the exact current NPC, original master
+ // quest and room INFO, not the current cell or a wrong DLC load slot.
+ quest.formID=0x07000000u|City::StewardMaster;info.formID=0x07015D49;
+ const auto* order=City::StewardOrder(City::Plots[0].EstateQuest,0);
+ assert(order&&CityHomeClient::OperationForDialogue(quest.formID,info.formID,10)==order->Cell);
+ assert(!CityHomeClient::OperationForDialogue(quest.formID,info.formID,999));
+ assert(!CityHomeClient::OperationForDialogue(quest.formID,0x08015D49,10));
+ assert(!CityHomeClient::OperationForDialogue(0x08000000u|City::StewardMaster,info.formID,10));
+ assert(!CityHomeClient::OperationForDialogue(quest.formID,0x07001234,10));
+ const int before=played;const auto sent=w.sent.size();
+ assert(!HookPlayDialogueOption(m,0)&&played==before&&w.sent.size()==sent);
+ assert(!m->ResumeCityHomePurchase(999,info.formID)&&played==before);
+ assert(m->ResumeCityHomePurchase(10,info.formID)&&played==before+1);
+ assert(w.sent.back().quest==quest.formID&&w.sent.back().info==info.formID);
 }
 """
 with tempfile.TemporaryDirectory() as folder:
