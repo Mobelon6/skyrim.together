@@ -26,6 +26,9 @@ struct Exterior
     // Native addition plans replace one another; the same recipe can be
     // selected again. A per-plot sequence identifies the actual selection.
     uint32_t LayoutSequence{};
+    // Repeatable reciprocal workbench choices, keyed by their shared native ref.
+    uint32_t ToggleSequence{},OtherToken{};
+    bool Disabled{};
     bool Interior()const{return Room!=0;}
     uint32_t RoomListIndex()const{return Room==1?Variant-1:Room;}
     std::string RoomEnableProperty()const
@@ -37,6 +40,7 @@ struct Exterior
     bool operator==(const Exterior&) const=default;
     std::string Id()const
     {
+        if(ToggleSequence)return "home-bench-"+std::to_string(Plot)+"-"+std::to_string(Marker)+"-"+std::to_string(ToggleSequence);
         if(LayoutSequence)return "home-layout-"+std::to_string(Plot)+"-"+std::to_string(LayoutSequence);
         if(Remodel)return "home-remodel-"+std::to_string(Plot);
         if(Interior())return "home-interior-"+std::to_string(Plot)+"-"+std::to_string(Room)+"-"+
@@ -46,14 +50,18 @@ struct Exterior
     std::string Encode()const
     {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
         std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker)+
-        (LayoutSequence?" layout "+std::to_string(PartId)+" "+std::to_string(LayoutSequence):
+        (ToggleSequence?" bench "+std::to_string(PartId)+" "+std::to_string(ToggleSequence)+" "+std::to_string(OtherToken)+" "+std::to_string(Disabled):
+        LayoutSequence?" layout "+std::to_string(PartId)+" "+std::to_string(LayoutSequence):
         Remodel?" remodel "+std::to_string(PartId):Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
         Interior()?" interior "+std::to_string(PartId)+" "+std::to_string(Room)+" "+std::to_string(Variant):"");}
 };
 inline bool Valid(const Exterior& c)
 {return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
     c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker&&
-    (c.LayoutSequence?(c.Structure&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
+    (!c.ToggleSequence?(!c.OtherToken&&!c.Disabled):true)&&
+    (c.ToggleSequence?(c.Structure&&!c.LayoutSequence&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
+        c.Index<1024&&c.PartId<=INT32_MAX&&c.OtherToken&&c.OtherToken<=0xFFFFFFu&&c.OtherToken!=c.Token&&c.OtherToken!=c.Marker):
+        c.LayoutSequence?(c.Structure&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
         c.Index<1024&&c.PartId<=INT32_MAX):c.Remodel?(!c.Structure&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&c.Index<128&&c.PartId<=INT32_MAX):
         c.Structure?(!c.Room&&!c.Variant&&c.Index<1024&&c.PartId<=INT32_MAX&&c.Finish<=12&&c.Start<=12):
         c.Interior()?(c.Room<=12&&c.Index<128&&c.PartId<=INT32_MAX&&!c.Finish&&!c.Start&&
@@ -69,6 +77,12 @@ inline std::optional<Exterior> DecodeExterior(std::string_view raw)
         {
             if(!(in>>c.PartId>>c.Finish>>c.Start))return {};
             c.Structure=true;
+        }
+        else if(extra=="bench")
+        {
+            uint32_t disabled{};
+            if(!(in>>c.PartId>>c.ToggleSequence>>c.OtherToken>>disabled)||!c.ToggleSequence||disabled>1)return {};
+            c.Structure=true;c.Disabled=disabled!=0;
         }
         else if(extra=="layout")
         {
@@ -119,8 +133,9 @@ struct State
     {
         for(const auto& old:ExteriorBuilds)
             if(old.Plot==c.Plot&&old.Remodel==c.Remodel&&
-                (c.LayoutSequence?old.LayoutSequence==c.LayoutSequence:
-                 !old.LayoutSequence&&(c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant))))return &old;
+                (c.ToggleSequence?(old.Marker==c.Marker&&old.ToggleSequence==c.ToggleSequence):
+                 !old.ToggleSequence&&(c.LayoutSequence?old.LayoutSequence==c.LayoutSequence:
+                 !old.LayoutSequence&&(c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant)))))return &old;
         return nullptr;
     }
     bool ApplyExterior(const Exterior& c)
@@ -128,10 +143,28 @@ struct State
         if(!Valid(c)||FindExterior(c))return false;
         if(c.Room==1&&c.Variant==1&&RemodelFor(c.Plot))return false;
         if(c.LayoutSequence&&c.LayoutSequence!=NextLayout(c.Plot))return false;
+        if(c.ToggleSequence)
+        {
+            if(c.ToggleSequence!=NextToggle(c.Plot,c.Marker))return false;
+            if(const auto* old=LatestToggle(c.Plot,c.Marker))
+                if(!(old->Token==c.Token&&old->OtherToken==c.OtherToken&&old->Disabled==c.Disabled&&old->Index==c.Index&&old->PartId==c.PartId)&&
+                    !(old->Token==c.OtherToken&&old->OtherToken==c.Token&&old->Disabled!=c.Disabled&&old->Index!=c.Index))return false;
+        }
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&!old.LayoutSequence&&!c.LayoutSequence&&((old.Structure==c.Structure&&old.Room==c.Room&&
+            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&!old.LayoutSequence&&!c.LayoutSequence&&!old.ToggleSequence&&!c.ToggleSequence&&((old.Structure==c.Structure&&old.Room==c.Room&&
                 old.Variant==c.Variant&&old.Index==c.Index)||old.Marker==c.Marker))return false;
         ExteriorBuilds.push_back(c);return true;
+    }
+    const Exterior* LatestToggle(uint32_t plot,uint32_t marker)const
+    {
+        for(auto it=ExteriorBuilds.rbegin();it!=ExteriorBuilds.rend();++it)
+            if(it->Plot==plot&&it->Marker==marker&&it->ToggleSequence)return &*it;
+        return nullptr;
+    }
+    uint32_t NextToggle(uint32_t plot,uint32_t marker)const
+    {
+        const auto* c=LatestToggle(plot,marker);
+        return !c?1:c->ToggleSequence==UINT32_MAX?0:c->ToggleSequence+1;
     }
     const Exterior* LatestLayout(uint32_t plot)const
     {

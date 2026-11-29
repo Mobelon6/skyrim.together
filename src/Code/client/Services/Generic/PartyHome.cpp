@@ -1708,6 +1708,10 @@ void UpdateExterior(World& world)
         if(c.LayoutSequence)
             for(const auto& pending:exterior.Pending)
                 if(pending.Plot==c.Plot&&pending.LayoutSequence>evidence->LayoutSequence)evidence=&pending;
+        if(c.ToggleSequence)
+            for(const auto& pending:exterior.Pending)
+                if(pending.Plot==c.Plot&&pending.Marker==c.Marker&&pending.ToggleSequence>evidence->ToggleSequence)
+                    evidence=&pending;
         if(Workbench::ReadExterior(*evidence)!=Workbench::ExteriorState::Complete)return;
         if(Clock::now()<exterior.Next||!world.GetTransport().IsOnline())return;
         exterior.Next=Clock::now()+1s;
@@ -1732,6 +1736,11 @@ void UpdateExterior(World& world)
         {
             const auto* latest=stock->LatestLayout(c.Plot);
             if(latest&&latest->LayoutSequence!=c.LayoutSequence)continue;
+        }
+        if(c.ToggleSequence&&exterior.Dispatched!=c.Id())
+        {
+            const auto* latest=stock->LatestToggle(c.Plot,c.Marker);
+            if(latest&&latest->ToggleSequence!=c.ToggleSequence)continue;
         }
         // The native remodel intentionally disables old room-1A furniture.
         // Never replay it after the corresponding remodel was applied.
@@ -1764,8 +1773,14 @@ void UpdateExterior(World& world)
             // effects are still running, or infer success from an old marker.
             if((c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id())
             {
-                if(exterior.Dispatched!=c.Id())conflict();
-                return;
+                // Reciprocal bench choices have no room-start/finish
+                // effects: a matching native ref permits token repair.
+                // If replay is in flight, still wait for its master tail.
+                if(!c.ToggleSequence||!exterior.Dispatched.empty())
+                {
+                    if(exterior.Dispatched!=c.Id())conflict();
+                    return;
+                }
             }
             if(Workbench::RestoreExteriorToken(c))
             {exterior.Dispatched.clear();exterior.StructureDone.clear();exterior.InteriorSeen.clear();exteriorBusy.store(false,std::memory_order_release);}
@@ -2258,6 +2273,19 @@ void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint
                 }
         }
         if(!Workbench::DescribeStructure(c))return;
+        if(c.ToggleSequence)
+        {
+            const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+            if(!stock)return;
+            c.ToggleSequence=stock->NextToggle(c.Plot,c.Marker);
+            if(!c.ToggleSequence)return;
+            for(const auto& pending:exterior.Pending)
+                if(pending.Plot==c.Plot&&pending.Marker==c.Marker&&pending.ToggleSequence>=c.ToggleSequence)
+                {
+                    if(pending.ToggleSequence==UINT32_MAX)return;
+                    c.ToggleSequence=pending.ToggleSequence+1;
+                }
+        }
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
         exterior.Pending.push_back(c);exterior.Ready=false;
         exteriorBusy.store(true,std::memory_order_release);

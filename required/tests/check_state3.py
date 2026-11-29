@@ -2797,14 +2797,15 @@ structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(
 interior_args=extract('client/Games/Misc/BSScript.cpp','struct InteriorArguments final', '// Only the native room-1')
 structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
 run('structural stage readback and original master argument order',headers+'''
-namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0,LayoutSequence=0;bool Remodel=false;bool Interior()const{return Room!=0;}};}
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0,LayoutSequence=0,ToggleSequence=0;bool Remodel=false,Disabled=false;bool Interior()const{return Room!=0;}};}
 namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
 struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
-struct Ref{bool disabled=true;int count=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void*){return count;}} marker,holding,player;
+int oppositeToken=0;
+struct Ref{bool disabled=true;int count=0,otherCount=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void* token){return token==&oppositeToken?otherCount:count;}} marker,holding,player;
 struct PlayerCharacter{static Ref* Get(){return &player;}};
-struct ExteriorBinding{TESQuest* Quest{};Ref* Marker{};Ref* Holding{};void* Token{};bool InTrigger{},Remodeled{};};
+struct ExteriorBinding{TESQuest* Quest{};Ref* Marker{};Ref* Holding{};void* Token{};bool InTrigger{},Remodeled{};void* OtherToken{};};
 bool resolved=true,inTrigger=false,remodeled=false;
-bool ResolveExterior(const HomeLumber::Exterior&,ExteriorBinding& b){b={&quest,&marker,&holding,nullptr,inTrigger,remodeled};return resolved;}
+bool ResolveExterior(const HomeLumber::Exterior&,ExteriorBinding& b){b={&quest,&marker,&holding,nullptr,inTrigger,remodeled,&oppositeToken};return resolved;}
 namespace Memory{void Free(void* p){::operator delete(p);}}
 namespace BSScript{
  struct Variable{int value=-1;bool none=false;void Set(int v){value=v;none=false;}void Clear(){none=true;}};
@@ -2845,6 +2846,16 @@ int main(){
  holding.count=2;assert(Workbench::ReadExterior(e)==E::Unknown);
  holding.count=1;quest.stages.clear();assert(Workbench::ReadExterior(e)==E::Unknown);
  StructureArguments plan(1,e);assert(plan.Prepare(out)&&out.vars[3].value==0&&out.vars[4].value==0&&out.vars[5].value==1);
+ e.LayoutSequence=0;e.ToggleSequence=1;e.Disabled=true;quest.stages={120};
+ marker.disabled=false;holding.count=0;holding.otherCount=1;
+ assert(Workbench::ReadExterior(e)==E::Missing);
+ marker.disabled=true;assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ holding.count=1;assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ holding.otherCount=0;assert(Workbench::ReadExterior(e)==E::Complete);
+ inTrigger=true;player.otherCount=1;assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ player.otherCount=0;player.count=1;assert(Workbench::ReadExterior(e)==E::Unknown); // duplicate
+ player.count=0;e.Disabled=false;assert(Workbench::ReadExterior(e)==E::Missing);
+ marker.disabled=false;assert(Workbench::ReadExterior(e)==E::Complete);
 }
 ''')
 
@@ -2963,7 +2974,50 @@ int main(){
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 assert 'BYOHHouseBuildingAdditionLayoutTOKENList' in city_vm
-assert 'e.LayoutSequence&&!LayoutReplayAvailable(e,b)' in city_vm
+assert '(e.LayoutSequence||e.ToggleSequence)&&!LayoutReplayAvailable(e,b)' in city_vm
 assert 'if(e.LayoutSequence)return false; // original master creates the selection token' in city_vm
 assert 'latest->LayoutSequence!=c.LayoutSequence' in city_client
 assert 'pending.LayoutSequence>evidence->LayoutSequence' in city_client
+
+
+# Repeatable reciprocal workbench choices share a native marker but not a
+# recipe ID. Independent benches and plots must not supersede each other.
+run('Hearthfire reversible workbench receipts: independent pairs, exact retries, reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-bench-toggle-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& other=C::Plots[1];
+ for(const auto* p:{&plot,&other}){
+  assert(C::Publish(j,{p->Cell,0,5000,11,C::Action::Reserve}));
+  auto state=C::Read(j,p->Cell);assert(C::Publish(j,{p->Cell,state->Revision,5000,11,C::Action::Confirm}));
+ }
+ const L::Exterior on{11,7,plot.EstateQuest,0x101,20,0x201,true,51,0,0,0,0,false,0,1,0x102,false};
+ const L::Exterior off{11,7,plot.EstateQuest,0x102,21,0x201,true,52,0,0,0,0,false,0,2,0x101,true};
+ auto again=on;again.ToggleSequence=3;again.Lease=8;
+ auto independent=on;independent.Plot=other.EstateQuest;
+ auto second=on;second.Marker=0x202;second.Token=0x103;second.OtherToken=0x104;second.Index=22;second.PartId=53;
+ assert(L::DecodeExterior(on.Encode())==on&&L::DecodeExterior(off.Encode())==off);
+ assert(!L::PublishExterior(j,off));
+ assert(L::PublishExterior(j,on)&&L::PublishExterior(j,off)&&L::PublishExterior(j,again));
+ auto head=j.Current();assert(L::PublishExterior(j,off)&&j.Current()==head);
+ auto bad=again;bad.ToggleSequence=4;bad.OtherToken=0x109;assert(!L::PublishExterior(j,bad));
+ bad=again;bad.ToggleSequence=4;bad.Disabled=true;assert(!L::PublishExterior(j,bad));
+ bad=again;bad.OtherToken=bad.Token;assert(!L::Valid(bad));
+ bad=again;bad.Finish=1;assert(!L::Valid(bad));
+ assert(L::PublishExterior(j,independent)&&L::PublishExterior(j,second));
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ auto stock=L::Read(reopened);assert(stock&&stock->Count==40&&stock->ExteriorBuilds.size()==5&&
+    *stock->LatestToggle(plot.EstateQuest,on.Marker)==again&&
+    *stock->LatestToggle(other.EstateQuest,on.Marker)==independent&&
+    *stock->LatestToggle(plot.EstateQuest,second.Marker)==second&&
+    stock->NextToggle(plot.EstateQuest,on.Marker)==4&&*stock->FindExterior(off)==off);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'ToggleOther(vm,opposite)!=form' in city_vm
+assert 'ToggleEffect(vm,house,index,oppositeDisabled)!=marker' in city_vm
+assert 'latest->ToggleSequence!=c.ToggleSequence' in city_client
+assert 'b.Holding->RemoveItem(b.OtherToken,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr)' in city_vm
