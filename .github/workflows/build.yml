@@ -174,6 +174,7 @@ jobs:
           mkdir -p ../mo2/SkyrimTogetherReborn
           cp -R GameFiles/Skyrim/. ../mo2/
           python ../required/tools/build_trade_plugin.py ../mo2/SkyrimCoopTrade.esp
+          cp ../docs/INSTALL-COOP-RU.md ../mo2/SkyrimTogetherReborn/
           cp ../required/tools/patch_steward.py ../mo2/SkyrimTogetherReborn/patch_steward.py
           test -s ../mo2/SkyrimCoopTrade.esp
           cp ../GPL-3.0.txt ../TiltedEvolution-LICENSE.txt ../mo2/
