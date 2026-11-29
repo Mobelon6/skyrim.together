@@ -3021,3 +3021,42 @@ assert 'ToggleOther(vm,opposite)!=form' in city_vm
 assert 'ToggleEffect(vm,house,index,oppositeDisabled)!=marker' in city_vm
 assert 'latest->ToggleSequence!=c.ToggleSequence' in city_client
 assert 'b.Holding->RemoveItem(b.OtherToken,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr)' in city_vm
+
+
+# Compile the actual overlay declaration with the pinned STR constructor.
+# A default-constructed Papyrus output variable may be destroyed after a
+# failed lookup, or Reset() by a successful lookup. It must start as None,
+# even in stack memory containing stale nonzero bytes.
+variable_decl=extract('client/Games/Skyrim/Misc/BSScript.h','    struct Variable\n','    // https://github.com/Ryan-rsm-McKenzie')
+variable_ctor=extract('client/Games/Skyrim/Misc/BSScript.cpp','BSScript::Variable::Variable()','BSScript::Variable::~Variable()')
+run('Papyrus output variable starts as valid None on reused storage',headers+'''
+#include <cstddef>
+#include <cstring>
+#include <new>
+struct BSScript{
+ struct Object{};
+'''+variable_decl+'''
+};
+'''+variable_ctor+'''
+BSScript::Variable::~Variable()noexcept{Reset();}
+void BSScript::Variable::Reset()noexcept{
+ // Model only the required native Reset precondition. Do not execute VM code.
+ assert(type==kEmpty||type==kInteger);
+ type=kEmpty;data.pObj=nullptr;
+}
+int main(){
+ using V=BSScript::Variable;
+ alignas(V) unsigned char storage[sizeof(V)];
+ for(unsigned char pattern:{0xA5,0xFF,0x01}){
+  std::memset(storage,pattern,sizeof(storage));
+  auto* value=::new(static_cast<void*>(storage)) V;
+  assert(value->type==V::kEmpty&&value->data.pObj==nullptr);
+  value->~V(); // failed GetPropertyValue
+  std::memset(storage,pattern,sizeof(storage));
+  value=::new(static_cast<void*>(storage)) V;
+  value->Reset(); // successful native assignment first cleans old value
+  value->type=V::kInteger;value->data.i=7;
+  value->~V();
+ }
+}
+''')

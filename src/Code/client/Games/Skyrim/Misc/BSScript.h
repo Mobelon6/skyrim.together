@@ -48,9 +48,14 @@ struct BSScript
             Object* pObj;
         };
 
-        Type type;
-        Data data;
+        // The pinned STR Variable() body is empty. A local output value
+        // must already be a valid None before GetPropertyValue/Set/Reset.
+        // In particular, a failed property lookup still destroys it.
+        Type type{kEmpty};
+        Data data{.pObj=nullptr};
     };
+    static_assert(sizeof(Variable)==0x10);
+    static_assert(offsetof(Variable,data)==0x08);
 
     // https://github.com/Ryan-rsm-McKenzie/CommonLibSSE/blob/master/include/RE/I/IFunction.h
 
