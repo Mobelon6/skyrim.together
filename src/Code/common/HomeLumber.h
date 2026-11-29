@@ -1,6 +1,7 @@
 #pragma once
 #include "HomeCityPurchase.h"
 #include "HomeStewardArrival.h"
+#include "HomeSnapshot.h"
 #include <limits>
 
 // One hidden native material; use the existing campaign journal, not a
@@ -8,7 +9,7 @@
 // from the actual purchase receipt. Other mutations are signed deltas.
 namespace HomeLumber
 {
-inline constexpr uint32_t Operation=13, ExteriorOperation=14;
+inline constexpr uint32_t Operation=13, ExteriorOperation=14, ConstructionOperation=16;
 // A native exterior build, not a bitmap. All IDs are HearthFires.esm local;
 // the index is the actual argument of BYOHHouseScript.BuildHouseExteriorPart.
 // The native lease links the result to the builder's existing stock debits.
@@ -139,9 +140,56 @@ inline std::optional<Change> Decode(std::string_view raw)
     if(!(in>>c.Character>>c.Sequence>>c.Delta>>c.Lease)||in>>extra||!Valid(c)||c.Encode()!=raw)return {};
     return c;
 }
+// Commit one native workbench session, not independent spends and effects.
+struct Construction
+{
+    uint64_t Character{},Lease{};
+    uint32_t Base{},Sequence{};
+    int32_t Delta{};
+    std::vector<Exterior> Builds;
+    std::string Id()const
+    {return "home-construction-"+std::to_string(Character)+"-"+std::to_string(Base)+"-"+std::to_string(Lease);}
+    std::string Encode()const
+    {
+        std::string s=std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Base)+" "+
+            std::to_string(Sequence)+" "+std::to_string(Delta)+" "+std::to_string(Builds.size());
+        for(const auto& c:Builds)s+="\n"+c.Encode();
+        return s;
+    }
+    bool Valid()const
+    {
+        if(!Character||!Lease||!Base||Builds.empty()||Builds.size()>4096||
+            Delta==INT32_MIN||bool(Delta)!=bool(Sequence))return false;
+        for(const auto& c:Builds)if(!HomeLumber::Valid(c)||c.Character!=Character||c.Lease!=Lease)return false;
+        return true;
+    }
+};
+inline std::optional<Construction> DecodeConstruction(std::string_view raw)
+{
+    if(raw.empty()||raw.size()>HomeSnapshot::MaxBytes)return {};
+    std::istringstream input{std::string(raw)};
+    std::string line,extra;Construction c;size_t count{};
+    if(!std::getline(input,line))return {};
+    std::istringstream head(line);
+    if(!(head>>c.Character>>c.Lease>>c.Base>>c.Sequence>>c.Delta>>count)||head>>extra||!count||count>4096)return {};
+    for(size_t i=0;i<count;++i)
+    {
+        if(!std::getline(input,line))return {};
+        const auto build=DecodeExterior(line);
+        if(!build)return {};
+        c.Builds.push_back(*build);
+    }
+    if(std::getline(input,line)||!c.Valid()||c.Encode()!=raw)return {};
+    return c;
+}
+inline std::string ConstructionPart(uint32_t first,uint32_t part)
+{return "home-build-part-"+std::to_string(first)+"-"+std::to_string(part);}
+inline std::string ConstructionManifest(uint32_t first,uint32_t count,uint64_t digest,size_t size)
+{return std::to_string(first)+" "+std::to_string(count)+" "+std::to_string(digest)+" "+std::to_string(size);}
 struct State
 {
-    uint32_t Revision{},Count{},Plots{};
+    uint32_t Revision{},Count{},Plots{},LastConstruction{};
+    std::map<std::string,uint64_t> ConstructionReceipts;
     std::map<uint64_t,Change> Last;
     std::vector<Exterior> ExteriorBuilds;
     // Preserve the order relative to ordinary native construction receipts.
@@ -151,7 +199,7 @@ struct State
     bool ApplySteward(const HomeStewardArrival::Step& c,uint32_t revision)
     {
         if(!c.Valid()||!HomeCityPurchase::PlotByQuest(c.Plot)||c.Sequence!=NextSteward()||revision<=Revision)return false;
-        StewardSteps.emplace_back(ExteriorBuilds.size(),c);Revision=revision;return true;
+        StewardSteps.emplace_back(ExteriorBuilds.size(),c);Revision=LastConstruction=revision;return true;
     }
     const Exterior* FindExterior(const Exterior& c)const
     {
@@ -230,6 +278,44 @@ inline bool Apply(State& s,const Change& c,uint32_t revision)
     s.Count=static_cast<uint32_t>(count);s.Revision=revision;s.Last[c.Character]=c;
     return true;
 }
+inline bool ApplyConstruction(State& s,const Construction& c,uint32_t revision,
+                              const std::map<uint32_t,HomeCityPurchase::State>& plots)
+{
+    if(!c.Valid()||revision<=s.Revision||c.Base>s.Revision||c.Base<s.LastConstruction||
+        s.ConstructionReceipts.count(c.Id()))return false;
+    if(c.Delta&&!Apply(s,{c.Character,c.Sequence,c.Delta,c.Delta<0?c.Lease:0},revision))return false;
+    for(const auto& build:c.Builds)
+    {
+        const auto* plot=HomeCityPurchase::PlotByQuest(build.Plot);
+        const auto owned=plots.find(plot->Cell);
+        if(owned==plots.end()||owned->second.Status!=HomeCityPurchase::Phase::Purchased||!s.ApplyExterior(build))return false;
+    }
+    s.Revision=s.LastConstruction=revision;
+    s.ConstructionReceipts.emplace(c.Id(),HomeSnapshot::Digest(c.Encode()));
+    return true;
+}
+inline std::optional<Construction> ReadConstruction(const CampaignJournal::Journal& j,
+                                                     const CampaignJournal::Operation& row,uint32_t revision)
+{
+    uint32_t first{},count{};uint64_t digest{};size_t size{};std::string extra;
+    std::istringstream in(row.Payload);
+    if(!(in>>first>>count>>digest>>size)||in>>extra||!first||!count||
+        count>HomeSnapshot::MaxParts||!size||size>HomeSnapshot::MaxBytes||
+        uint64_t(first)+count!=revision||count!=(size+HomeSnapshot::PartBytes-1)/HomeSnapshot::PartBytes||
+        ConstructionManifest(first,count,digest,size)!=row.Payload)return {};
+    HomeSnapshot::Upload upload;
+    const auto& ops=j.Operations();
+    if(revision>ops.size())return {};
+    for(uint32_t n=0;n<count;++n)
+    {
+        const auto& part=ops[first-1+n];
+        if(part.Kind!="home-construction-part-v1"||part.Id!=ConstructionPart(first,n)||
+            !upload.Add(digest,count,n,part.Payload))return {};
+    }
+    if(!upload.Complete()||upload.Bytes.size()!=size)return {};
+    const auto c=DecodeConstruction(upload.Bytes);
+    return c&&c->Id()==row.Id?c:std::nullopt;
+}
 inline std::optional<State> Read(const CampaignJournal::Journal& j)
 {
     if(!j.Ready())return {};
@@ -275,6 +361,11 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
             }
             if(c->Rooms!=paid||!s.ApplySteward(*c,revision))return {};
         }
+        else if(row.Kind=="home-construction-v1")
+        {
+            const auto c=ReadConstruction(j,row,revision);
+            if(!c||!ApplyConstruction(s,*c,revision,plots))return {};
+        }
         else if(row.Kind=="home-exterior-v1")
         {
             const auto c=DecodeExterior(row.Payload);
@@ -285,10 +376,40 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
                 !s.ApplyExterior(*c))return {};
             // A zero-log craft also changes what the next builder must have
             // applied. The lease revision covers both stock and build effects.
-            s.Revision=revision;
+            s.Revision=s.LastConstruction=revision;
         }
     }
     return s;
+}
+inline bool PublishConstruction(CampaignJournal::Journal& j,const Construction& c)
+{
+    if(!c.Valid())return false;
+    const auto bytes=c.Encode();
+    if(bytes.size()>HomeSnapshot::MaxBytes)return false;
+    const auto count=static_cast<uint32_t>((bytes.size()+HomeSnapshot::PartBytes-1)/HomeSnapshot::PartBytes);
+    auto s=Read(j);
+    if(!s)return false;
+    const auto digest=HomeSnapshot::Digest(bytes);
+    if(const auto old=s->ConstructionReceipts.find(c.Id());old!=s->ConstructionReceipts.end())
+        return old->second==digest;
+    const auto head=j.Current();
+    if(!count||count>HomeSnapshot::MaxParts||uint64_t(head.Revision)+count+1>=UINT32_MAX)return false;
+    std::map<uint32_t,HomeCityPurchase::State> plots;
+    for(const auto& p:HomeCityPurchase::Plots)
+    {
+        const auto state=HomeCityPurchase::Read(j,p.Cell);
+        if(!state)return false;
+        plots.emplace(p.Cell,*state);
+    }
+    // A crash before the final manifest leaves both balance and effects intact.
+    if(!ApplyConstruction(*s,c,head.Revision+count+1,plots))return false;
+    const auto first=head.Revision+1;
+    for(uint32_t n=0;n<count;++n)
+        if(j.Append(j.Current(),{ConstructionPart(first,n),"home-construction-part-v1",
+            bytes.substr(size_t(n)*HomeSnapshot::PartBytes,HomeSnapshot::PartBytes)})!=
+            CampaignJournal::Result::Committed)return false;
+    return j.Append(j.Current(),{c.Id(),"home-construction-v1",
+        ConstructionManifest(first,count,digest,bytes.size())})==CampaignJournal::Result::Committed;
 }
 inline bool Recorded(const CampaignJournal::Journal& j,const Change& c)
 {

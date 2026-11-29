@@ -385,6 +385,10 @@ struct WorkbenchRequest
     bool DefaultProcessing{},Started{},Warned{},Construction{};
     Clock::time_point Deadline{},Next{},Expires{};
     HomeSeatLeases::Usage Use;
+    uint64_t Epoch{};
+    uint32_t BaseRevision{};
+    bool Closing{},Interrupted{},Committed{};
+    Clock::time_point Changed{};
 };
 WorkbenchRequest workbench;
 uint64_t workbenchNonce{};
@@ -392,6 +396,7 @@ bool LumberReady();
 uint32_t LumberRevision();
 bool LumberGrant(uint32_t revision,uint32_t count);
 bool LumberSettled();
+bool LumberFailed();
 void UpdateLumber(World&);
 std::atomic_bool lumberBusy{};
 struct ExteriorTrack
@@ -400,7 +405,10 @@ struct ExteriorTrack
     uint32_t Revision{};
     std::vector<HomeLumber::Exterior> Pending;
     std::string Dispatched,StructureDone,InteriorSeen;
-    std::set<std::string> InteriorDone,TrophyApplied;
+    std::set<std::string> InteriorDone,TrophyApplied,Confirmed;
+    std::optional<HomeLumber::Construction> Batch;
+    std::string BatchBytes;
+    uint32_t UploadNext{};
     Clock::time_point Next{};
     bool Ready{},Conflict{};
 };
@@ -436,11 +444,21 @@ bool SendWorkbench(World& world,uint32_t action)
     if (action) {workbench.Await=action;workbench.Deadline=Clock::now()+4s;}
     return true;
 }
-void ReleaseWorkbench(World& world)
+void ReleaseWorkbench(World& world,bool settled=false)
 {
     if(workbench.Started&&workbench.Construction)
         if(auto* ui=UI::Get())ui->CloseCraftingMenu();
-    if (workbench.Nonce) SendWorkbench(world,0);
+    if (workbench.Nonce&&!workbench.Interrupted) SendWorkbench(world,0);
+    // Keep interrupted native state protected until the exact commit
+    // is found in the replica or the last valid ESS is loaded.
+    if(workbench.Started&&workbench.Construction&&!settled&&!world.IsLoadingSave()&&
+        workbench.Epoch==ScriptedTravelEpoch())
+    {
+        if(!workbench.Interrupted)Utils::ShowHudMessage("Строительство прервано. Дождитесь сверки или загрузите последнее сохранение.");
+        workbench.Interrupted=true;workbench.Closing=true;
+        lumberBusy.store(true,std::memory_order_release);exteriorBusy.store(true,std::memory_order_release);
+        return;
+    }
     workbench={};
 }
 bool RequestWorkbench(World& world,TESObjectREFR& object,PlayerCharacter& player,uint8_t unk,bool processing)
@@ -486,9 +504,16 @@ bool ObservedWorkbenchUse(PlayerCharacter& player,TESObjectREFR& object)
     const auto handle=player.currentProcess->middleProcess->occupiedFurniture.handle.iBits;
     return ((player.actorState.flags1>>14)&15u)!=0&&TESObjectREFR::GetByHandle(handle)==&object;
 }
+bool ClosingWorkbenchHere(World& world,PlayerCharacter* player)
+{
+    return workbench.Construction&&workbench.Closing&&player&&
+        player->GetParentCellEx()&&player->GetParentCellEx()->formID==workbench.Cell&&
+        world.GetTransport().IsOnline()&&world.GetPartyService().IsInParty()&&
+        !world.IsLoadingSave()&&CampaignAccess::GameReady();
+}
 void WorkbenchReply(World& world,const PartyHome& e)
 {
-    if (!workbench.Nonce||!workbench.Await||e.AccessGuest!=workbench.Nonce||
+    if (workbench.Interrupted||!workbench.Nonce||!workbench.Await||e.AccessGuest!=workbench.Nonce||
         e.AccessRevision!=workbench.Await||e.Owner!=world.GetTransport().GetLocalPlayerId()||
         e.House!=(workbench.Construction?HomeSeatLeases::ConstructionFlag:0)||
         std::string_view(e.Root.data(),e.Root.size())!=workbench.Root||
@@ -520,7 +545,7 @@ void WorkbenchReply(World& world,const PartyHome& e)
     }
     auto* player=PlayerCharacter::Get();
     auto* object=Cast<TESObjectREFR>(TESForm::GetById(workbench.Form));
-    if (!WorkbenchCurrent(world,player,object)) {ReleaseWorkbench(world);return;}
+    if(!ClosingWorkbenchHere(world,player)&&!WorkbenchCurrent(world,player,object)){ReleaseWorkbench(world);return;}
     const auto now=Clock::now();
     workbench.Expires=now+25s;workbench.Next=now+5s;
     if (action==2) return;
@@ -533,28 +558,39 @@ void WorkbenchReply(World& world,const PartyHome& e)
     // Use the original activation arguments. Activate bypasses HookActivate,
     // so publish the same ordinary STR event after successful native activation.
     workbench.Started=true;workbench.Use.Grace=now+10s;
+    workbench.Epoch=ScriptedTravelEpoch();workbench.BaseRevision=static_cast<uint32_t>(e.SnapshotDigest);workbench.Changed=now;
     if(workbench.Construction)lumberBusy.store(true,std::memory_order_release);
     if (!object->Activate(player,workbench.Unk,nullptr,1,workbench.DefaultProcessing))
-    {ReleaseWorkbench(world);return;}
+    {ReleaseWorkbench(world,true);return;}
     world.GetRunner().Trigger(ActivateEvent(object,player,nullptr,1,workbench.DefaultProcessing,
         workbench.Unk,TESObjectREFR::kNone));
 }
 void UpdateWorkbench(World& world)
 {
     if (!workbench.Nonce) return;
+    if(workbench.Committed){ReleaseWorkbench(world,true);return;}
+    if(workbench.Interrupted)return;
+    if(workbench.Construction&&workbench.Started&&(exterior.Conflict||LumberFailed()))
+    {ReleaseWorkbench(world);return;}
     auto* player=PlayerCharacter::Get();
     auto* object=Cast<TESObjectREFR>(TESForm::GetById(workbench.Form));
-    if (!WorkbenchCurrent(world,player,object)) {ReleaseWorkbench(world);return;}
     const auto now=Clock::now();
+    if(workbench.Construction&&workbench.Started&&player&&object&&
+        !workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now)&&!workbench.Closing)
+    {workbench.Closing=true;workbench.Changed=now;}
+    // After leaving the menu the player may walk away within this CELL.
+    // The existing group lease still covers the pending receipt.
+    if(!ClosingWorkbenchHere(world,player)&&!WorkbenchCurrent(world,player,object)){ReleaseWorkbench(world);return;}
     if (!workbench.Started)
     {
         if (now>=workbench.Deadline)
         {ReleaseWorkbench(world);Utils::ShowHudMessage("Не удалось проверить занятость станка.");}
         return;
     }
-    if (!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now)&&
-        (!workbench.Construction||(LumberSettled()&&ExteriorSettled())))
+    if(!workbench.Construction&&!workbench.Use.Keep(ObservedWorkbenchUse(*player,*object),now))
     {ReleaseWorkbench(world);return;}
+    if(workbench.Construction&&workbench.Closing&&object&&ObservedWorkbenchUse(*player,*object))
+        if(auto* ui=UI::Get())ui->CloseCraftingMenu();
     if (workbench.Await&&now>=workbench.Deadline) workbench.Await=0;
     if(workbench.Construction&&now>=workbench.Expires)
     {ReleaseWorkbench(world);Utils::ShowHudMessage("Связь со строительством потеряна.");return;}
@@ -1624,6 +1660,7 @@ struct LumberTrack
 LumberTrack lumber;
 bool LumberSettled()
 {return !lumber.Conflict&&!lumber.Pending&&!lumber.Unsent&&(!lumber.Armed||CityLogs()==lumber.Last);}
+bool LumberFailed(){return lumber.Conflict;}
 bool LumberReady()
 {
     return lumber.Epoch==ScriptedTravelEpoch()&&lumber.Armed&&!cityPending.Cell&&LumberSettled()&&
@@ -1650,8 +1687,8 @@ bool ProjectLumber(uint32_t count)
 }
 void LumberConflict()
 {
-    if(!lumber.Conflict)Utils::ShowHudMessage("Не удалось сверить общий запас брёвен.");
-    lumber.Conflict=true;
+    if(!lumber.Conflict)Utils::ShowHudMessage("Не удалось сверить общий запас брёвен. Загрузите последнее сохранение.");
+    lumber.Conflict=true;lumberBusy.store(true,std::memory_order_release);
 }
 bool LocalPlotsMatch(const HomeLumber::State& stock,uint64_t campaign)
 {
@@ -1671,13 +1708,15 @@ void UpdateExterior(World& world)
 {
     const auto epoch=ScriptedTravelEpoch();
     if(exterior.Epoch!=epoch)
-    {exterior={};exterior.Epoch=epoch;exteriorBusy.store(false,std::memory_order_release);}
+    {if(workbench.Started&&workbench.Construction&&workbench.Epoch!=epoch)ReleaseWorkbench(world,true);
+     exterior={};exterior.Epoch=epoch;exteriorBusy.store(false,std::memory_order_release);}
     if(!HomeEstateConstruction::SharedMode()||world.IsLoadingSave()||!CampaignAccess::GameReady()||
         CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready)return;
     const auto id=CampaignAccess::LocalIdentity(world);
     if(!id)return;
     if(exterior.Campaign!=id->Save.Campaign||exterior.Character!=id->Save.Character)
     {
+        if(workbench.Started&&workbench.Construction){ReleaseWorkbench(world);return;}
         exterior={};exterior.Epoch=epoch;exterior.Campaign=id->Save.Campaign;exterior.Character=id->Save.Character;
         exteriorBusy.store(false,std::memory_order_release);
     }
@@ -1685,48 +1724,85 @@ void UpdateExterior(World& world)
     if(!stock)return;
     auto conflict=[]{
         if(!exterior.Conflict)Utils::ShowHudMessage("Не удалось подтвердить результат строительства.");
-        exterior.Conflict=true;exterior.Ready=false;
+        exterior.Conflict=true;exterior.Ready=false;exteriorBusy.store(true,std::memory_order_release);
     };
     if(exterior.Conflict)return;
-    if(!exterior.Pending.empty())
+    if(workbench.Started&&workbench.Construction)
     {
-        exterior.Ready=false;exteriorBusy.store(true,std::memory_order_release);
-        const auto& c=exterior.Pending.front();
-        if(const auto* old=stock->FindExterior(c))
+        exterior.Ready=false;
+        if(exterior.Batch)
         {
-            if(*old!=c){conflict();return;}
-            exterior.InteriorDone.erase(c.Id());
-            exterior.Pending.erase(exterior.Pending.begin());exterior.Next={};
-            if(exterior.Pending.empty())exteriorBusy.store(false,std::memory_order_release);
+            const auto& c=*exterior.Batch;
+            const auto digest=HomeSnapshot::Digest(exterior.BatchBytes);
+            if(CityLogs()!=lumber.Last||lumber.Unsent!=c.Delta||exterior.Pending!=c.Builds)
+            {conflict();ReleaseWorkbench(world);return;}
+            if(const auto old=stock->ConstructionReceipts.find(c.Id());old!=stock->ConstructionReceipts.end())
+            {
+                if(old->second!=digest){conflict();return;}
+                exterior.Batch.reset();exterior.BatchBytes.clear();exterior.UploadNext=0;
+                exterior.Pending.clear();exterior.InteriorDone.clear();exterior.Confirmed.clear();exterior.Next={};
+                lumber.Unsent=0;lumber.DebitLease=0;workbench.Committed=true;
+                exteriorBusy.store(false,std::memory_order_release);return;
+            }
+            if(workbench.Interrupted||!world.GetTransport().IsOnline())return;
+            if(Clock::now()<exterior.Next)return;
+            const auto count=static_cast<uint32_t>((exterior.BatchBytes.size()+HomeSnapshot::PartBytes-1)/HomeSnapshot::PartBytes);
+            for(unsigned n=0;n<8&&exterior.UploadNext<count;++n)
+            {
+                RequestPartyHome req;auto& e=req.Event;
+                e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
+                e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
+                e.Root=TradeProperties::FormKey{"hearthfires.esm",City::Logs}.Encode().c_str();
+                e.AccessOp=HomeLumber::ConstructionOperation;e.AccessGuest=c.Lease;e.AccessRevision=c.Base;
+                e.SnapshotDigest=digest;e.SnapshotParts=count;e.SnapshotPart=exterior.UploadNext;
+                e.Visible=exterior.BatchBytes.substr(size_t(exterior.UploadNext)*HomeSnapshot::PartBytes,HomeSnapshot::PartBytes).c_str();
+                if(!world.GetTransport().Send(req))return;
+                ++exterior.UploadNext;
+            }
+            if(exterior.UploadNext==count){exterior.UploadNext=0;exterior.Next=Clock::now()+1s;}
             return;
         }
-        if(!workbench.Started||!workbench.Construction||workbench.Nonce!=c.Lease)
-        {conflict();return;}
-        if(c.Interior()&&!exterior.InteriorDone.contains(c.Id()))return;
-        // A later native plan selection can replace the token before
-        // this earlier receipt reaches the host. Both master tails were
-        // observed; verify the newest local choice, then publish in order.
-        const auto* evidence=&c;
-        if(c.LayoutSequence)
-            for(const auto& pending:exterior.Pending)
-                if(pending.Plot==c.Plot&&pending.LayoutSequence>evidence->LayoutSequence)evidence=&pending;
-        if(c.ToggleSequence)
-            for(const auto& pending:exterior.Pending)
-                if(pending.Plot==c.Plot&&pending.Marker==c.Marker&&pending.ToggleSequence>evidence->ToggleSequence)
-                    evidence=&pending;
-        const auto evidenceState=Workbench::ReadExterior(*evidence);
-        if(evidenceState!=Workbench::ExteriorState::Complete&&
-            !(c.Trophy&&evidenceState==Workbench::ExteriorState::Deferred&&exterior.TrophyApplied.contains(c.Id())))return;
-        if(c.Trophy&&evidenceState==Workbench::ExteriorState::Complete)exterior.TrophyApplied.insert(c.Id());
-        if(Clock::now()<exterior.Next||!world.GetTransport().IsOnline())return;
-        exterior.Next=Clock::now()+1s;
-        RequestPartyHome req;auto& e=req.Event;
-        e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
-        e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
-        e.Root=TradeProperties::FormKey{"hearthfires.esm",c.Plot}.Encode().c_str();
-        e.AccessOp=HomeLumber::ExteriorOperation;e.Visible=c.Encode().c_str();
-        world.GetTransport().Send(req);return;
+        if(workbench.Interrupted)return;
+        for(const auto& c:exterior.Pending)
+        {
+            if(c.Lease!=workbench.Nonce){conflict();ReleaseWorkbench(world);return;}
+            if(exterior.Confirmed.contains(c.Id()))continue;
+            if(c.Interior()&&!exterior.InteriorDone.contains(c.Id()))continue;
+            // Keep the actual readback even if a later choice replaces it.
+            const auto* evidence=&c;
+            if(c.LayoutSequence)
+                for(const auto& pending:exterior.Pending)
+                    if(pending.Plot==c.Plot&&pending.LayoutSequence>evidence->LayoutSequence)evidence=&pending;
+            if(c.ToggleSequence)
+                for(const auto& pending:exterior.Pending)
+                    if(pending.Plot==c.Plot&&pending.Marker==c.Marker&&pending.ToggleSequence>evidence->ToggleSequence)evidence=&pending;
+            const auto state=Workbench::ReadExterior(*evidence);
+            if(state!=Workbench::ExteriorState::Complete)continue;
+            exterior.Confirmed.insert(c.Id());workbench.Changed=Clock::now();
+            if(c.Trophy)exterior.TrophyApplied.insert(c.Id());
+        }
+        if(!workbench.Closing||!world.GetTransport().IsOnline()||
+            !lumber.Armed||lumber.Pending||lumber.Conflict||CityLogs()!=lumber.Last)return;
+        // Drain already queued native tails after menu exit. The quiet
+        // interval is not proof of an unobserved craft or a furniture timer.
+        const auto now=Clock::now();
+        if(now-workbench.Changed<1s)return;
+        if(exterior.Confirmed.size()!=exterior.Pending.size()||
+            (exterior.Pending.empty()&&lumber.Unsent<0))
+        {
+            if(now-workbench.Changed>=10s){conflict();ReleaseWorkbench(world);}
+            return;
+        }
+        if(exterior.Pending.empty()){workbench.Committed=true;return;}
+        const auto sequence=lumber.Unsent?stock->Next(exterior.Character):0;
+        HomeLumber::Construction c{exterior.Character,workbench.Nonce,workbench.BaseRevision,sequence,
+            static_cast<int32_t>(lumber.Unsent),exterior.Pending};
+        if(!c.Valid()||c.Encode().size()>HomeSnapshot::MaxBytes)
+        {conflict();ReleaseWorkbench(world);return;}
+        exterior.BatchBytes=c.Encode();exterior.Batch=std::move(c);exterior.UploadNext=0;exterior.Next={};
+        exteriorBusy.store(true,std::memory_order_release);return;
     }
+    if(!exterior.Pending.empty()){conflict();return;}
     if(workbench.Nonce)return;
     exterior.Ready=false;
     // Do not touch the native inventory/VM during the player's own build,
@@ -1852,6 +1928,7 @@ void UpdateLumber(World& world)
     if(!id)return;
     if(lumber.Campaign!=id->Save.Campaign||lumber.Character!=id->Save.Character)
     {
+        if(building){LumberConflict();return;}
         lumber={};lumber.Epoch=epoch;lumber.Campaign=id->Save.Campaign;lumber.Character=id->Save.Character;
     }
     const auto stock=CampaignAccess::Lumber(lumber.Campaign);
@@ -1865,7 +1942,7 @@ void UpdateLumber(World& world)
         if(lumber.Pending||lumber.Unsent||building){LumberConflict();return;}
         lumber.Armed=false;return;
     }
-    if(lumber.Conflict)return;
+    if(lumber.Conflict||workbench.Interrupted||workbench.Committed)return;
     if(lumber.Armed&&actual!=lumber.Last)
     {
         const auto delta=actual-lumber.Last;
@@ -1877,6 +1954,7 @@ void UpdateLumber(World& world)
             lumber.DebitLease=workbench.Nonce;
         }
         lumber.Unsent+=delta;lumber.Last=actual;
+        if(building)workbench.Changed=Clock::now();
         if(lumber.Unsent>INT32_MAX||lumber.Unsent< -INT32_MAX){LumberConflict();return;}
     }
     if(lumber.Pending)
@@ -1885,12 +1963,14 @@ void UpdateLumber(World& world)
         else if(stock->Next(lumber.Character)!=lumber.Pending->Sequence)
         {LumberConflict();return;}
     }
+    // Native workbench spends and effects are committed together after exit.
+    if(building){lumberBusy.store(true,std::memory_order_release);return;}
     if(!lumber.Pending&&lumber.Unsent)
     {
         const auto sequence=stock->Next(lumber.Character);
         if(!sequence){LumberConflict();return;}
         const auto delta=static_cast<int32_t>(lumber.Unsent);
-        if(delta<0&&!lumber.DebitLease){LumberConflict();return;}
+        if(delta<0){LumberConflict();return;}
         lumber.Pending=HomeLumber::Change{lumber.Character,sequence,delta,delta<0?lumber.DebitLease:0};
         lumber.Unsent=0;lumber.DebitLease=0;lumber.Next={};
     }
@@ -2279,7 +2359,7 @@ void Workbench::ObserveTrophy(uint32_t plot,uint32_t token,uint32_t part,uint32_
                 if(old!=c){exterior.Conflict=true;exterior.Ready=false;}
                 return;
             }
-        exterior.Pending.push_back(c);exterior.Ready=false;
+        exterior.Pending.push_back(c);exterior.Ready=false;workbench.Changed=Clock::now();
         exteriorBusy.store(true,std::memory_order_release);
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
@@ -2303,7 +2383,7 @@ void Workbench::ObserveRemodel(uint32_t plot,uint32_t token,uint32_t part,uint32
         HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,0,marker,false,part,0,0,0,0,true};
         if(!Workbench::DescribeRemodel(c))return;
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
-        exterior.Pending.push_back(c);exterior.Ready=false;
+        exterior.Pending.push_back(c);exterior.Ready=false;workbench.Changed=Clock::now();
         exteriorBusy.store(true,std::memory_order_release);
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
@@ -2345,7 +2425,7 @@ void Workbench::ObserveInterior(uint32_t plot,uint32_t token,uint32_t part,uint3
         HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,index,marker,false,part,0,0,room,variant};
         if(!HomeLumber::Valid(c))return;
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
-        exterior.Pending.push_back(c);exterior.Ready=false;
+        exterior.Pending.push_back(c);exterior.Ready=false;workbench.Changed=Clock::now();
         exteriorBusy.store(true,std::memory_order_release);
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
@@ -2396,7 +2476,7 @@ void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint
                 }
         }
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
-        exterior.Pending.push_back(c);exterior.Ready=false;
+        exterior.Pending.push_back(c);exterior.Ready=false;workbench.Changed=Clock::now();
         exteriorBusy.store(true,std::memory_order_release);
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
@@ -2410,7 +2490,7 @@ void Workbench::ObserveExterior(uint32_t plot,uint32_t token,uint32_t index,uint
         HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,index,marker};
         if(!HomeLumber::Valid(c))return;
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
-        exterior.Pending.push_back(c);exterior.Ready=false;
+        exterior.Pending.push_back(c);exterior.Ready=false;workbench.Changed=Clock::now();
         exteriorBusy.store(true,std::memory_order_release);
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
@@ -3355,7 +3435,7 @@ bool HomeInstance::NativeGuestResident(uint32_t source,uint32_t base) noexcept
 }
 void HomeInstance::ForgetOriginalVisit() noexcept
 {
-    if (World::Exists()) ReleaseWorkbench(World::Get()); else workbench={};
+    if (World::Exists()) ReleaseWorkbench(World::Get(),true); else workbench={};
     constructionTrack={};
     if (visit.Native) {visit={};activeHomeRoute.store(0);projectedRoot.store(0);}
     originalGuestCell.store(0);previousGuestCell.store(0);linkedNext.reset();lastResumeDigest.clear();resumePoll={};seat={};

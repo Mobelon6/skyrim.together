@@ -31,7 +31,7 @@ struct Claim
     uint64_t Location{},Group{}; // Group is assigned by the server, not the client.
     bool operator==(const Claim&) const=default;
 };
-struct Lease {Claim Who;Clock::time_point Until;};
+struct Lease {Claim Who;Clock::time_point Until;uint32_t ConstructionRevision{};};
 using Key=std::tuple<uint64_t,uint32_t,std::string>;
 struct Table
 {

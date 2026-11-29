@@ -2723,7 +2723,7 @@ assert 'ObserveExteriorNative(apThis,stackArgument)' in city_vm
 assert 'BSFixedString scope("BYOHHouseScript"),method("BuildHouseExteriorPart")' in city_vm
 assert 'b.Holding->AddObjectToContainer(b.Token,nullptr,1,nullptr)' in city_vm
 assert 'b.Holding->RemoveItem(b.Token,1,ITEM_REMOVE_REASON::kRemove,nullptr,player)' in city_vm
-assert 'HomeLumber::PublishExterior(link.Journal,*c)' in (code/'server/Services/PartyHome.cpp').read_text()
+assert 'HomeLumber::PublishConstruction(CampaignAccess::Authority().Journal,*c)' in (code/'server/Services/PartyHome.cpp').read_text()
 assert 'UpdateExterior(m_world)' in city_client
 
 
@@ -3346,3 +3346,57 @@ assert 'RoomHoldingChests",object' in city_vm and 'Room01RemodelDisableList",obj
 assert 'vm->ForEachBoundObject(handle,&probe)' in city_vm
 assert 'NativeTrade::EstateInteriorContainer(pObject)' in (code/'client/Services/Generic/ObjectService.cpp').read_text()
 print('PASS native estate admission and existing shared ledger binding (actual game VM not executed)',flush=True)
+
+
+run('atomic Hearthfire session: complete commit, partial journal, retry, conflict, concurrent credit and restart',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace L=HomeLumber;namespace C=HomeCityPurchase;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-atomic-build";
+ std::filesystem::remove_all(root);
+ CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& p=C::Plots[0];assert(C::Publish(j,{p.Cell,0,5000,11,C::Action::Reserve}));
+ auto owned=C::Read(j,p.Cell);assert(owned&&C::Publish(j,{p.Cell,owned->Revision,5000,11,C::Action::Confirm}));
+ const auto base=L::Read(j);assert(base&&base->Count==20);
+ L::Exterior one{11,99,p.EstateQuest,0x100,0,0x200};
+ L::Exterior two{11,99,p.EstateQuest,0x101,1,0x201};
+ L::Construction c{11,99,base->Revision,1,-7,{one,two}};
+ auto decoded=L::DecodeConstruction(c.Encode());assert(c.Valid()&&decoded&&decoded->Encode()==c.Encode());
+ auto bad=c;bad.Builds.clear();assert(!L::PublishConstruction(j,bad));
+ bad=c;bad.Builds[1].Marker=one.Marker;assert(!L::PublishConstruction(j,bad));
+ // Fragments persisted before a crash are not a debit or a build.
+ auto head=j.Current();auto bytes=c.Encode();
+ assert(j.Append(head,{L::ConstructionPart(head.Revision+1,0),"home-construction-part-v1",bytes})==CampaignJournal::Result::Committed);
+ auto state=L::Read(j);assert(state&&state->Count==20&&state->ExteriorBuilds.empty());
+ CampaignJournal::Journal resumed;assert(resumed.Open(root,17,"test",false));
+ assert(L::Publish(resumed,{22,1,5,0})); // peer bought logs while menu was open
+ assert(L::PublishConstruction(resumed,c));state=L::Read(resumed);
+ assert(state&&state->Count==18&&state->ExteriorBuilds.size()==2&&state->Has({11,1,-7,99}));
+ const auto committed=resumed.Current();assert(L::PublishConstruction(resumed,c)&&resumed.Current()==committed);
+ bad=c;bad.Delta=-8;assert(!L::PublishConstruction(resumed,bad));
+ bad=c;bad.Lease=100;for(auto& build:bad.Builds)build.Lease=100;
+ assert(!L::PublishConstruction(resumed,bad)); // old base cannot admit a second batch
+ CampaignJournal::Journal reload;assert(reload.Open(root,17,"test",false));
+ state=L::Read(reload);assert(state&&state->Count==18&&state->ExteriorBuilds.size()==2&&
+    state->ConstructionReceipts.at(c.Id())==HomeSnapshot::Digest(c.Encode()));
+ L::Exterior third{22,100,p.EstateQuest,0x102,2,0x202};
+ L::Construction zero{22,100,state->Revision,0,0,{third}};
+ assert(L::PublishConstruction(reload,zero));state=L::Read(reload);
+ assert(state&&state->Count==18&&state->ExteriorBuilds.size()==3&&state->Next(22)==2);
+ // A real multi-part commit retains the full order, including zero-log furniture.
+ L::Construction many{22,101,state->Revision,2,-1,{}};
+ for(uint32_t n=3;n<100;++n)
+    many.Builds.push_back({22,101,p.EstateQuest,0x100+n,n,0x200+n});
+ assert(many.Encode().size()>HomeSnapshot::PartBytes&&L::PublishConstruction(reload,many));
+ state=L::Read(reload);assert(state&&state->Count==17&&state->ExteriorBuilds.size()==100);
+ CampaignJournal::Journal again;assert(again.Open(root,17,"test",false));
+ state=L::Read(again);assert(state&&state->Count==17&&state->ExteriorBuilds.back()==many.Builds.back());
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'if(c->Delta<0)return; // construction debits require the atomic batch' in (code/'server/Services/PartyHome.cpp').read_text()
+assert 'if(e.AccessOp==HomeLumber::ExteriorOperation)return;' in (code/'server/Services/PartyHome.cpp').read_text()
+assert 'stock->ConstructionReceipts.find(c.Id())' in city_client
+assert 'workbench.Interrupted=true;workbench.Closing=true;' in city_client
+print('PASS atomic construction journal and interrupted-session protection (native completion still requires game test)',flush=True)

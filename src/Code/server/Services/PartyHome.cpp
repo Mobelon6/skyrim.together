@@ -46,6 +46,54 @@ std::optional<GameId> WorkbenchForm(World& world,std::string_view raw)
     return {};
 }
 HomeSeatLeases::Table seats;
+struct ConstructionUpload
+{
+    uint64_t Campaign{},Character{},Connection{},Location{},Nonce{};
+    uint32_t Base{};
+    Clock::time_point Until;
+    HomeSnapshot::Upload Data;
+};
+std::map<uint32_t,ConstructionUpload> constructionUploads;
+void ConstructionPart(Player& owner,const PartyHome& e)
+{
+    if(e.House||e.Owner||e.AccessRight||!e.AccessGuest||!e.AccessRevision||!e.SnapshotParts||
+        !e.SnapshotDigest||e.SnapshotPart>=e.SnapshotParts||!owner.GetCharacter()||
+        !owner.GetParty().JoinedPartyId)return;
+    const auto group=uint64_t(*owner.GetParty().JoinedPartyId)+1;
+    const auto now=Clock::now();
+    if(!seats.HoldsConstruction(group,owner.GetId(),uint64_t(owner.GetConnectionId()),
+        e.AccessGuest,owner.LocationEpoch(),now))return;
+    const auto lease=seats.Seats.find(HomeSeatLeases::Key{group,HomeSeatLeases::ConstructionScope,std::string{}});
+    if(lease==seats.Seats.end()||lease->second.ConstructionRevision!=e.AccessRevision)return;
+    const auto character=CampaignAccess::Character(owner);
+    if(!character||character!=e.Character)return;
+    std::erase_if(constructionUploads,[&](const auto& entry){return entry.second.Until<=now;});
+    if(!e.SnapshotPart)
+    {
+        if(!constructionUploads.contains(owner.GetId())&&constructionUploads.size()>=16)return;
+        constructionUploads[owner.GetId()]={e.Campaign,character,uint64_t(owner.GetConnectionId()),
+            owner.LocationEpoch(),e.AccessGuest,e.AccessRevision,now+std::chrono::seconds(30),{}};
+    }
+    auto found=constructionUploads.find(owner.GetId());
+    if(found==constructionUploads.end())return;
+    auto& u=found->second;
+    if(u.Campaign!=e.Campaign||u.Character!=character||u.Connection!=uint64_t(owner.GetConnectionId())||
+        u.Location!=owner.LocationEpoch()||u.Nonce!=e.AccessGuest||u.Base!=e.AccessRevision||
+        !u.Data.Add(e.SnapshotDigest,e.SnapshotParts,e.SnapshotPart,{e.Visible.data(),e.Visible.size()}))
+    {constructionUploads.erase(found);return;}
+    u.Until=now+std::chrono::seconds(30);
+    if(u.Data.Next!=u.Data.Parts)return;
+    if(u.Data.Complete())
+        if(const auto c=HomeLumber::DecodeConstruction(u.Data.Bytes);c&&c->Character==character&&
+            c->Lease==u.Nonce&&c->Base==u.Base)
+        {
+            bool valid=true;
+            for(const auto& build:c->Builds)if(build.Trophy&&
+                lease->second.Who.Ref!=TradeProperties::FormKey{"hearthfires.esm",build.Marker}.Encode())valid=false;
+            if(valid)HomeLumber::PublishConstruction(CampaignAccess::Authority().Journal,*c);
+        }
+    constructionUploads.erase(found);
+}
 // Transient evidence; only admitted returns enter the construction journal.
 std::map<std::pair<uint64_t,uint32_t>,HomeStewardArrival::Cohort> stewardCohorts;
 void StewardPresence(World& world,Player& owner,const PartyHome& e)
@@ -165,7 +213,12 @@ void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
     r.Owner=owner.GetId();r.Root=e.Root;r.Visible=e.Visible;r.House=e.House;
     r.AccessOp=HomeSeatLeases::WorkbenchOperation;r.AccessGuest=e.AccessGuest;
     r.AccessRevision=e.AccessRight;r.AccessRight=stale?2u:granted?1u:0u;
-    if(construction&&e.AccessRight==1&&granted){r.SnapshotDigest=stock->Revision;r.SnapshotPart=stock->Count;}
+    if(construction&&e.AccessRight==1&&granted)
+    {
+        auto& admitted=seats.Seats.at(HomeSeatLeases::Key{uint64_t(*party)+1,HomeSeatLeases::ConstructionScope,std::string{}});
+        if(!admitted.ConstructionRevision)admitted.ConstructionRevision=stock->Revision;
+        r.SnapshotDigest=admitted.ConstructionRevision;r.SnapshotPart=stock->Count;
+    }
     owner.Send(reply);
 }
 }
@@ -239,20 +292,15 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
             }
             auto root=TradeProperties::DecodeForm({e.Root.data(),e.Root.size()});
             if (!root || !root->Valid()) return;
-            if(e.AccessOp==HomeLumber::ExteriorOperation)
+            if(e.AccessOp==HomeLumber::ConstructionOperation)
             {
-                if(!shared||e.House||e.Owner||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||
-                    e.AccessRevision||e.AccessGuest||e.AccessRight||root->Plugin!="hearthfires.esm"||
-                    !owner->GetCharacter()||!owner->GetParty().JoinedPartyId)return;
-                const auto c=HomeLumber::DecodeExterior({e.Visible.data(),e.Visible.size()});
-                const auto character=CampaignAccess::Character(*owner);
-                if(!c||c->Plot!=root->Local||!character||c->Character!=character||character!=e.Character)return;
-                if(HomeLumber::RecordedExterior(link.Journal,*c))return;
-                if(!seats.HoldsConstruction(uint64_t(*owner->GetParty().JoinedPartyId)+1,
-                    owner->GetId(),uint64_t(owner->GetConnectionId()),c->Lease,owner->LocationEpoch(),Clock::now(),
-                    c->Trophy?TradeProperties::FormKey{"hearthfires.esm",c->Marker}.Encode():std::string{}))return;
-                HomeLumber::PublishExterior(link.Journal,*c);return;
+                if(shared&&root->Plugin=="hearthfires.esm"&&root->Local==HomeCityPurchase::Logs)
+                    ConstructionPart(*owner,e);
+                return;
             }
+            // Legacy rows remain readable, but new construction effects
+            // cannot be admitted separately from the workbench transaction.
+            if(e.AccessOp==HomeLumber::ExteriorOperation)return;
             if(e.AccessOp==HomeLumber::Operation)
             {
                 if(!shared||e.House||e.Owner||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||
@@ -265,8 +313,7 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
                 // A delivered receipt is idempotent even if the native menu
                 // has since closed. A new debit requires the current lease.
                 if(HomeLumber::Recorded(link.Journal,*c))return;
-                if(c->Delta<0&&!seats.HoldsConstruction(uint64_t(*owner->GetParty().JoinedPartyId)+1,
-                    owner->GetId(),uint64_t(owner->GetConnectionId()),c->Lease,owner->LocationEpoch(),Clock::now()))return;
+                if(c->Delta<0)return; // construction debits require the atomic batch
                 HomeLumber::Publish(link.Journal,*c);return;
             }
             if (shared&&e.AccessOp!=10) return; // no private registration/visit in transition campaign

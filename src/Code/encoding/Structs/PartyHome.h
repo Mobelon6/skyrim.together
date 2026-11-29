@@ -15,7 +15,9 @@ struct PartyHome
     // echoes the action. Construction acquire carries stock revision in
     // SnapshotDigest; grant echoes revision/count in SnapshotDigest/Part;
     // result 2 means stale stock. No campaign or other snapshot fields.
-    // AccessOp 13: authenticated HomeLumber change in Visible. Same wire layout.
+    // AccessOp 13: authenticated positive HomeLumber change in Visible.
+    // AccessOp 16: atomic construction upload; AccessGuest lease, AccessRevision
+    // grant revision, SnapshotDigest/Part/Parts bounded payload fragments.
     uint32_t AccessOp{}, AccessRevision{}, AccessRight{};
     uint64_t AccessGuest{};
     TiltedPhoques::String Profile{}, Credential{}, Root{};
