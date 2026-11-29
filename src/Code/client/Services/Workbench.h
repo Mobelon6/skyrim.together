@@ -24,6 +24,8 @@ void ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint32_t finish
 void ObserveInterior(uint32_t plot,uint32_t token,uint32_t part,uint32_t room,
     uint32_t variant,uint32_t index,uint32_t marker,uint64_t epoch,bool completed) noexcept;
 bool FinishInteriorContext(const HomeLumber::Exterior&) noexcept;
+bool DescribeRemodel(HomeLumber::Exterior&) noexcept;
+void ObserveRemodel(uint32_t plot,uint32_t token,uint32_t part,uint32_t marker,uint64_t epoch) noexcept;
 bool OrdinaryRoute(const TESObjectREFR*) noexcept;
 bool Owns(const TESObjectREFR*) noexcept;
 // Called only for a local, non-replayed ordinary activation.

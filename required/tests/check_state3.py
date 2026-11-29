@@ -2789,7 +2789,7 @@ assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.v
 assert 'ObserveStructureNative(apThis,stackArgument)' in city_vm
 assert 'ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest' in city_vm
 assert 'EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")' in city_vm
-assert '(c.Structure||c.Interior())&&exterior.StructureDone!=c.Id()' in city_client
+assert '(c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id()' in city_client
 
 # Execute actual readback and dispatch argument construction against small
 # native stubs. This does not execute the game's scripts or VM ABI.
@@ -2797,14 +2797,14 @@ structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(
 interior_args=extract('client/Games/Misc/BSScript.cpp','struct InteriorArguments final', '// Only the native room-1')
 structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
 run('structural stage readback and original master argument order',headers+'''
-namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0;bool Interior()const{return Room!=0;}};}
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0;bool Remodel=false;bool Interior()const{return Room!=0;}};}
 namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
 struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
 struct Ref{bool disabled=true;int count=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void*){return count;}} marker,holding,player;
 struct PlayerCharacter{static Ref* Get(){return &player;}};
-struct ExteriorBinding{TESQuest* Quest{};Ref* Marker{};Ref* Holding{};void* Token{};bool InTrigger{};};
-bool resolved=true,inTrigger=false;
-bool ResolveExterior(const HomeLumber::Exterior&,ExteriorBinding& b){b={&quest,&marker,&holding,nullptr,inTrigger};return resolved;}
+struct ExteriorBinding{TESQuest* Quest{};Ref* Marker{};Ref* Holding{};void* Token{};bool InTrigger{},Remodeled{};};
+bool resolved=true,inTrigger=false,remodeled=false;
+bool ResolveExterior(const HomeLumber::Exterior&,ExteriorBinding& b){b={&quest,&marker,&holding,nullptr,inTrigger,remodeled};return resolved;}
 namespace Memory{void Free(void* p){::operator delete(p);}}
 namespace BSScript{
  struct Variable{int value=-1;bool none=false;void Set(int v){value=v;none=false;}void Clear(){none=true;}};
@@ -2832,6 +2832,12 @@ int main(){
  marker.disabled=true;assert(Workbench::ReadExterior(e)==E::Unknown);
  InteriorArguments interior(2,e);assert(interior.Prepare(out)&&out.size==4&&out.vars[0].value==2&&
     out.vars[1].value==47&&out.vars[2].none&&out.vars[3].value==3);
+ e.Room=0;e.Remodel=true;inTrigger=false;holding.count=0;marker.disabled=false;
+ assert(Workbench::ReadExterior(e)==E::Missing);
+ remodeled=true;assert(Workbench::ReadExterior(e)==E::Unknown); // flag alone is insufficient
+ marker.disabled=true;assert(Workbench::ReadExterior(e)==E::NeedsToken);
+ holding.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
+ remodeled=false;assert(Workbench::ReadExterior(e)==E::Unknown); // token alone is insufficient
 }
 ''')
 
@@ -2874,3 +2880,39 @@ assert 'ObserveInteriorNative(apThis,stackArgument)' in city_vm
 assert 'else if(exterior.InteriorSeen==c.Id())exterior.StructureDone=c.Id();' in city_client
 assert 'c.Interior()&&!exterior.InteriorDone.contains(c.Id())' in city_client
 assert 'Workbench::FinishInteriorContext(c)' in city_client
+
+
+# The same original marker can first be enabled by construction, then
+# disabled by remodel. Journal identity is the one irreversible remodel
+# of this plot, not another furniture or structural marker.
+run('Hearthfire remodel ordered receipt, historical marker reuse and reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-remodel-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ const L::Exterior structure{11,7,plot.EstateQuest,0x100,9,0x200,true,47,0,0};
+ const L::Exterior a{11,7,plot.EstateQuest,0x101,2,0x201,false,47,0,0,1,1};
+ const L::Exterior remodel{11,7,plot.EstateQuest,0x102,9,0x200,false,3,0,0,0,0,true};
+ const L::Exterior b{11,8,plot.EstateQuest,0x103,3,0x202,false,48,0,0,1,2};
+ assert(L::DecodeExterior(remodel.Encode())==remodel);
+ assert(L::PublishExterior(j,structure)&&L::PublishExterior(j,a)&&L::PublishExterior(j,remodel));
+ auto head=j.Current();assert(L::PublishExterior(j,remodel)&&j.Current()==head);
+ auto bad=remodel;bad.Token++;assert(!L::PublishExterior(j,bad));
+ bad=remodel;bad.Room=1;assert(!L::Valid(bad));
+ bad=a;bad.Token++;bad.Index++;bad.Marker=0x203;assert(!L::PublishExterior(j,bad));
+ assert(L::PublishExterior(j,b));
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ auto stock=L::Read(reopened);assert(stock&&stock->ExteriorBuilds.size()==4&&stock->Count==20);
+ assert(*stock->RemodelFor(plot.EstateQuest)==remodel&&*stock->FindExterior(a)==a&&*stock->FindExterior(b)==b);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'BSFixedString scope("BYOHHouseScript"),method("RemodelEntryRoom")' in city_vm
+assert 'ObserveRemodelNative(apThis,stackArgument)' in city_vm
+assert 'if(e.Remodel&&e.Marker!=actual)return false;' in city_vm
+assert 'stock->RemodelFor(c.Plot)' in city_client

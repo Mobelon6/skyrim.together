@@ -22,6 +22,7 @@ struct Exterior
     // Interior lists are scoped by the actual native room and variant.
     // 0 variant = unused (rooms 2..12), 1 = A, 2 = B.
     uint32_t Room{},Variant{};
+    bool Remodel{};
     bool Interior()const{return Room!=0;}
     uint32_t RoomListIndex()const{return Room==1?Variant-1:Room;}
     std::string RoomEnableProperty()const
@@ -33,6 +34,7 @@ struct Exterior
     bool operator==(const Exterior&) const=default;
     std::string Id()const
     {
+        if(Remodel)return "home-remodel-"+std::to_string(Plot);
         if(Interior())return "home-interior-"+std::to_string(Plot)+"-"+std::to_string(Room)+"-"+
             std::to_string(Variant)+"-"+std::to_string(Token);
         return std::string(Structure?"home-structure-":"home-exterior-")+std::to_string(Plot)+"-"+std::to_string(Token);
@@ -40,13 +42,14 @@ struct Exterior
     std::string Encode()const
     {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
         std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker)+
-        (Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
+        (Remodel?" remodel "+std::to_string(PartId):Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
         Interior()?" interior "+std::to_string(PartId)+" "+std::to_string(Room)+" "+std::to_string(Variant):"");}
 };
 inline bool Valid(const Exterior& c)
 {return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
     c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker&&
-    (c.Structure?(!c.Room&&!c.Variant&&c.Index<1024&&c.PartId<=INT32_MAX&&c.Finish<=12&&c.Start<=12):
+    (c.Remodel?(!c.Structure&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&c.Index<128&&c.PartId<=INT32_MAX):
+        c.Structure?(!c.Room&&!c.Variant&&c.Index<1024&&c.PartId<=INT32_MAX&&c.Finish<=12&&c.Start<=12):
         c.Interior()?(c.Room<=12&&c.Index<128&&c.PartId<=INT32_MAX&&!c.Finish&&!c.Start&&
             (c.Room==1?(c.Variant==1||c.Variant==2):c.Variant==0)):
         (c.Index<128&&!c.PartId&&!c.Finish&&!c.Start&&!c.Variant));}
@@ -60,6 +63,11 @@ inline std::optional<Exterior> DecodeExterior(std::string_view raw)
         {
             if(!(in>>c.PartId>>c.Finish>>c.Start))return {};
             c.Structure=true;
+        }
+        else if(extra=="remodel")
+        {
+            if(!(in>>c.PartId))return {};
+            c.Remodel=true;
         }
         else if(extra=="interior")
         {
@@ -99,16 +107,23 @@ struct State
     const Exterior* FindExterior(const Exterior& c)const
     {
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant)return &old;
+            if(old.Plot==c.Plot&&old.Remodel==c.Remodel&&
+                (c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant)))return &old;
         return nullptr;
     }
     bool ApplyExterior(const Exterior& c)
     {
         if(!Valid(c)||FindExterior(c))return false;
+        if(c.Room==1&&c.Variant==1&&RemodelFor(c.Plot))return false;
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&((old.Structure==c.Structure&&old.Room==c.Room&&
+            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&((old.Structure==c.Structure&&old.Room==c.Room&&
                 old.Variant==c.Variant&&old.Index==c.Index)||old.Marker==c.Marker))return false;
         ExteriorBuilds.push_back(c);return true;
+    }
+    const Exterior* RemodelFor(uint32_t plot)const
+    {
+        for(const auto& c:ExteriorBuilds)if(c.Remodel&&c.Plot==plot)return &c;
+        return nullptr;
     }
     bool Has(const Change& c)const
     {

@@ -1719,6 +1719,16 @@ void UpdateExterior(World& world)
     for(const auto& c:stock->ExteriorBuilds)
     {
         using E=Workbench::ExteriorState;
+        // The native remodel intentionally disables old room-1A furniture.
+        // Never replay it after the corresponding remodel was applied.
+        if(c.Room==1&&c.Variant==1)
+            if(const auto* remodel=stock->RemodelFor(c.Plot))
+            {
+                const auto remodeled=Workbench::ReadExterior(*remodel);
+                if(remodeled==E::Complete||
+                    (remodeled==E::NeedsToken&&exterior.Dispatched==remodel->Id()&&
+                     exterior.StructureDone==remodel->Id()))continue;
+            }
         if(c.Interior()&&exterior.Dispatched==c.Id()&&exterior.StructureDone==c.Id()&&
             !Workbench::FinishInteriorContext(c))return;
         const auto state=Workbench::ReadExterior(c);
@@ -1726,7 +1736,7 @@ void UpdateExterior(World& world)
         {
             if(exterior.Dispatched==c.Id())
             {
-                if((c.Structure||c.Interior())&&exterior.StructureDone!=c.Id())return;
+                if((c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id())return;
                 exterior.Dispatched.clear();exterior.StructureDone.clear();exterior.InteriorSeen.clear();
                 exteriorBusy.store(false,std::memory_order_release);
             }
@@ -1738,7 +1748,7 @@ void UpdateExterior(World& world)
             exteriorBusy.store(true,std::memory_order_release);
             // Do not create the structural token while original room
             // effects are still running, or infer success from an old marker.
-            if((c.Structure||c.Interior())&&exterior.StructureDone!=c.Id())
+            if((c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id())
             {
                 if(exterior.Dispatched!=c.Id())conflict();
                 return;
@@ -2136,6 +2146,30 @@ void ObserveEstateConstruction(World& world)
 }
 }
 
+void Workbench::ObserveRemodel(uint32_t plot,uint32_t token,uint32_t part,uint32_t marker,uint64_t epoch) noexcept
+{
+    try
+    {
+        if(epoch!=ScriptedTravelEpoch()||epoch!=exterior.Epoch||!exterior.Character)return;
+        if(!token)
+        {
+            if(exterior.Dispatched.empty())return;
+            const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+            if(!stock)return;
+            const auto* c=stock->RemodelFor(plot);
+            if(c&&c->Id()==exterior.Dispatched&&c->PartId==part&&c->Marker==marker)
+                exterior.StructureDone=c->Id();
+            return;
+        }
+        if(!workbench.Started||!workbench.Construction||!workbench.Nonce)return;
+        HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,0,marker,false,part,0,0,0,0,true};
+        if(!Workbench::DescribeRemodel(c))return;
+        for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
+        exterior.Pending.push_back(c);exterior.Ready=false;
+        exteriorBusy.store(true,std::memory_order_release);
+    }
+    catch (...) {exterior.Conflict=true;exterior.Ready=false;}
+}
 void Workbench::ObserveInterior(uint32_t plot,uint32_t token,uint32_t part,uint32_t room,
     uint32_t variant,uint32_t index,uint32_t marker,uint64_t epoch,bool completed) noexcept
 {
