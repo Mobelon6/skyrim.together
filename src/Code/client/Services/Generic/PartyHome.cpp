@@ -1701,7 +1701,14 @@ void UpdateExterior(World& world)
         if(!workbench.Started||!workbench.Construction||workbench.Nonce!=c.Lease)
         {conflict();return;}
         if(c.Interior()&&!exterior.InteriorDone.contains(c.Id()))return;
-        if(Workbench::ReadExterior(c)!=Workbench::ExteriorState::Complete)return;
+        // A later native plan selection can replace the token before
+        // this earlier receipt reaches the host. Both master tails were
+        // observed; verify the newest local choice, then publish in order.
+        const auto* evidence=&c;
+        if(c.LayoutSequence)
+            for(const auto& pending:exterior.Pending)
+                if(pending.Plot==c.Plot&&pending.LayoutSequence>evidence->LayoutSequence)evidence=&pending;
+        if(Workbench::ReadExterior(*evidence)!=Workbench::ExteriorState::Complete)return;
         if(Clock::now()<exterior.Next||!world.GetTransport().IsOnline())return;
         exterior.Next=Clock::now()+1s;
         RequestPartyHome req;auto& e=req.Event;
@@ -1719,6 +1726,13 @@ void UpdateExterior(World& world)
     for(const auto& c:stock->ExteriorBuilds)
     {
         using E=Workbench::ExteriorState;
+        // Addition layout choices are replaceable previews. Preserve
+        // the journal order, but don't recreate superseded choices.
+        if(c.LayoutSequence&&exterior.Dispatched!=c.Id())
+        {
+            const auto* latest=stock->LatestLayout(c.Plot);
+            if(latest&&latest->LayoutSequence!=c.LayoutSequence)continue;
+        }
         // The native remodel intentionally disables old room-1A furniture.
         // Never replay it after the corresponding remodel was applied.
         if(c.Room==1&&c.Variant==1)
@@ -2212,7 +2226,7 @@ void Workbench::ObserveInterior(uint32_t plot,uint32_t token,uint32_t part,uint3
     }
     catch (...) {exterior.Conflict=true;exterior.Ready=false;}
 }
-void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint32_t finish,uint32_t start,uint64_t epoch) noexcept
+void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint32_t finish,uint32_t start,uint64_t epoch,bool layout) noexcept
 {
     try
     {
@@ -2224,12 +2238,25 @@ void Workbench::ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint
             if(!stock)return;
             for(const auto& c:stock->ExteriorBuilds)
                 if(c.Structure&&c.Id()==exterior.Dispatched&&c.Plot==plot&&c.PartId==part&&
-                    c.Finish==finish&&c.Start==start)
+                    c.Finish==finish&&c.Start==start&&bool(c.LayoutSequence)==layout)
                 {exterior.StructureDone=c.Id();return;}
             return;
         }
         if(!workbench.Started||!workbench.Construction||!workbench.Nonce)return;
         HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,0,0,true,part,finish,start};
+        if(layout)
+        {
+            const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+            if(!stock)return;
+            c.LayoutSequence=stock->NextLayout(plot);
+            if(!c.LayoutSequence)return;
+            for(const auto& pending:exterior.Pending)
+                if(pending.Plot==plot&&pending.LayoutSequence>=c.LayoutSequence)
+                {
+                    if(pending.LayoutSequence==UINT32_MAX)return;
+                    c.LayoutSequence=pending.LayoutSequence+1;
+                }
+        }
         if(!Workbench::DescribeStructure(c))return;
         for(const auto& old:exterior.Pending)if(old.Id()==c.Id())return;
         exterior.Pending.push_back(c);exterior.Ready=false;

@@ -966,12 +966,12 @@ bool StructureRecipe(BSScript::IVirtualMachine* vm,BoundScript& recipe,const Hom
     return ExactInt(vm,recipe,"ID",e.PartId)&&ExactInt(vm,recipe,"FinishRoomID",e.Finish)&&
         ExactInt(vm,recipe,"StartRoomID",e.Start)&&
         vm->GetPropertyValue(recipe.Value,"bDisableAdditionLayouts",layout)&&
-        layout.type==BSScript::Variable::kBoolean&&!layout.data.b&&
-        EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2");
+        layout.type==BSScript::Variable::kBoolean&&layout.data.b==bool(e.LayoutSequence)&&
+        (e.LayoutSequence|| (EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")));
 }
 struct StructureObservation
 {
-    uint32_t Plot{},Token{},Part{},Finish{},Start{};uint64_t Epoch{};
+    uint32_t Plot{},Token{},Part{},Finish{},Start{};uint64_t Epoch{};bool Layout{};
 };
 std::optional<StructureObservation> ObserveStructureNative(BSScript::NativeFunctionBase* function,void* argument)
 {
@@ -1002,7 +1002,8 @@ std::optional<StructureObservation> ObserveStructureNative(BSScript::NativeFunct
     };
     const auto location=integer(0,2),part=integer(1,INT32_MAX),finish=integer(3,12),start=integer(4,12);
     const auto* layout=ExteriorArg(master,5);
-    if(!location||!part||!finish||!start||!layout||layout->type!=BSScript::Variable::kBoolean||layout->data.b)return {};
+    if(!location||!part||!finish||!start||!layout||layout->type!=BSScript::Variable::kBoolean||
+        (layout->data.b&&(*finish||*start)))return {};
     const auto* formArg=ExteriorArg(master,2);
     if(!formArg)return {};
     uint32_t tokenId=0;
@@ -1020,7 +1021,7 @@ std::optional<StructureObservation> ObserveStructureNative(BSScript::NativeFunct
     // A replay supplies None to the verified master ID lookup. It can
     // acknowledge only the corresponding outstanding client dispatch.
     return StructureObservation{HomeCityPurchase::Plots[*location].EstateQuest,tokenId,*part,*finish,*start,
-        ScriptedTravelEpoch()};
+        ScriptedTravelEpoch(),layout->data.b};
 }
 struct RemodelObservation
 {
@@ -1203,6 +1204,42 @@ bool ResolveConstruction(HomeLumber::Exterior& e,ExteriorBinding& out,bool descr
         while(index<list->ArrayOfForms.length&&list->ArrayOfForms[index]!=form)++index;
         if(index==list->ArrayOfForms.length||(!describe&&e.Index!=index))return false;
         if(describe)e.Index=index;
+        if(e.LayoutSequence)
+        {
+            // The master replaces the selected plan, not the original
+            // crafted form. Read its paired token from the actual lists.
+            auto* choices=static_cast<BGSListForm*>(ScriptPropertyForm(vm,building,"BYOHHouseBuildingAdditionLayoutList",0x5B));
+            auto* tokens=static_cast<BGSListForm*>(ScriptPropertyForm(vm,building,"BYOHHouseBuildingAdditionLayoutTOKENList",0x5B));
+            if(!choices||!tokens||choices->iScriptAddedFormCount||tokens->iScriptAddedFormCount||
+                !choices->ArrayOfForms.data||!tokens->ArrayOfForms.data||
+                !choices->ArrayOfForms.length||choices->ArrayOfForms.length>128||
+                choices->ArrayOfForms.length!=tokens->ArrayOfForms.length)return false;
+            uint32_t i=0;
+            while(i<choices->ArrayOfForms.length&&choices->ArrayOfForms[i]!=form)++i;
+            if(i==choices->ArrayOfForms.length)return false;
+            auto* selected=tokens->ArrayOfForms[i];
+            if(!selected||selected==form||static_cast<uint32_t>(selected->formType)!=32||
+                dlc->GetFormId(selected->formID&0xFFFFFFu)!=selected->formID)return false;
+            // Any extra source-event removal must already be included in
+            // the master's own list cleanup; otherwise don't claim replay.
+            for(const auto* property:{"RemoveItem","RemoveItem2"})
+            {
+                if(EmptyProperty(vm,recipe,property))continue;
+                auto* removed=ScriptPropertyForm(vm,recipe,property,32);
+                if(!removed)return false;
+                bool found=false;
+                for(uint32_t j=0;j<choices->ArrayOfForms.length;++j)
+                    if(choices->ArrayOfForms[j]==removed||tokens->ArrayOfForms[j]==removed){found=true;break;}
+                if(!found)return false;
+            }
+            BSScript::Variable min,max;
+            if(!vm->GetPropertyValue(house.Value,"AdditionLayoutIndexMin",min)||
+                !vm->GetPropertyValue(house.Value,"AdditionLayoutIndexMax",max)||
+                min.type!=BSScript::Variable::kInteger||max.type!=BSScript::Variable::kInteger||
+                min.data.i<0||max.data.i<min.data.i||e.Index<uint32_t(min.data.i)||e.Index>uint32_t(max.data.i))return false;
+            token=Cast<TESBoundObject>(selected);
+            if(!token)return false;
+        }
     }
     bool remodeled=false;
     if(e.Remodel)
@@ -1250,6 +1287,31 @@ bool ResolveConstruction(HomeLumber::Exterior& e,ExteriorBinding& out,bool descr
 }
 bool ResolveExterior(const HomeLumber::Exterior& e,ExteriorBinding& out)
 {auto copy=e;return ResolveConstruction(copy,out);}
+// The native layout master removes selection tokens from PlayerRef even
+// when the target plot's trigger is inactive. Don't disturb a different
+// plot's active native crafting context.
+bool LayoutReplayAvailable(const HomeLumber::Exterior& e,const ExteriorBinding& b)
+{
+    auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if(!dlc||!b.Vm)return false;
+    for(const auto& plot:HomeCityPurchase::Plots)
+    {
+        if(plot.EstateQuest==e.Plot)continue;
+        auto* quest=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(plot.EstateQuest)));
+        if(!quest)return false;
+        if(quest->IsStopped())continue;
+        const auto h=HouseHandle(b.Vm,quest);BoundScript house,trigger;
+        if(!h||!b.Vm->FindBoundObject(h,"BYOHHouseScript",house.Value)||
+            !house.Value||house.Value->GetHandle()!=h)return false;
+        const auto gh=ScriptPropertyHandle(b.Vm,house,"HouseCraftingTrigger");
+        if(!gh||!b.Vm->FindBoundObject(gh,"BYOHHouseCraftingTriggerScript",trigger.Value)||
+            !trigger.Value||trigger.Value->GetHandle()!=gh)return false;
+        BSScript::Variable active;
+        if(!b.Vm->GetPropertyValue(trigger.Value,"bPlayerInTrigger",active)||
+            active.type!=BSScript::Variable::kBoolean||active.data.b)return false;
+    }
+    return true;
+}
 bool StructureStages(const HomeLumber::Exterior& e,const ExteriorBinding& b)
 {
     return b.Quest&&b.Quest->IsStageReached(120)&&(!e.Start||b.Quest->IsStageReached(130))&&
@@ -1258,16 +1320,17 @@ bool StructureStages(const HomeLumber::Exterior& e,const ExteriorBinding& b)
 struct StructureArguments final:BSScript::IFunctionArguments
 {
     int32_t Location,Part,Finish,Start;
+    bool Layout;
     StructureArguments(uint32_t location,const HomeLumber::Exterior& e):
         Location(static_cast<int32_t>(location)),Part(static_cast<int32_t>(e.PartId)),
-        Finish(static_cast<int32_t>(e.Finish)),Start(static_cast<int32_t>(e.Start)){}
+        Finish(static_cast<int32_t>(e.Finish)),Start(static_cast<int32_t>(e.Start)),Layout(bool(e.LayoutSequence)){}
     static void operator delete(void* p) noexcept {Memory::Free(p);}
     bool Prepare(Statement& out)const noexcept override
     {
         out.SetSize(6);if(!out.vars||out.size!=6||out.capacity<6)return false;
         out.vars[0].Set(Location);out.vars[1].Set(Part);
         // Original GetFormListIndex has an explicit ID lookup when form=None.
-        out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(false);
+        out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(Layout);
         return true;
     }
 };
@@ -1362,6 +1425,14 @@ Workbench::ExteriorState Workbench::ReadExterior(const HomeLumber::Exterior& e) 
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
         if(!player||!ResolveExterior(e,b))return ExteriorState::Unknown;
         const auto count=b.InTrigger?player->GetItemCountInInventory(b.Token):b.Holding->GetItemCountInInventory(b.Token);
+        if(e.LayoutSequence)
+        {
+            // Layout tokens are created/removed by BuildHousePart itself.
+            // Never fabricate a recipe token or re-enable an old plan.
+            if(count>1)return ExteriorState::Unknown;
+            if(count==1)return StructureStages(e,b)?ExteriorState::Complete:ExteriorState::Unknown;
+            return ExteriorState::Missing;
+        }
         if(e.Remodel)
         {
             if(!b.Remodeled)return count>0?ExteriorState::Unknown:ExteriorState::Missing;
@@ -1402,7 +1473,7 @@ bool Workbench::DispatchExterior(const HomeLumber::Exterior& e) noexcept
             BSFixedString scope("BYOHHouseScript"),method("RemodelEntryRoom");void* callback=nullptr;
             return b.Vm->DispatchMethodCall2(b.Handle,scope,method,::new(storage) ExteriorArguments(e.PartId),callback);
         }
-        if(!b.Marker->IsDisabled())return false;
+        if(!e.LayoutSequence&&!b.Marker->IsDisabled())return false;
         if(e.Interior())
         {
             if(ReadExterior(e)!=ExteriorState::Missing||!PrepareInteriorContext(e,b))return false;
@@ -1415,7 +1486,8 @@ bool Workbench::DispatchExterior(const HomeLumber::Exterior& e) noexcept
         }
         if(e.Structure)
         {
-            if(ReadExterior(e)!=ExteriorState::Missing)return false;
+            if(ReadExterior(e)!=ExteriorState::Missing||
+                (e.LayoutSequence&&!LayoutReplayAvailable(e,b)))return false;
             auto* storage=Memory::Allocate(sizeof(StructureArguments));if(!storage)return false;
             BSFixedString scope("BYOHHouseBuildingScript"),method("BuildHousePart");void* callback=nullptr;
             return b.Vm->DispatchMethodCall2(b.MasterHandle,scope,method,::new(storage) StructureArguments(b.Location,e),callback);
@@ -1431,6 +1503,7 @@ bool Workbench::RestoreExteriorToken(const HomeLumber::Exterior& e) noexcept
     try
     {
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
+        if(e.LayoutSequence)return false; // original master creates the selection token
         if(!player||!ResolveExterior(e,b)||
             (e.Remodel?(!b.Remodeled||!b.Marker->IsDisabled()):b.Marker->IsDisabled())||
             (e.Structure&&!StructureStages(e,b)))return false;
@@ -1545,7 +1618,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     if(exterior&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         World::Get().GetRunner().Queue([e=*exterior]{Workbench::ObserveExterior(e.Plot,e.Token,e.Index,e.Marker,e.Epoch);});
     if(structure&&result==BSScript::CallResult::kCompleted)
-        World::Get().GetRunner().Queue([e=*structure]{Workbench::ObserveStructure(e.Plot,e.Token,e.Part,e.Finish,e.Start,e.Epoch);});
+        World::Get().GetRunner().Queue([e=*structure]{Workbench::ObserveStructure(e.Plot,e.Token,e.Part,e.Finish,e.Start,e.Epoch,e.Layout);});
     if(interior&&result==BSScript::CallResult::kCompleted)
         World::Get().GetRunner().Queue([e=*interior]{
             Workbench::ObserveInterior(e.Plot,e.Token,e.Part,e.Room,e.Variant,e.Index,e.Marker,e.Epoch,e.Completed);

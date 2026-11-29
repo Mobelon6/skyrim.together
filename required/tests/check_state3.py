@@ -2785,7 +2785,7 @@ int main(){
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("BuildHousePart")' in city_vm
-assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(false);' in city_vm
+assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(Layout);' in city_vm
 assert 'ObserveStructureNative(apThis,stackArgument)' in city_vm
 assert 'ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest' in city_vm
 assert 'EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")' in city_vm
@@ -2797,7 +2797,7 @@ structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(
 interior_args=extract('client/Games/Misc/BSScript.cpp','struct InteriorArguments final', '// Only the native room-1')
 structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
 run('structural stage readback and original master argument order',headers+'''
-namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0;bool Remodel=false;bool Interior()const{return Room!=0;}};}
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0,LayoutSequence=0;bool Remodel=false;bool Interior()const{return Room!=0;}};}
 namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
 struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
 struct Ref{bool disabled=true;int count=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void*){return count;}} marker,holding,player;
@@ -2838,6 +2838,13 @@ int main(){
  marker.disabled=true;assert(Workbench::ReadExterior(e)==E::NeedsToken);
  holding.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
  remodeled=false;assert(Workbench::ReadExterior(e)==E::Unknown); // token alone is insufficient
+ e.Remodel=false;e.Structure=true;e.LayoutSequence=1;e.Finish=0;e.Start=0;
+ holding.count=0;marker.disabled=false;assert(Workbench::ReadExterior(e)==E::Missing);
+ holding.count=1;assert(Workbench::ReadExterior(e)==E::Complete);
+ marker.disabled=true;assert(Workbench::ReadExterior(e)==E::Complete); // selected native token persists
+ holding.count=2;assert(Workbench::ReadExterior(e)==E::Unknown);
+ holding.count=1;quest.stages.clear();assert(Workbench::ReadExterior(e)==E::Unknown);
+ StructureArguments plan(1,e);assert(plan.Prepare(out)&&out.vars[3].value==0&&out.vars[4].value==0&&out.vars[5].value==1);
 }
 ''')
 
@@ -2916,3 +2923,47 @@ assert 'BSFixedString scope("BYOHHouseScript"),method("RemodelEntryRoom")' in ci
 assert 'ObserveRemodelNative(apThis,stackArgument)' in city_vm
 assert 'if(e.Remodel&&e.Marker!=actual)return false;' in city_vm
 assert 'stock->RemodelFor(c.Plot)' in city_client
+
+
+# Actual journal: repeatable plan A -> B -> A, with independent plots and
+# exact retries. No manually enumerated layout recipes.
+run('Hearthfire repeatable native plan selections: order, retries, old receipts and restart',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-layout-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& other=C::Plots[1];
+ for(const auto* p:{&plot,&other}){
+  assert(C::Publish(j,{p->Cell,0,5000,11,C::Action::Reserve}));
+  auto state=C::Read(j,p->Cell);assert(C::Publish(j,{p->Cell,state->Revision,5000,11,C::Action::Confirm}));
+ }
+ const L::Exterior permanent{11,7,plot.EstateQuest,0x100,9,0x200,true,47,0,0};
+ const L::Exterior a{11,7,plot.EstateQuest,0x101,20,0x201,true,51,0,0,0,0,false,1};
+ const L::Exterior b{11,7,plot.EstateQuest,0x102,21,0x202,true,52,0,0,0,0,false,2};
+ auto again=a;again.LayoutSequence=3;again.Lease=8;
+ auto independent=a;independent.Plot=other.EstateQuest;
+ assert(L::DecodeExterior(a.Encode())==a&&L::DecodeExterior(permanent.Encode())==permanent);
+ assert(L::PublishExterior(j,permanent));
+ assert(!L::PublishExterior(j,b)); // missing earlier choice
+ assert(L::PublishExterior(j,a)&&L::PublishExterior(j,b)&&L::PublishExterior(j,again));
+ auto head=j.Current();
+ assert(L::PublishExterior(j,a)&&L::PublishExterior(j,again)&&j.Current()==head);
+ auto conflict=b;conflict.Token++;assert(!L::PublishExterior(j,conflict));
+ conflict=again;conflict.LayoutSequence=4;conflict.Finish=1;assert(!L::Valid(conflict));
+ assert(L::PublishExterior(j,independent));
+ auto stock=L::Read(j);assert(stock&&stock->Count==40&&stock->NextLayout(plot.EstateQuest)==4&&
+    *stock->LatestLayout(plot.EstateQuest)==again&&*stock->LatestLayout(other.EstateQuest)==independent);
+ assert(*stock->FindExterior(a)==a&&*stock->FindExterior(permanent)==permanent);
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ stock=L::Read(reopened);assert(stock&&stock->Revision==reopened.Current().Revision&&stock->Count==40&&
+    *stock->LatestLayout(plot.EstateQuest)==again&&stock->ExteriorBuilds.size()==5);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'BYOHHouseBuildingAdditionLayoutTOKENList' in city_vm
+assert 'e.LayoutSequence&&!LayoutReplayAvailable(e,b)' in city_vm
+assert 'if(e.LayoutSequence)return false; // original master creates the selection token' in city_vm
+assert 'latest->LayoutSequence!=c.LayoutSequence' in city_client
+assert 'pending.LayoutSequence>evidence->LayoutSequence' in city_client

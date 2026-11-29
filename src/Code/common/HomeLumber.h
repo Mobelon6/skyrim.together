@@ -23,6 +23,9 @@ struct Exterior
     // 0 variant = unused (rooms 2..12), 1 = A, 2 = B.
     uint32_t Room{},Variant{};
     bool Remodel{};
+    // Native addition plans replace one another; the same recipe can be
+    // selected again. A per-plot sequence identifies the actual selection.
+    uint32_t LayoutSequence{};
     bool Interior()const{return Room!=0;}
     uint32_t RoomListIndex()const{return Room==1?Variant-1:Room;}
     std::string RoomEnableProperty()const
@@ -34,6 +37,7 @@ struct Exterior
     bool operator==(const Exterior&) const=default;
     std::string Id()const
     {
+        if(LayoutSequence)return "home-layout-"+std::to_string(Plot)+"-"+std::to_string(LayoutSequence);
         if(Remodel)return "home-remodel-"+std::to_string(Plot);
         if(Interior())return "home-interior-"+std::to_string(Plot)+"-"+std::to_string(Room)+"-"+
             std::to_string(Variant)+"-"+std::to_string(Token);
@@ -42,13 +46,15 @@ struct Exterior
     std::string Encode()const
     {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
         std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker)+
-        (Remodel?" remodel "+std::to_string(PartId):Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
+        (LayoutSequence?" layout "+std::to_string(PartId)+" "+std::to_string(LayoutSequence):
+        Remodel?" remodel "+std::to_string(PartId):Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
         Interior()?" interior "+std::to_string(PartId)+" "+std::to_string(Room)+" "+std::to_string(Variant):"");}
 };
 inline bool Valid(const Exterior& c)
 {return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
     c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker&&
-    (c.Remodel?(!c.Structure&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&c.Index<128&&c.PartId<=INT32_MAX):
+    (c.LayoutSequence?(c.Structure&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
+        c.Index<1024&&c.PartId<=INT32_MAX):c.Remodel?(!c.Structure&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&c.Index<128&&c.PartId<=INT32_MAX):
         c.Structure?(!c.Room&&!c.Variant&&c.Index<1024&&c.PartId<=INT32_MAX&&c.Finish<=12&&c.Start<=12):
         c.Interior()?(c.Room<=12&&c.Index<128&&c.PartId<=INT32_MAX&&!c.Finish&&!c.Start&&
             (c.Room==1?(c.Variant==1||c.Variant==2):c.Variant==0)):
@@ -62,6 +68,11 @@ inline std::optional<Exterior> DecodeExterior(std::string_view raw)
         if(extra=="structure")
         {
             if(!(in>>c.PartId>>c.Finish>>c.Start))return {};
+            c.Structure=true;
+        }
+        else if(extra=="layout")
+        {
+            if(!(in>>c.PartId>>c.LayoutSequence)||!c.LayoutSequence)return {};
             c.Structure=true;
         }
         else if(extra=="remodel")
@@ -108,17 +119,30 @@ struct State
     {
         for(const auto& old:ExteriorBuilds)
             if(old.Plot==c.Plot&&old.Remodel==c.Remodel&&
-                (c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant)))return &old;
+                (c.LayoutSequence?old.LayoutSequence==c.LayoutSequence:
+                 !old.LayoutSequence&&(c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant))))return &old;
         return nullptr;
     }
     bool ApplyExterior(const Exterior& c)
     {
         if(!Valid(c)||FindExterior(c))return false;
         if(c.Room==1&&c.Variant==1&&RemodelFor(c.Plot))return false;
+        if(c.LayoutSequence&&c.LayoutSequence!=NextLayout(c.Plot))return false;
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&((old.Structure==c.Structure&&old.Room==c.Room&&
+            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&!old.LayoutSequence&&!c.LayoutSequence&&((old.Structure==c.Structure&&old.Room==c.Room&&
                 old.Variant==c.Variant&&old.Index==c.Index)||old.Marker==c.Marker))return false;
         ExteriorBuilds.push_back(c);return true;
+    }
+    const Exterior* LatestLayout(uint32_t plot)const
+    {
+        for(auto it=ExteriorBuilds.rbegin();it!=ExteriorBuilds.rend();++it)
+            if(it->Plot==plot&&it->LayoutSequence)return &*it;
+        return nullptr;
+    }
+    uint32_t NextLayout(uint32_t plot)const
+    {
+        const auto* c=LatestLayout(plot);
+        return !c?1:c->LayoutSequence==UINT32_MAX?0:c->LayoutSequence+1;
     }
     const Exterior* RemodelFor(uint32_t plot)const
     {
