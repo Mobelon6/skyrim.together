@@ -129,7 +129,7 @@ void ResetNativeIntents()
 std::atomic_uint32_t proxyId{}, nativeToken{}, sharedTarget{}, rescueFall{};
 struct RescueRequest {uint32_t Peer{},Fall{};Clock::time_point Until{};};
 RescueRequest rescueRequest;
-struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};};
+struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};uint32_t Session{};};
 RescueReceipt rescueReceipt;
 uint32_t sharedOpening{},innTarget{};
 bool innPending{};
@@ -2365,7 +2365,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         if(!m_world.GetModSystem().GetServerModId(id,request.Item))return;
         request.BeforePlusOne=static_cast<uint32_t>(*before+1);
         if(Send(request))
-        {rescueReceipt={e.Stream,w.Cursor()+1,e.BeforePlusOne,id,e.Count,*before};walletReady=false;pollAt={};}
+        {rescueReceipt={e.Stream,w.Cursor()+1,e.BeforePlusOne,id,e.Count,*before,e.Session};walletReady=false;pollAt={};}
         return;
     }
     if (e.Op==TradeOp::ReturnOffer)
@@ -2500,6 +2500,13 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
     }
     if (e.Op==TradeOp::Error)
     {
+        // A rejected, uncommitted rescue request must not suppress all
+        // subsequent offers. Only the matching authoritative rejection may
+        // retire it; timeouts and unrelated errors prove no such outcome.
+        if(rescueReceipt.Fall&&e.Stream&&e.Stream==rescueReceipt.Stream&&
+            e.Session==rescueReceipt.Session&&e.Cursor==w.Cursor()&&
+            rescueReceipt.Cursor==w.Cursor()+1)
+            rescueReceipt={};
         CancelSharedOpen();
         ResetNativeIntents();walletReady=false;pollAt={};
         Utils::ShowHudMessage(e.Text.empty()?"Сервер не подтвердил операцию обмена.":e.Text.c_str());return;

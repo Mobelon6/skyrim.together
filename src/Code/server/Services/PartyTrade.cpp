@@ -591,10 +591,25 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             Send(*other,{TradeOp::Offer,id,serial,0,0,uuid,{},p.GetUsername()});
             return;
         }
+        // Only reached after the cursor check: a previously committed
+        // consumption is replayed above, never reported as a rejection.
+        const auto rejectRescue=[&] {
+            Send(p,{TradeOp::Error,0,e.Session,e.Cursor,0,uuid});
+        };
         auto found=sessions.find(e.Session);
-        if (found==sessions.end()) return;
+        if (found==sessions.end())
+        {
+            if(e.Op==TradeOp::RescueTake)rejectRescue();
+            return;
+        }
         auto& s=found->second;
-        if (id!=s.a && id!=s.b) return;
+        if (id!=s.a && id!=s.b)
+        {
+            if(e.Op==TradeOp::RescueTake)rejectRescue();
+            return;
+        }
+        if(e.Op==TradeOp::RescueTake&&(!s.RescueFall||id!=s.b))
+        {rejectRescue();return;}
         auto& peer=*m_world.GetPlayerManager().GetById(id==s.a?s.b:s.a);
         if (e.Op==TradeOp::Close)
         {
@@ -605,11 +620,12 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             if(id==s.b)
             {
                 if(e.Op!=TradeOp::RescueTake||e.Peer!=s.RescueFall||!e.Count||e.Count>9999||!e.Item.BaseId||
-                    !e.BeforePlusOne||e.BeforePlusOne>0x80000000u||!e.Variant.empty())return;
+                    !e.BeforePlusOne||e.BeforePlusOne>0x80000000u||!e.Variant.empty())
+                {if(e.Op==TradeOp::RescueTake)rejectRescue();return;}
                 const auto plugin=Plugin(m_world,e.Item.ModId);
                 TradeLedger::Row r{user,s.accountA,plugin,e.Item.BaseId,int(e.Count),int64_t(e.BeforePlusOne)-1,false,{},s.RescueFall};
                 if(!ledger.Ack(user,e.Cursor)||!ledger.CommitRescue(r,e.Cursor))
-                {Send(p,{TradeOp::Error,0,e.Session});return;}
+                {rejectRescue();return;}
                 next();ShowStock(ledger,peer,p,e.Session);return;
             }
             if(e.Op!=TradeOp::Deposit&&e.Op!=TradeOp::Poll)return;

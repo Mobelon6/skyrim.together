@@ -99,3 +99,9 @@ assert 'GuardRescueRows()' in client and 'RescueFilterFlag' in client
 assert 'TradeOp::RescueOpen' in client and 'TradeOp::RescueTake' in client
 assert 'ApplyRescueNative' in client and 'table[0x10F]' in client
 assert 'RescueMenuToken' not in client and 'RestoreAmount' not in client
+
+# The explicit rejection of a noncommitted RescueTake retires only that
+# outstanding offer; a committed receipt still follows the receipt path.
+assert 'Send(p,{TradeOp::Error,0,e.Session,e.Cursor,0,uuid});' in server
+assert 'e.Session==rescueReceipt.Session&&e.Cursor==w.Cursor()' in client
+assert 'rescueReceipt.Cursor==w.Cursor()+1' in client

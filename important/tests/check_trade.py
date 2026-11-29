@@ -303,6 +303,49 @@ int main(){
  }
  assert(!std::filesystem::exists("config/CoopTrade"));
 
+
+ // Rescue U records have a different meaning from an ordinary credit:
+ // only acknowledged helper contributions may be consumed. The remaining
+ // contribution is refundable even while the recipient's effect is pending.
+ TradeLedger::Row offered{"helper","receiver","Skyrim.esm",321,-3,3};
+ TradeLedger::Row consumed{"receiver","helper","Skyrim.esm",321,2,0,false,{},37};
+ uint64_t rescueStream{};
+ {
+ TradeLedger l("rescue-ledger");rescueStream=l.Stream();assert(rescueStream);
+ assert(l.Commit(offered,0));
+ assert(!l.CommitRescue(consumed,0)); // not yet removed from the helper
+ assert(l.Ack("helper",1));
+ assert(!l.Commit(consumed,0)); // cannot use the ordinary take path
+ auto invalid=consumed;invalid.count=-1;assert(!l.CommitRescue(invalid,0));
+ invalid=consumed;invalid.count=4;assert(!l.CommitRescue(invalid,0));
+ invalid=consumed;invalid.rescueFall=0;assert(!l.CommitRescue(invalid,0));
+ assert(l.CommitRescue(consumed,0));
+ assert(!l.CommitRescue(consumed,0)); // duplicate request
+ assert(!l.CommitRescue(consumed,1)); // pending effect
+ assert(l.Stock("helper","receiver").at({"Skyrim.esm",321})==1);
+ assert(l.HasOutstanding("receiver"));
+ assert(!TradeLedger::CanApply(l.History("receiver").front(),0));
+ }
+ {
+ TradeLedger l("rescue-ledger");assert(l.Stream()==rescueStream);
+ assert(l.History("receiver").size()==1&&l.History("receiver")[0].rescueFall==37);
+ assert(l.MatchesReceipt("receiver",0,0,1,"Skyrim.esm",321,2,0,{},37));
+ assert(!l.MatchesReceipt("receiver",0,0,1,"Skyrim.esm",321,2,0));
+ assert(!l.MatchesReceipt("receiver",0,0,1,"Skyrim.esm",321,2,0,{},38));
+ auto refund=l.NextRefund("helper");assert(refund&&refund->count==1);
+ assert(l.Commit({"helper","receiver","Skyrim.esm",321,1,0,true},1));
+ assert(l.Ack("helper",2));
+ assert(l.Stock("helper","receiver").at({"Skyrim.esm",321})==0);
+ assert(l.HasOutstanding("receiver")&&!l.HasOutstanding("helper"));
+ assert(l.Ack("receiver",1)&&l.Ack("receiver",1));
+ assert(!l.HasOutstanding("receiver"));
+ }
+ {
+ TradeLedger l("rescue-ledger");assert(l.Stream()==rescueStream);
+ assert(!l.HasOutstanding("receiver")&&!l.HasOutstanding("helper"));
+ assert(l.Stock("helper","receiver").at({"Skyrim.esm",321})==0);
+ assert(!l.CommitRescue(consumed,1));
+ }
  TradeLedger::Row deposit{"Хаак","Дио","Patch.esp",567,-3}, take{"Дио","Хаак","Patch.esp",567,2};
  auto item=std::make_pair(std::string("Patch.esp"),567u);
  uint64_t uuid{};

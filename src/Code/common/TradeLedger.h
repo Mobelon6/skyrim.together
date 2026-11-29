@@ -170,7 +170,8 @@ public:
     // applied. Never infer application from a matching after-count alone.
     static bool CanApply(const Row& row,int64_t current)
     {
-        return row.before>=0 && current==row.before && ValidCounts(row);
+        // A rescue consumption is an effect receipt, never an inventory credit.
+        return !row.rescueFall && row.before>=0 && current==row.before && ValidCounts(row);
     }
     bool Ack(const std::string& user,uint32_t pos)
     {
