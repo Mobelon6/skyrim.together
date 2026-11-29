@@ -123,7 +123,20 @@ export class RootComponent implements OnInit {
           state &&
           !this.uiRepository.isViewOpen()
         ) {
-          setTimeout(() => { if (!this.client.carriageOffer.value && !this.client.progressOffer.value) this.chatComp?.focus(); }, 100);
+          setTimeout(() => {
+            // A native menu may have opened during the activation delay.
+            // Never steal focus from its quantity input or confirmation.
+            if (this.client.activationStateChange.value &&
+                this.client.inGameStateChange.value &&
+                !this.uiRepository.isViewOpen() &&
+                !this.client.carriageOffer.value &&
+                !this.client.progressOffer.value &&
+                !this.client.trade.value &&
+                !this.client.home.value &&
+                this.client.homeChestHud.value?.phase !== 3) {
+              this.chatComp?.focus();
+            }
+          }, 100);
         }
         if (!state) {
           this.closeView();

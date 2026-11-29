@@ -31,8 +31,16 @@ with ThreadingHTTPServer(('127.0.0.1',0),partial(Files,directory=root)) as serve
    right=[{'id':0xFE000807,'name':'Соль','count':3}]
    emit('partyTrade',17,'Гость',True,json.dumps(left),json.dumps(right))
    box=page.get_by_role('dialog');expect(box).to_contain_text('Общий контейнер')
-   box.get_by_role('spinbutton').first.fill('2')
-   box.get_by_role('button',name='Положить').click();assert last()==['tradeAction',17,2,255,2]
+   qty=box.get_by_role('spinbutton').first
+   qty.fill('2')
+   # Activation schedules a 100ms chat focus callback. Exercise it while
+   # the actual trade input owns focus, instead of relying on runner timing.
+   emit('activate')
+   page.evaluate('() => new Promise(resolve => setTimeout(resolve, 200))')
+   expect(qty).to_be_focused()
+   expect(qty).to_have_value('2')
+   box.get_by_role('button',name='Положить').click()
+   actual=last();assert actual==['tradeAction',17,2,255,2],(actual,qty.input_value())
    box.get_by_role('button',name='Забрать').click();assert last()==['tradeAction',17,3,0xFE000807-(1<<32),1]
    emit('partyTrade',17,'Гость',True,'[]','[]');expect(box).to_contain_text('Контейнер пуст')
    box.get_by_role('button',name='Закрыть').click();assert last()==['tradeAction',17,0,0,1]

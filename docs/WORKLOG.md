@@ -502,3 +502,7 @@ CI d505a24 / 46219398146: check failed, Windows build skipped. Фактичес�
 ## 29.11 — HOME-01: исправление зависимости календаря
 
 CI [4c4dcda / 46221818737](https://github.com/Mobelon6/skyrim.together/actions/runs/46221818737): check success, Windows build failure, job 141218697186 — C2653/C3861 в CalendarService.h:44 (RestSleepPolicy::Valid не объявлен при включении через World.h). Добавлена прямая зависимость RestSleepPolicy.h в заголовок; алгоритм и согласованные условия не изменены. Повторный CI открыт.
+
+## 29.11 — HOME-01: компиляция пройдена, регрессия фокуса интерфейса
+
+CI [076b5d1 / 46222591142](https://github.com/Mobelon6/skyrim.together/actions/runs/46222591142): check, Windows compile, TPTests, UI build, ZIP integrity success; packaged UI check_party_windows.py:35 failed on tradeAction quantity assertion, upload skipped. UI unchanged since successful ea6a5a6; exact actual bridge call was not logged. Found existing delayed chat focus callback unguarded for trade/home dialogs; prevent focus stealing while these are open, including activation/deactivation during the delay. Added explicit trade-input focus regression and actual call diagnostics without relaxing expected action. Causal relation to the specific CI failure is not proven until rerun. HOME-01 native logic unchanged; actual furnishing execution remains open.
