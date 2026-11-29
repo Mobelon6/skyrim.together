@@ -46,7 +46,8 @@ trade_reset=function(trade,"void OverlayService::RecheckTradeAfterLoad(")
 # Include the actual pending shared-container upload state and cancellation,
 # rather than stubbing away the new load-boundary operation.
 trade_source=(root/trade).read_text()
-shared_state=trade_source[trade_source.index("uint32_t sharedOpening{},innTarget{};"):
+# Include the actual volatile rescue request and receipt, not substitute mocks.
+shared_state=trade_source[trade_source.index("struct RescueRequest {"):
                           trade_source.index("void CancelSharedOpen(){")]
 shared_cancel=function(trade,"void CancelSharedOpen(")
 assert "walletReady=false;readyStream=0;readyCursor=0;" in function(trade,"void OverlayService::ClearTrade(")
@@ -129,11 +130,15 @@ int main(){
     assert(!w.m_successfulLoadPending);
     OverlayService overlay;
     receiptFailure=receiptFailureCampaign=walletReady=true;readyStream=7;readyCursor=9;
+    rescueRequest={42,37,Clock::now()+std::chrono::seconds(15)};
+    rescueReceipt={7,10,37,321,2,3,42};
     sharedOpening=42;innPending=true;innTarget=43;sharedOpenUntil=Clock::now()+std::chrono::seconds(15);
     sharedPrompt=sharedSwitchPending=true;sharedControlsBlocked=true;sharedRevision=9;hudToken=42;hudPhase=3;
     sharedSeed={{3,42},2,9,7,123,"pending snapshot bytes"};
     overlay.RecheckTradeAfterLoad();
     assert(!receiptFailure&&!receiptFailureCampaign&&!walletReady&&!readyStream&&!readyCursor);
+    assert(!rescueRequest.Peer&&!rescueRequest.Fall&&rescueRequest.Until==Clock::time_point{});
+    assert(!rescueReceipt.Stream&&!rescueReceipt.Cursor&&!rescueReceipt.Fall&&!rescueReceipt.Item&&!rescueReceipt.Count&&!rescueReceipt.Before&&!rescueReceipt.Session);
     assert(!sharedOpening&&!innPending&&!innTarget&&sharedOpenUntil==Clock::time_point{});
     assert(!sharedPrompt&&!sharedSwitchPending&&!sharedControlsBlocked&&!sharedRevision&&!hudToken&&!hudPhase);
     assert(!sharedSeed.Item.ModId&&!sharedSeed.Item.BaseId&&!sharedSeed.Next&&!sharedSeed.Cursor);
@@ -158,4 +163,4 @@ with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp,"test")
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print("PASS early save-load boundary, nested worker, failed load release, off-thread active refusal, deferred offline cleanup, shared stock upload cancellation and post-load discovery hint")
+print("PASS early save-load boundary, nested worker, failed load release, off-thread active refusal, deferred offline cleanup, shared stock upload cancellation, stale rescue context reset and post-load discovery hint")
