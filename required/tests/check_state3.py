@@ -2292,7 +2292,7 @@ shared_trade_server=(code/'server/Services/PartyTrade.cpp').read_text()
 assert 'object&&SetOriginalStock(*object,desired)' in shared_trade_client
 assert 'open(object,0)' in shared_trade_client and 'auto* object=NativeTarget();' in shared_trade_client
 assert 'ledger.CommitShared(h.Character' in shared_trade_server
-assert 'HomeSharedStorage::Seed(j,address,bytes)' in shared_trade_server
+assert 'HomeSharedStorage::Seed(j,address,bytes,&room)' in shared_trade_server
 assert 'TradeOp::HomeStockNeeded' in shared_trade_client and 'TradeOp::HomeStockPart' in shared_trade_client
 assert 'u.Data.Complete()' in shared_trade_server
 assert 'NativeTrade::IsSharedContainer(pObject)) continue;' in (code/'client/Services/Generic/ObjectService.cpp').read_text()
@@ -2609,8 +2609,7 @@ int main(){
  assert(a&&b&&a->Cell==plot.Cell&&b->Cell==plot.Cell);
  auto wrong=key(0x998);
  assert(!S::FromRoom(room,ref2,&*cat)&&!S::FromRoom(basement,ref,&*cat)&&!S::FromRoom(room,ref,&*cat,&wrong));
- assert(!S::FromRoom(room,key(0x777),&*cat)&&!S::FromRoom(room,ref,nullptr));
- assert(S::InRoom(*a,room)&&!S::InRoom(*a,basement));
+ assert(S::FromRoom(room,key(0x777),&*cat)&&S::FromRoom(room,ref,nullptr));
  CampaignJournal::Journal j;assert(j.Open(root/"journal",17,"test",true));
  HomeSnapshot::Ref r;r.Key=ref;r.Base=base;r.Type=28;r.Inventory=1;r.Scale=100;
  const TradeProperties::FormKey clay{"hearthfires.esm",0x1234};
@@ -2622,6 +2621,7 @@ int main(){
  assert(S::Route(j,*a)&&!S::Route(j,{plot.Cell,key(0x777)}));
  seed.Refs[0].Base=wrong;assert(!S::Seed(j,*a,seed.Encode()));
  seed.Refs[0].Base=base;assert(S::Seed(j,*a,seed.Encode()));
+ assert(S::InRoom(j,*a,room)&&!S::InRoom(j,*a,basement));
  seed.Refs[0].Key=ref2;seed.Refs[0].Items.clear();assert(S::Seed(j,*b,seed.Encode()));
  TradeLedger ledger(j,17);assert(ledger.Stream()==17);
  assert(ledger.CommitShared(11,*a,clay,"",1,0,0)&&ledger.Ack("11",1));
@@ -2640,8 +2640,8 @@ int main(){
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 assert 'CampaignAccess::NativeSharedStorage(*address)' in shared_trade_client
-assert 'HomeSharedStorage::InRoom(address,room)' in shared_trade_server
-assert 'HomeSharedStorage::Route(j,*selected)' in shared_trade_server
+assert 'HomeSharedStorage::InRoom(CampaignAccess::Authority().Journal,address,room)' in shared_trade_server
+assert 'HomeSharedStorage::CanOpen(j,*selected,room)' in shared_trade_server
 
 
 # HOME-01: actual journal stock from purchased plots and signed receipts.
@@ -3294,3 +3294,53 @@ assert 'e.SnapshotParts=1;' in city_client
 assert 'CityHomeClient::DispatchSteward(step)' in city_client
 assert 'STMCoopStewardRevision' in city_vm and 'method("STMCoopEnableRoomFurniture")' in city_vm
 print('PASS steward admission and original-script dispatch wiring; runtime PEX/VM acceptance still required',flush=True)
+
+
+run('Hearthfire discovery without estate index: original room, immutable stock and personal account',headers+r'''
+#include <TradeLedger.h>
+#include <filesystem>
+#include <cstdlib>
+namespace C=HomeCityPurchase;namespace S=HomeSharedStorage;namespace E=HomeEstateCatalog;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-native-estate-stock";
+ std::filesystem::remove_all(root);std::filesystem::create_directories(root);
+ assert(setenv("STM_CAMPAIGN_ROOT",root.c_str(),1)==0&&!E::Host());
+ auto key=[](uint32_t id){return TradeProperties::FormKey{"hearthfires.esm",id};};
+ const auto& plot=C::Plots[0];auto room=key(0x2FEC),basement=key(0x4849),ref=key(0x888),base=key(0x999);
+ const auto a=S::FromRoom(room,ref,nullptr,&base);assert(a&&a->Cell==plot.Cell);
+ assert(!S::FromRoom(key(0x777),ref,nullptr)&&!S::FromRoom(room,{"skyrimcoophomeinstances.esp",1},nullptr));
+ CampaignJournal::Journal j;assert(j.Open(root/"journal",17,"test",true));
+ HomeSnapshot::Ref row;row.Key=ref;row.Base=base;row.Type=28;row.Inventory=1;row.Scale=100;auto clay=key(0x1234);
+ row.Items.push_back({clay,2,{}});HomeSnapshot::State seed;seed.Refs.push_back(row);
+ assert(!S::CanOpen(j,*a,room)&&!S::Seed(j,*a,seed.Encode(),&room));
+ assert(C::Publish(j,{plot.Cell,0,5000,11,C::Action::Reserve}));
+ auto p=C::Read(j,plot.Cell);assert(p&&C::Publish(j,{plot.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ assert(S::CanOpen(j,*a,room,&base)&&!S::Route(j,*a)&&!S::Recorded(j,*a));
+ assert(!S::Seed(j,*a,seed.Encode())); // no unbound publication
+ assert(S::Seed(j,*a,seed.Encode(),&room)&&S::Route(j,*a)&&S::Recorded(j,*a));
+ assert(S::InRoom(j,*a,room)&&!S::InRoom(j,*a,basement));
+ auto wrong=key(0x998);
+ assert(!S::CanOpen(j,*a,room,&wrong)&&!S::CanOpen(j,*a,basement));
+ const auto head=j.Current();assert(S::Seed(j,*a,seed.Encode(),&room)&&j.Current()==head);
+ assert(!S::Seed(j,*a,seed.Encode(),&basement));
+ auto otherRoom=key(0x11CB3);const auto& other=C::Plots[1];auto moved=S::FromRoom(otherRoom,ref,nullptr);
+ assert(moved&&C::Publish(j,{other.Cell,0,5000,11,C::Action::Reserve}));
+ p=C::Read(j,other.Cell);assert(p&&C::Publish(j,{other.Cell,p->Revision,5000,11,C::Action::Confirm}));
+ assert(!S::CanOpen(j,*moved,otherRoom)&&!S::Seed(j,*moved,seed.Encode(),&otherRoom));
+ TradeLedger ledger(j,17);
+ assert(ledger.CommitShared(11,*a,clay,"",1,0,0)&&ledger.Ack("11",1));
+ assert(ledger.SharedContainer(*a,22)->Items[0].Count==1);
+ assert(ledger.SwitchPersonal(11,*a,0,true,ledger.HomeStockVersion()));
+ assert(!ledger.SharedContainer(*a,22)&&ledger.SharedContainer(*a,11)->Items.empty());
+ assert(ledger.CommitShared(11,*a,clay,"",-1,1,1)&&ledger.Ack("11",2));
+ CampaignJournal::Journal reload;assert(reload.Open(root/"journal",17,"test",false));TradeLedger after(reload,17);
+ assert(S::InRoom(reload,*a,room)&&!S::InRoom(reload,*a,basement)&&after.SharedContainer(*a,11)->Items[0].Count==1);
+ assert(HomeRegistry::Register(reload,22,basement));assert(!S::CanOpen(reload,*a,room)&&!S::Route(reload,*a));
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+assert 'CityHomeClient::EstateStorageCandidate(plot->EstateQuest,object)' in shared_trade_client
+assert 'RoomHoldingChests",object' in city_vm and 'Room01RemodelDisableList",object' in city_vm
+assert 'vm->ForEachBoundObject(handle,&probe)' in city_vm
+assert 'NativeTrade::EstateInteriorContainer(pObject)' in (code/'client/Services/Generic/ObjectService.cpp').read_text()
+print('PASS native estate admission and existing shared ledger binding (actual game VM not executed)',flush=True)

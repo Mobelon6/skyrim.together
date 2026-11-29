@@ -17,6 +17,8 @@
 #include <HomeChestHud.h>
 #include <HomeInn.h>
 #include <Services/InnRentalClient.h>
+#include <Services/CityHomeClient.h>
+#include <Services/Workbench.h>
 #include <Services/PartyService.h>
 #include <Services/PlayerService.h>
 #include <Messages/RequestCoopInteraction.h>
@@ -132,6 +134,7 @@ RescueRequest rescueRequest;
 struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};uint32_t Session{};};
 RescueReceipt rescueReceipt;
 uint32_t sharedOpening{},innTarget{};
+std::atomic_uint32_t estateOpening{};
 bool innPending{};
 Clock::time_point sharedOpenUntil{};
 struct SharedSeedUpload
@@ -155,7 +158,7 @@ void ResetSharedHud()
     sharedPrompt=sharedSwitchPending=sharedSwitchReply=hudAvailable=false;
     sharedSwitchDeadline={};sharedControlsBlocked=false;hudPhase=0;hudToken=0;innTarget=0;
 }
-void CancelSharedOpen(){sharedOpening=0;innPending=false;sharedOpenUntil={};sharedSeed={};}
+void CancelSharedOpen(){sharedOpening=0;estateOpening.store(0);innPending=false;sharedOpenUntil={};sharedSeed={};}
 thread_local bool shadowMutation{};
 struct ShadowWrite
 {
@@ -2013,6 +2016,43 @@ bool NativeTrade::IsProxy(const TESObjectREFR* object) noexcept
     const auto id=proxyId.load();
     return id && object && object->formID==id;
 }
+namespace
+{
+struct EstateContainerAddress
+{
+    HomeSharedStorage::Address Address;
+    TradeProperties::FormKey Room,Base;
+};
+std::optional<EstateContainerAddress> OriginalEstateContainer(const TESObjectREFR* object)
+{
+    if(!object||!object->baseForm||object->baseForm->formType!=FormType::Container||
+        !HomeEstateConstruction::SharedMode()||!World::Exists()||
+        CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled)return {};
+    const auto* cell=object->GetParentCellEx();
+    if(!cell||cell->worldspace)return {};
+    const auto room=PropertyKey(cell->formID),ref=PropertyKey(object->formID),base=PropertyKey(object->baseForm->formID);
+    const auto* plot=room?HomeSharedStorage::NativeEstate(*room):nullptr;
+    if(!plot||!ref||!base||object->IsTemporary())return {};
+    return EstateContainerAddress{{plot->Cell,*ref},*room,*base};
+}
+bool EstateCandidate(TESObjectREFR* object,const EstateContainerAddress& a)
+{
+    auto* player=PlayerCharacter::Get();
+    const auto* plot=HomeCityPurchase::Find(a.Address.Cell);
+    if(!player||!plot||object->GetParentCellEx()!=player->GetParentCellEx()||
+        object->IsDisabled()||object->IsDeleted()||!object->GetNiNode()||!NativeAllowed(object))return false;
+    const auto* extra=object->GetExtraDataList();
+    if(extra&&extra->HasQuestObjectAlias())return false;
+    const auto* blocked=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","IsActivationBlocked");
+    if(!blocked||PapyrusFunction<bool,TESObjectREFR>(blocked)(object))return false;
+    return CityHomeClient::EstateStorageCandidate(plot->EstateQuest,object);
+}
+}
+bool NativeTrade::EstateInteriorContainer(const TESObjectREFR* object) noexcept
+{
+    try{return OriginalEstateContainer(object).has_value();}
+    catch(...){return false;}
+}
 bool NativeTrade::IsSharedContainer(const TESObjectREFR* object) noexcept
 {
     try
@@ -2026,6 +2066,9 @@ bool NativeTrade::IsSharedContainer(const TESObjectREFR* object) noexcept
         const auto* house=HomeCityPurchase::Find(cell->formID);
         if(house&&!house->Parent&&!house->EstateQuest)
             return mode!=CampaignReplication::Link::Mode::Ready||CampaignAccess::NativeSharedCityHome(cell->formID);
+        if(const auto estate=OriginalEstateContainer(object))
+            return estateOpening.load()==object->formID||sharedTarget.load()==object->formID||
+                CampaignAccess::NativeEstateStorage(estate->Address,estate->Room,estate->Base,true);
         const auto room=PropertyKey(cell->formID),ref=PropertyKey(object->formID),base=PropertyKey(object->baseForm->formID);
         const auto& catalog=HomeEstateCatalog::Host();
         const auto address=room&&ref&&base?HomeSharedStorage::FromRoom(*room,*ref,catalog?&*catalog:nullptr,&*base):std::nullopt;
@@ -2160,9 +2203,17 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
         else Utils::ShowHudMessage("Не удалось открыть личное хранилище.");
         return true;
     }
-    if(NativeTrade::IsSharedContainer(object))
+    const auto estate=OriginalEstateContainer(object);
+    const bool discovered=estate&&EstateCandidate(object,*estate);
+    const bool registered=NativeTrade::IsSharedContainer(object);
+    if(estate&&!discovered&&registered)
+    {Utils::ShowHudMessage("Общий сундук сейчас недоступен.");return true;}
+    if(registered||discovered)
     {
         if(const auto* lock=object->GetLock();lock&&lock->IsLocked())return false;
+        if(estate&&(Workbench::LumberBusy()||
+            !CampaignAccess::NativeEstateStorage(estate->Address,estate->Room,estate->Base,false)))
+        {Utils::ShowHudMessage("Общий сундук: ожидается завершение строительства или журнал имущества.");return true;}
         Wallet w;
         auto* player=PlayerCharacter::Get();
         auto* cell=object->GetParentCellEx();
@@ -2174,7 +2225,7 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
         PartyTrade request{TradeOp::HomeOpen,0,0,w.Cursor(),0,w.Stream()};
         if(!m_world.GetModSystem().GetServerModId(object->formID,request.Item))return true;
         // An established container never uploads its local ESS contents.
-        if(Send(request)){sharedOpening=form;sharedOpenUntil=Clock::now()+15s;sharedSeed={};}
+        if(Send(request)){sharedOpening=form;if(estate)estateOpening.store(form);sharedOpenUntil=Clock::now()+15s;sharedSeed={};}
         else Utils::ShowHudMessage("Не удалось открыть общий сундук.");
         return true;
     }
@@ -2538,6 +2589,10 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         {CancelSharedOpen();return;}
         if(const auto* lock=object->GetLock();lock&&lock->IsLocked())
         {CancelSharedOpen();return;}
+        if(const auto estate=OriginalEstateContainer(object);estate&&
+            (!EstateCandidate(object,*estate)||Workbench::LumberBusy()||
+             !CampaignAccess::NativeEstateStorage(estate->Address,estate->Room,estate->Base,false)))
+        {CancelSharedOpen();return;}
         const auto key=PropertyKey(object->formID),base=PropertyKey(object->baseForm->formID);
         const auto items=HomeInventory::Capture(*object);
         if(!key||!base||!items){CancelSharedOpen();Utils::ShowHudMessage("Не удалось прочитать содержимое общего сундука.");return;}
@@ -2569,6 +2624,9 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             if(!sharedOpening||form!=sharedOpening||!NativeEnabled()||
                 (innPending?!InnRentalClient::RentedRoom(object):!NativeTrade::IsSharedContainer(object)))
             {Send({TradeOp::Close,e.Peer,e.Session});return;}
+            if(const auto estate=OriginalEstateContainer(object);estate&&
+                (!EstateCandidate(object,*estate)||Workbench::LumberBusy()))
+            {Send({TradeOp::Close,e.Peer,e.Session});CancelSharedOpen();return;}
             ResetSharedHud();
             if(innPending){innTarget=form;sharedTarget.store(0);}
             else sharedTarget.store(form);

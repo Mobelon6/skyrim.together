@@ -276,6 +276,14 @@ bool CampaignAccess::NativeSharedStorage(const HomeSharedStorage::Address& addre
         HomeSharedStorage::Route(campaignLink.Journal,address);
 }
 
+bool CampaignAccess::NativeEstateStorage(const HomeSharedStorage::Address& address,const TradeProperties::FormKey& room,
+                                         const TradeProperties::FormKey& base,bool registered)
+{
+    if(Mode()!=CampaignReplication::Link::Mode::Ready||!HomeEstateConstruction::SharedMode())return false;
+    const auto& j=campaignLink.Journal;
+    return registered?HomeSharedStorage::Recorded(j,address):HomeSharedStorage::CanOpen(j,address,room,&base);
+}
+
 bool CampaignAccess::TradeEnabled()
 {
     using Mode=CampaignReplication::Link::Mode;

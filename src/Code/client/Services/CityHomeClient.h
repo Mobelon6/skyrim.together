@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <optional>
 struct World;
+struct TESObjectREFR;
 namespace HomeStewardArrival {struct Step;}
 namespace CityHomeClient
 {
@@ -23,6 +24,8 @@ uint32_t StewardOperation(uint32_t target,uint32_t room) noexcept;
 uint32_t StewardPrice(uint32_t operation) noexcept;
 // Original plot QUST local ID; zero outside, nullopt unknown.
 std::optional<uint32_t> StewardLocation() noexcept;
+// Main-thread admission of an actual visible container; no saved catalog.
+bool EstateStorageCandidate(uint32_t plot,TESObjectREFR*) noexcept;
 // Only the locally patched script exposes the save-persistent cursor.
 std::optional<uint32_t> StewardRevision() noexcept;
 TifDispatch DispatchSteward(const HomeStewardArrival::Step&) noexcept;

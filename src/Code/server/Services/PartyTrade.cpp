@@ -141,7 +141,7 @@ std::optional<HomeSnapshot::Ref> HomeContainer(TradeLedger& ledger,World& world,
             !world.GetPartyService().GetPlayerParty(&player))return {};
         const HomeSharedStorage::Address address{h.SharedCell,h.Ref};
         const TradeProperties::FormKey room{InventoryEvidence::CanonicalPlugin(Plugin(world,cell.Cell.ModId)),cell.Cell.BaseId};
-        if(!HomeSharedStorage::InRoom(address,room)||ledger.PersonalState(address).Revision!=h.AssignmentRevision)return {};
+        if(!HomeSharedStorage::InRoom(CampaignAccess::Authority().Journal,address,room)||ledger.PersonalState(address).Revision!=h.AssignmentRevision)return {};
         auto row=ledger.SharedContainer(address,h.Character);
         const auto* movement=world.try_get<MovementComponent>(*player.GetCharacter());
         if(!row||!movement)return {};
@@ -436,7 +436,8 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             const auto& catalog=HomeEstateCatalog::Host();
             const auto selected=HomeSharedStorage::FromRoom(room,ref,catalog?&*catalog:nullptr);
             auto& j=link.Journal;
-            if(!selected||!character||!HomeSharedStorage::Route(j,*selected))return;
+            if(!selected||!character||!HomeSharedStorage::CanOpen(j,*selected,room))
+            {Send(p,{TradeOp::Error,0,0});return;}
             const auto& address=*selected;
             if(!HomeSharedStorage::Read(j,address))
             {
@@ -475,7 +476,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                 {
                     const glm::vec3 pos{std::bit_cast<float>(row->Transform[0]),std::bit_cast<float>(row->Transform[1]),std::bit_cast<float>(row->Transform[2])};
                     seeded=glm::distance(movement->Position,pos)<=420.f&&
-                        HomeSharedStorage::Seed(j,address,bytes);
+                        HomeSharedStorage::Seed(j,address,bytes,&room);
                 }
                 sharedSeeds.erase(id);
                 if(!seeded){Send(p,{TradeOp::Error,0,0});return;}

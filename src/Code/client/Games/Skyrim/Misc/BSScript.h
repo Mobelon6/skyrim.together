@@ -199,7 +199,8 @@ struct BSScript
         virtual void BindNativeMethod(IFunction* apFunction);
         virtual void sub_19();
         virtual void sub_1A();
-        virtual void sub_1B();
+        // CommonLibSSE-NG IVirtualMachine SE/AE 0x1B; SKSE IForEachScriptObjectFunctor.
+        virtual void ForEachBoundObject(uint64_t aHandle,void* aFunctor);
         // CommonLibSSE-NG IVirtualMachine, SE/AE slot 0x1C. A BSTSmartPointer<Object> is one pointer.
         virtual bool FindBoundObject(uint64_t aHandle,const char* aClass,Object*& aResult) const;
         virtual void sub_1D();

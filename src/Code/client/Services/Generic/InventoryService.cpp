@@ -1,4 +1,5 @@
 #include <Services/InventoryService.h>
+#include <Services/NativeTrade.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
 #include <Messages/NotifyObjectInventoryChanges.h>
@@ -246,6 +247,7 @@ void InventoryService::ObserveInventory() noexcept
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
 {
+    if(NativeTrade::EstateInteriorContainer(Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId))))return;
     RequestInventoryChanges request;
     request.Item = acEvent.Item;
     request.Drop = acEvent.Drop;
@@ -435,7 +437,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     }
 
     TESObjectREFR* pObject = Utils::GetByServerId<TESObjectREFR>(acMessage.ServerId);
-    if (!pObject)
+    if (!pObject||NativeTrade::EstateInteriorContainer(pObject))
         return;
 
     ScopedInventoryOverride _;

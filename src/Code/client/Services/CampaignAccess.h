@@ -42,6 +42,8 @@ std::optional<HomeCityPurchase::State> CityHome(uint64_t campaign,uint32_t cell)
 std::optional<HomeLumber::State> Lumber(uint64_t campaign);
 bool NativeSharedCityHome(uint32_t cell);
 bool NativeSharedStorage(const HomeSharedStorage::Address&);
+bool NativeEstateStorage(const HomeSharedStorage::Address&,const TradeProperties::FormKey& room,
+                         const TradeProperties::FormKey& base,bool registered);
 std::optional<std::string> EstateRoomShape(uint64_t campaign,uint32_t slot,const std::string& root);
 bool HomeCanModify(uint64_t campaign,uint32_t slot,uint64_t character);
 bool ConfirmReceipt(World&, uint64_t stream, uint64_t savedStream, uint32_t cursor, uint32_t receipt,

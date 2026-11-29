@@ -240,7 +240,7 @@ public:
         const auto current=PersonalState(address);
         if(current.Owner&&current.Owner!=character)return {};
         auto row=HomeSharedStorage::Read(*authority,address);
-        if(!row||!HomeSharedStorage::MatchesBase(address,row->Base))return {};
+        if(!row||!HomeSharedStorage::MatchesBase(*authority,address,row->Base))return {};
         auto* items=LoadHome(current.Owner?PersonalAccount(character):address.Encode(),authority->Operations().size()+1);
         if(!items)return {};
         row->Items.clear();

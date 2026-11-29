@@ -1902,6 +1902,77 @@ CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArr
     }
     catch(...){return TifDispatch::Rejected;}
 }
+namespace
+{
+// SKSE PapyrusVM.h IForEachScriptObjectFunctor: destructor then Visit
+// (two opaque pointers, false stops enumeration). No script layout read.
+struct StorageScriptProbe
+{
+    virtual ~StorageScriptProbe()=default;
+    virtual bool Visit(void*,void*){Found=true;return false;}
+    bool Found{};
+};
+bool UnscriptedStorage(BSScript::IVirtualMachine* vm,TESForm* form,uint32_t type)
+{
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    const auto handle=policy&&form?policy->GetHandleForObject(type,form):0;
+    if(!handle||!policy->HandleIsType(type,handle)||!policy->IsHandleObjectAvailable(handle)||
+        policy->GetObjectForHandle(type,handle)!=form)return false;
+    StorageScriptProbe probe;vm->ForEachBoundObject(handle,&probe);return !probe.Found;
+}
+bool NotStorageProperty(BSScript::IVirtualMachine* vm,BoundScript& house,const char* name,
+                        const TESForm* target,uint32_t type,bool optional=false)
+{
+    BSScript::Variable value;
+    if(!vm->GetPropertyValue(house.Value,name,value))return optional;
+    auto* object=value.GetObject();
+    if(!object)return true; // None
+    const auto* ref=ExteriorObject(vm->GetObjectHandlePolicy(),&value,type);
+    return ref&&ref!=target;
+}
+bool NotStorageArray(BSScript::IVirtualMachine* vm,BoundScript& house,const char* name,const TESObjectREFR* target)
+{
+    BSScript::Variable list;
+    if(!vm->GetPropertyValue(house.Value,name,list)||list.type<=BSScript::Variable::kMax||!(list.type&1)||!list.data.pObj)return false;
+    const auto* bytes=reinterpret_cast<const uint8_t*>(list.data.pObj);
+    uint32_t size{};std::memcpy(&size,bytes+0x10,sizeof(size));
+    if(!size||size>1024)return false;
+    const auto* entries=reinterpret_cast<const BSScript::Variable*>(bytes+0x20);
+    for(uint32_t i=0;i<size;++i)
+    {
+        if(!entries[i].GetObject())continue;
+        const auto* ref=ExteriorObject(vm->GetObjectHandlePolicy(),entries+i,61);
+        if(!ref||ref==target)return false;
+    }
+    return true;
+}
+}
+bool CityHomeClient::EstateStorageCandidate(uint32_t plotId,TESObjectREFR* object) noexcept
+{
+    try
+    {
+        if(!object||!object->baseForm||object->baseForm->formType!=FormType::Container||
+            object->IsDisabled()||object->IsDeleted()||object->IsTemporary()||!object->GetNiNode())return false;
+        const auto* plot=HomeCityPurchase::PlotByQuest(plotId);
+        auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+        auto* quest=plot?PlotQuest(*plot):nullptr;BoundScript house;
+        if(!plot||!vm||!PlotBound(*plot,vm,quest,house))return false;
+        BSScript::Variable owns;
+        if(!vm->GetPropertyValue(house.Value,"bOwnProperty",owns)||owns.type!=BSScript::Variable::kBoolean||!owns.data.b)return false;
+        // These are actual BYOHHouseScript properties, not a catalog of
+        // individual refs. Preserve native construction and remodel transfers.
+        for(const auto* name:{"HouseHoldingChest","HoldingChestRoom1","StewardChest","ChildChestRoom2","ChildChestRoom2Replacement"})
+            if(!NotStorageProperty(vm,house,name,object,61))return false;
+        if(!NotStorageArray(vm,house,"RoomHoldingChests",object)||
+            !NotStorageArray(vm,house,"Room01RemodelDisableList",object)||
+            !NotStorageArray(vm,house,"Room01RemodelEnableList",object))return false;
+        // USSEP adds EntrywayChest and EndTable to MoveEntryRoomFurniture.
+        if(!NotStorageProperty(vm,house,"EntrywayChest",object,61,true)||
+            !NotStorageProperty(vm,house,"EndTable",object->baseForm,28,true))return false;
+        return UnscriptedStorage(vm,object,61)&&UnscriptedStorage(vm,object->baseForm,28);
+    }
+    catch(...){return false;}
+}
 std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept
 {
     try
@@ -2347,6 +2418,7 @@ uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardOperation(uint32_t,uint32_t) noexcept {return 0;}
 std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept {return {};}
+bool CityHomeClient::EstateStorageCandidate(uint32_t,TESObjectREFR*) noexcept {return false;}
 std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept {return {};}
 CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step&) noexcept {return TifDispatch::Unavailable;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}

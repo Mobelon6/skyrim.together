@@ -192,7 +192,7 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
 
     for (TESObjectREFR* pObject : objects)
     {
-        if (!ShouldSyncObject(pObject, playerStashContainers))
+        if (NativeTrade::EstateInteriorContainer(pObject)||!ShouldSyncObject(pObject, playerStashContainers))
         {
             spdlog::warn("Excluding sync for {:X}", pObject->formID);
             continue;
@@ -238,6 +238,7 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
         }
 
         if (auto* cell=pObject->GetParentCellEx();cell && HomeInstance::ManagedCell(cell->formID)) continue;
+        if (NativeTrade::EstateInteriorContainer(pObject)) continue; // native script stock or durable shared stock, not STR snapshot
         if (NativeTrade::IsSharedContainer(pObject)) continue; // never overwrite durable stock with a transient snapshot
         CreateObjectEntity(pObject->formID, objectData.ServerId);
 
