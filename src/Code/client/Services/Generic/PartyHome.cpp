@@ -4,6 +4,7 @@
 #include <Services/Workbench.h>
 #include <HomeSeatLeases.h>
 #include <HomeLumber.h>
+#include <HomeStewardArrival.h>
 #include <Games/Overrides.h>
 #include <Forms/TESBoundObject.h>
 #include <Events/ActivateEvent.h>
@@ -2089,6 +2090,31 @@ void UpdateCityHomes(World& world)
         return; // only one native purchase fragment at a time
     }
 }
+// Refresh the evidence, not a furniture timer.
+Clock::time_point nextStewardPresence{};
+void ObserveStewardPresence(World& world)
+{
+    if(!HomeEstateConstruction::SharedMode()||world.IsLoadingSave()||
+        !CampaignAccess::GameReady()||!world.GetTransport().IsOnline()||
+        !world.GetPartyService().IsInParty())
+    {nextStewardPresence={};return;}
+    const auto now=Clock::now();
+    if(now<nextStewardPresence)return;
+    nextStewardPresence=now+1s;
+    const auto id=CampaignAccess::Current(world);
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    const auto key=cell&&cell->IsAttached()?NativeFormKey(cell->formID):std::nullopt;
+    if(!id||!key)return;
+    const auto plot=CityHomeClient::StewardLocation();
+    if(player->GetParentCellEx()!=cell||!cell->IsAttached())return;
+    RequestPartyHome req;auto& e=req.Event;
+    e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
+    e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
+    e.Root=key->Encode().c_str();e.AccessOp=HomeStewardArrival::Operation;
+    e.AccessGuest=plot.value_or(0);e.AccessRight=plot?0:1;e.SnapshotDigest=ScriptedTravelEpoch();
+    world.GetTransport().Send(req);
+}
 struct ConstructionTrack
 {
     uint64_t Campaign{},Character{},SaveTag{},Binding{};
@@ -2855,6 +2881,7 @@ void OverlayService::UpdateHomes() noexcept
     try {UpdateWorkbench(m_world);} catch (...) {ReleaseWorkbench(m_world);}
     try {UpdateCityHomes(m_world);} catch (...) {spdlog::warn("STM city house update failed");}
     try {ObserveEstateConstruction(m_world);} catch (...) {constructionTrack={};}
+    try {ObserveStewardPresence(m_world);} catch (...) {nextStewardPresence={};}
     if (HomeEstateConstruction::SharedMode()&&!originalGuestCell.load())
     {
         auto* p=PlayerCharacter::Get();

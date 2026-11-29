@@ -15,6 +15,7 @@
 #include <HomeObjects.h>
 #include <HomeSeatLeases.h>
 #include <HomeLumber.h>
+#include <HomeStewardArrival.h>
 #include <Services/HomeVisit.h>
 #include <chrono>
 #include <map>
@@ -43,6 +44,56 @@ std::optional<GameId> WorkbenchForm(World& world,std::string_view raw)
                 (list!=&mods.GetLiteMods()||key->Local<=0xFFFu))
                 return GameId(entry.id,key->Local);
     return {};
+}
+// Transient evidence, not a completed furniture operation.
+std::map<std::pair<uint64_t,uint32_t>,HomeStewardArrival::Cohort> stewardCohorts;
+void StewardPresence(World& world,Player& owner,const PartyHome& e)
+{
+    if(e.House||e.Owner||e.SnapshotPart||e.SnapshotParts||!e.SnapshotDigest||
+        e.AccessRevision||e.AccessRight>1||!e.Visible.empty()||
+        e.AccessGuest>UINT32_MAX||(e.AccessRight&&e.AccessGuest)||
+        (e.AccessGuest&&!HomeCityPurchase::PlotByQuest(static_cast<uint32_t>(e.AccessGuest))))return;
+    const auto partyId=owner.GetParty().JoinedPartyId;
+    auto* party=world.GetPartyService().GetPlayerParty(&owner);
+    if(!partyId||!party||party->Members.size()!=2||!owner.GetCharacter())return;
+    const auto cell=WorkbenchForm(world,{e.Root.data(),e.Root.size()});
+    const auto& loc=owner.GetCellComponent();
+    if(!cell||loc.Cell!=*cell||loc.HasExteriorEstate()||HomeScope::Private(loc.Cell.ModId))return;
+    const auto key=TradeProperties::DecodeForm({e.Root.data(),e.Root.size()});
+    if(!key)return;
+    if(key->Plugin=="hearthfires.esm")
+        if(const auto plot=HomeCityPurchase::PlotByInteriorCell(key->Local);plot&&!e.AccessRight&&plot!=e.AccessGuest)return;
+    std::array<Player*,2> players{party->Members[0],party->Members[1]};
+    if(!players[0]||!players[1]||players[0]==players[1])return;
+    std::array<HomeStewardArrival::Peer,2> members{};
+    for(unsigned i=0;i<2;++i)
+    {
+        const auto* p=players[i];
+        if(!p->GetCharacter())return;
+        members[i]={CampaignAccess::Character(*p),uint64_t(p->GetConnectionId())};
+        if(!members[i].Character)return;
+    }
+    if(members[0].Character==members[1].Character)return;
+    if(members[0].Character>members[1].Character){std::swap(members[0],members[1]);std::swap(players[0],players[1]);}
+    const unsigned index=players[0]==&owner?0:players[1]==&owner?1:2;
+    if(index>=2||members[index].Character!=e.Character)return;
+    const auto now=Clock::now();
+    for(auto it=stewardCohorts.begin();it!=stewardCohorts.end();)
+        if(now-it->second.Last>HomeStewardArrival::Freshness)it=stewardCohorts.erase(it);else ++it;
+    auto& cohort=stewardCohorts[{e.Campaign,*partyId}];
+    if(cohort.Members!=members){cohort={};cohort.Members=members;}
+    cohort.Report(index,{true,e.AccessRight==0,e.SnapshotDigest,owner.LocationEpoch(),
+        static_cast<uint32_t>(e.AccessGuest),now},now);
+    if(!cohort.Ready({players[0]->LocationEpoch(),players[1]->LocationEpoch()},now))return;
+    const auto days=world.GetCalendarService().StewardDays();
+    if(!days){cohort.Reset();return;}
+    constexpr std::array<uint32_t,3> plots{HomeCityPurchase::Plots[0].EstateQuest,
+        HomeCityPurchase::Plots[1].EstateQuest,HomeCityPurchase::Plots[2].EstateQuest};
+    const auto returns=cohort.Observe(plots,*days);
+    for(unsigned i=0;i<plots.size();++i)
+        for(unsigned p=0;p<2;++p)if(returns[i]&(1u<<p))
+            spdlog::info("STM steward arrival evidence: plot {:X}, character {}, cycle {}, shared days {}",
+                plots[i],members[p].Character,cohort.Plots[i].Number,cohort.Plots[i].Elapsed);
 }
 HomeSeatLeases::Table seats;
 void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
@@ -149,6 +200,8 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
             // Purchases also accept canonical plot+room operation keys.
             // All other home routes still require an original FormKey.
             const bool shared=HomeEstateConstruction::SharedMode();
+            if(e.AccessOp==HomeStewardArrival::Operation)
+            {if(shared)StewardPresence(m_world,*owner,e);return;}
             if (e.AccessOp==HomeCityPurchase::Operation)
             {
                 if (!shared||e.House||e.Owner||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||

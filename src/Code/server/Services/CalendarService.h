@@ -5,6 +5,7 @@
 #include <Structs/GameId.h>
 #include <RestAdmission.h>
 #include <map>
+#include <optional>
 #include <vector>
 
 struct World;
@@ -36,6 +37,15 @@ public:
     // returns dd/mm/yy
     TDate GetDate() const noexcept;
 
+    // Same calendar as sleep/wait, without rounding absolute days to float.
+    std::optional<double> StewardDays() const noexcept
+    {
+        const auto& d=m_dateTime.m_timeModel;
+        if(!m_timeSetFromFirstPlayer||!RestSleepPolicy::Valid(d,DateTime::GetNumberOfDaysByMonthIndex))return {};
+        double days=double(d.Year)*365.0+d.Day;
+        for(uint32_t m=0;m<d.Month;++m)days+=DateTime::GetNumberOfDaysByMonthIndex(m);
+        return days+double(d.Time)/24.0;
+    }
     float GetTimeScale() const noexcept { return m_dateTime.m_timeModel.TimeScale; }
     bool SetTimeScale(float aScale) noexcept;
 

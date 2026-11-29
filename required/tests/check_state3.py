@@ -3200,3 +3200,53 @@ assert 'ConstructionArrayEntry(b.Vm,b.Script,"HouseStewards",i,140)' in city_vm
 assert 'b.Flag,2.f' in city_vm and 'ApplyStewardOrder(*house)' in city_vm
 assert 'if(op->StewardRoom)return TifDispatch::Unavailable;' in city_vm
 print('PASS steward order admission and exact native flag wiring (engine not executed)',flush=True)
+
+
+run('Hearthfire steward shared absence and two individual returns',headers+'''
+#include <HomeStewardArrival.h>
+using namespace HomeStewardArrival;
+using namespace std::chrono_literals;
+int main(){
+ Cycle c;
+ assert(!c.Observe(0,10)&&!c.Number);
+ assert(!c.Observe(3,11)&&!c.Number);
+ assert(!c.Observe(2,12)&&!c.Number);
+ assert(!c.Observe(0,13)&&c.Away&&c.Number==1&&c.Left==13);
+ assert(c.Observe(1,15)==1&&c.Elapsed==2&&!c.Away);
+ assert(c.Observe(3,18)==2&&c.Elapsed==2&&c.Returned==3);
+ assert(!c.Observe(2,19)&&!c.Observe(3,20)&&c.Elapsed==2);
+ assert(!c.Observe(0,21)&&c.Number==2&&c.Away);
+ assert(c.Observe(3,23)==3&&c.Elapsed==2);
+ assert(!c.Observe(0,5)&&!c.Number&&!c.Away);
+ Cohort pair;const auto t=Clock::now();
+ const std::array<uint32_t,3> plots{0x305E,0xBE09,0x10BEE};
+ pair.Report(0,{true,true,1,1,plots[0],t},t);
+ assert(!pair.Ready({1,1},t));
+ pair.Report(1,{true,true,1,1,plots[1],t},t);
+ assert(pair.Ready({1,1},t));pair.Observe(plots,1);
+ pair.Report(0,{true,true,1,2,0,t+1s},t+1s);
+ assert(!pair.Ready({2,2},t+1s));
+ pair.Report(1,{true,true,1,2,plots[1],t+1s},t+1s);
+ assert(pair.Ready({2,2},t+1s));pair.Observe(plots,2);
+ assert(pair.Plots[0].Away&&!pair.Plots[1].Away&&!pair.Plots[2].Number);
+ pair.Report(0,{true,true,1,3,plots[0],t+2s},t+2s);
+ auto returns=pair.Observe(plots,3);assert(returns[0]==1&&!returns[1]&&!returns[2]);
+ pair.Report(1,{true,true,1,3,plots[0],t+3s},t+3s);
+ returns=pair.Observe(plots,4);assert(returns[0]==2&&pair.Plots[0].Elapsed==1&&pair.Plots[1].Away);
+ pair.Report(0,{true,false,1,4,0,t+4s},t+4s);
+ assert(!pair.Ready({4,3},t+4s)&&!pair.Plots[0].Number);
+ pair.Report(0,{true,true,2,4,0,t+5s},t+5s);
+ assert(!pair.Ready({4,3},t+5s));
+ pair.Report(1,{true,true,1,4,0,t+5s},t+5s);
+ assert(pair.Ready({4,4},t+5s));pair.Observe(plots,6);
+ assert(!pair.Plots[0].Number);
+ pair.Report(0,{true,true,2,5,plots[0],t+11s},t+11s);
+ assert(!pair.Ready({5,4},t+11s)&&!pair.Plots[0].Number);
+}
+''',['-I'+str(code/'common')])
+assert 'ConstructionArrayEntry(master.Vm,master.Script,"HouseLocations",i,0x68)' in city_vm
+assert 'e.AccessGuest=plot.value_or(0);e.AccessRight=plot?0:1' in city_client
+steward_server=(code/'server/Services/PartyHome.cpp').read_text()
+assert 'cohort.Ready({players[0]->LocationEpoch(),players[1]->LocationEpoch()},now)' in steward_server
+assert 'world.GetCalendarService().StewardDays()' in steward_server
+print('PASS steward presence uses native locations and existing server calendar',flush=True)

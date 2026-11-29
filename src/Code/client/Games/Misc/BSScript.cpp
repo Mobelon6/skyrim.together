@@ -89,6 +89,8 @@ std::atomic<const void*> trophyLinkedRef{};
 std::atomic_bool trophyLinkedRefLong{};
 std::atomic<const void*> stewardAliasRef{},stewardSetValue{};
 std::atomic_bool stewardAliasRefLong{},stewardSetValueLong{};
+std::atomic<const void*> stewardCurrentLocation{},stewardLocationChild{};
+std::atomic_bool stewardCurrentLocationLong{},stewardLocationChildLong{};
 thread_local uint32_t cityChargeContext{};
 uint32_t CityHomeClient::ChargeContext() noexcept {return cityChargeContext;}
 bool CityHomeClient::NativeReady() noexcept
@@ -1836,6 +1838,48 @@ struct ExteriorArguments final:BSScript::IFunctionArguments
     }
 };
 }
+std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept
+{
+    try
+    {
+        auto* player=PlayerCharacter::Get();
+        auto* cell=player?player->GetParentCellEx():nullptr;
+        if(!cell||!cell->IsAttached()||cell->IsTemporary())return {};
+        StewardMasterBinding master;
+        const auto* current=stewardCurrentLocation.load(std::memory_order_acquire);
+        const auto* child=stewardLocationChild.load(std::memory_order_acquire);
+        if(!current||!child||!StewardMaster(master))return {};
+        const auto* location=stewardCurrentLocationLong.load(std::memory_order_acquire)?
+            reinterpret_cast<TESForm*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*)>(const_cast<void*>(current))(master.Vm,0,player):
+            reinterpret_cast<TESForm*(__fastcall*)(TESObjectREFR*)>(const_cast<void*>(current))(player);
+        if(player->GetParentCellEx()!=cell||!cell->IsAttached())return {};
+        uint32_t found=0;
+        for(uint32_t i=0;i<HomeCityPurchase::Plots.size();++i)
+        {
+            const auto& plot=HomeCityPurchase::Plots[i];
+            if(ConstructionArrayEntry(master.Vm,master.Script,"HouseQuests",i,questFormType)!=PlotQuest(plot))return {};
+            auto* root=static_cast<TESForm*>(ConstructionArrayEntry(master.Vm,master.Script,"HouseLocations",i,0x68));
+            if(!root||static_cast<uint32_t>(root->formType)!=0x68)return {};
+            if(!location)continue;
+            if(static_cast<uint32_t>(location->formType)!=0x68)return {};
+            const bool inside=location==root||(stewardLocationChildLong.load(std::memory_order_acquire)?
+                reinterpret_cast<bool(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESForm*,const TESForm*)>(const_cast<void*>(child))(master.Vm,0,root,location):
+                reinterpret_cast<bool(__fastcall*)(TESForm*,const TESForm*)>(const_cast<void*>(child))(root,location));
+            if(inside){if(found)return {};found=plot.EstateQuest;}
+        }
+        // Already verified original interior identities also cover basement
+        // cells. Conflicting evidence is unknown, never an exit.
+        auto* mods=ModManager::Get();
+        auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+        if(!dlc||!dlc->IsLoaded()||dlc->IsLite())return {};
+        const auto local=cell->formID&0xFFFFFFu;
+        const auto interior=dlc->GetFormId(local)==cell->formID?HomeCityPurchase::PlotByInteriorCell(local):0;
+        if(interior){if(found&&found!=interior)return {};return interior;}
+        if(!location&&!cell->worldspace)return {};
+        return found;
+    }
+    catch (...) {return {};}
+}
 uint32_t CityHomeClient::StewardOperation(uint32_t target,uint32_t room) noexcept
 {
     try
@@ -2220,6 +2264,7 @@ bool CityHomeClient::NativeReady() noexcept {return false;}
 uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardOperation(uint32_t,uint32_t) noexcept {return 0;}
+std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept {return {};}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t) noexcept {return TifDispatch::Unavailable;}
@@ -2242,6 +2287,16 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
 #ifdef TP_SKYRIM_1_6_1170
     if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&apFunction->usesLongSignature<=1)
     {
+        if(!_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&!_stricmp(apFunction->functionName.AsAscii(),"GetCurrentLocation"))
+        {
+            stewardCurrentLocationLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+            stewardCurrentLocation.store(apFunction->functionAddress,std::memory_order_release);
+        }
+        if(!_stricmp(apFunction->typeName.AsAscii(),"Location")&&!_stricmp(apFunction->functionName.AsAscii(),"IsChild"))
+        {
+            stewardLocationChildLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+            stewardLocationChild.store(apFunction->functionAddress,std::memory_order_release);
+        }
         if(!_stricmp(apFunction->typeName.AsAscii(),"ReferenceAlias")&&!_stricmp(apFunction->functionName.AsAscii(),"GetReference"))
         {
             stewardAliasRefLong.store(apFunction->usesLongSignature==1,std::memory_order_release);

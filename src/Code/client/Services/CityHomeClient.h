@@ -20,6 +20,8 @@ uint32_t OperationForInfo(uint32_t info) noexcept;
 uint32_t OperationForDialogue(uint32_t quest,uint32_t info,uint32_t target=0) noexcept;
 uint32_t StewardOperation(uint32_t target,uint32_t room) noexcept;
 uint32_t StewardPrice(uint32_t operation) noexcept;
+// Original plot QUST local ID; zero outside, nullopt unknown.
+std::optional<uint32_t> StewardLocation() noexcept;
 uint32_t PlotQuestId(uint32_t operation) noexcept;
 bool ManagedPlotQuest(uint32_t quest) noexcept;
 uint32_t PlotPrice(uint32_t operation) noexcept;
