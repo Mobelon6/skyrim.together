@@ -1,5 +1,6 @@
 #pragma once
 #include "HomeCityPurchase.h"
+#include "HomeStewardArrival.h"
 #include <limits>
 
 // One hidden native material; use the existing campaign journal, not a
@@ -143,6 +144,15 @@ struct State
     uint32_t Revision{},Count{},Plots{};
     std::map<uint64_t,Change> Last;
     std::vector<Exterior> ExteriorBuilds;
+    // Preserve the order relative to ordinary native construction receipts.
+    std::vector<std::pair<size_t,HomeStewardArrival::Step>> StewardSteps;
+    uint32_t NextSteward()const noexcept
+    {return StewardSteps.size()<INT32_MAX?static_cast<uint32_t>(StewardSteps.size()+1):0;}
+    bool ApplySteward(const HomeStewardArrival::Step& c,uint32_t revision)
+    {
+        if(!c.Valid()||!HomeCityPurchase::PlotByQuest(c.Plot)||c.Sequence!=NextSteward()||revision<=Revision)return false;
+        StewardSteps.emplace_back(ExteriorBuilds.size(),c);Revision=revision;return true;
+    }
     const Exterior* FindExterior(const Exterior& c)const
     {
         for(const auto& old:ExteriorBuilds)
@@ -223,7 +233,7 @@ inline bool Apply(State& s,const Change& c,uint32_t revision)
 inline std::optional<State> Read(const CampaignJournal::Journal& j)
 {
     if(!j.Ready())return {};
-    State s;std::map<uint32_t,HomeCityPurchase::State> plots;
+    State s;std::map<uint32_t,HomeCityPurchase::State> plots,orders;
     uint32_t revision=0;
     for(const auto& row:j.Operations())
     {
@@ -233,7 +243,10 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
             const auto c=HomeCityPurchase::Decode(row.Payload);
             if(!c||row.Id!="home-city-"+std::to_string(revision))return {};
             const auto* op=HomeCityPurchase::Find(c->Cell);
-            if(!op||!op->EstateQuest)continue;
+            if(!op)return {};
+            if(op->StewardRoom)
+            {if(!HomeCityPurchase::Apply(orders[c->Cell],*c,revision))return {};continue;}
+            if(!op->EstateQuest)continue;
             if(!HomeCityPurchase::Apply(plots[c->Cell],*c,revision))return {};
             if(c->Op==HomeCityPurchase::Action::Confirm)
             {
@@ -245,6 +258,22 @@ inline std::optional<State> Read(const CampaignJournal::Journal& j)
         {
             const auto c=Decode(row.Payload);
             if(!c||row.Id!=c->Id()||!Apply(s,*c,revision))return {};
+        }
+        else if(row.Kind=="home-steward-v1")
+        {
+            const auto c=HomeStewardArrival::Decode(row.Payload);
+            const auto* plot=c?HomeCityPurchase::PlotByQuest(c->Plot):nullptr;
+            if(!plot||row.Id!=c->Id()||plots[plot->Cell].Status!=HomeCityPurchase::Phase::Purchased)return {};
+            uint32_t paid=0;
+            for(uint32_t r=0;r<HomeCityPurchase::StewardRoomCount;++r)
+            {
+                const auto* order=HomeCityPurchase::StewardOrder(c->Plot,r);
+                if(!order)return {};
+                const auto status=orders[order->Cell].Status;
+                if(status==HomeCityPurchase::Phase::Reserved)return {};
+                if(status==HomeCityPurchase::Phase::Purchased)paid|=1u<<r;
+            }
+            if(c->Rooms!=paid||!s.ApplySteward(*c,revision))return {};
         }
         else if(row.Kind=="home-exterior-v1")
         {
@@ -279,6 +308,33 @@ inline bool PublishExterior(CampaignJournal::Journal& j,const Exterior& c)
     const auto p=HomeCityPurchase::Read(j,plot->Cell);
     if(!s||!p||p->Status!=HomeCityPurchase::Phase::Purchased||!s->ApplyExterior(c))return false;
     return j.Append(j.Current(),{c.Id(),"home-exterior-v1",c.Encode()})==CampaignJournal::Result::Committed;
+}
+// The mask describes paid orders, not a plan of objects to enable.
+// A later order must not receive the earlier return during ESS recovery.
+inline std::optional<uint32_t> PaidStewardRooms(const CampaignJournal::Journal& j,uint32_t plot)
+{
+    const auto* p=HomeCityPurchase::PlotByQuest(plot);
+    const auto owned=p?HomeCityPurchase::Read(j,p->Cell):std::nullopt;
+    if(!owned)return {};
+    if(owned->Status==HomeCityPurchase::Phase::Reserved)return {};
+    if(owned->Status!=HomeCityPurchase::Phase::Purchased)return 0;
+    uint32_t paid=0;
+    for(uint32_t r=0;r<HomeCityPurchase::StewardRoomCount;++r)
+    {
+        const auto* order=HomeCityPurchase::StewardOrder(plot,r);
+        const auto s=order?HomeCityPurchase::Read(j,order->Cell):std::nullopt;
+        if(!s||s->Status==HomeCityPurchase::Phase::Reserved)return {};
+        if(s->Status==HomeCityPurchase::Phase::Purchased)paid|=1u<<r;
+    }
+    return paid;
+}
+inline bool PublishSteward(CampaignJournal::Journal& j,const HomeStewardArrival::Step& c)
+{
+    if(!c.Valid())return false;
+    if(const auto* old=j.Find(c.Id()))return old->Kind=="home-steward-v1"&&old->Payload==c.Encode();
+    auto s=Read(j);const auto paid=PaidStewardRooms(j,c.Plot);
+    if(!s||!paid||*paid!=c.Rooms||j.Current().Revision==UINT32_MAX||!s->ApplySteward(c,j.Current().Revision+1))return false;
+    return j.Append(j.Current(),{c.Id(),"home-steward-v1",c.Encode()})==CampaignJournal::Result::Committed;
 }
 inline bool Publish(CampaignJournal::Journal& j,const Change& c)
 {

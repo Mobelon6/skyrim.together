@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <optional>
 struct World;
+namespace HomeStewardArrival {struct Step;}
 namespace CityHomeClient
 {
 // Verified native HousePurchaseScript/quest readback; no world pointers
@@ -22,6 +23,9 @@ uint32_t StewardOperation(uint32_t target,uint32_t room) noexcept;
 uint32_t StewardPrice(uint32_t operation) noexcept;
 // Original plot QUST local ID; zero outside, nullopt unknown.
 std::optional<uint32_t> StewardLocation() noexcept;
+// Only the locally patched script exposes the save-persistent cursor.
+std::optional<uint32_t> StewardRevision() noexcept;
+TifDispatch DispatchSteward(const HomeStewardArrival::Step&) noexcept;
 uint32_t PlotQuestId(uint32_t operation) noexcept;
 bool ManagedPlotQuest(uint32_t quest) noexcept;
 uint32_t PlotPrice(uint32_t operation) noexcept;

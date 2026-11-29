@@ -1838,6 +1838,70 @@ struct ExteriorArguments final:BSScript::IFunctionArguments
     }
 };
 }
+namespace
+{
+std::optional<uint32_t> ReadStewardRevision(StewardMasterBinding& b)
+{
+    BSScript::Variable value;
+    if(!b.Vm->GetPropertyValue(b.Script.Value,"STMCoopStewardRevision",value)||
+        value.type!=BSScript::Variable::kInteger||value.data.i<0)return {};
+    return static_cast<uint32_t>(value.data.i);
+}
+struct StewardArguments final:BSScript::IFunctionArguments
+{
+    int32_t Plot,Sequence,Rooms;
+    float Days;
+    StewardArguments(uint32_t plot,const HomeStewardArrival::Step& step):
+        Plot(static_cast<int32_t>(plot)),Sequence(static_cast<int32_t>(step.Sequence)),
+        Rooms(static_cast<int32_t>(step.Rooms)),Days(step.Days()){}
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out)const noexcept override
+    {
+        out.SetSize(4);if(!out.vars||out.size!=4||out.capacity<4)return false;
+        out.vars[0].Set(Plot);out.vars[1].Set(Days);out.vars[2].Set(Sequence);out.vars[3].Set(Rooms);return true;
+    }
+};
+}
+std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept
+{
+    try{StewardMasterBinding b;return StewardMaster(b)?ReadStewardRevision(b):std::nullopt;}
+    catch(...){return {};}
+}
+CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step& step) noexcept
+{
+    try
+    {
+        if(!step.Valid())return TifDispatch::Unavailable;
+        StewardMasterBinding master;if(!StewardMaster(master))return TifDispatch::Unavailable;
+        const auto cursor=ReadStewardRevision(master);
+        if(!cursor||*cursor+1!=step.Sequence)return TifDispatch::Unavailable;
+        uint32_t location=0;
+        while(location<HomeCityPurchase::Plots.size()&&HomeCityPurchase::Plots[location].EstateQuest!=step.Plot)++location;
+        if(location>=HomeCityPurchase::Plots.size())return TifDispatch::Unavailable;
+        const auto& plot=HomeCityPurchase::Plots[location];auto* q=PlotQuest(plot);BoundScript house;
+        if(!q||ConstructionArrayEntry(master.Vm,master.Script,"HouseQuests",location,questFormType)!=q||
+            !PlotBound(plot,master.Vm,q,house))return TifDispatch::Unavailable;
+        auto native=step;
+        BSScript::Variable remodeled;
+        if(!master.Vm->GetPropertyValue(house.Value,"bRoom1Remodeled",remodeled)||remodeled.type!=BSScript::Variable::kBoolean)
+            return TifDispatch::Unavailable;
+        if(remodeled.data.b)native.Rooms&=~1u;
+        auto* flags=static_cast<BGSListForm*>(ScriptPropertyForm(master.Vm,house,"RoomDoneFlags",0x5B));
+        // Let existing purchase recovery set the original room flags first.
+        for(uint32_t r=0;r<HomeCityPurchase::StewardRoomCount;++r)if(native.Rooms&(1u<<r))
+        {
+            const auto* flag=StewardGlobal(flags,r);
+            if(!flag||(flag->f!=2.f&&flag->f!=3.f))return TifDispatch::Unavailable;
+        }
+        const auto handle=HouseHandle(master.Vm,master.Quest);
+        auto* storage=Memory::Allocate(sizeof(StewardArguments));
+        if(!handle||!storage){if(storage)Memory::Free(storage);return TifDispatch::Unavailable;}
+        BSFixedString scope("BYOHHouseBuildingScript"),method("STMCoopEnableRoomFurniture");void* callback=nullptr;
+        return master.Vm->DispatchMethodCall2(handle,scope,method,::new(storage) StewardArguments(location,native),callback)?
+            TifDispatch::Dispatched:TifDispatch::Rejected;
+    }
+    catch(...){return TifDispatch::Rejected;}
+}
 std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept
 {
     try
@@ -2168,7 +2232,25 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     try {remodel=ObserveRemodelNative(apThis,stackArgument);} catch (...) {}
     std::optional<TrophyObservation> trophy;
     try {trophy=ObserveTrophyNative(apThis,stackArgument);} catch (...) {}
+    // Each client executes the same original holding-chest AddItem. Keep
+    // that exact native token write local, like RestoreExteriorToken.
+    std::optional<ScopedInventoryOverride> stewardInventory;
+    if(apThis==addItemNative.load(std::memory_order_acquire)&&stackArgument)
+    {
+        auto* stack=*static_cast<DragonStackView**>(stackArgument);
+        auto* frame=stack?stack->Top:nullptr;
+        auto* caller=frame?frame->Previous:nullptr;
+        if(ExteriorFrame(caller,"BYOHHouseBuildingScript","STMCoopEnableRoomFurniture",4)&&frame->Parent==caller->Parent)
+        {
+            auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+            auto* quest=static_cast<TESQuest*>(ExteriorObject(policy,&caller->Self,questFormType));
+            auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+            if(quest&&dlc&&dlc->IsLoaded()&&!dlc->IsLite()&&quest->formID==dlc->GetFormId(HomeCityPurchase::StewardMaster))
+                stewardInventory.emplace();
+        }
+    }
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
+    stewardInventory.reset();
     if(physical&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         ObserveQuestPhysicalEffect(physical->Form,physical->Instance,physical->Stage,physical->Effect,physical->Epoch);
     if (move&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
@@ -2265,6 +2347,8 @@ uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardPrice(uint32_t) noexcept {return 0;}
 uint32_t CityHomeClient::StewardOperation(uint32_t,uint32_t) noexcept {return 0;}
 std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept {return {};}
+std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept {return {};}
+CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step&) noexcept {return TifDispatch::Unavailable;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t) noexcept {return TifDispatch::Unavailable;}

@@ -45,11 +45,12 @@ std::optional<GameId> WorkbenchForm(World& world,std::string_view raw)
                 return GameId(entry.id,key->Local);
     return {};
 }
-// Transient evidence, not a completed furniture operation.
+HomeSeatLeases::Table seats;
+// Transient evidence; only admitted returns enter the construction journal.
 std::map<std::pair<uint64_t,uint32_t>,HomeStewardArrival::Cohort> stewardCohorts;
 void StewardPresence(World& world,Player& owner,const PartyHome& e)
 {
-    if(e.House||e.Owner||e.SnapshotPart||e.SnapshotParts||!e.SnapshotDigest||
+    if(e.House||e.Owner||e.SnapshotPart||e.SnapshotParts!=1||!e.SnapshotDigest||
         e.AccessRevision||e.AccessRight>1||!e.Visible.empty()||
         e.AccessGuest>UINT32_MAX||(e.AccessRight&&e.AccessGuest)||
         (e.AccessGuest&&!HomeCityPurchase::PlotByQuest(static_cast<uint32_t>(e.AccessGuest))))return;
@@ -94,8 +95,29 @@ void StewardPresence(World& world,Player& owner,const PartyHome& e)
         for(unsigned p=0;p<2;++p)if(returns[i]&(1u<<p))
             spdlog::info("STM steward arrival evidence: plot {:X}, character {}, cycle {}, shared days {}",
                 plots[i],members[p].Character,cohort.Plots[i].Number,cohort.Plots[i].Elapsed);
+    // Do not interleave automatic furnishing with an active construction
+    // lease. Pending returns belong only to the current absence cycle.
+    const auto lease=seats.Seats.find(HomeSeatLeases::Key{uint64_t(*partyId)+1,HomeSeatLeases::ConstructionScope,std::string{}});
+    if(lease!=seats.Seats.end()&&lease->second.Until>now)return;
+    auto& journal=CampaignAccess::Authority().Journal;
+    for(unsigned i=0;i<plots.size();++i)
+    {
+        auto& cycle=cohort.Plots[i];
+        if(!cycle.Pending||cycle.Away)continue;
+        const auto paid=HomeLumber::PaidStewardRooms(journal,plots[i]);
+        if(!paid)continue;
+        if(!*paid){cycle.Pending=0;continue;}
+        for(unsigned p=0;p<2;++p)if(cycle.Pending&(1u<<p))
+        {
+            const auto stock=HomeLumber::Read(journal);
+            if(!stock)return;
+            HomeStewardArrival::Step step{stock->NextSteward(),plots[i],
+                std::bit_cast<uint32_t>(static_cast<float>(cycle.Elapsed)),*paid,members[p].Character};
+            if(!HomeLumber::PublishSteward(journal,step))return;
+            cycle.Pending&=static_cast<uint8_t>(~(1u<<p));
+        }
+    }
 }
-HomeSeatLeases::Table seats;
 void PublicWorkbench(World& world,Player& owner,const PartyHome& e)
 {
     if (e.Owner||e.House>HomeSeatLeases::ConstructionFlag||e.Campaign||e.Character||e.SaveRevision||e.SaveTag||

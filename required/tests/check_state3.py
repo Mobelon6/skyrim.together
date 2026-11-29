@@ -3250,3 +3250,47 @@ steward_server=(code/'server/Services/PartyHome.cpp').read_text()
 assert 'cohort.Ready({players[0]->LocationEpoch(),players[1]->LocationEpoch()},now)' in steward_server
 assert 'world.GetCalendarService().StewardDays()' in steward_server
 print('PASS steward presence uses native locations and existing server calendar',flush=True)
+
+
+run('steward returns: journal native invocation, paid-order snapshot and ordering',headers+'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace S=HomeStewardArrival;namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-native-steward-returns";std::filesystem::remove_all(root);
+ CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& a=*C::StewardOrder(plot.EstateQuest,0);
+ const auto& b=*C::StewardOrder(plot.EstateQuest,2);
+ auto buy=[&](const C::House& p,uint64_t author){
+   assert(C::Publish(j,{p.Cell,0,500,author,C::Action::Reserve}));
+   const auto state=C::Read(j,p.Cell);assert(state&&C::Publish(j,{p.Cell,state->Revision,500,author,C::Action::Confirm}));
+ };
+ assert(L::PaidStewardRooms(j,plot.EstateQuest)==0);buy(plot,11);buy(a,11);
+ assert(L::PaidStewardRooms(j,plot.EstateQuest)==1);
+ S::Cycle cycle;cycle.Observe(3,10);cycle.Observe(0,11);
+ assert(cycle.Observe(1,13)==1&&cycle.Pending==1&&cycle.Elapsed==2);
+ S::Step first{1,plot.EstateQuest,std::bit_cast<uint32_t>(float(cycle.Elapsed)),1,11};
+ assert(first.Valid()&&S::Decode(first.Encode())==first);
+ auto invalid=first;invalid.Rooms=5;assert(!L::PublishSteward(j,invalid));
+ invalid=first;invalid.Sequence=2;assert(!L::PublishSteward(j,invalid));
+ assert(L::PublishSteward(j,first));auto head=j.Current();assert(L::PublishSteward(j,first)&&j.Current()==head);
+ cycle.Pending=0;assert(!cycle.Observe(1,14)&&!cycle.Pending);
+ // A later order belongs only to subsequent calls, not earlier replay.
+ buy(b,22);assert(L::PaidStewardRooms(j,plot.EstateQuest)==5);
+ assert(cycle.Observe(3,15)==2&&cycle.Pending==2&&cycle.Elapsed==2);
+ S::Step second{2,plot.EstateQuest,first.DaysBits,5,22};assert(L::PublishSteward(j,second));
+ auto stock=L::Read(j);assert(stock&&stock->Count==20&&stock->NextSteward()==3&&stock->StewardSteps.size()==2);
+ assert(stock->StewardSteps[0].second==first&&stock->StewardSteps[1].second==second);
+ CampaignJournal::Journal reload;assert(reload.Open(root,17,"test",false));stock=L::Read(reload);
+ assert(stock&&stock->StewardSteps[0].second.Rooms==1&&stock->StewardSteps[1].second.Rooms==5);
+ assert(stock->Revision==reload.Current().Revision&&stock->Count==20);
+ cycle.Observe(0,16);assert(!cycle.Pending);
+ assert(cycle.Observe(3,17)==3&&cycle.Pending==3&&cycle.Elapsed==1);
+ std::filesystem::remove_all(root);
+}
+''',('-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')))
+assert 'HomeLumber::PublishSteward(journal,step)' in steward_server
+assert 'e.SnapshotParts=1;' in city_client
+assert 'CityHomeClient::DispatchSteward(step)' in city_client
+assert 'STMCoopStewardRevision' in city_vm and 'method("STMCoopEnableRoomFurniture")' in city_vm
+print('PASS steward admission and original-script dispatch wiring; runtime PEX/VM acceptance still required',flush=True)

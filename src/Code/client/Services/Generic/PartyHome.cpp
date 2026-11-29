@@ -1732,8 +1732,40 @@ void UpdateExterior(World& world)
     // Do not touch the native inventory/VM during the player's own build,
     // a plot purchase, or until original local plot ownership is established.
     if(cityPending.Cell||!LocalPlotsMatch(*stock,exterior.Campaign))return;
+    size_t buildIndex=0,stewardIndex=0;
+    auto applyStewardBefore=[&]() {
+        while(stewardIndex<stock->StewardSteps.size()&&stock->StewardSteps[stewardIndex].first==buildIndex)
+        {
+            const auto& step=stock->StewardSteps[stewardIndex++].second;
+            const auto cursor=CityHomeClient::StewardRevision();
+            if(!cursor)return false; // no compatible local PEX
+            if(*cursor>stock->StewardSteps.size()){conflict();return false;}
+            const auto key=step.Id();
+            if(*cursor>=step.Sequence)
+            {
+                if(exterior.Dispatched==key){exterior.Dispatched.clear();exteriorBusy.store(false,std::memory_order_release);}
+                continue;
+            }
+            if(*cursor+1!=step.Sequence||!exterior.Dispatched.empty())return false;
+            // Keep the existing save guard active until the original
+            // Papyrus method reaches its final saved cursor assignment.
+            exteriorBusy.store(true,std::memory_order_release);
+            const auto result=CityHomeClient::DispatchSteward(step);
+            if(result==CityHomeClient::TifDispatch::Unavailable)
+                exteriorBusy.store(false,std::memory_order_release);
+            else
+            {
+                exterior.Dispatched=key;
+                if(result==CityHomeClient::TifDispatch::Rejected)conflict();
+            }
+            return false;
+        }
+        return true;
+    };
     for(const auto& c:stock->ExteriorBuilds)
     {
+        if(!applyStewardBefore())return;
+        ++buildIndex;
         using E=Workbench::ExteriorState;
         // Addition layout choices are replaceable previews. Preserve
         // the journal order, but don't recreate superseded choices.
@@ -1803,6 +1835,7 @@ void UpdateExterior(World& world)
         else exteriorBusy.store(false,std::memory_order_release);
         return;
     }
+    if(!applyStewardBefore())return;
     exterior.Revision=stock->Revision;
     exterior.Ready=true;exteriorBusy.store(false,std::memory_order_release);
 }
@@ -2106,13 +2139,14 @@ void ObserveStewardPresence(World& world)
     auto* cell=player?player->GetParentCellEx():nullptr;
     const auto key=cell&&cell->IsAttached()?NativeFormKey(cell->formID):std::nullopt;
     if(!id||!key)return;
-    const auto plot=CityHomeClient::StewardLocation();
+    const auto plot=CityHomeClient::StewardRevision()?CityHomeClient::StewardLocation():std::nullopt;
     if(player->GetParentCellEx()!=cell||!cell->IsAttached())return;
     RequestPartyHome req;auto& e=req.Event;
     e.Campaign=id->Save.Campaign;e.Character=id->Save.Character;e.SaveTag=id->Save.Applied.Tag;
     e.SaveRevision=id->Save.Applied.Revision;e.Profile=id->Profile.c_str();e.Credential=id->Credential.Secret.c_str();
     e.Root=key->Encode().c_str();e.AccessOp=HomeStewardArrival::Operation;
     e.AccessGuest=plot.value_or(0);e.AccessRight=plot?0:1;e.SnapshotDigest=ScriptedTravelEpoch();
+    e.SnapshotParts=1; // both peers must report the patched script as available
     world.GetTransport().Send(req);
 }
 struct ConstructionTrack
@@ -2471,6 +2505,8 @@ bool CityHomeClient::DeferPurchase(uint32_t quest,uint32_t info,uint32_t target)
         auto identity=CampaignAccess::Current(world);
         if(!identity||!world.GetPartyService().IsInParty()||!NativeReady()||world.IsLoadingSave())
         {Utils::ShowHudMessage("Покупка общего дома пока недоступна.");return true;}
+        if(house->StewardRoom&&(!StewardRevision()||exteriorBusy.load(std::memory_order_acquire)))
+        {Utils::ShowHudMessage("Общее обустройство пока недоступно.");return true;}
         if(house->EstateQuest&&(!LumberSettled()||(workbench.Started&&workbench.Construction)))
         {Utils::ShowHudMessage("Дождитесь обновления общего запаса брёвен.");return true;}
         if(cityPending.Cell||cityAttempted.contains(house->Cell))

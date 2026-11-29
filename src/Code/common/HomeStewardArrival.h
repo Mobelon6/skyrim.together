@@ -3,6 +3,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <bit>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
 
 namespace HomeStewardArrival
 {
@@ -12,7 +17,7 @@ inline constexpr auto Freshness=std::chrono::seconds(5);
 struct Cycle
 {
     bool Known{},Away{};
-    uint8_t Present{},Returned{};
+    uint8_t Present{},Returned{},Pending{};
     uint64_t Number{};
     double Left{},Elapsed{},Last{};
     // First observation of both outside is not proof of a shared departure.
@@ -25,13 +30,35 @@ struct Cycle
         if(!present&&Present)
         {
             if(Number==UINT64_MAX){*this={};return 0;}
-            ++Number;Away=true;Returned=0;Left=now;Elapsed=0;
+            ++Number;Away=true;Returned=Pending=0;Left=now;Elapsed=0;
         }
         if(present&&Away){Away=false;Elapsed=now-Left;}
         const uint8_t entered=Number?static_cast<uint8_t>(present&~Present&~Returned):0;
-        Returned|=entered;Present=present;return entered;
+        Returned|=entered;Pending|=entered;Present=present;return entered;
     }
 };
+// One admitted return in the existing construction journal. No furniture
+// identities: the original script selects and builds the furniture itself.
+struct Step
+{
+    uint32_t Sequence{},Plot{},DaysBits{},Rooms{};
+    uint64_t Character{};
+    bool operator==(const Step&)const=default;
+    float Days()const noexcept{return std::bit_cast<float>(DaysBits);}
+    bool Valid()const noexcept
+    {return Sequence&&Sequence<=INT32_MAX&&Plot&&Plot<=0xFFFFFFu&&Character&&Rooms&&Rooms<4096&&
+        std::isfinite(Days())&&Days()>=0.f;}
+    std::string Id()const{return "home-steward-"+std::to_string(Sequence);}
+    std::string Encode()const{return std::to_string(Sequence)+" "+std::to_string(Plot)+" "+
+        std::to_string(DaysBits)+" "+std::to_string(Rooms)+" "+std::to_string(Character);}
+};
+inline std::optional<Step> Decode(std::string_view raw)
+{
+    Step s;std::string extra;std::istringstream in{std::string(raw)};
+    if(!(in>>s.Sequence>>s.Plot>>s.DaysBits>>s.Rooms>>s.Character)||in>>extra||
+        !s.Valid()||s.Encode()!=raw)return {};
+    return s;
+}
 struct Peer
 {
     uint64_t Character{},Connection{};
