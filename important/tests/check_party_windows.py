@@ -29,21 +29,29 @@ with ThreadingHTTPServer(('127.0.0.1',0),partial(Files,directory=root)) as serve
    page.get_by_role('button',name='Да',exact=True).click();assert last()==['tradeAction',17,1,0,1]
    left=[{'id':255,'name':'Стальной меч','count':4}]
    right=[{'id':0xFE000807,'name':'Соль','count':3}]
+   # Ordinary exchange is native: even a stale opened CEF event must
+   # not present a second inventory, quantity input, or transfer buttons.
    emit('partyTrade',17,'Гость',True,json.dumps(left),json.dumps(right))
-   box=page.get_by_role('dialog');expect(box).to_contain_text('Общий контейнер')
+   box=page.get_by_role('dialog');expect(box).to_have_count(0)
+   expect(page.get_by_role('spinbutton')).to_have_count(0)
+   emit('hideTrade');expect(box).to_have_count(0)
+   # Existing rescue UI is retained only until native filtered rescue
+   # is implemented; preserve its current checks rather than deleting them.
+   rescue=2147483647
+   emit('partyTrade',rescue,'Лечение',True,json.dumps(left),json.dumps(right))
+   expect(box).to_contain_text('Вылечить напарника')
    qty=box.get_by_role('spinbutton').first
    qty.fill('2')
-   # Activation schedules a 100ms chat focus callback. Exercise it while
-   # the actual trade input owns focus, instead of relying on runner timing.
    emit('activate')
    page.evaluate('() => new Promise(resolve => setTimeout(resolve, 200))')
    expect(qty).to_be_focused()
    expect(qty).to_have_value('2')
    box.get_by_role('button',name='Положить').click()
-   actual=last();assert actual==['tradeAction',17,2,255,2],(actual,qty.input_value())
-   box.get_by_role('button',name='Забрать').click();assert last()==['tradeAction',17,3,0xFE000807-(1<<32),1]
-   emit('partyTrade',17,'Гость',True,'[]','[]');expect(box).to_contain_text('Контейнер пуст')
-   box.get_by_role('button',name='Закрыть').click();assert last()==['tradeAction',17,0,0,1]
+   actual=last();assert actual==['tradeAction',rescue,2,255,2],(actual,qty.input_value())
+   box.get_by_role('button',name='Забрать').click();assert last()==['tradeAction',rescue,3,0xFE000807-(1<<32),1]
+   box.get_by_role('button',name='Вылечить',exact=True).click();assert last()==['tradeAction',rescue,4,0,1]
+   emit('partyTrade',rescue,'Лечение',True,'[]','[]');expect(box).to_contain_text('Контейнер пуст')
+   box.get_by_role('button',name='Закрыть').click();assert last()==['tradeAction',rescue,0,0,1]
    emit('hideTrade');expect(box).to_have_count(0)
    emit('deactivate');emit('openingMenu',True)
    emit('homeChestHud',1,27,5)
@@ -74,4 +82,4 @@ with ThreadingHTTPServer(('127.0.0.1',0),partial(Files,directory=root)) as serve
    emit('hideHome');expect(box).to_have_count(0);assert not errors,errors
    browser.close()
  finally:server.shutdown()
-print('PASS trade invitation, both inventory panes, quantities, ESL FormID, close, self/visitor/cancel on house door')
+print('PASS trade invitation, no ordinary CEF inventory, legacy rescue controls, chest HUD and home choices')

@@ -47,7 +47,16 @@ assert "shadowCleanupPending=!ClearShadow()" in client
 assert "object->RemoveItem(form,count,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr)" in client
 assert client.index("MaintainShadow();")<client.index("if (receiptFailure || !m_transport.IsOnline()",client.index("void OverlayService::UpdateTrade("))
 assert "if (!e.BeforePlusOne || e.BeforePlusOne>0x80000000u)" in server
-assert "STM_NATIVE_TRADE" in client and "open(object,0)" in client
+assert "open(object,0)" in client
+assert 'if (tradeOpen && NativeEnabled())' not in client
+assert 'if (tradeOpen)\n        {\n            if (m_pOverlay) m_pOverlay->ExecuteAsync("hideTrade")' in client
+assert 'if (session && !nativeRequested && !tradeOpen && dirty && m_pOverlay)' in client
+assert 'SubmitTransfer(m_world,w,{id,{}},count,action==3)' not in client
+assert b"FULL" in forms[0x01000810][2] and "Обмен".encode("utf-8")+b"\x00" in forms[0x01000810][2]
+assert 'Send(p,{TradeOp::Open,peer.GetId(),e.Session' in server
+assert 'Send(peer,{TradeOp::Open,id,e.Session' in server
+assert 'ledger.HasOutstanding(user) || ledger.HasOutstanding(Name(*other))' in server
+assert 'if (!ActiveAccount(user))' in server and 'ledger.NextRefund(user)' in server
 assert 'std::strcmp(name,"TakeAllItems")==0' in client
 assert 'Address<void*>(215061)' in client and 'table[1]' in client
 assert 'if (!token && !NativeMenuOpen())' in client

@@ -159,7 +159,8 @@ struct ShadowWrite
 };
 bool NativeEnabled()
 {
-    // Experimental during Interaction07-dev until actual Skyrim/SkyUI acceptance.
+    // Storage admission switch only; player-to-player exchange always
+    // opens the original ContainerMenu, never the CEF inventory.
     const auto* env=std::getenv("STM_NATIVE_TRADE");
     return env && std::string_view(env)=="1";
 }
@@ -1215,13 +1216,6 @@ bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint3
         nativeAwaiting=true;nativeReceiptDeadline=Clock::now()+15s;
     }
     return true;
-}
-std::map<uint32_t,int> PlainBuffer()
-{
-    std::map<uint32_t,int> result;
-    for (const auto& [item,count]:buffer)
-        if (item.second.empty()) result[item.first]=count;
-    return result;
 }
 
 CefString Rows(const std::map<uint32_t,int>& items)
@@ -2368,9 +2362,8 @@ void OverlayService::TradeAction(uint32_t token,int action,uint32_t id,uint32_t 
     if (!w.Load(m_world) || !Ready(w)) return;
     PartyTrade e{TradeOp::Accept,peer,session,w.Cursor(),count,w.Stream()};
     if (action==1 && !tradeOpen) {Send(e);return;}
-    if (action!=2 && action!=3) return;
-    if (!SubmitTransfer(m_world,w,{id,{}},count,action==3) && nativeRequested)
-        Utils::ShowHudMessage("Предмет недоступен для обмена.");
+    // Ordinary item transfers originate only from the guarded native menu.
+    // CEF may accept/decline an offer or close the session, not move items.
 }
 void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
 {
@@ -2551,7 +2544,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         }
         else if(sharedOpening){Send({TradeOp::Close,e.Peer,e.Session});return;}
         session=e.Session;peer=e.Peer;partner=e.Text.c_str();tradeOpen=e.Op==TradeOp::Open;
-        if (tradeOpen && NativeEnabled())
+        if (tradeOpen)
         {
             if (m_pOverlay) m_pOverlay->ExecuteAsync("hideTrade");
             if (ownsUI && GetActive()) m_gameOverlayClient->SetUIVisible(false);
@@ -2718,13 +2711,12 @@ void OverlayService::UpdateTrade() noexcept
     }
     else if (session && !GetActive())
     {Send({TradeOp::Close,peer,session});ClearTrade();}
-    if (session && !nativeRequested && dirty && (!tradeOpen || stockComplete) && m_pOverlay)
+    if (session && !nativeRequested && !tradeOpen && dirty && m_pOverlay)
     {
         dirty=false;
-        auto* p=PlayerCharacter::Get();
         auto args=CefListValue::Create();
-        args->SetInt(0,session); args->SetString(1,partner);args->SetBool(2,tradeOpen);
-        args->SetString(3,tradeOpen?Rows(Pocket(m_world,*p)):CefString("[]"));args->SetString(4,Rows(PlainBuffer()));
+        args->SetInt(0,session); args->SetString(1,partner);args->SetBool(2,false);
+        args->SetString(3,"[]");args->SetString(4,"[]");
         m_pOverlay->ExecuteAsync("partyTrade",args);
     }
     uint32_t phase=HomeChestHud::Hidden;
