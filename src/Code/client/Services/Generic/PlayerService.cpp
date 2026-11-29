@@ -534,16 +534,6 @@ void PlayerService::OnRescueState(const CoopInteraction& e) noexcept
     }
     if (e.Kind == Interaction::PlayerUp && m_peerId == e.Speaker && m_peerToken == e.Session)
         m_peerToken = 0;
-    if (e.Kind == Interaction::ApplyRescue && m_waitingRescue && e.Session == m_rescueToken && e.Value)
-    {
-        auto* player = PlayerCharacter::Get();
-        if (!player || !player->actorState.IsBleedingOut() || m_world.IsLoadingSave()) return;
-        const auto hp = std::min(player->GetActorPermanentValue(ActorValueInfo::kHealth), e.Value / 100.f);
-        if (hp <= 0) return;
-        player->SetNoBleedoutRecovery(false);
-        player->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, hp);
-        ObserveRescueSpell();
-    }
     if (e.Kind == Interaction::PartyWipe && m_waitingRescue && e.Session == m_rescueToken)
         m_returnRequested = true;
 }
@@ -559,6 +549,14 @@ void PlayerService::ObserveRescueSpell() noexcept
     if (!m_waitingRescue) return;
     m_healPending = true;
     m_healUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+}
+
+void PlayerService::ObserveRescuePotion() noexcept
+{
+    if(!LocalFallenToken())return;
+    m_healPending=true;
+    // Native over-time effects may restore health later. Never set HP here.
+    m_healUntil=std::chrono::steady_clock::time_point::max();
 }
 
 bool PlayerService::IsFallenPeer(uint32_t peer) const noexcept

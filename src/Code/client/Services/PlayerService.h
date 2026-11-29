@@ -48,6 +48,8 @@ struct PlayerService
     uint32_t FallenToken() const noexcept { return m_peerToken; }
     void RequestReturn() noexcept;
     void ObserveRescueSpell() noexcept;
+    void ObserveRescuePotion() noexcept;
+    uint32_t LocalFallenToken() const noexcept {return m_waitingRescue&&!m_returnRequested?m_rescueToken:0;}
     uint32_t ActiveDialogueSession(uint32_t form) noexcept;
 
 protected:

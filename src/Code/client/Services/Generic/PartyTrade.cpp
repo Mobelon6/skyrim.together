@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <TradeLedger.h>
+#include <RescuePotionPolicy.h>
+#include <Misc/InventoryEntry.h>
 #include <HomeEstateConstruction.h>
 #include <HomeChestHud.h>
 #include <HomeInn.h>
@@ -124,7 +126,11 @@ void ResetNativeIntents()
 }
 // Only a local scratch reference is passed to ContainerMenu; it is never a
 // real escrow or a peer's actor. IDs are looked up anew, pointers are not retained.
-std::atomic_uint32_t proxyId{}, nativeToken{}, sharedTarget{};
+std::atomic_uint32_t proxyId{}, nativeToken{}, sharedTarget{}, rescueFall{};
+struct RescueRequest {uint32_t Peer{},Fall{};Clock::time_point Until{};};
+RescueRequest rescueRequest;
+struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};};
+RescueReceipt rescueReceipt;
 uint32_t sharedOpening{},innTarget{};
 bool innPending{};
 Clock::time_point sharedOpenUntil{};
@@ -167,6 +173,64 @@ bool NativeEnabled()
 template<class T> T* Address(uint64_t id)
 {
     return reinterpret_cast<T*>(VersionDb::Get().FindAddressById(id));
+}
+bool RescueEligible(TESForm* form)
+{
+    auto* potion=form?Cast<AlchemyItem>(form):nullptr;
+    if(!potion)return false;
+    // CommonLibSSE-NG AlchemyItem::data.flags at 0x13C; poison bit 17.
+    uint32_t flags{};std::memcpy(&flags,reinterpret_cast<const char*>(potion)+0x13C,sizeof(flags));
+    if(flags&(1u<<17))return false;
+    auto* magic=Cast<MagicItem>(form);
+    if(!magic)return false;
+    for(const auto* effect:magic->listOfEffects)
+    {
+        const auto* setting=effect?effect->pEffectSetting:nullptr;
+        if(setting&&RescuePotionPolicy::RestoresHealth(setting->primaryActorValue==ActorValueInfo::kHealth,
+            setting->eArchetype==EffectArchetypes::ArchetypeID::kValueModifier,setting->flags,effect->data.fMagnitude))return true;
+    }
+    return false;
+}
+// StandardItemData (AE): descriptor @08, owner handle @10, virtual slots 4/6.
+// Preserve the original UI's filtering and enable state everywhere else.
+struct RescueItemRow {void* Vtable;InventoryEntry* Desc;uint32_t Owner;uint32_t Padding;};
+using RescueFlagFn=uint32_t(RescueItemRow*);
+using RescueEnabledFn=bool(RescueItemRow*);
+RescueFlagFn* oldRescueFlag{};
+RescueEnabledFn* oldRescueEnabled{};
+void** rescueItemTable{};
+bool HideRescueRow(RescueItemRow* row)
+{
+    if(!rescueFall.load()||!nativeToken.load()||!row)return false;
+    auto* player=PlayerCharacter::Get();
+    return player&&row->Owner==player->GetHandle().handle.iBits&&
+        (!row->Desc||!row->Desc->pObject||!RescueEligible(TESForm::GetById(row->Desc->pObject->formID)));
+}
+uint32_t RescueFilterFlag(RescueItemRow* row){return HideRescueRow(row)?0:oldRescueFlag(row);}
+bool RescueItemEnabled(RescueItemRow* row){return !HideRescueRow(row)&&oldRescueEnabled(row);}
+bool GuardRescueRows()
+{
+    auto** table=Address<void*>(214924);
+    if(!table)return false;
+    if(rescueItemTable)return table==rescueItemTable&&table[4]==reinterpret_cast<void*>(&RescueFilterFlag)&&
+        table[6]==reinterpret_cast<void*>(&RescueItemEnabled);
+    for(auto slot:{4,6})
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if(!table[slot]||!VirtualQuery(table[slot],&info,sizeof(info))||info.State!=MEM_COMMIT||
+            (info.Protect&(PAGE_GUARD|PAGE_NOACCESS)))return false;
+        const auto prot=info.Protect&0xff;
+        if(prot!=PAGE_EXECUTE&&prot!=PAGE_EXECUTE_READ&&prot!=PAGE_EXECUTE_READWRITE&&prot!=PAGE_EXECUTE_WRITECOPY)return false;
+    }
+    DWORD prior{};
+    if(!VirtualProtect(table+4,3*sizeof(void*),PAGE_READWRITE,&prior))return false;
+    oldRescueFlag=reinterpret_cast<RescueFlagFn*>(table[4]);
+    oldRescueEnabled=reinterpret_cast<RescueEnabledFn*>(table[6]);
+    InterlockedExchangePointer(table+4,reinterpret_cast<void*>(&RescueFilterFlag));
+    InterlockedExchangePointer(table+6,reinterpret_cast<void*>(&RescueItemEnabled));
+    rescueItemTable=table;
+    DWORD unused{};VirtualProtect(table+4,3*sizeof(void*),prior,&unused);
+    return true;
 }
 TESObjectREFR* Proxy()
 {
@@ -319,7 +383,7 @@ void TakeAll(const FxDelegateArgs* args)
         if (previousTakeAll) previousTakeAll(args);
         return;
     }
-    if (!token || !World::Exists() || !args || args->GetArgCount()!=0 || sharedControlsBlocked.load()) return;
+    if (!token || rescueFall.load() || !World::Exists() || !args || args->GetArgCount()!=0 || sharedControlsBlocked.load()) return;
     World::Get().GetRunner().Queue([token]()
     {
         auto& world=World::Get();
@@ -1083,7 +1147,7 @@ bool OpenNative(World& world)
     if (!object || !ui || !open || !queue || !*queue || !Address<void>(13631) ||
         !Address<uint32_t>(405962) || !Address<void>(52849) ||
         ui->GetMenuOpen("ContainerMenu") || ui->IsUnpausedMenuOpen() ||
-        !GuardPlayer(PlayerCharacter::Get()) || !GuardTakeAll() || !ClearShadow() || !SetShadow(world,buffer)) return false;
+        !GuardPlayer(PlayerCharacter::Get()) || !GuardTakeAll() || (rescueFall.load()&&!GuardRescueRows()) || !ClearShadow() || !SetShadow(world,buffer)) return false;
     shadowCleanupPending=true;
     takeAllRegistered=false;
     hudAvailable=sharedTarget.load()&&GuardChestHud();
@@ -1196,7 +1260,8 @@ bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint3
         (!nativeRequested && !key.second.empty())) return false;
     auto* player=PlayerCharacter::Get();
     const auto properties=TradeProperties::Decode(key.second);
-    if (!player || !properties) return false;
+    if (!player || !properties || player->actorState.IsBleedingOut()) return false;
+    if(rescueFall.load()&&(take||!key.second.empty()||!RescueEligible(TESForm::GetById(key.first))))return false;
     if (properties->Created)
     {
         auto* base=TESForm::GetById(key.first);
@@ -1218,19 +1283,35 @@ bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint3
     return true;
 }
 
-CefString Rows(const std::map<uint32_t,int>& items)
+// Use the original potion, including duration, additional effects and perk logic.
+bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t count,int64_t before)
 {
-    auto list=CefListValue::Create();
-    for (const auto& [id,count]:items)
+    if(VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0"||!count||before<0||before>=INT32_MAX)return false;
+    auto* form=TESForm::GetById(id);
+    auto* potion=form?Cast<AlchemyItem>(form):nullptr;
+    auto* base=form?Cast<TESBoundObject>(form):nullptr;
+    if(!potion||!base||!RescueEligible(form))return false;
+    const auto clean=ReceiptCount(world,player,{id,{}},true);
+    if(!clean||*clean!=before||player.GetItemCountInInventory(form)!=before)return false;
+    auto** table=*reinterpret_cast<void***>(&player);
+    if(!table||table!=Address<void*>(208040)||!table[0x10F])return false;
+    using Drink=bool(Actor*,AlchemyItem*,ExtraDataList*);
+    auto* drink=reinterpret_cast<Drink*>(table[0x10F]);
+    ScopedInventoryOverride inventory;
+    ScopedSpellCastOverride magic;
+    // Stage exactly one clean item locally. Never publish this temporary
+    // inventory delta. Verify it was consumed, or remove the staged copy
+    // if the native entry point applies effects without removing it.
+    for(uint32_t i=0;i<count;++i)
     {
-        auto* f=TESForm::GetById(id);
-        const char* label=f?f->GetName():nullptr;
-        if (!label || !*label || count<=0) continue;
-        auto row=CefDictionaryValue::Create();
-        row->SetDouble("id",id); row->SetString("name",label); row->SetInt("count",count);
-        list->SetDictionary(list->GetSize(),row);
+        player.AddObjectToContainer(base,nullptr,1,nullptr);
+        if(player.GetItemCountInInventory(form)!=before+1)return false;
+        const bool ok=drink(&player,potion,nullptr);
+        if(player.GetItemCountInInventory(form)==before+1)
+            player.RemoveItem(base,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+        if(!ok||player.GetItemCountInInventory(form)!=before)return false;
     }
-    auto value=CefValue::Create(); value->SetList(list); return CefWriteJSON(value,JSON_WRITER_DEFAULT);
+    return true;
 }
 }
 
@@ -1986,7 +2067,9 @@ bool NativeTrade::BlockRemove(const TESObjectREFR* from,const TESObjectREFR* to,
     // stale menu callbacks, direct transfers and TakeAll loops.
     if (!token || source==destination || !item || count<=0 ||
         (source ? (!to || to->formID!=0x14) : (!from || from->formID!=0x14))) return true;
+    if(rescueFall.load()&&(source||!RescueEligible(TESForm::GetById(item->formID))))return true;
     const auto selected=ReadExtra(extra);
+    if(rescueFall.load()&&(!selected||!selected->Variant.empty()))return true;
     const auto id=item->formID;
     World::Get().GetRunner().Queue([token,id,count,source,selected]()
     {
@@ -2028,102 +2111,6 @@ bool HomeGuestSave::InventoryReady(World& world) noexcept
     }
     catch (...) {return false;}
 }
-namespace
-{
-struct RescueSelection
-{
-    uint32_t peer = UINT32_MAX, fall{}, targetForm{};
-    std::map<uint32_t,int> selected;
-    bool awaiting{};
-    Clock::time_point deadline{};
-};
-RescueSelection rescue;
-constexpr uint32_t RescueMenuToken = 0x7fffffff;
-
-float RestoreAmount(TESForm* form)
-{
-    if (!form || !Cast<AlchemyItem>(form)) return 0;
-    auto* potion = Cast<MagicItem>(form);
-    if (!potion) return 0;
-    float hp = 0;
-    for (const auto* effect : potion->listOfEffects)
-    {
-        const auto* setting = effect ? effect->pEffectSetting : nullptr;
-        if (!setting || (setting->flags & 4u) || setting->primaryActorValue != ActorValueInfo::kHealth ||
-            setting->eArchetype != EffectArchetypes::ArchetypeID::kValueModifier) continue;
-        if (effect->data.fMagnitude > 0)
-            hp += effect->data.fMagnitude * std::max(1,effect->data.iDuration);
-    }
-    return std::isfinite(hp) ? hp : 0;
-}
-std::map<uint32_t,int> RescuePotions(PlayerCharacter& player)
-{
-    std::map<uint32_t,int> result;
-    const auto collect = [&](TESForm* form) {
-        if (!RestoreAmount(form)) return;
-        const auto n = player.GetItemCountInInventory(form);
-        if (n > 0 && n <= INT32_MAX) result[form->formID] = static_cast<int>(n);
-    };
-    if (auto* base = player.GetContainer())
-        for (uint32_t i=0; i<base->count; ++i)
-            if (base->entries && base->entries[i]) collect(base->entries[i]->form);
-    if (auto* changes = player.GetContainerChanges(); changes && changes->entries)
-        for (const auto* entry : *changes->entries)
-            if (entry) collect(entry->form);
-    return result;
-}
-}
-void OverlayService::DisplayRescue() noexcept
-{
-    if (!m_pOverlay || !m_gameOverlayClient || !PlayerCharacter::Get()) return;
-    auto pocket = RescuePotions(*PlayerCharacter::Get());
-    for (auto [id,count] : rescue.selected) pocket[id] -= count;
-    auto args = CefListValue::Create();
-    args->SetInt(0,RescueMenuToken);args->SetString(1,"Лечение");args->SetBool(2,true);
-    args->SetString(3,Rows(pocket));args->SetString(4,Rows(rescue.selected));
-    m_pOverlay->ExecuteAsync("partyTrade",args);
-    m_gameOverlayClient->SetUIVisible(true);
-}
-
-void OverlayService::CloseRescue() noexcept
-{
-    if (!rescue.fall) return;
-    rescue = {};
-    if (m_pOverlay) m_pOverlay->ExecuteAsync("hideTrade");
-    if (m_gameOverlayClient && GetActive()) m_gameOverlayClient->SetUIVisible(false);
-}
-
-void OverlayService::SpendRescue(uint32_t target,uint32_t fall) noexcept
-{
-    if (!rescue.awaiting || rescue.peer != target || rescue.fall != fall) return;
-    auto* player = PlayerCharacter::Get();
-    auto* other = Cast<Actor>(TESForm::GetById(rescue.targetForm));
-    if (!player || !other || player->actorState.IsBleedingOut() || m_world.IsLoadingSave() ||
-        !m_world.ctx().at<PlayerService>().IsFallenPeer(target) || TradePeer(other->formID) != target ||
-        player->GetParentCellEx() != other->GetParentCellEx() ||
-        glm::distance(glm::vec3(player->position), glm::vec3(other->position)) > 250.f) { CloseRescue(); return; }
-    auto pocket = RescuePotions(*player);
-    for (const auto& [id,count] : rescue.selected)
-        if (count <= 0 || pocket[id] < count) { CloseRescue(); return; }
-    double health = 0;
-    for (const auto& [id,count] : rescue.selected)
-    {
-        auto* item = Cast<TESBoundObject>(TESForm::GetById(id));
-        const auto before = player->GetItemCountInInventory(item);
-        player->RemoveItem(item,count,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
-        const auto spent = std::clamp<int64_t>(before-player->GetItemCountInInventory(item),0,count);
-        health += spent * static_cast<double>(RestoreAmount(item));
-    }
-    if (health > 0)
-    {
-        RequestCoopInteraction packet;
-        packet.Event = {Interaction::ApplyRescue,target,fall,
-            static_cast<uint32_t>(std::clamp(health*100.,1.,double(UINT32_MAX)))};
-        m_transport.Send(packet);
-    }
-    CloseRescue();
-}
-
 bool OverlayService::TryTrade(uint32_t form) noexcept
 {
     if (HomeGuestSave::Busy()) return true;
@@ -2244,13 +2231,17 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
     const auto id=TradePeer(form);
     if (id==UINT32_MAX) return false;
     auto& life = m_world.ctx().at<PlayerService>();
+    if(auto* player=PlayerCharacter::Get();!player||player->actorState.IsBleedingOut())return true;
     if (life.IsFallenPeer(id))
     {
-        if (!session && !rescue.fall && !m_active)
+        Wallet w;
+        if(!session&&!rescueRequest.Fall&&!m_active&&!sharedOpening&&w.Load(m_world)&&Ready(w))
         {
-            rescue.peer=id;rescue.fall=life.FallenToken();rescue.targetForm=form;
-            DisplayRescue();
+            const auto fall=life.FallenToken();
+            if(Send({TradeOp::RescueOpen,id,0,w.Cursor(),fall,w.Stream()}))
+                rescueRequest={id,fall,Clock::now()+5s};
         }
+        else {pollAt={};Utils::ShowHudMessage("Лечение: дождитесь готовности обмена.");}
         return true;
     }
     Wallet w;
@@ -2263,7 +2254,7 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
 }
 void OverlayService::ClearTrade() noexcept
 {
-    CloseRescue();
+    rescueRequest={};rescueReceipt={};rescueFall.store(0);
     nativeToken.store(0);
     ResetNativeIntents();takeAllRegistered=false;
     shadowCleanupPending=true;cleanupRetry={};
@@ -2280,6 +2271,7 @@ void OverlayService::ClearTrade() noexcept
 void OverlayService::RecheckTradeAfterLoad() noexcept
 {
     HomePlacementClient::Forget();
+    rescueReceipt={};rescueRequest={};
     CancelSharedOpen();ResetSharedHud();
     ResetNativeIntents();
     shadowCleanupPending=true;cleanupRetry={};
@@ -2294,31 +2286,6 @@ void OverlayService::RecheckTradeAfterLoad() noexcept
 }
 void OverlayService::TradeAction(uint32_t token,int action,uint32_t id,uint32_t count) noexcept
 {
-    if (token == RescueMenuToken && rescue.fall)
-    {
-        auto* player = PlayerCharacter::Get();
-        auto& life = m_world.ctx().at<PlayerService>();
-        if (!player || !life.IsFallenPeer(rescue.peer) || life.FallenToken() != rescue.fall || action == 0)
-        { CloseRescue(); return; }
-        if (rescue.awaiting) return;
-        if (action == 4 && !rescue.selected.empty())
-        {
-            RequestCoopInteraction request;
-            request.Event = {Interaction::PrepareRescue,rescue.peer,rescue.fall};
-            rescue.awaiting = m_transport.Send(request);
-            rescue.deadline = Clock::now() + std::chrono::seconds(5);
-            return;
-        }
-        if (action != 2 && action != 3) return;
-        auto available = RescuePotions(*player);
-        if (!count || count > 9999 || !available.contains(id)) return;
-        auto& selected = rescue.selected[id];
-        if (action == 2) selected += std::min<int>(count,std::max(0,available[id]-selected));
-        else selected -= std::min<int>(count,selected);
-        if (!selected) rescue.selected.erase(id);
-        DisplayRescue();
-        return;
-    }
     if (!session || session!=token) return;
     Wallet w;
     if(action>=int(HomeChestHud::Ask)&&action<=int(HomeChestHud::MakeShared))
@@ -2379,6 +2346,28 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
     else if (e.Campaign || e.Character) return;
     Wallet w; if (!w.Load(m_world)) return;
     if (e.Stream && w.Stream() && w.Stream()!=e.Stream) {Utils::ShowHudMessage("Обмен привязан к другому журналу сервера.");return;}
+    if(e.Op==TradeOp::RescueOffer)
+    {
+        auto& life=m_world.ctx().at<PlayerService>();
+        const auto& members=m_world.GetPartyService().GetPartyMembers();
+        if(session||rescueReceipt.Fall||!e.Session||!e.Stream||e.Cursor!=w.Cursor()||
+            !e.Count||e.Count>9999||!e.Item.BaseId||!e.Variant.empty()||!e.BeforePlusOne||
+            life.LocalFallenToken()!=e.BeforePlusOne||!p->actorState.IsBleedingOut()||
+            members.size()!=2||std::find(members.begin(),members.end(),e.Peer)==members.end())return;
+        auto* mod=ModManager::Get()->GetByName(e.Text.c_str());
+        if(!mod||!mod->IsLoaded())return;
+        const auto id=mod->GetFormId(e.Item.BaseId);
+        auto* form=TESForm::GetById(id);
+        if(!RescueEligible(form))return;
+        const auto before=ReceiptCount(m_world,*p,{id,{}},true);
+        if(!before||*before>=INT32_MAX||p->GetItemCountInInventory(form)!=*before)return;
+        PartyTrade request{TradeOp::RescueTake,e.BeforePlusOne,e.Session,w.Cursor(),e.Count,e.Stream};
+        if(!m_world.GetModSystem().GetServerModId(id,request.Item))return;
+        request.BeforePlusOne=static_cast<uint32_t>(*before+1);
+        if(Send(request))
+        {rescueReceipt={e.Stream,w.Cursor()+1,e.BeforePlusOne,id,e.Count,*before};walletReady=false;pollAt={};}
+        return;
+    }
     if (e.Op==TradeOp::ReturnOffer)
     {
         walletReady=false;
@@ -2419,6 +2408,25 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         if (!TradeProperties::Decode(key.second)) return;
         walletReady=false;
         const int64_t checkpoint=e.BeforePlusOne?static_cast<int64_t>(e.BeforePlusOne)-1:-1;
+        if(e.Session)
+        {
+            if(CampaignAccess::Mode()!=Mode::Disabled&&!CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor,
+                {e.Text.data(),e.Text.size()},e.Item.BaseId,count,checkpoint,key.second,e.Session))return;
+            auto& life=m_world.ctx().at<PlayerService>();
+            const auto& r=rescueReceipt;
+            if(count<=0||!key.second.empty()||r.Stream!=e.Stream||r.Cursor!=e.Cursor||r.Fall!=e.Session||
+                r.Item!=id||r.Count!=e.Count||r.Before!=checkpoint||life.LocalFallenToken()!=e.Session||
+                !p->actorState.IsBleedingOut()||!ApplyRescueNative(m_world,*p,id,e.Count,checkpoint)||!w.Write(e.Stream,e.Cursor))
+            {
+                // A receipt with an uncertain effect outcome must not become
+                // an ordinary inventory credit or heal a different fall.
+                receiptFailure=true;receiptFailureCampaign=CampaignAccess::Mode()==Mode::Ready;
+                ClearTrade();Utils::ShowHudMessage("Лечение остановлено: результат квитанции не подтверждён.");
+                return;
+            }
+            life.ObserveRescuePotion();
+            rescueReceipt={};walletReady=false;pollAt={};return;
+        }
         if (CampaignAccess::Mode()!=Mode::Disabled)
         {
             if (!CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor,
@@ -2528,6 +2536,8 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
     }
     if (e.Op==TradeOp::Offer || e.Op==TradeOp::Open)
     {
+        if(p->actorState.IsBleedingOut()|| (e.Count&&(e.Op!=TradeOp::Open||e.Item.BaseId||rescueRequest.Peer!=e.Peer||rescueRequest.Fall!=e.Count||Clock::now()>=rescueRequest.Until)))
+        {Send({TradeOp::Close,e.Peer,e.Session});return;}
         if (!Ready(w) || (session && session!=e.Session) || m_promptOpen || m_showingProgress || m_observerCamera || (GetActive() && !ownsUI))
         {Send({TradeOp::Close,e.Peer,e.Session});return;}
         if(e.Op==TradeOp::Open&&e.Item.BaseId)
@@ -2543,6 +2553,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             CancelSharedOpen();
         }
         else if(sharedOpening){Send({TradeOp::Close,e.Peer,e.Session});return;}
+        rescueFall.store(e.Count);rescueRequest={};
         session=e.Session;peer=e.Peer;partner=e.Text.c_str();tradeOpen=e.Op==TradeOp::Open;
         if (tradeOpen)
         {
@@ -2592,13 +2603,14 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
 }
 void OverlayService::UpdateTrade() noexcept
 {
-    if (rescue.fall)
+    if(rescueRequest.Fall&&Clock::now()>=rescueRequest.Until)rescueRequest={};
+    if(session)
     {
-        auto& life = m_world.ctx().at<PlayerService>();
-        if (!life.IsFallenPeer(rescue.peer) || life.FallenToken() != rescue.fall ||
-            !m_transport.IsOnline() || m_world.IsLoadingSave() ||
-            (rescue.awaiting && Clock::now() >= rescue.deadline))
-            CloseRescue();
+        auto* player=PlayerCharacter::Get();
+        auto& life=m_world.ctx().at<PlayerService>();
+        if(!player||player->actorState.IsBleedingOut()||
+            (rescueFall.load()&&(!life.IsFallenPeer(peer)||life.FallenToken()!=rescueFall.load())))
+        {Send({TradeOp::Close,peer,session});ClearTrade();}
     }
     if(sharedOpening&&Clock::now()>=sharedOpenUntil)
     {CancelSharedOpen();Utils::ShowHudMessage("Не удалось открыть хранилище. Повторите попытку.");}
@@ -2735,7 +2747,7 @@ void OverlayService::UpdateTrade() noexcept
     ShowChestHud(*this,phase,session);
     const auto now=Clock::now();
     if (now<pollAt) return;
-    pollAt=now+(session?1s:5s);
+    pollAt=now+((session||m_world.ctx().at<PlayerService>().LocalFallenToken())?1s:5s);
     Wallet w;
     if (w.Load(m_world)) Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});
 }

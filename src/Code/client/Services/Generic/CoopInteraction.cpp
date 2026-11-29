@@ -335,12 +335,7 @@ void OverlayService::ClearInteraction() noexcept
 void OverlayService::OnInteraction(const NotifyCoopInteraction& packet) noexcept
 {
     const auto& e = packet.Event;
-    if (e.Kind == Interaction::SpendRescue)
-    {
-        SpendRescue(e.Speaker,e.Session);
-        return;
-    }
-    if (e.Kind == Interaction::ApplyRescue || e.Kind == Interaction::PartyWipe || e.Kind == Interaction::PlayerDown || e.Kind == Interaction::PlayerUp)
+    if (e.Kind == Interaction::PartyWipe || e.Kind == Interaction::PlayerDown || e.Kind == Interaction::PlayerUp)
     {
         m_world.ctx().at<PlayerService>().OnRescueState(e);
         return;

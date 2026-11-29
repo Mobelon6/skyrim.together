@@ -524,28 +524,6 @@ void PartyService::SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept
 void PartyService::OnRescueState(const PacketEvent<RequestCoopInteraction>& packet) noexcept
 {
     const auto& e = packet.Packet.Event;
-    if (e.Session && (e.Kind == Interaction::PrepareRescue || e.Kind == Interaction::ApplyRescue))
-    {
-        auto* party = GetPlayerParty(packet.pPlayer);
-        auto* target = m_world.GetPlayerManager().GetById(e.Speaker);
-        if (!party || !target || target == packet.pPlayer || GetPlayerParty(target) != party ||
-            party->Members.size() != 2 || party->Downed.contains(packet.pPlayer->GetId())) return;
-        const auto fallen = party->Downed.find(target->GetId());
-        if (fallen == party->Downed.end() || fallen->second != e.Session ||
-            !WithinSyncRange(m_world,*packet.pPlayer,*target)) return;
-        NotifyCoopInteraction message;
-        if (e.Kind == Interaction::PrepareRescue)
-        {
-            message.Event = {Interaction::SpendRescue,target->GetId(),e.Session};
-            packet.pPlayer->Send(message);
-        }
-        else if (e.Value)
-        {
-            message.Event = {Interaction::ApplyRescue,packet.pPlayer->GetId(),e.Session,e.Value};
-            target->Send(message);
-        }
-        return;
-    }
     if (!e.Session || (e.Kind != Interaction::PlayerDown && e.Kind != Interaction::PlayerUp)) return;
     auto* party = GetPlayerParty(packet.pPlayer);
     if (!party || party->Members.size() != 2) return;

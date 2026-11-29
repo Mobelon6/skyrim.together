@@ -74,34 +74,12 @@
     }
   }
   @if (trade$ | async; as t) {
-    @if (!t.open || t.session === 2147483647) {
+    @if (!t.open) {
     <div class="carriage-shade trade-shade">
-      <section class="carriage-offer" [class.trade-panel]="t.open" role="dialog" aria-modal="true" aria-labelledby="trade-title">
-        @if (!t.open) {
-          <p id="trade-title">{{ t.name }} предлагает вам обмен. Согласиться?</p>
-          <button (click)="tradeAction(t.session,1)">Да</button>
-          <button (click)="tradeAction(t.session,0)">Нет</button>
-        } @else {
-          <h2 id="trade-title">Вылечить напарника</h2>
-          <div class="trade-columns">
-            @for (side of [0,1]; track side) {
-              <section><h3>{{ side ? 'Общий контейнер' : 'Мой инвентарь' }}</h3>
-                <ul>
-                @for (r of (side ? t.buffer : t.pocket); track r.id) {
-                  <li><span>{{r.name}} × {{r.count}}</span>
-                    <input type="number" #qty min="1" [max]="r.count" value="1" aria-label="Количество">
-                    <button (click)="tradeAction(t.session,side ? 3 : 2,r.id,+qty.value)">{{ side ? 'Забрать' : 'Положить' }}</button>
-                  </li>
-                } @empty { <li>{{ side ? 'Контейнер пуст' : 'Нет доступных предметов' }}</li> }
-                </ul>
-              </section>
-            }
-          </div>
-          @if (t.session === 2147483647) {
-            <button (click)="tradeAction(t.session,4)" [disabled]="!t.buffer.length">Вылечить</button>
-          }
-          <button (click)="tradeAction(t.session,0)">Закрыть</button>
-        }
+      <section class="carriage-offer" role="dialog" aria-modal="true" aria-labelledby="trade-title">
+        <p id="trade-title">{{ t.name }} предлагает вам обмен. Согласиться?</p>
+        <button (click)="tradeAction(t.session,1)">Да</button>
+        <button (click)="tradeAction(t.session,0)">Нет</button>
       </section>
     </div>
     }

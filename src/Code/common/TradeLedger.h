@@ -29,6 +29,7 @@ public:
         int64_t before{-1}; // -1 = legacy receipt without an inventory checkpoint.
         bool refund{}; // R record: consume only the depositor's own escrow.
         std::string variant{};
+        uint32_t rescueFall{}; // consumption of escrow, not inventory credit
     };
     explicit TradeLedger(std::filesystem::path path) : root(std::move(path)) {}
     TradeLedger(CampaignJournal::Journal& journal,uint64_t campaign) : authority(&journal), campaignId(campaign) {}
@@ -158,12 +159,12 @@ public:
         return true;
     }
     bool MatchesReceipt(const std::string& user,uint64_t savedStream,uint32_t cursor,uint32_t receipt,
-                        const std::string& plugin,uint32_t base,int count,int64_t before,const std::string& variant={})
+                        const std::string& plugin,uint32_t base,int count,int64_t before,const std::string& variant={},uint32_t rescueFall=0)
     {
         if (!AcceptCursor(user,savedStream,cursor) || receipt!=cursor+1 ||
             receipt>accounts[user].size()) return false;
         const auto& r=accounts[user][receipt-1];
-        return r.plugin==plugin && r.base==base && r.count==count && r.before==before && r.variant==variant;
+        return r.plugin==plugin && r.base==base && r.count==count && r.before==before && r.variant==variant && r.rescueFall==rescueFall;
     }
     // This is a pure precondition check for a receipt whose cursor is not yet
     // applied. Never infer application from a matching after-count alone.
@@ -367,7 +368,12 @@ public:
     }
     bool Commit(const Row& r,uint32_t cursor)
     {
-        if (r.peer.starts_with("home/") || r.user.starts_with("home/")) return false;
+        if (r.rescueFall || r.peer.starts_with("home/") || r.user.starts_with("home/")) return false;
+        return CommitRow(r,cursor,false);
+    }
+    bool CommitRescue(const Row& r,uint32_t cursor)
+    {
+        if(!r.rescueFall||r.peer.starts_with("home/")||r.user.starts_with("home/"))return false;
         return CommitRow(r,cursor,false);
     }
 private:
@@ -383,14 +389,16 @@ private:
         }
         else if (r.count>0)
         {
-            const auto& items=r.refund ? contributions[{r.user,r.peer}] : Stock(r.user,r.peer);
+            const auto& items=r.rescueFall ? contributions[{r.peer,r.user}] :
+                r.refund ? contributions[{r.user,r.peer}] : Stock(r.user,r.peer);
             auto i=items.find({r.plugin,r.base,r.variant});
             if (i==items.end() || i->second<r.count) return false;
         }
         std::ostringstream out;
-        out<<(home?"H ":r.refund?"R ":"T ")<<std::quoted(r.user)<<' '<<std::quoted(r.peer)<<' '<<std::quoted(r.plugin)<<' '<<r.base<<' '<<r.count;
+        out<<(home?"H ":r.rescueFall?"U ":r.refund?"R ":"T ")<<std::quoted(r.user)<<' '<<std::quoted(r.peer)<<' '<<std::quoted(r.plugin)<<' '<<r.base<<' '<<r.count;
         if (r.before>=0) out<<' '<<r.before;
-        if (!r.variant.empty()) out<<' '<<std::quoted(r.variant);
+        if (r.rescueFall) out<<' '<<r.rescueFall<<' '<<std::quoted(r.variant);
+        else if (!r.variant.empty()) out<<' '<<std::quoted(r.variant);
         if (!Store(out.str())) return false;
         Append(r); return true;
     }
@@ -588,7 +596,8 @@ private:
     }
     static bool ValidCounts(const Row& r)
     {
-        if (!TradeProperties::Decode(r.variant) || (!r.variant.empty() && r.before<0)) return false;
+        if (!TradeProperties::Decode(r.variant) || (!r.variant.empty() && r.before<0) ||
+            (r.rescueFall&&(r.count<=0||r.refund||r.before<0||!r.variant.empty()))) return false;
         return r.before==-1 || (r.before>=0 && r.before<=INT32_MAX &&
             r.before+static_cast<int64_t>(r.count)>=0 &&
             r.before+static_cast<int64_t>(r.count)<=INT32_MAX);
@@ -616,14 +625,19 @@ private:
                 throw std::runtime_error("invalid personal assignment state");
             ApplyPersonal(character,*address,expected,assign!=0);
         }
-        else if (kind=='T' || kind=='R' || kind=='H')
+        else if (kind=='T' || kind=='R' || kind=='H' || kind=='U')
         {
             r.refund=kind=='R';
             std::string extra;
             if (!(in>>std::quoted(r.peer)>>std::quoted(r.plugin)>>r.base>>r.count))
                 throw std::runtime_error("invalid trade operation");
             in>>std::ws;
-            if (!in.eof())
+            if(kind=='U')
+            {
+                if(!(in>>r.before>>r.rescueFall>>std::quoted(r.variant))||!r.rescueFall||in>>extra)
+                    throw std::runtime_error("invalid rescue consumption receipt");
+            }
+            else if (!in.eof())
             {
                 if (!(in>>r.before) || r.before<0) throw std::runtime_error("invalid trade checkpoint");
                 in>>std::ws;
@@ -641,7 +655,8 @@ private:
             else if (HomePeer(r) || r.user.starts_with("home/")) throw std::runtime_error("reserved home account");
             else if (r.count>0)
             {
-                const auto& items=r.refund ? contributions[{r.user,r.peer}] : Stock(r.user,r.peer);
+                const auto& items=r.rescueFall ? contributions[{r.peer,r.user}] :
+                r.refund ? contributions[{r.user,r.peer}] : Stock(r.user,r.peer);
                 auto it=items.find({r.plugin,r.base,r.variant});
                 if (it==items.end() || it->second<r.count) throw std::runtime_error("invalid trade stock");
             }
@@ -679,7 +694,7 @@ private:
         {
             const auto item=ItemKey{r.plugin,r.base,r.variant};
             auto& own=contributions[{r.user,r.peer}][item];
-            const auto used=std::min<int64_t>(own,r.count);
+            const auto used=r.rescueFall?0:std::min<int64_t>(own,r.count);
             own-=used;
             // Commit and Replay have checked stock (and own stock for R).
             if (r.count>used) contributions[{r.peer,r.user}][item]-=r.count-used;

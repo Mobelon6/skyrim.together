@@ -45,5 +45,5 @@ bool NativeSharedStorage(const HomeSharedStorage::Address&);
 std::optional<std::string> EstateRoomShape(uint64_t campaign,uint32_t slot,const std::string& root);
 bool HomeCanModify(uint64_t campaign,uint32_t slot,uint64_t character);
 bool ConfirmReceipt(World&, uint64_t stream, uint64_t savedStream, uint32_t cursor, uint32_t receipt,
-                    std::string_view plugin, uint32_t base, int count,int64_t before,std::string_view variant={});
+                    std::string_view plugin, uint32_t base, int count,int64_t before,std::string_view variant={},uint32_t rescueFall=0);
 }

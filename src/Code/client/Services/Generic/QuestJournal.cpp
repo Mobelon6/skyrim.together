@@ -285,7 +285,7 @@ bool CampaignAccess::TradeEnabled()
     return mode==Mode::Ready && flag && std::string_view(flag)=="1";
 }
 bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedStream,uint32_t cursor,
-                                     uint32_t receipt,std::string_view plugin,uint32_t base,int count,int64_t before,std::string_view variant)
+                                     uint32_t receipt,std::string_view plugin,uint32_t base,int count,int64_t before,std::string_view variant,uint32_t rescueFall)
 {
     try
     {
@@ -293,7 +293,7 @@ bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedS
         if (!identity || stream!=identity->Save.Campaign) return false;
         TradeLedger view(campaignLink.Journal,stream);
         return view.MatchesReceipt(std::to_string(identity->Save.Character),savedStream,cursor,receipt,
-                                   std::string(plugin),base,count,before,std::string(variant));
+                                   std::string(plugin),base,count,before,std::string(variant),rescueFall);
     }
     catch (...) { return false; }
 }

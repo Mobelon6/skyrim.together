@@ -93,3 +93,9 @@ assert 'nativeAwaiting=false;nativeReceiptDeadline={};' in client
 assert 'ResetNativeIntents();takeAllRegistered=false;' in client
 assert 'std::min<int64_t>(count,INT32_MAX)' in server
 print("PASS stable display ESP IDs and native trade integration assertions (not runtime ABI)")
+
+# Rescue must use the same guarded native transfer path; no CEF quantity dialog.
+assert 'GuardRescueRows()' in client and 'RescueFilterFlag' in client
+assert 'TradeOp::RescueOpen' in client and 'TradeOp::RescueTake' in client
+assert 'ApplyRescueNative' in client and 'table[0x10F]' in client
+assert 'RescueMenuToken' not in client and 'RestoreAmount' not in client

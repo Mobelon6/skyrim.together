@@ -17,7 +17,7 @@ namespace
 {
 using Clock=std::chrono::steady_clock;
 using namespace std::chrono_literals;
-struct Session {uint32_t a,b; bool open{}; Clock::time_point expires; std::string accountA,accountB;};
+struct Session {uint32_t a,b; bool open{}; Clock::time_point expires; std::string accountA,accountB;uint32_t RescueFall{};uint64_t AConnection{},BConnection{};};
 std::map<uint32_t,Session> sessions;
 struct HomeSession {uint32_t Connection{},Slot{};uint64_t Character{};TradeProperties::FormKey Ref;Clock::time_point Until;uint32_t SharedCell{},AssignmentRevision{};const HomeInn::Room* Inn{};uint64_t InnConnection{},InnLocation{};};
 std::map<uint32_t,HomeSession> homeSessions;
@@ -61,6 +61,22 @@ bool Near(World& world, Player& a, Player& b)
     auto* p=world.try_get<MovementComponent>(*a.GetCharacter());
     auto* q=world.try_get<MovementComponent>(*b.GetCharacter());
     return p && q && glm::distance(p->Position,q->Position)<=420.f;
+}
+bool RescuePair(World& world,Player& a,Player& b,uint32_t fall)
+{
+    auto* party=world.GetPartyService().GetPlayerParty(&a);
+    if(!fall||!party||party!=world.GetPartyService().GetPlayerParty(&b)||party->Members.size()!=2||
+        party->Downed.contains(a.GetId())||!Near(world,a,b)||a.GetCellComponent().Cell!=b.GetCellComponent().Cell)return false;
+    const auto it=party->Downed.find(b.GetId());
+    if(it==party->Downed.end()||it->second!=fall)return false;
+    const auto* p=world.try_get<MovementComponent>(*a.GetCharacter());
+    const auto* q=world.try_get<MovementComponent>(*b.GetCharacter());
+    return p&&q&&glm::distance(p->Position,q->Position)<=250.f;
+}
+bool Downed(World& world,Player& player)
+{
+    const auto* party=world.GetPartyService().GetPlayerParty(&player);
+    return party&&party->Downed.contains(player.GetId());
 }
 void Send(Player& to, PartyTrade event)
 {
@@ -214,7 +230,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             if (e.Cursor<log.size())
             {
                 const auto& r=log[e.Cursor];
-                PartyTrade op{TradeOp::Receipt,static_cast<uint32_t>(r.count>0),0,e.Cursor+1,static_cast<uint32_t>(std::abs(r.count)),uuid};
+                PartyTrade op{TradeOp::Receipt,static_cast<uint32_t>(r.count>0),r.rescueFall,e.Cursor+1,static_cast<uint32_t>(std::abs(r.count)),uuid};
                 op.Text=r.plugin.c_str(); op.Item.BaseId=r.base;op.Variant=r.variant.c_str();
                 if (r.before>=0) op.BeforePlusOne=static_cast<uint32_t>(r.before+1);
                 Send(p,op);
@@ -233,7 +249,10 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             auto* a=m_world.GetPlayerManager().GetById(it->second.a);
             auto* b=m_world.GetPlayerManager().GetById(it->second.b);
             if (!a || !b || Name(*a)!=it->second.accountA || Name(*b)!=it->second.accountB ||
-                now>=it->second.expires || !Near(m_world,*a,*b))
+                now>=it->second.expires || !Near(m_world,*a,*b) ||
+                (it->second.RescueFall?(!RescuePair(m_world,*a,*b,it->second.RescueFall)||
+                    uint64_t(a->GetConnectionId())!=it->second.AConnection||uint64_t(b->GetConnectionId())!=it->second.BConnection):
+                    (Downed(m_world,*a)||Downed(m_world,*b))))
             {
                 if (a) Send(*a,{TradeOp::Close,0,it->first});
                 if (b) Send(*b,{TradeOp::Close,0,it->first});
@@ -270,6 +289,20 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                     Send(p,offer);return;
                 }
             Send(p,{TradeOp::Ready,0,e.Session,e.Cursor,0,uuid});
+            // Only confirmed helper contributions are offered for consumption.
+            for(const auto& [token,s]:sessions)
+                if(s.RescueFall&&s.b==id&&s.open)
+                {
+                    const auto& items=ledger.Stock(s.accountA,s.accountB);
+                    for(const auto& [item,count]:items)if(count>0)
+                    {
+                        PartyTrade offer{TradeOp::RescueOffer,s.a,token,e.Cursor,
+                            static_cast<uint32_t>(std::min<int64_t>(count,9999)),uuid};
+                        offer.Item.BaseId=item.second;offer.Text=item.first.c_str();offer.Variant=item.variant.c_str();
+                        offer.BeforePlusOne=s.RescueFall;Send(p,offer);break;
+                    }
+                    break;
+                }
         }
         else if (e.Op!=TradeOp::Close && e.Cursor<ledger.History(user).size())
         {
@@ -534,10 +567,22 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                 }
             return;
         }
+        if(e.Op==TradeOp::RescueOpen)
+        {
+            auto* other=m_world.GetPlayerManager().GetById(e.Peer);
+            if(e.Session||!other||!RescuePair(m_world,p,*other,e.Count)||Name(*other)==user||
+                ActiveAccount(user)||ActiveAccount(Name(*other))||ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(*other)))
+            {Send(p,{TradeOp::Error,0,0});return;}
+            do {if(!++serial)++serial;}while(sessions.count(serial)||homeSessions.count(serial));
+            sessions[serial]={id,e.Peer,true,now+20s,user,Name(*other),e.Count,
+                uint64_t(p.GetConnectionId()),uint64_t(other->GetConnectionId())};
+            Send(p,{TradeOp::Open,e.Peer,serial,0,e.Count,uuid,{},other->GetUsername()});
+            ShowStock(ledger,p,*other,serial);return;
+        }
         if (e.Op==TradeOp::Invite)
         {
             auto* other=m_world.GetPlayerManager().GetById(e.Peer);
-            if (!other || other==&p || Name(*other)==user || !Near(m_world,p,*other)) return;
+            if (!other || other==&p || Name(*other)==user || !Near(m_world,p,*other)||Downed(m_world,p)||Downed(m_world,*other)) return;
             if (ledger.HasOutstanding(user) || ledger.HasOutstanding(Name(*other)))
             {Send(p,{TradeOp::Error,0,0});return;}
             if (ActiveAccount(user) || ActiveAccount(Name(*other))) return;
@@ -555,6 +600,22 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         {
             Send(p,{TradeOp::Close,0,e.Session}); Send(peer,{TradeOp::Close,0,e.Session}); sessions.erase(found); return;
         }
+        if(s.RescueFall)
+        {
+            if(id==s.b)
+            {
+                if(e.Op!=TradeOp::RescueTake||e.Peer!=s.RescueFall||!e.Count||e.Count>9999||!e.Item.BaseId||
+                    !e.BeforePlusOne||e.BeforePlusOne>0x80000000u||!e.Variant.empty())return;
+                const auto plugin=Plugin(m_world,e.Item.ModId);
+                TradeLedger::Row r{user,s.accountA,plugin,e.Item.BaseId,int(e.Count),int64_t(e.BeforePlusOne)-1,false,{},s.RescueFall};
+                if(!ledger.Ack(user,e.Cursor)||!ledger.CommitRescue(r,e.Cursor))
+                {Send(p,{TradeOp::Error,0,e.Session});return;}
+                next();ShowStock(ledger,peer,p,e.Session);return;
+            }
+            if(e.Op!=TradeOp::Deposit&&e.Op!=TradeOp::Poll)return;
+            if(e.Op==TradeOp::Deposit&&!e.Variant.empty())return;
+        }
+        else if(e.Op==TradeOp::RescueTake)return;
         if (e.Op==TradeOp::Accept && id==s.b && !s.open)
         {
             s.open=true;
@@ -578,7 +639,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Deposit || e.Op==TradeOp::Take)
         {
             ShowStock(ledger,p,peer,e.Session);
-            if (e.Op!=TradeOp::Poll) ShowStock(ledger,peer,p,e.Session);
+            if (e.Op!=TradeOp::Poll&&!s.RescueFall) ShowStock(ledger,peer,p,e.Session);
         }
     }
     catch(const std::exception& ex) {spdlog::error("Co-op trade: {}",ex.what()); Send(*packet.pPlayer,{TradeOp::Error,0,packet.Packet.Event.Session});}

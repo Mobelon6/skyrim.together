@@ -6,8 +6,16 @@ with tempfile.TemporaryDirectory() as work:
  p=Path(work)
  (p/'trade.cpp').write_text(r'''
 #include "TradeLedger.h"
+#include "RescuePotionPolicy.h"
 #include <cassert>
 int main(){
+ {
+ using namespace RescuePotionPolicy;
+ assert(RestoresHealth(true,true,0,10));
+ assert(!RestoresHealth(true,true,2,10)&&!RestoresHealth(true,true,4,10));
+ assert(!RestoresHealth(true,false,0,10)&&!RestoresHealth(false,true,0,10));
+ assert(!RestoresHealth(true,true,0,-10)&&!RestoresHealth(true,true,0,0));
+ }
  {
  using namespace TradeProperties;
  Values v{Values::HasHealth,std::bit_cast<uint32_t>(1.25f),0,0};
