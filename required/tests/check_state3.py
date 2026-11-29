@@ -3304,7 +3304,9 @@ namespace C=HomeCityPurchase;namespace S=HomeSharedStorage;namespace E=HomeEstat
 int main(){
  auto root=std::filesystem::temp_directory_path()/"stm-native-estate-stock";
  std::filesystem::remove_all(root);std::filesystem::create_directories(root);
- assert(setenv("STM_CAMPAIGN_ROOT",root.c_str(),1)==0&&!E::Host());
+ assert(setenv("STM_CAMPAIGN_ROOT",root.c_str(),1)==0);
+ assert(!std::filesystem::exists(root/"CoopEstateIndex.txt"));
+ const auto& catalog=E::Host();assert(catalog&&catalog->Estates.empty()&&catalog->RoomEstate.empty());
  auto key=[](uint32_t id){return TradeProperties::FormKey{"hearthfires.esm",id};};
  const auto& plot=C::Plots[0];auto room=key(0x2FEC),basement=key(0x4849),ref=key(0x888),base=key(0x999);
  const auto a=S::FromRoom(room,ref,nullptr,&base);assert(a&&a->Cell==plot.Cell);
