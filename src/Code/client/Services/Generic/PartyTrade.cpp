@@ -2041,7 +2041,7 @@ bool EstateCandidate(TESObjectREFR* object,const EstateContainerAddress& a)
     const auto* plot=HomeCityPurchase::Find(a.Address.Cell);
     if(!player||!plot||object->GetParentCellEx()!=player->GetParentCellEx()||
         object->IsDisabled()||object->IsDeleted()||!object->GetNiNode()||!NativeAllowed(object))return false;
-    const auto* extra=object->GetExtraDataList();
+    auto* extra=object->GetExtraDataList();
     if(extra&&extra->HasQuestObjectAlias())return false;
     const auto* blocked=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","IsActivationBlocked");
     if(!blocked||PapyrusFunction<bool,TESObjectREFR>(blocked)(object))return false;

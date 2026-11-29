@@ -556,3 +556,7 @@ CI [076b5d1 / 46222591142](https://github.com/Mobelon6/skyrim.together/actions/r
 ## 29.11 — HOME-02: исправление предпосылки проверки отсутствующего каталога
 
 29.11 — HOME-02 CI [bd644c5 / 46271092558](https://github.com/Mobelon6/skyrim.together/actions/runs/46271092558) failed только check_state3: новый fixture остановился на ошибочном ожидании !HomeEstateCatalog::Host() при отсутствии файла. Host() штатно возвращает engaged optional с пустым Catalog, а nullopt означает ошибку чтения/разбора. Исправлен fixture: отсутствие CoopEstateIndex.txt, успешный Host(), пустые Estates и RoomEstate; остальные требования сценария сохранены. Предшествующие сценарии и остальные независимые проверки прошли; Windows build skipped. Runtime не изменён. Повторный CI открыт.
+
+## 29.11 — HOME-02: исправление Windows C2662
+
+29.11 — HOME-02 CI [cb1d82a / 46271814169](https://github.com/Mobelon6/skyrim.together/actions/runs/46271814169): все независимые проверки success, включая полный новый сценарий без каталога; Windows build failed (job 141375570161, PartyTrade.cpp:2045 C2662). В EstateCandidate указатель на ExtraDataList был ошибочно объявлен const, тогда как HasQuestObjectAlias() noexcept в закреплённом TiltedEvolution не const. Использован исходный неконстантный указатель GetExtraDataList(), без cast и изменения условия исключения. Других ошибок в данном логе компиляции нет; последующие этапы не выполнены. Повторный CI открыт, игровой тест не проводился.
