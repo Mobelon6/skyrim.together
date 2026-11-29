@@ -146,8 +146,8 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
             const CampaignIdentity::Stamp stamp{e.Campaign,e.Character,{e.SaveRevision,e.SaveTag}};
             if (!CampaignAccess::Admit(m_world,*owner,stamp,{e.Profile.data(),e.Profile.size()},
                 {e.Credential.data(),e.Credential.size()})) return;
-            auto root=TradeProperties::DecodeForm({e.Root.data(),e.Root.size()});
-            if (!root || !root->Valid()) return;
+            // Purchases also accept canonical plot+room operation keys.
+            // All other home routes still require an original FormKey.
             const bool shared=HomeEstateConstruction::SharedMode();
             if (e.AccessOp==HomeCityPurchase::Operation)
             {
@@ -162,6 +162,8 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
                     static_cast<HomeCityPurchase::Action>(e.AccessRight)});
                 return;
             }
+            auto root=TradeProperties::DecodeForm({e.Root.data(),e.Root.size()});
+            if (!root || !root->Valid()) return;
             if(e.AccessOp==HomeLumber::ExteriorOperation)
             {
                 if(!shared||e.House||e.Owner||e.SnapshotDigest||e.SnapshotPart||e.SnapshotParts||

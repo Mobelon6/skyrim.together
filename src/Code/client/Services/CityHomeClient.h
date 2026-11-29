@@ -17,7 +17,9 @@ uint32_t RuntimeInfo(uint32_t operation) noexcept;
 bool NativeReady() noexcept;
 // Resolve the exact runtime INFO through its original plugin, never a fixed DLC slot.
 uint32_t OperationForInfo(uint32_t info) noexcept;
-uint32_t OperationForDialogue(uint32_t quest,uint32_t info) noexcept;
+uint32_t OperationForDialogue(uint32_t quest,uint32_t info,uint32_t target=0) noexcept;
+uint32_t StewardOperation(uint32_t target,uint32_t room) noexcept;
+uint32_t StewardPrice(uint32_t operation) noexcept;
 uint32_t PlotQuestId(uint32_t operation) noexcept;
 bool ManagedPlotQuest(uint32_t quest) noexcept;
 uint32_t PlotPrice(uint32_t operation) noexcept;

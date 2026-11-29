@@ -87,6 +87,8 @@ std::atomic<const void*> cityFactionOwner{};
 std::atomic_bool cityFactionOwnerLong{};
 std::atomic<const void*> trophyLinkedRef{};
 std::atomic_bool trophyLinkedRefLong{};
+std::atomic<const void*> stewardAliasRef{},stewardSetValue{};
+std::atomic_bool stewardAliasRefLong{},stewardSetValueLong{};
 thread_local uint32_t cityChargeContext{};
 uint32_t CityHomeClient::ChargeContext() noexcept {return cityChargeContext;}
 bool CityHomeClient::NativeReady() noexcept
@@ -345,6 +347,9 @@ bool ApplyCityDecor(const HomeCityPurchase::House& house)
     if(refs.Old&&!refs.Old->IsDisabled())refs.Old->Disable();
     return true; // read back on the normal main-thread update
 }
+uint32_t StewardCharge(DragonFrameView* caller,BSScript::IObjectHandlePolicy* policy);
+CityHomeClient::Local ReadStewardOrder(const HomeCityPurchase::House&);
+bool ApplyStewardOrder(const HomeCityPurchase::House&);
 // Only a player's exact native RemoveItem within PurchaseHouse, below the
 // verified QF branch and with the matching CELL argument, may skip a debit.
 uint32_t CityCharge(void* stackArgument)
@@ -362,6 +367,7 @@ uint32_t CityCharge(void* stackArgument)
     const auto* name=caller->Function->GetName().AsAscii();
     if(!script||!name)return 0;
     if(const auto plot=PlotCharge(caller,policy))return plot;
+    if(const auto order=StewardCharge(caller,policy))return order;
     // INFO (0x4C), actual bound script + original plugin identity. This
     // observes the buyer's genuine TIF payment, not any unrelated debit.
     constexpr uint32_t infoType=0x4C;
@@ -424,6 +430,8 @@ CityHomeClient::Local CityHomeClient::ReadNative(uint32_t id) noexcept
     {
         const auto* house=HomeCityPurchase::Find(id);
         if(house&&house->EstateQuest)return ReadPlot(*house);
+        if(house&&house->StewardRoom)
+            return ReadNative(house->Parent)==Local::Owned?ReadStewardOrder(*house):Local::Unknown;
         if(house&&house->Parent)
             return ReadNative(house->Parent)==Local::Owned?ReadCityDecor(*house):Local::Unknown;
         auto* gameVM=GameVM::Get();auto* quest=HouseQuest();
@@ -457,6 +465,9 @@ CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t id) noexcept
         const auto* op=HomeCityPurchase::Find(id);
         if(!op||!op->Parent||ReadNative(id)!=Local::Unowned||!NativeReady())
             return TifDispatch::Rejected;
+        // BuyRoomFurniture's only shared effect is its original room flag.
+        // A receiving client need not have the same steward alias filled.
+        if(op->StewardRoom)return TifDispatch::Unavailable;
         auto* gameVM=GameVM::Get();
         auto* info=TESForm::GetById(RuntimeInfo(id));
         constexpr uint32_t infoType=0x4C;
@@ -505,6 +516,8 @@ bool CityHomeClient::DispatchNative(uint32_t id) noexcept
             quest->ScriptSetStage(HomeCityPurchase::PlotPurchaseStage);
             return true;
         }
+        if(house&&house->StewardRoom)
+            return ReadNative(house->Parent)==Local::Owned&&ApplyStewardOrder(*house);
         if(house&&house->Parent)
             return ReadNative(house->Parent)==Local::Owned&&ApplyCityDecor(*house);
         auto* gameVM=GameVM::Get();auto* quest=HouseQuest();
@@ -949,6 +962,116 @@ void* ConstructionArrayEntry(BSScript::IVirtualMachine* vm,BoundScript& bound,co
     static_assert(sizeof(BSScript::Variable)==0x10);
     return ExteriorObject(vm->GetObjectHandlePolicy(),
         reinterpret_cast<const BSScript::Variable*>(bytes+0x20)+index,type);
+}
+// Resolve the exact native master, room flag and price via its live
+// properties. CommonLibSSE-NG ReferenceAlias VMTYPEID=140; the registered
+// GetReference native callback avoids guessing the alias object's layout.
+struct StewardMasterBinding
+{
+    BSScript::IVirtualMachine* Vm{};
+    TESQuest* Quest{};
+    BoundScript Script;
+};
+bool StewardMaster(StewardMasterBinding& b)
+{
+    auto* game=GameVM::Get();auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if(!game||game->inactive||!game->virtualMachine||!dlc||!dlc->IsLoaded()||dlc->IsLite())return false;
+    b.Vm=game->virtualMachine;
+    b.Quest=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(HomeCityPurchase::StewardMaster)));
+    const auto handle=HouseHandle(b.Vm,b.Quest);
+    return handle&&!b.Quest->IsStopped()&&b.Vm->FindBoundObject(handle,"BYOHHouseBuildingScript",b.Script.Value)&&
+        b.Script.Value&&b.Script.Value->GetHandle()==handle;
+}
+const HomeCityPurchase::House* StewardForActor(StewardMasterBinding& b,const Actor* actor,uint32_t room)
+{
+    if(!actor||room>=HomeCityPurchase::StewardRoomCount)return nullptr;
+    const auto* address=stewardAliasRef.load(std::memory_order_acquire);
+    if(!address)return nullptr;
+    const HomeCityPurchase::House* order=nullptr;
+    for(uint32_t i=0;i<HomeCityPurchase::Plots.size();++i)
+    {
+        const auto& plot=HomeCityPurchase::Plots[i];
+        if(ConstructionArrayEntry(b.Vm,b.Script,"HouseQuests",i,questFormType)!=PlotQuest(plot))return nullptr;
+        auto* alias=ConstructionArrayEntry(b.Vm,b.Script,"HouseStewards",i,140);
+        if(!alias)continue;
+        const auto* ref=stewardAliasRefLong.load(std::memory_order_acquire)?
+            reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address))(b.Vm,0,alias):
+            reinterpret_cast<TESObjectREFR*(__fastcall*)(void*)>(const_cast<void*>(address))(alias);
+        if(ref!=static_cast<const TESObjectREFR*>(actor))continue;
+        if(order)return nullptr; // ambiguous steward binding
+        order=HomeCityPurchase::StewardOrder(plot.EstateQuest,room);
+    }
+    return order;
+}
+struct StewardRoomBinding {BSScript::IVirtualMachine* Vm{};TESGlobal* Flag{};TESGlobal* Cost{};};
+TESGlobal* StewardGlobal(BGSListForm* list,uint32_t index)
+{
+    if(!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+        list->ArrayOfForms.length>1024||index>=list->ArrayOfForms.length)return nullptr;
+    auto* form=list->ArrayOfForms[index];
+    return form&&static_cast<uint32_t>(form->formType)==9&&!form->IsDeleted()&&!form->IsTemporary()?
+        static_cast<TESGlobal*>(form):nullptr;
+}
+bool ResolveStewardRoom(const HomeCityPurchase::House& order,StewardRoomBinding& out)
+{
+    if(!order.StewardRoom||order.StewardRoom>HomeCityPurchase::StewardRoomCount)return false;
+    const auto* plot=HomeCityPurchase::Find(order.Parent);
+    if(!plot||!plot->EstateQuest)return false;
+    StewardMasterBinding master;
+    if(!StewardMaster(master))return false;
+    uint32_t location=0;
+    while(location<HomeCityPurchase::Plots.size()&&HomeCityPurchase::Plots[location].Cell!=plot->Cell)++location;
+    auto* quest=PlotQuest(*plot);
+    BoundScript house;
+    if(location>=HomeCityPurchase::Plots.size()||!quest||
+        ConstructionArrayEntry(master.Vm,master.Script,"HouseQuests",location,questFormType)!=quest||
+        !PlotBound(*plot,master.Vm,quest,house))return false;
+    if(order.StewardRoom==1)
+    {
+        // The small-house order is superseded by the original remodel;
+        // never restore it into the entryway or revive its old furniture.
+        BSScript::Variable remodeled;
+        if(!master.Vm->GetPropertyValue(house.Value,"bRoom1Remodeled",remodeled)||
+            remodeled.type!=BSScript::Variable::kBoolean||remodeled.data.b)return false;
+    }
+    auto* flags=static_cast<BGSListForm*>(ScriptPropertyForm(master.Vm,house,"RoomDoneFlags",0x5B));
+    auto* prices=static_cast<BGSListForm*>(ScriptPropertyForm(master.Vm,master.Script,"BYOHHouseRoomCostList",0x5B));
+    const auto room=order.StewardRoom-1;
+    auto* flag=StewardGlobal(flags,room);auto* cost=StewardGlobal(prices,room);
+    if(!flag||!cost||flag==cost||!std::isfinite(cost->f)||cost->f<1.f||double(cost->f)>INT32_MAX)return false;
+    out={master.Vm,flag,cost};return true;
+}
+CityHomeClient::Local ReadStewardOrder(const HomeCityPurchase::House& order)
+{
+    using L=CityHomeClient::Local;
+    StewardRoomBinding b;
+    if(!ResolveStewardRoom(order,b))return L::Unknown;
+    if(b.Flag->f==1.f)return L::Unowned;
+    if(b.Flag->f==2.f||b.Flag->f==3.f)return L::Owned;
+    return L::Unknown; // not built, or ambiguous state
+}
+bool ApplyStewardOrder(const HomeCityPurchase::House& order)
+{
+    StewardRoomBinding b;
+    const auto* address=stewardSetValue.load(std::memory_order_acquire);
+    if(!address||!ResolveStewardRoom(order,b)||b.Flag->f!=1.f)return false;
+    // This is the exact non-gold effect of vanilla BuyRoomFurniture.
+    // Do not call EnableRoomFurniture here: an order isn't an arrival.
+    if(stewardSetValueLong.load(std::memory_order_acquire))
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESGlobal*,float)>(const_cast<void*>(address))(b.Vm,0,b.Flag,2.f);
+    else reinterpret_cast<void(__fastcall*)(TESGlobal*,float)>(const_cast<void*>(address))(b.Flag,2.f);
+    return b.Flag->f==2.f;
+}
+uint32_t StewardCharge(DragonFrameView* caller,BSScript::IObjectHandlePolicy* policy)
+{
+    if(!ExteriorFrame(caller,"BYOHHouseBuildingScript","BuyRoomFurniture",2))return 0;
+    StewardMasterBinding b;
+    if(!StewardMaster(b)||ExteriorObject(policy,&caller->Self,questFormType)!=b.Quest)return 0;
+    const auto* room=ExteriorArg(caller,1);
+    if(!room||room->type!=BSScript::Variable::kInteger||room->data.i<0)return 0;
+    const auto* order=StewardForActor(b,DragonFrameActor(ExteriorArg(caller,0)),static_cast<uint32_t>(room->data.i));
+    return order?order->Cell:0;
 }
 bool ExactInt(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* name,uint32_t expected)
 {
@@ -1713,6 +1836,29 @@ struct ExteriorArguments final:BSScript::IFunctionArguments
     }
 };
 }
+uint32_t CityHomeClient::StewardOperation(uint32_t target,uint32_t room) noexcept
+{
+    try
+    {
+        StewardMasterBinding b;
+        if(!stewardSetValue.load(std::memory_order_acquire)||!StewardMaster(b))return 0;
+        const auto* actor=Cast<Actor>(TESForm::GetById(target));
+        const auto* order=StewardForActor(b,actor,room);
+        return order?order->Cell:0;
+    }
+    catch (...) {return 0;}
+}
+uint32_t CityHomeClient::StewardPrice(uint32_t operation) noexcept
+{
+    try
+    {
+        const auto* order=HomeCityPurchase::Find(operation);
+        StewardRoomBinding b;
+        if(!order||!stewardSetValue.load(std::memory_order_acquire)||!ResolveStewardRoom(*order,b))return 0;
+        return static_cast<uint32_t>(b.Cost->f);
+    }
+    catch (...) {return 0;}
+}
 bool Workbench::FinishInteriorContext(const HomeLumber::Exterior& e) noexcept
 {
     try {return RestoreInteriorContext(e);}
@@ -2072,6 +2218,8 @@ bool Workbench::Construction(const TESObjectREFR*) noexcept {return false;}
 uint32_t CityHomeClient::ChargeContext() noexcept {return 0;}
 bool CityHomeClient::NativeReady() noexcept {return false;}
 uint32_t CityHomeClient::PlotPrice(uint32_t) noexcept {return 0;}
+uint32_t CityHomeClient::StewardPrice(uint32_t) noexcept {return 0;}
+uint32_t CityHomeClient::StewardOperation(uint32_t,uint32_t) noexcept {return 0;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t) noexcept {return TifDispatch::Unavailable;}
@@ -2092,6 +2240,19 @@ int ApplyCampaignDragonAward(uint32_t) noexcept {return 0;}
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
 #ifdef TP_SKYRIM_1_6_1170
+    if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&apFunction->usesLongSignature<=1)
+    {
+        if(!_stricmp(apFunction->typeName.AsAscii(),"ReferenceAlias")&&!_stricmp(apFunction->functionName.AsAscii(),"GetReference"))
+        {
+            stewardAliasRefLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+            stewardAliasRef.store(apFunction->functionAddress,std::memory_order_release);
+        }
+        if(!_stricmp(apFunction->typeName.AsAscii(),"GlobalVariable")&&!_stricmp(apFunction->functionName.AsAscii(),"SetValue"))
+        {
+            stewardSetValueLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+            stewardSetValue.store(apFunction->functionAddress,std::memory_order_release);
+        }
+    }
     if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"Cell")&&!_stricmp(apFunction->functionName.AsAscii(),"GetFactionOwner")&&
         apFunction->usesLongSignature<=1)

@@ -2581,7 +2581,7 @@ assert 'quest->ScriptSetStage(HomeCityPurchase::PlotPurchaseStage)' in city_vm
 assert 'if(const auto plot=PlotCharge(caller,policy))return plot;' in city_vm
 assert 'p.PlotDone&&p.LogsBefore>=0&&CityLogs()==p.LogsBefore+City::InitialPlotLogs' in city_client
 assert 'CityHomeClient::PlotStageDone(questFormId,stage,epoch)' in (code/'client/Services/Generic/QuestService.cpp').read_text()
-assert 'CityHomeClient::OperationForDialogue(opt->quest->formID,info)' in (code/'client/Games/Misc/MenuTopicManager.cpp').read_text()
+assert 'CityHomeClient::OperationForDialogue(opt->quest->formID,info,target)' in (code/'client/Games/Misc/MenuTopicManager.cpp').read_text()
 
 
 # HOME-02: actual estate catalog admission + existing shared/personal ledger.
@@ -3141,3 +3141,62 @@ assert 'workbench.Ref!=TradeProperties::FormKey{"hearthfires.esm",base}.Encode()
 
 assert 'exterior.TrophyApplied.contains(c.Id())' in city_client
 assert 'exterior={};exterior.Epoch=epoch' in city_client
+
+
+# Steward orders extend the existing durable purchase state machine, not a
+# separate payment or furniture ledger. The exact native room flag replay
+# is intentionally independent from the later shared-arrival admission.
+run('Hearthfire steward room order: one payer, plot ownership, canonical keys, reload',headers+'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-steward-order-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& other=C::Plots[1];
+ std::set<std::string> keys;std::set<uint32_t> ids;
+ for(const auto* op:C::All){assert(keys.insert(C::Key(op->Cell)).second);assert(ids.insert(op->Cell).second);assert(C::FromKey(C::Key(op->Cell))==op);}
+ assert(C::StewardRooms.size()==36);
+ for(const auto& p:C::Plots)for(uint32_t r=0;r<C::StewardRoomCount;++r){
+   const auto* op=C::StewardOrder(p.EstateQuest,r);
+   assert(op&&op->Parent==p.Cell&&op->StewardRoom==r+1);
+   assert(C::FromKey(C::Key(op->Cell))==op);
+   assert(!C::FromKey(C::Key(op->Cell)+"x")); // canonical keys only
+   assert(!C::NativeContainerRoute(j,op->Cell));
+ }
+ assert(!C::StewardOrder(plot.EstateQuest,12)&&!C::StewardOrder(123,0));
+ assert(C::StewardRoomForInfo(0x15D49)==0&&C::StewardRoomForInfo(0x15D4B)==1);
+ assert(C::StewardRoomForInfo(0xB0A3)==2&&C::StewardRoomForInfo(0x15D36)==11);
+ assert(!C::StewardRoomForInfo(0x1234));
+ const auto& a=*C::StewardOrder(plot.EstateQuest,0);
+ const auto& b=*C::StewardOrder(plot.EstateQuest,2);
+ const auto& c=*C::StewardOrder(other.EstateQuest,0);
+ assert(!C::Publish(j,{a.Cell,0,500,11,C::Action::Reserve}));
+ auto buy=[&](const C::House& p,uint64_t author){
+   assert(C::Publish(j,{p.Cell,0,5000,author,C::Action::Reserve}));
+   const auto s=C::Read(j,p.Cell);assert(s&&C::Publish(j,{p.Cell,s->Revision,5000,author,C::Action::Confirm}));
+ };
+ buy(plot,11);buy(other,22);
+ assert(C::Publish(j,{a.Cell,0,500,11,C::Action::Reserve}));
+ auto s=C::Read(j,a.Cell);assert(s&&s->Buyer==11&&s->Status==C::Phase::Reserved);
+ assert(!C::Publish(j,{a.Cell,s->Revision,500,22,C::Action::Reserve}));
+ assert(!C::Publish(j,{a.Cell,s->Revision,500,22,C::Action::Confirm}));
+ assert(!C::Publish(j,{b.Cell,0,500,22,C::Action::Reserve}));
+ assert(C::Publish(j,{c.Cell,0,500,22,C::Action::Reserve}));
+ assert(C::Publish(j,{a.Cell,s->Revision,500,11,C::Action::Confirm}));
+ assert(!C::Publish(j,{a.Cell,s->Revision,500,11,C::Action::Confirm}));
+ assert(C::Publish(j,{b.Cell,0,500,22,C::Action::Reserve}));
+ CampaignJournal::Journal reload;assert(reload.Open(root,17,"test",false));
+ assert(C::Read(reload,a.Cell)->Status==C::Phase::Purchased&&C::Read(reload,a.Cell)->Buyer==11);
+ assert(C::Read(reload,b.Cell)->Status==C::Phase::Reserved);
+ assert(C::Read(reload,c.Cell)->Status==C::Phase::Reserved);
+ const auto stock=L::Read(reload);assert(stock&&stock->Plots==2&&stock->Count==40&&stock->ExteriorBuilds.empty());
+ std::filesystem::remove_all(root);
+}
+''',('-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')))
+assert 'StewardOperation(target,*room)' in city_client
+assert 'StewardCharge(caller,policy)' in city_vm
+assert 'ConstructionArrayEntry(b.Vm,b.Script,"HouseStewards",i,140)' in city_vm
+assert 'b.Flag,2.f' in city_vm and 'ApplyStewardOrder(*house)' in city_vm
+assert 'if(op->StewardRoom)return TifDispatch::Unavailable;' in city_vm
+print('PASS steward order admission and exact native flag wiring (engine not executed)',flush=True)

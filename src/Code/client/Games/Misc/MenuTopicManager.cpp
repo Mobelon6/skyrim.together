@@ -155,7 +155,7 @@ bool MenuTopicManager::ResumeCityHomePurchase(uint32_t target,uint32_t info) noe
     {
         ++index;
         if(opt&&opt->quest&&opt->info&&opt->info->formID==info&&opt->text&&
-            CityHomeClient::OperationForDialogue(opt->quest->formID,info))
+            CityHomeClient::OperationForDialogue(opt->quest->formID,info,target))
         {
             World::Get().GetRunner().Trigger(PlayerDialogueEvent(opt->text,speaker.handle.iBits,info,opt->quest->formID));
             TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index);

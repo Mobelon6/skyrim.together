@@ -1591,6 +1591,7 @@ void RefreshCityEpoch()
 uint32_t CityPrice(const City::House& house)
 {
     if(house.EstateQuest)return CityHomeClient::PlotPrice(house.Cell);
+    if(house.StewardRoom)return CityHomeClient::StewardPrice(house.Cell);
     const auto* form=TESForm::GetById(house.Price);
     if(!form||static_cast<unsigned>(form->formType)!=9)return 0;
     const auto value=static_cast<const TESGlobal*>(form)->f;
@@ -1885,6 +1886,7 @@ void UpdateLumber(World& world)
 bool CityHasKey(const City::House& house)
 {
     if(house.EstateQuest)return CityHomeClient::ReadNative(house.Cell)==CityHomeClient::Local::Owned;
+    if(house.StewardRoom)return CityHomeClient::ReadNative(house.Parent)==CityHomeClient::Local::Owned;
     const auto* property=City::Find(house.Property());
     auto* p=PlayerCharacter::Get();auto* key=property?TESForm::GetById(property->Key):nullptr;
     return p&&key&&p->GetItemCountInInventory(key)>0;
@@ -2399,8 +2401,18 @@ bool CityHomeClient::ManagedPlotQuest(uint32_t quest) noexcept
     for(const auto& plot:City::Plots)if(PlotQuestId(plot.Cell)==quest)return true;
     return false;
 }
-uint32_t CityHomeClient::OperationForDialogue(uint32_t quest,uint32_t info) noexcept
+namespace
 {
+std::optional<uint32_t> StewardDialogueRoom(uint32_t quest,uint32_t info)
+{
+    if(!quest||quest!=CatalogForm({"hearthfires.esm",City::StewardMaster})||!info)return {};
+    const auto local=info&0xFFFFFFu;
+    return CatalogForm({"hearthfires.esm",local})==info?City::StewardRoomForInfo(local):std::nullopt;
+}
+}
+uint32_t CityHomeClient::OperationForDialogue(uint32_t quest,uint32_t info,uint32_t target) noexcept
+{
+    if(const auto room=StewardDialogueRoom(quest,info))return StewardOperation(target,*room);
     if(quest==City::Quest)return OperationForInfo(info);
     for(const auto& plot:City::Plots)
         if(quest&&quest==PlotQuestId(plot.Cell))
@@ -2421,8 +2433,14 @@ bool CityHomeClient::DeferPurchase(uint32_t quest,uint32_t info,uint32_t target)
     try
     {
         if(!HomeEstateConstruction::SharedMode())return false;
-        const auto* house=City::Find(OperationForDialogue(quest,info));if(!house)return false;
         if(CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled)return false;
+        const auto* house=City::Find(OperationForDialogue(quest,info,target));
+        if(!house)
+        {
+            if(!StewardDialogueRoom(quest,info))return false;
+            Utils::ShowHudMessage("Не удалось определить помещение и управителя.");
+            return true;
+        }
         auto& world=World::Get();RefreshCityEpoch();
         auto identity=CampaignAccess::Current(world);
         if(!identity||!world.GetPartyService().IsInParty()||!NativeReady()||world.IsLoadingSave())

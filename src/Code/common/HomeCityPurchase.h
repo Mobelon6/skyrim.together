@@ -21,6 +21,7 @@ struct House
     uint32_t Parent{},Marker{},OldMarker{};
     bool Hide{},Hearthfire{};
     uint32_t EstateQuest{},SiteMarker{}; // plot purchase, not a CELL or city decoration
+    uint32_t StewardRoom{}; // 1-based original RoomDoneFlags index; zero for other purchases
     uint32_t Property()const noexcept{return Parent?Parent:Cell;}
 };
 inline constexpr std::array<House,5> Houses{{
@@ -96,13 +97,53 @@ inline bool PlotPurchaseInfo(uint32_t local) noexcept
     for(auto id:infos)if(id==local)return true;
     return false;
 }
+// A paid steward order belongs to the original plot and room flag, not
+// to the speaker, current CELL, or a particular dialogue option. Internal
+// operation IDs are not engine FormIDs.
+inline constexpr uint32_t StewardMaster=0x305D;
+inline constexpr uint32_t StewardRoomCount=12;
+inline constexpr uint32_t StewardId(uint32_t plot,uint32_t room) noexcept
+{return 0x30000000u|(plot<<4)|room;}
+inline constexpr auto StewardRooms=[]
+{
+    std::array<House,Plots.size()*StewardRoomCount> rooms{};
+    size_t i=0;
+    for(const auto& plot:Plots)
+        for(uint32_t room=0;room<StewardRoomCount;++room)
+            rooms[i++]={StewardId(plot.EstateQuest,room),0,0,0,"","",plot.Cell,0,0,
+                false,true,0,0,room+1};
+    return rooms;
+}();
+inline const House* StewardOrder(uint32_t plot,uint32_t room) noexcept
+{
+    if(!PlotByQuest(plot)||room>=StewardRoomCount)return nullptr;
+    for(const auto& order:StewardRooms)if(order.Cell==StewardId(plot,room))return &order;
+    return nullptr;
+}
+// Original TIFs call BuyRoomFurniture(speaker, room). All 36 calls
+// were checked against the pinned vanilla PSC. No recipe/object catalog.
+inline std::optional<uint32_t> StewardRoomForInfo(uint32_t local) noexcept
+{
+    constexpr std::array<std::array<uint32_t,3>,StewardRoomCount> infos{{
+        {{0xB4CB,0x15D49,0x15D4C}},{{0xB4CA,0x15D48,0x15D4B}},
+        {{0xB0A3,0x971,0x96F}},{{0xB0B9,0x15D1A,0x15D1C}},
+        {{0xB0B7,0x15D30,0x15D32}},{{0xB0A5,0x15D12,0x15D14}},
+        {{0xB0AA,0x15D0A,0x15D0C}},{{0xB0A8,0x15D40,0x15D42}},
+        {{0xB0B3,0x15D16,0x15D18}},{{0xB0AC,0x15D2C,0x15D2E}},
+        {{0xB0B5,0x15D3C,0x15D3E}},{{0xB0AE,0x15D34,0x15D36}}
+    }};
+    for(uint32_t room=0;room<infos.size();++room)
+        for(auto id:infos[room])if(local==id)return room;
+    return {};
+}
 inline constexpr auto All=[]
 {
-    std::array<const House*,Houses.size()+Furniture.size()+Plots.size()> all{};
+    std::array<const House*,Houses.size()+Furniture.size()+Plots.size()+StewardRooms.size()> all{};
     size_t i=0;
     for(const auto& h:Houses)all[i++]=&h;
     for(const auto& h:Furniture)all[i++]=&h;
     for(const auto& p:Plots)all[i++]=&p;
+    for(const auto& r:StewardRooms)all[i++]=&r;
     return all;
 }();
 inline const House* Find(uint32_t id) noexcept
@@ -121,14 +162,25 @@ inline std::string Key(uint32_t id)
 {
     const auto* h=Find(id);
     if(!h)return {};
+    if(h->StewardRoom)
+    {
+        const auto* plot=Find(h->Parent);
+        if(!plot||!plot->EstateQuest)return {};
+        return TradeProperties::FormKey{"hearthfires.esm",plot->EstateQuest}.Encode()+".room"+std::to_string(h->StewardRoom-1);
+    }
     return TradeProperties::FormKey{h->Hearthfire?"hearthfires.esm":"skyrim.esm",h->EstateQuest?h->EstateQuest:h->Parent?h->Info:h->Cell}.Encode();
 }
 inline const House* FromKey(std::string_view key)
 {
+    if(key.find(".room")!=std::string_view::npos)
+    {
+        for(const auto& order:StewardRooms)if(Key(order.Cell)==key)return &order;
+        return nullptr;
+    }
     const auto f=TradeProperties::DecodeForm(key);
     if(!f||f->Encode()!=key)return nullptr;
     for(const auto* h:All)
-        if(f->Plugin==(h->Hearthfire?"hearthfires.esm":"skyrim.esm")&&
+        if(!h->StewardRoom&&f->Plugin==(h->Hearthfire?"hearthfires.esm":"skyrim.esm")&&
             f->Local==(h->EstateQuest?h->EstateQuest:h->Parent?h->Info:h->Cell))return h;
     return nullptr;
 }
