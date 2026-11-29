@@ -1386,7 +1386,8 @@ void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLoca
 
 void Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
-    if (!apObject || aCount<=0 || HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return;
+    if (!apObject || aCount<=0) return;
+    if (HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return;
     spdlog::debug("Dropping object, form id: {:X}, count: {}, actor: {:X}", apObject->formID, aCount, formID);
     BSPointerHandle<TESObjectREFR> result{};
     TiltedPhoques::ThisCall(RealDropObject, this, &result, apObject, apExtraData, aCount, apLocation, apRotation);
