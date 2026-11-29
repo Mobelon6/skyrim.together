@@ -560,3 +560,7 @@ CI [076b5d1 / 46222591142](https://github.com/Mobelon6/skyrim.together/actions/r
 ## 29.11 — HOME-02: исправление Windows C2662
 
 29.11 — HOME-02 CI [cb1d82a / 46271814169](https://github.com/Mobelon6/skyrim.together/actions/runs/46271814169): все независимые проверки success, включая полный новый сценарий без каталога; Windows build failed (job 141375570161, PartyTrade.cpp:2045 C2662). В EstateCandidate указатель на ExtraDataList был ошибочно объявлен const, тогда как HasQuestObjectAlias() noexcept в закреплённом TiltedEvolution не const. Использован исходный неконстантный указатель GetExtraDataList(), без cast и изменения условия исключения. Других ошибок в данном логе компиляции нет; последующие этапы не выполнены. Повторный CI открыт, игровой тест не проводился.
+
+## 29.11 — HOME-02: успешная CI автоматического допуска хранилищ
+
+29.11 — HOME-02 CI [33bbd2b / 46273939495](https://github.com/Mobelon6/skyrim.together/actions/runs/46273939495) fully success: независимые проверки, Windows client/server 1.6.1170, TPTests, UI, ZIP и тест упакованного интерфейса. Артефакт [15315324916](https://github.com/Mobelon6/skyrim.together/actions/runs/46273939495/artifacts/15315324916). Автоматический допуск обычных контейнеров оригинальных поместий без S-каталога технически проверен; реальный VM callback, выбор контейнеров, native remodel и совместная работа в игре ещё не проверены. Следующий незавершённый блок — восстановление прерванной стройки и расхода ресурсов (HOME-01/REC-01). Игровой код в данной записи не менялся.
