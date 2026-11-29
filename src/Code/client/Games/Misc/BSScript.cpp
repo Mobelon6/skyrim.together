@@ -82,7 +82,7 @@ bool TeachCampaignWord(TESForm* word) noexcept
 TP_THIS_FUNCTION(TDragonNativeCall, BSScript::CallResult, BSScript::NativeFunctionBase,
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TDragonNativeCall* realDragonNativeCall{};
-std::atomic<const void*> modActorValueNative{},addItemNative{},removeItemNative{},moveToNative{};
+std::atomic<const void*> modActorValueNative{},addItemNative{},removeItemNative{};
 std::atomic<const void*> cityFactionOwner{};
 std::atomic_bool cityFactionOwnerLong{};
 std::atomic<const void*> trophyLinkedRef{};
@@ -626,107 +626,6 @@ std::optional<PhysicalCall> ObservePhysicalCall(const void* function,void* stack
     }
     return {};
 }
-}
-
-static std::optional<ScriptedMoveObservation> NativeScriptedMove(void* stackArgument)
-{
-    if (!stackArgument||!World::Exists()||World::Get().IsLoadingSave()||
-        BSInputEnableManager::IsMovementControlsEnabled()) return {};
-    auto* stack=*static_cast<DragonStackView**>(stackArgument);
-    auto* frame=stack?stack->Top:nullptr;
-    auto* caller=frame?frame->Previous:nullptr;
-    if (!frame||!frame->Parent||frame->Size<5||!caller||!caller->Parent||!caller->Function||
-        DragonFrameActor(&frame->Self)!=PlayerCharacter::Get()||!PlayerCharacter::Get()) return {};
-    auto* gameVM=GameVM::Get();
-    auto* policy=gameVM&&gameVM->virtualMachine&&!gameVM->inactive?gameVM->virtualMachine->GetObjectHandlePolicy():nullptr;
-    auto* self=caller->Self.GetObject();
-    const auto handle=self?self->GetHandle():0;
-    constexpr auto qt=static_cast<uint32_t>(FormType::QuestItem);
-    if (!policy||!handle||!policy->HandleIsType(qt,handle)||!policy->IsHandleObjectAvailable(handle)) return {};
-    auto* quest=static_cast<TESQuest*>(policy->GetObjectForHandle(qt,handle));
-    if (!quest||quest->IsTemporary()||quest->IsStopped()||!(quest->flags&TESQuest::RunOnce)||
-        (quest->flags&(TESQuest::Failed|TESQuest::AllowRepeatStages))||!quest->currentStage) return {};
-    auto* f=reinterpret_cast<BSScript::StackFrame*>(frame);
-    const auto page=f->GetPageForFrame();
-    auto* arg=f->GetStackFrameVariable(0,page);
-    auto* object=arg?arg->GetObject():nullptr;
-    const auto targetHandle=object?object->GetHandle():0;
-    // Papyrus ObjectReference type REFR (61), not a dynamic actor target.
-    constexpr uint32_t refType=61;
-    if (!targetHandle||!policy->HandleIsType(refType,targetHandle)||!policy->IsHandleObjectAvailable(targetHandle)) return {};
-    auto* target=static_cast<TESObjectREFR*>(policy->GetObjectForHandle(refType,targetHandle));
-    if (!target||target->IsTemporary()||static_cast<uint32_t>(target->formType)!=refType||
-        target->IsDeleted()||!target->GetParentCellEx()) return {};
-    // Only the standard marker MoveTo without offsets is observed here.
-    for (uint32_t i=1;i<=3;++i)
-    {
-        auto* offset=f->GetStackFrameVariable(i,page);
-        if (!offset||offset->type!=BSScript::Variable::kFloat||offset->data.f!=0.f) return {};
-    }
-    const auto* name=caller->Function->GetName().AsAscii();
-    const auto* script=caller->Function->GetObjectTypeName().AsAscii();
-    if (!name||!script||!*script) return {};
-    ScriptedMoveObservation result;
-    result.Quest=quest->formID;result.Target=target->formID;result.Instance=quest->currentInstanceID;
-    result.Stage=quest->currentStage;result.Epoch=ScriptedTravelEpoch();
-    result.Script=script;result.WasAtTarget=AtScriptedTravelTarget(target);
-    // Stage fragments and their quest methods already execute on both
-    // clients through native stage replay. Only a missing external sleep
-    // trigger is reproduced, never arbitrary methods from a network string.
-    if (!_stricmp(name,"OnSleepStart")&&caller->Function->GetParamCount()==2&&caller->Size>=2)
-    {
-        auto* cf=reinterpret_cast<BSScript::StackFrame*>(caller);
-        const auto cp=cf->GetPageForFrame();
-        auto* start=cf->GetStackFrameVariable(0,cp);
-        auto* end=cf->GetStackFrameVariable(1,cp);
-        if (start&&end&&start->type==BSScript::Variable::kFloat&&end->type==BSScript::Variable::kFloat&&
-            std::isfinite(start->data.f)&&std::isfinite(end->data.f)&&start->data.f>=0.f&&
-            end->data.f>start->data.f&&end->data.f-start->data.f<=24.5f)
-        {result.Sleep=true;result.Start=start->data.f;result.End=end->data.f;}
-    }
-    return result;
-}
-
-namespace
-{
-// Engine owns the IFunctionArguments after DispatchMethodCall2. Allocate
-// on the Skyrim heap and use the exact bool-returning callback ABI.
-struct SleepTravelArguments final:BSScript::IFunctionArguments
-{
-    float Start,End;
-    SleepTravelArguments(float start,float end):Start(start),End(end){}
-    static void operator delete(void* p) noexcept {Memory::Free(p);}
-    bool Prepare(Statement& out) const noexcept override
-    {
-        static_assert(offsetof(Statement,vars)==8&&offsetof(Statement,size)==0x18);
-        out.SetSize(2);
-        if (!out.vars||out.size!=2||out.capacity<2) return false;
-        out.vars[0].Set(Start);out.vars[1].Set(End);
-        return true;
-    }
-};
-}
-bool DispatchScriptedSleep(uint32_t questId,const std::string& script,float start,float end) noexcept
-{
-    try
-    {
-        auto* vm=GameVM::Get();
-        auto* quest=Cast<TESQuest>(TESForm::GetById(questId));
-        if (!vm||!vm->virtualMachine||vm->inactive||!quest||quest->IsStopped()||
-            !std::isfinite(start)||!std::isfinite(end)||end<=start||end-start>24.5f) return false;
-        auto* policy=vm->virtualMachine->GetObjectHandlePolicy();
-        constexpr auto qt=static_cast<uint32_t>(FormType::QuestItem);
-        const auto handle=policy?policy->GetHandleForObject(qt,quest):0;
-        if (!handle||!policy->HandleIsType(qt,handle)||!policy->IsHandleObjectAvailable(handle)||
-            policy->GetObjectForHandle(qt,handle)!=quest) return false;
-        BSFixedString scope(script.c_str()),method("OnSleepStart");
-        void* callback=nullptr;
-        auto* storage=Memory::Allocate(sizeof(SleepTravelArguments));
-        if (!storage) return false;
-        auto* args=::new(storage) SleepTravelArguments(start,end);
-        return vm->virtualMachine->DispatchMethodCall2(handle,scope,method,args,callback);
-    }
-    catch (...) {return false;}
 }
 
 namespace
@@ -2288,9 +2187,6 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
             }
         }
     }
-    std::optional<ScriptedMoveObservation> move;
-    if (apThis==moveToNative.load(std::memory_order_acquire))
-        try {move=NativeScriptedMove(stackArgument);} catch (...) {}
     std::optional<PhysicalCall> physical;
     try {physical=ObservePhysicalCall(apThis,stackArgument);} catch (...) {}
     std::optional<ExteriorObservation> exterior;
@@ -2324,8 +2220,6 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     stewardInventory.reset();
     if(physical&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         ObserveQuestPhysicalEffect(physical->Form,physical->Instance,physical->Stage,physical->Effect,physical->Epoch);
-    if (move&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
-        ObserveScriptedTravel(std::move(*move));
     if(exterior&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         World::Get().GetRunner().Queue([e=*exterior]{Workbench::ObserveExterior(e.Plot,e.Token,e.Index,e.Marker,e.Epoch);});
     if(structure&&result==BSScript::CallResult::kCompleted)
@@ -2428,7 +2322,6 @@ uint32_t NativeUniqueRewardQuest() noexcept {return 0;}
 uint16_t NativeUniqueRewardStage() noexcept {return 0;}
 uint32_t NativeUniqueRewardInstance() noexcept {return 0;}
 uint32_t NativeQuestRemovalQuest() noexcept {return 0;}
-bool DispatchScriptedSleep(uint32_t,const std::string&,float,float) noexcept {return false;}
 PersonalSleepEffect PreparePersonalSleepBonus(uint8_t) noexcept {return {};}
 bool DispatchPersonalSleepBonus(PersonalSleepEffect) noexcept {return false;}
 bool DragonAwardHookReady() noexcept {return false;}
@@ -2490,10 +2383,6 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"RemoveItem"))
         removeItemNative.store(apFunction,std::memory_order_release);
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"MoveTo"))
-        moveToNative.store(apFunction,std::memory_order_release);
     if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference"))
         for(size_t i=0;i<std::size(physicalMethods);++i)

@@ -1934,20 +1934,12 @@ int main(){
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 travel_native=(code/'client/Games/Misc/BSScript.cpp').read_text()
-assert 'DragonFrameActor(&frame->Self)!=PlayerCharacter::Get()' in travel_native
-assert 'BSInputEnableManager::IsMovementControlsEnabled()' in travel_native
-assert 'DispatchMethodCall2(handle,scope,method,args,callback)' in travel_native
-assert 'method("OnSleepStart")' in travel_native
-assert 'ObserveScriptedTravel(std::move(*move))' in travel_native
-travel_client=extract('client/Services/Generic/QuestJournal.cpp','struct SleepTravelObservation','struct DeferredQuestTurnIn')
-assert 'AtScriptedTravelTarget(target)' in travel_client
-assert 'DispatchScriptedSleep(questId,r.Event.Script,start,end)' in travel_client
-assert '->MoveTo(' not in travel_client
-assert 'sleepAttempts.insert(r.Event.Key())' in travel_client
-assert 'quest->currentStage!=r.Event.Stage' in travel_client
-assert 'ApplyScriptedTravel(m_world,*stamp,canDispatch)' in (code/'client/Services/Generic/QuestJournal.cpp').read_text()
-assert 'ScriptedTravel::MayPublish(std::find(party->Members.begin(),party->Members.end(),&player)' in (code/'server/Services/QuestService.cpp').read_text()
-print('PASS TRAVEL-01 native trigger integration, no coordinate fallback',flush=True)
+travel_client=(code/'client/Services/Generic/QuestJournal.cpp').read_text()
+assert 'method("OnSleepStart")' not in travel_native
+assert 'DispatchScriptedSleep' not in travel_client
+assert 'script-sleep-move' not in travel_client
+assert 'ReceiveQuestProgress(update)' in travel_client
+print('PASS TRAVEL-01 personal sleep stays local and shared quest stages still replay',flush=True)
 
 
 run('Q-14 physical fragment policy and journal barriers',headers+'''
