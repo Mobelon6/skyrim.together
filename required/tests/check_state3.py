@@ -2105,6 +2105,9 @@ int main(){
       assert(refs[op.OldMarker].disabled&&refs[op.OldMarker].calls==1);
       refs[op.OldMarker].disabled=false;
       assert(ReadCityDecor(op)==L::Partial&&!ApplyCityDecor(op));
+      assert(FinishCityDecor(op)&&ReadCityDecor(op)==L::Owned);
+      assert(refs[op.Marker].calls==1&&refs[op.OldMarker].calls==2);
+      assert(!FinishCityDecor(op));
    }
    refs[op.Marker].deleted=true;assert(ReadCityDecor(op)==L::Unknown&&!ApplyCityDecor(op));
  }

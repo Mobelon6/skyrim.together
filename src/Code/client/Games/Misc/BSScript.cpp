@@ -340,6 +340,16 @@ CityHomeClient::Local ReadCityDecor(const HomeCityPurchase::House& house)
     if(refs.Old&&!refs.Old->IsDisabled())return CityHomeClient::Local::Partial;
     return CityHomeClient::Local::Owned;
 }
+// A confirmed shared upgrade may already have enabled its new marker in
+// the guest ESS while the old decoration is still visible.
+bool FinishCityDecor(const HomeCityPurchase::House& house)
+{
+    const auto refs=CityDecorRefs(house);
+    if(!refs.Marker||!refs.Old||refs.Marker->IsDisabled()!=house.Hide||refs.Old->IsDisabled())
+        return false;
+    refs.Old->Disable();
+    return true;
+}
 bool ApplyCityDecor(const HomeCityPurchase::House& house)
 {
     if(ReadCityDecor(house)!=CityHomeClient::Local::Unowned)return false;
@@ -457,6 +467,11 @@ CityHomeClient::Local CityHomeClient::ReadNative(uint32_t id) noexcept
         return Local::Partial;
     }
     catch (...) {return Local::Unknown;}
+}
+bool CityHomeClient::FinishGuestDecor(uint32_t id) noexcept
+{
+    const auto* op=HomeCityPurchase::Find(id);
+    return op&&op->Parent&&op->OldMarker&&ReadNative(id)==Local::Partial&&FinishCityDecor(*op);
 }
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t id) noexcept
 {
@@ -2317,6 +2332,7 @@ std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept {return {};}
 CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step&) noexcept {return TifDispatch::Unavailable;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}
+bool CityHomeClient::FinishGuestDecor(uint32_t) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::TryTif(uint32_t) noexcept {return TifDispatch::Unavailable;}
 uint32_t NativeUniqueRewardQuest() noexcept {return 0;}
 uint16_t NativeUniqueRewardStage() noexcept {return 0;}

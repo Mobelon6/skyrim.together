@@ -2249,6 +2249,12 @@ void UpdateCityHomes(World& world)
                 SendCity(world,*identity,*state,house.Cell,state->Cost,City::Action::Confirm);
             continue;
         }
+        if(local==CityHomeClient::Local::Partial&&state->Status==City::Phase::Purchased&&
+            state->Buyer!=identity->Save.Character&&house.OldMarker)
+        {
+            if(CityHomeClient::FinishGuestDecor(house.Cell))return;
+            continue;
+        }
         if(local!=CityHomeClient::Local::Unowned)continue;
         if(house.EstateQuest&&(!LumberSettled()||(workbench.Started&&workbench.Construction)))continue;
         if(house.EstateQuest)lumber.Armed=false;

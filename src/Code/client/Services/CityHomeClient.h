@@ -10,6 +10,7 @@ namespace CityHomeClient
 // retained by the VM observer. Unknown/partial state must not be replayed.
 enum class Local:uint8_t { Unknown, Unowned, Owned, Partial };
 Local ReadNative(uint32_t cell) noexcept;
+bool FinishGuestDecor(uint32_t operation) noexcept;
 bool DispatchNative(uint32_t cell) noexcept;
 // Direct native TIF is preferred. The legacy known-effect fallback is only
 // allowed if no VM dispatch was attempted, never after a rejected invocation.
