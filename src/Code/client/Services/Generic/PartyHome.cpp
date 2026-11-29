@@ -399,7 +399,7 @@ struct ExteriorTrack
     uint32_t Revision{};
     std::vector<HomeLumber::Exterior> Pending;
     std::string Dispatched,StructureDone,InteriorSeen;
-    std::set<std::string> InteriorDone;
+    std::set<std::string> InteriorDone,TrophyApplied;
     Clock::time_point Next{};
     bool Ready{},Conflict{};
 };
@@ -1712,7 +1712,10 @@ void UpdateExterior(World& world)
             for(const auto& pending:exterior.Pending)
                 if(pending.Plot==c.Plot&&pending.Marker==c.Marker&&pending.ToggleSequence>evidence->ToggleSequence)
                     evidence=&pending;
-        if(Workbench::ReadExterior(*evidence)!=Workbench::ExteriorState::Complete)return;
+        const auto evidenceState=Workbench::ReadExterior(*evidence);
+        if(evidenceState!=Workbench::ExteriorState::Complete&&
+            !(c.Trophy&&evidenceState==Workbench::ExteriorState::Deferred&&exterior.TrophyApplied.contains(c.Id())))return;
+        if(c.Trophy&&evidenceState==Workbench::ExteriorState::Complete)exterior.TrophyApplied.insert(c.Id());
         if(Clock::now()<exterior.Next||!world.GetTransport().IsOnline())return;
         exterior.Next=Clock::now()+1s;
         RequestPartyHome req;auto& e=req.Event;
@@ -1755,23 +1758,29 @@ void UpdateExterior(World& world)
         if(c.Interior()&&exterior.Dispatched==c.Id()&&exterior.StructureDone==c.Id()&&
             !Workbench::FinishInteriorContext(c))return;
         const auto state=Workbench::ReadExterior(c);
+        if(c.Trophy&&state==E::Deferred)
+        {
+            if(exterior.Dispatched!=c.Id()&&exterior.TrophyApplied.contains(c.Id()))continue;
+            return;
+        }
         if(state==E::Complete)
         {
             if(exterior.Dispatched==c.Id())
             {
-                if((c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id())return;
+                if((c.Structure||c.Interior()||c.Remodel||c.Trophy)&&exterior.StructureDone!=c.Id())return;
                 exterior.Dispatched.clear();exterior.StructureDone.clear();exterior.InteriorSeen.clear();
                 exteriorBusy.store(false,std::memory_order_release);
             }
+            if(c.Trophy)exterior.TrophyApplied.insert(c.Id());
             continue;
         }
-        if(state==E::Unknown)return;
+        if(state==E::Unknown||state==E::Deferred)return;
         if(state==E::NeedsToken)
         {
             exteriorBusy.store(true,std::memory_order_release);
             // Do not create the structural token while original room
             // effects are still running, or infer success from an old marker.
-            if((c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id())
+            if((c.Structure||c.Interior()||c.Remodel||c.Trophy)&&exterior.StructureDone!=c.Id())
             {
                 // Reciprocal bench choices have no room-start/finish
                 // effects: a matching native ref permits token repair.
@@ -2175,6 +2184,44 @@ void ObserveEstateConstruction(World& world)
 }
 }
 
+void Workbench::ObserveTrophy(uint32_t plot,uint32_t token,uint32_t part,uint32_t base,
+    uint32_t marker,uint32_t idle,uint64_t epoch) noexcept
+{
+    try
+    {
+        if(epoch!=ScriptedTravelEpoch()||epoch!=exterior.Epoch||!exterior.Character)return;
+        if(!token)
+        {
+            if(exterior.Dispatched.empty())return;
+            const auto stock=CampaignAccess::Lumber(exterior.Campaign);
+            if(!stock)return;
+            for(const auto& c:stock->ExteriorBuilds)
+                if(c.Trophy&&c.Id()==exterior.Dispatched&&c.Plot==plot&&c.PartId==part&&
+                    c.Marker==base&&c.BuildMarker==marker&&c.IdleMarker==idle)
+                {exterior.StructureDone=c.Id();return;}
+            return;
+        }
+        if(!workbench.Started||!workbench.Construction||!workbench.Nonce||
+            workbench.Ref!=TradeProperties::FormKey{"hearthfires.esm",base}.Encode())return;
+        HomeLumber::Exterior c{exterior.Character,workbench.Nonce,plot,token,0,base};
+        c.Trophy=true;c.PartId=part;c.BuildMarker=marker;c.IdleMarker=idle;
+        if(!Workbench::DescribeTrophy(c))
+        {
+            exterior.Conflict=true;exterior.Ready=false;
+            Utils::ShowHudMessage("Не удалось подтвердить строительную операцию трофея.");
+            return;
+        }
+        for(const auto& old:exterior.Pending)
+            if(old.Id()==c.Id())
+            {
+                if(old!=c){exterior.Conflict=true;exterior.Ready=false;}
+                return;
+            }
+        exterior.Pending.push_back(c);exterior.Ready=false;
+        exteriorBusy.store(true,std::memory_order_release);
+    }
+    catch (...) {exterior.Conflict=true;exterior.Ready=false;}
+}
 void Workbench::ObserveRemodel(uint32_t plot,uint32_t token,uint32_t part,uint32_t marker,uint64_t epoch) noexcept
 {
     try

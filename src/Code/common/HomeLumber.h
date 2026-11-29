@@ -29,6 +29,8 @@ struct Exterior
     // Repeatable reciprocal workbench choices, keyed by their shared native ref.
     uint32_t ToggleSequence{},OtherToken{};
     bool Disabled{};
+    bool Trophy{};
+    uint32_t BuildMarker{},IdleMarker{};
     bool Interior()const{return Room!=0;}
     uint32_t RoomListIndex()const{return Room==1?Variant-1:Room;}
     std::string RoomEnableProperty()const
@@ -40,6 +42,7 @@ struct Exterior
     bool operator==(const Exterior&) const=default;
     std::string Id()const
     {
+        if(Trophy)return "home-trophy-"+std::to_string(Plot)+"-"+std::to_string(Marker);
         if(ToggleSequence)return "home-bench-"+std::to_string(Plot)+"-"+std::to_string(Marker)+"-"+std::to_string(ToggleSequence);
         if(LayoutSequence)return "home-layout-"+std::to_string(Plot)+"-"+std::to_string(LayoutSequence);
         if(Remodel)return "home-remodel-"+std::to_string(Plot);
@@ -50,7 +53,8 @@ struct Exterior
     std::string Encode()const
     {return std::to_string(Character)+" "+std::to_string(Lease)+" "+std::to_string(Plot)+" "+
         std::to_string(Token)+" "+std::to_string(Index)+" "+std::to_string(Marker)+
-        (ToggleSequence?" bench "+std::to_string(PartId)+" "+std::to_string(ToggleSequence)+" "+std::to_string(OtherToken)+" "+std::to_string(Disabled):
+        (Trophy?" trophy "+std::to_string(PartId)+" "+std::to_string(BuildMarker)+" "+std::to_string(IdleMarker):
+        ToggleSequence?" bench "+std::to_string(PartId)+" "+std::to_string(ToggleSequence)+" "+std::to_string(OtherToken)+" "+std::to_string(Disabled):
         LayoutSequence?" layout "+std::to_string(PartId)+" "+std::to_string(LayoutSequence):
         Remodel?" remodel "+std::to_string(PartId):Structure?" structure "+std::to_string(PartId)+" "+std::to_string(Finish)+" "+std::to_string(Start):
         Interior()?" interior "+std::to_string(PartId)+" "+std::to_string(Room)+" "+std::to_string(Variant):"");}
@@ -59,7 +63,12 @@ inline bool Valid(const Exterior& c)
 {return c.Character&&c.Lease&&HomeCityPurchase::PlotByQuest(c.Plot)&&c.Token&&c.Token<=0xFFFFFFu&&
     c.Marker&&c.Marker<=0xFFFFFFu&&c.Token!=c.Marker&&
     (!c.ToggleSequence?(!c.OtherToken&&!c.Disabled):true)&&
-    (c.ToggleSequence?(c.Structure&&!c.LayoutSequence&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
+    (!c.Trophy?(!c.BuildMarker&&!c.IdleMarker):true)&&
+    (c.Trophy?(!c.Structure&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&!c.ToggleSequence&&!c.LayoutSequence&&
+        c.Index<1024&&c.PartId<=INT32_MAX&&c.BuildMarker&&c.BuildMarker<=0xFFFFFFu&&c.IdleMarker<=0xFFFFFFu&&
+        c.BuildMarker!=c.Marker&&c.BuildMarker!=c.Token&&(!c.IdleMarker||
+        (c.IdleMarker!=c.Marker&&c.IdleMarker!=c.BuildMarker&&c.IdleMarker!=c.Token))):
+        c.ToggleSequence?(c.Structure&&!c.LayoutSequence&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
         c.Index<1024&&c.PartId<=INT32_MAX&&c.OtherToken&&c.OtherToken<=0xFFFFFFu&&c.OtherToken!=c.Token&&c.OtherToken!=c.Marker):
         c.LayoutSequence?(c.Structure&&!c.Remodel&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&
         c.Index<1024&&c.PartId<=INT32_MAX):c.Remodel?(!c.Structure&&!c.Room&&!c.Variant&&!c.Finish&&!c.Start&&c.Index<128&&c.PartId<=INT32_MAX):
@@ -77,6 +86,11 @@ inline std::optional<Exterior> DecodeExterior(std::string_view raw)
         {
             if(!(in>>c.PartId>>c.Finish>>c.Start))return {};
             c.Structure=true;
+        }
+        else if(extra=="trophy")
+        {
+            if(!(in>>c.PartId>>c.BuildMarker>>c.IdleMarker))return {};
+            c.Trophy=true;
         }
         else if(extra=="bench")
         {
@@ -132,8 +146,8 @@ struct State
     const Exterior* FindExterior(const Exterior& c)const
     {
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&old.Remodel==c.Remodel&&
-                (c.ToggleSequence?(old.Marker==c.Marker&&old.ToggleSequence==c.ToggleSequence):
+            if(old.Plot==c.Plot&&old.Trophy==c.Trophy&&old.Remodel==c.Remodel&&
+                (c.Trophy?old.Marker==c.Marker:c.ToggleSequence?(old.Marker==c.Marker&&old.ToggleSequence==c.ToggleSequence):
                  !old.ToggleSequence&&(c.LayoutSequence?old.LayoutSequence==c.LayoutSequence:
                  !old.LayoutSequence&&(c.Remodel||(old.Token==c.Token&&old.Room==c.Room&&old.Variant==c.Variant)))))return &old;
         return nullptr;
@@ -151,7 +165,11 @@ struct State
                     !(old->Token==c.OtherToken&&old->OtherToken==c.Token&&old->Disabled!=c.Disabled&&old->Index!=c.Index))return false;
         }
         for(const auto& old:ExteriorBuilds)
-            if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&!old.LayoutSequence&&!c.LayoutSequence&&!old.ToggleSequence&&!c.ToggleSequence&&((old.Structure==c.Structure&&old.Room==c.Room&&
+            if(old.Plot==c.Plot&&(old.Trophy||c.Trophy))
+            {
+                if(old.Trophy&&c.Trophy&&(old.Marker==c.Marker||old.BuildMarker==c.BuildMarker))return false;
+            }
+            else if(old.Plot==c.Plot&&!old.Remodel&&!c.Remodel&&!old.LayoutSequence&&!c.LayoutSequence&&!old.ToggleSequence&&!c.ToggleSequence&&((old.Structure==c.Structure&&old.Room==c.Room&&
                 old.Variant==c.Variant&&old.Index==c.Index)||old.Marker==c.Marker))return false;
         ExteriorBuilds.push_back(c);return true;
     }

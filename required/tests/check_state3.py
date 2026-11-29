@@ -2789,7 +2789,7 @@ assert 'out.vars[2].Clear();out.vars[3].Set(Finish);out.vars[4].Set(Start);out.v
 assert 'ObserveStructureNative(apThis,stackArgument)' in city_vm
 assert 'ConstructionArrayEntry(vm,building,"HouseQuests",location,questFormType)!=quest' in city_vm
 assert 'EmptyProperty(vm,recipe,"RemoveItem")&&EmptyProperty(vm,recipe,"RemoveItem2")' in city_vm
-assert '(c.Structure||c.Interior()||c.Remodel)&&exterior.StructureDone!=c.Id()' in city_client
+assert '(c.Structure||c.Interior()||c.Remodel||c.Trophy)&&exterior.StructureDone!=c.Id()' in city_client
 
 # Execute actual readback and dispatch argument construction against small
 # native stubs. This does not execute the game's scripts or VM ABI.
@@ -2797,8 +2797,9 @@ structure_stages=extract('client/Games/Misc/BSScript.cpp','bool StructureStages(
 interior_args=extract('client/Games/Misc/BSScript.cpp','struct InteriorArguments final', '// Only the native room-1')
 structure_read=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState Workbench::ReadExterior(', 'bool Workbench::DispatchExterior(')
 run('structural stage readback and original master argument order',headers+'''
-namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0,LayoutSequence=0,ToggleSequence=0;bool Remodel=false,Disabled=false;bool Interior()const{return Room!=0;}};}
-namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
+namespace HomeLumber{struct Exterior{bool Structure=true;uint32_t PartId=47,Finish=2,Start=3,Room=0,LayoutSequence=0,ToggleSequence=0;bool Remodel=false,Disabled=false,Trophy=false;bool Interior()const{return Room!=0;}};}
+namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete,Deferred};ExteriorState ReadExterior(const HomeLumber::Exterior&)noexcept;}
+Workbench::ExteriorState ReadTrophy(const HomeLumber::Exterior&){return Workbench::ExteriorState::Unknown;}
 struct TESQuest{std::set<uint16_t> stages;bool IsStageReached(uint16_t s){return stages.contains(s);}} quest;
 int oppositeToken=0;
 struct Ref{bool disabled=true;int count=0,otherCount=0;bool IsDisabled(){return disabled;}int GetItemCountInInventory(void* token){return token==&oppositeToken?otherCount:count;}} marker,holding,player;
@@ -3060,3 +3061,83 @@ int main(){
  }
 }
 ''')
+
+
+# The same trophy recipe can be used at different original bases. The
+# journal records one build per base, never a save-local dynamic FormID.
+run('Hearthfire trophy base identity, conflicting choices and reopen',headers+r'''
+#include <HomeLumber.h>
+#include <filesystem>
+namespace C=HomeCityPurchase;namespace L=HomeLumber;
+int main(){
+ auto root=std::filesystem::temp_directory_path()/"stm-trophy-check";
+ std::filesystem::remove_all(root);CampaignJournal::Journal j;assert(j.Open(root,17,"test",true));
+ const auto& plot=C::Plots[0];const auto& other=C::Plots[1];
+ for(const auto* p:{&plot,&other}){
+  assert(C::Publish(j,{p->Cell,0,5000,11,C::Action::Reserve}));
+  auto state=C::Read(j,p->Cell);assert(C::Publish(j,{p->Cell,state->Revision,5000,11,C::Action::Confirm}));
+ }
+ assert(C::PlotByInteriorCell(0x2FEC)==plot.EstateQuest&&C::PlotByInteriorCell(0x4849)==plot.EstateQuest);
+ assert(C::PlotByInteriorCell(0x11CB3)==other.EstateQuest&&C::PlotByInteriorCell(0)==0);
+ L::Exterior a{11,7,plot.EstateQuest,0x101,20,0x201};
+ a.Trophy=true;a.PartId=51;a.BuildMarker=0x301;a.IdleMarker=0x401;
+ auto b=a;b.Marker=0x202;b.BuildMarker=0x302;b.IdleMarker=0;
+ auto independent=a;independent.Plot=other.EstateQuest;
+ assert(L::DecodeExterior(a.Encode())==a&&L::DecodeExterior(b.Encode())==b);
+ assert(L::PublishExterior(j,a)&&L::PublishExterior(j,b)&&L::PublishExterior(j,independent));
+ auto head=j.Current();assert(L::PublishExterior(j,a)&&j.Current()==head);
+ auto bad=a;bad.Token++;assert(!L::PublishExterior(j,bad));
+ bad=b;bad.Marker++;bad.BuildMarker=a.BuildMarker;assert(!L::PublishExterior(j,bad));
+ bad=a;bad.BuildMarker=bad.Marker;assert(!L::Valid(bad));
+ bad=a;bad.IdleMarker=bad.BuildMarker;assert(!L::Valid(bad));
+ bad=a;bad.Structure=true;assert(!L::Valid(bad));
+ bad=a;bad.BuildMarker=0xFF000001;assert(!L::Valid(bad));
+ const L::Exterior ordinary{11,7,plot.EstateQuest,0x102,20,0x210};
+ assert(L::PublishExterior(j,ordinary));
+ CampaignJournal::Journal reopened;assert(reopened.Open(root,17,"test",false));
+ auto stock=L::Read(reopened);assert(stock&&stock->Count==40&&stock->ExteriorBuilds.size()==4&&
+    *stock->FindExterior(a)==a&&*stock->FindExterior(b)==b&&*stock->FindExterior(independent)==independent&&
+    *stock->FindExterior(ordinary)==ordinary);
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+trophy_state=extract('client/Games/Misc/BSScript.cpp','Workbench::ExteriorState TrophyReadback(', 'Workbench::ExteriorState ReadTrophy(')
+run('trophy actual state classifier: no duplicate spawn after partial native result',headers+'''
+namespace Workbench{enum class ExteriorState{Unknown,Missing,NeedsToken,Complete,Deferred};}
+'''+trophy_state+'''
+int main(){
+ using E=Workbench::ExteriorState;
+ assert(TrophyReadback(true,false,false,true,0,0)==E::Missing);
+ assert(TrophyReadback(false,false,false,true,0,0)==E::Unknown);
+ assert(TrophyReadback(true,true,true,false,1,0)==E::Complete);
+ assert(TrophyReadback(false,true,true,false,1,0)==E::Complete);
+ assert(TrophyReadback(false,true,true,false,0,0)==E::Deferred);
+ assert(TrophyReadback(false,true,false,true,0,0)==E::Unknown);
+ assert(TrophyReadback(true,true,true,false,0,0)==E::Unknown);
+ assert(TrophyReadback(true,false,true,false,1,0)==E::Unknown);
+ assert(TrophyReadback(true,true,false,true,1,0)==E::Unknown);
+ assert(TrophyReadback(true,true,true,false,2,0)==E::Unknown);
+ assert(TrophyReadback(true,false,false,true,0,1)==E::Unknown);
+}
+''')
+run('trophy lease belongs to the actual original base',headers+r'''
+#include <HomeSeatLeases.h>
+int main(){
+ namespace L=HomeSeatLeases;
+ L::Table table;L::Claim c{1,2,3,4,5,L::ConstructionScope,6,"hearthfires.esm:001234",0,7,8};
+ auto now=L::Clock::now();
+ assert(table.Change(1,c,now));
+ assert(table.HoldsConstruction(8,5,3,4,7,now,c.Ref));
+ assert(!table.HoldsConstruction(8,5,3,4,7,now,"wrong base"));
+ assert(table.HoldsConstruction(8,5,3,4,7,now));
+ assert(!table.HoldsConstruction(8,5,3,4,7,now+std::chrono::seconds(31),c.Ref));
+}
+''',['-I'+str(code/'common')])
+assert 'BSFixedString scope("BYOHHouseBuildingScript"),method("BuildTrophy")' in city_vm
+assert 'ObserveTrophyNative(apThis,stackArgument)' in city_vm
+assert 'TrophyLink(vm,base,nullptr)!=build||TrophyLink(vm,base,keyword)!=idle' in city_vm
+assert 'if(e.Trophy)return false; // native base is destroyed' in city_vm
+assert 'workbench.Ref!=TradeProperties::FormKey{"hearthfires.esm",base}.Encode()' in city_client
+
+assert 'exterior.TrophyApplied.contains(c.Id())' in city_client
+assert 'exterior={};exterior.Epoch=epoch' in city_client

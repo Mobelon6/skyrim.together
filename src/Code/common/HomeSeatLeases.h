@@ -41,12 +41,13 @@ struct Table
         std::erase_if(Seats,[&](const auto& p){return p.second.Until<=now||!valid(p.second.Who);});
     }
     bool HoldsConstruction(uint64_t group,uint32_t player,uint64_t connection,uint64_t nonce,
-                           uint64_t location,Clock::time_point now)const
+                           uint64_t location,Clock::time_point now,const std::string& ref={})const
     {
         const auto it=Seats.find(Key{group,ConstructionScope,std::string{}});
         if(it==Seats.end()||it->second.Until<=now)return false;
         const auto& c=it->second.Who;
-        return c.Player==player&&c.Connection==connection&&c.Nonce==nonce&&c.Location==location;
+        return c.Player==player&&c.Connection==connection&&c.Nonce==nonce&&c.Location==location&&
+            (ref.empty()||c.Ref==ref);
     }
     bool Change(uint32_t action,const Claim& c,Clock::time_point now)
     {

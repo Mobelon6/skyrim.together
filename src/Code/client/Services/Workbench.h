@@ -13,7 +13,7 @@ bool RefreshLumberCount() noexcept;
 bool LumberBusy() noexcept;
 // Native exterior effect and hidden recipe token, resolved from the original
 // bound house scripts. Unknown is never treated as proof of completion.
-enum class ExteriorState {Unknown, Missing, NeedsToken, Complete};
+enum class ExteriorState {Unknown, Missing, NeedsToken, Complete, Deferred};
 ExteriorState ReadExterior(const HomeLumber::Exterior&) noexcept;
 bool DispatchExterior(const HomeLumber::Exterior&) noexcept;
 bool RestoreExteriorToken(const HomeLumber::Exterior&) noexcept;
@@ -24,6 +24,9 @@ void ObserveStructure(uint32_t plot,uint32_t token,uint32_t part,uint32_t finish
 void ObserveInterior(uint32_t plot,uint32_t token,uint32_t part,uint32_t room,
     uint32_t variant,uint32_t index,uint32_t marker,uint64_t epoch,bool completed) noexcept;
 bool FinishInteriorContext(const HomeLumber::Exterior&) noexcept;
+bool DescribeTrophy(HomeLumber::Exterior&) noexcept;
+void ObserveTrophy(uint32_t plot,uint32_t token,uint32_t part,uint32_t base,
+    uint32_t marker,uint32_t idle,uint64_t epoch) noexcept;
 bool DescribeRemodel(HomeLumber::Exterior&) noexcept;
 void ObserveRemodel(uint32_t plot,uint32_t token,uint32_t part,uint32_t marker,uint64_t epoch) noexcept;
 bool OrdinaryRoute(const TESObjectREFR*) noexcept;

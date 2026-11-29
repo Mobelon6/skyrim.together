@@ -172,7 +172,8 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
                 if(!c||c->Plot!=root->Local||!character||c->Character!=character||character!=e.Character)return;
                 if(HomeLumber::RecordedExterior(link.Journal,*c))return;
                 if(!seats.HoldsConstruction(uint64_t(*owner->GetParty().JoinedPartyId)+1,
-                    owner->GetId(),uint64_t(owner->GetConnectionId()),c->Lease,owner->LocationEpoch(),Clock::now()))return;
+                    owner->GetId(),uint64_t(owner->GetConnectionId()),c->Lease,owner->LocationEpoch(),Clock::now(),
+                    c->Trophy?TradeProperties::FormKey{"hearthfires.esm",c->Marker}.Encode():std::string{}))return;
                 HomeLumber::PublishExterior(link.Journal,*c);return;
             }
             if(e.AccessOp==HomeLumber::Operation)

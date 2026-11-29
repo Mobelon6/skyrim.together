@@ -74,6 +74,18 @@ inline constexpr std::array<House,3> Plots{{
     {PlotId(0xBE09),0,0,0,"Fragment_1","BYOH_QF_BYOHHouseHjaalmarch_0100BE09",0,0,0,false,true,0xBE09,0xA50E},
     {PlotId(0x10BEE),0,0,0,"Fragment_1","BYOH_QF_BYOHHousePale_01010BEE",0,0,0,false,true,0x10BEE,0xC3C6}
 }};
+// Original interior CELL identities verified in HEARTHFIRE-RESEARCH-RU.md.
+// These identify the three already-supported estates, not trophy objects.
+inline uint32_t PlotByInteriorCell(uint32_t local) noexcept
+{
+    switch(local)
+    {
+        case 0x2FEC:case 0x4849:return Plots[0].EstateQuest;
+        case 0x11CB3:case 0x15154:return Plots[1].EstateQuest;
+        case 0x16A56:case 0x16A55:return Plots[2].EstateQuest;
+        default:return 0;
+    }
+}
 inline const House* PlotByQuest(uint32_t local) noexcept
 {for(const auto& p:Plots)if(p.EstateQuest==local)return &p;return nullptr;}
 // Known native TIFs whose only operation is GetOwningQuest().SetStage(100).

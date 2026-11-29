@@ -192,7 +192,8 @@ struct BSScript
         virtual void sub_12();
         virtual void sub_13();
         virtual void sub_14();
-        virtual void sub_15();
+        // CommonLibSSE-NG IVirtualMachine SE/AE slot 0x15.
+        virtual bool CreateObject2(const BSFixedString&,Object*&);
         virtual void sub_16();
         virtual void sub_17();
         virtual void BindNativeMethod(IFunction* apFunction);
@@ -221,6 +222,8 @@ struct BSScript
         virtual void sub_2B();
         virtual void sub_2C();
         virtual IObjectHandlePolicy* GetObjectHandlePolicy();
+        virtual void sub_2E();
+        virtual void* GetObjectBindPolicy1(); // CommonLibSSE-NG SE/AE 0x2F
     };
 
     struct NativeFunctionBase : IFunction

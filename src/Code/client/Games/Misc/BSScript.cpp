@@ -85,6 +85,8 @@ TDragonNativeCall* realDragonNativeCall{};
 std::atomic<const void*> modActorValueNative{},addItemNative{},removeItemNative{},moveToNative{};
 std::atomic<const void*> cityFactionOwner{};
 std::atomic_bool cityFactionOwnerLong{};
+std::atomic<const void*> trophyLinkedRef{};
+std::atomic_bool trophyLinkedRefLong{};
 thread_local uint32_t cityChargeContext{};
 uint32_t CityHomeClient::ChargeContext() noexcept {return cityChargeContext;}
 bool CityHomeClient::NativeReady() noexcept
@@ -959,6 +961,242 @@ bool EmptyProperty(BSScript::IVirtualMachine* vm,BoundScript& bound,const char* 
     BSScript::Variable value;
     return vm->GetPropertyValue(bound.Value,name,value)&&!value.GetObject();
 }
+// The native trophy base stores no estate-specific trophy catalog.
+// Resolve the original base's two linked refs, using the registered
+// ObjectReference.GetLinkedRef callback and its native signature flag.
+TESObjectREFR* TrophyLink(BSScript::IVirtualMachine* vm,TESObjectREFR* ref,TESForm* keyword)
+{
+    const auto* address=trophyLinkedRef.load(std::memory_order_acquire);
+    if(!address||!ref)return nullptr;
+    return trophyLinkedRefLong.load(std::memory_order_acquire)?
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*)>(const_cast<void*>(address))(vm,0,ref,keyword):
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(TESObjectREFR*,TESForm*)>(const_cast<void*>(address))(ref,keyword);
+}
+uint32_t TrophyPlot(TESObjectREFR* ref)
+{
+    auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    if(!dlc||!cell||!dlc->IsLoaded()||dlc->IsLite())return 0;
+    const auto local=cell->formID&0xFFFFFFu;
+    return dlc->GetFormId(local)==cell->formID?HomeCityPurchase::PlotByInteriorCell(local):0;
+}
+struct TrophyBinding
+{
+    BSScript::IVirtualMachine* Vm{};
+    uint64_t Handle{};
+    TESObjectREFR *Base{},*Build{},*Idle{};
+    BGSListForm* PlaceList{};
+    TESForm* Placed{};
+};
+bool ResolveTrophy(HomeLumber::Exterior& e,TrophyBinding& out,bool describe=false)
+{
+    if(!e.Trophy||(!describe&&!HomeLumber::Valid(e)))return false;
+    auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    if(!dlc||!dlc->IsLoaded()||dlc->IsLite()||!policy||!trophyLinkedRef.load(std::memory_order_acquire))return false;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(0x305D)));
+    auto* quest=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(e.Plot)));
+    if(!master||!quest||quest->IsStopped())return false;
+    auto getRef=[&](uint32_t id)->TESObjectREFR*{
+        if(!id||id>0xFFFFFFu)return nullptr;
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(dlc->GetFormId(id)));
+        return ref&&!ref->IsTemporary()&&!ref->IsDeleted()?ref:nullptr;
+    };
+    auto* base=getRef(e.Marker);auto* build=getRef(e.BuildMarker);
+    auto* idle=getRef(e.IdleMarker);
+    if(!base||!build||(e.IdleMarker&&!idle)||TrophyPlot(base)!=e.Plot||
+        base->GetParentCellEx()!=build->GetParentCellEx()||
+        (idle&&idle->GetParentCellEx()!=base->GetParentCellEx())||!base->baseForm||
+        static_cast<uint32_t>(base->baseForm->formType)!=40)return false;
+    const auto bh=policy->GetHandleForObject(61,base),mh=HouseHandle(vm,master);
+    BoundScript bench,building;
+    if(!bh||!mh||!vm->FindBoundObject(bh,"BYOHHouseTrophyBaseScript",bench.Value)||
+        !bench.Value||bench.Value->GetHandle()!=bh||
+        ScriptPropertyForm(vm,bench,"BYOHHouseBuilding",questFormType)!=master||
+        !vm->FindBoundObject(mh,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=mh)return false;
+    auto* keyword=static_cast<TESForm*>(ScriptPropertyForm(vm,bench,"BYOHBuildingTrophyLink",4));
+    if(!keyword||TrophyLink(vm,base,nullptr)!=build||TrophyLink(vm,base,keyword)!=idle)return false;
+    auto* list=static_cast<BGSListForm*>(ScriptPropertyForm(vm,building,"BYOHHouseBuildingTrophyMasterList",0x5B));
+    auto* placed=static_cast<BGSListForm*>(ScriptPropertyForm(vm,building,"BYOHHouseBuildingTrophyPlaceList",0x5B));
+    if(!list||!placed||ScriptPropertyForm(vm,bench,"BYOHHouseBuildingTrophyMasterList",0x5B)!=list||
+        list->iScriptAddedFormCount||placed->iScriptAddedFormCount||!list->ArrayOfForms.data||
+        !placed->ArrayOfForms.data||!list->ArrayOfForms.length||list->ArrayOfForms.length>1024||
+        list->ArrayOfForms.length!=placed->ArrayOfForms.length)return false;
+    auto* token=TESForm::GetById(dlc->GetFormId(e.Token));
+    if(!token||static_cast<uint32_t>(token->formType)!=32)return false;
+    // BuildTrophy calls GetFormListIndex with only the ID. Verify its
+    // first matching recipe, not just membership of the token in the list.
+    uint32_t index=0;
+    for(;index<list->ArrayOfForms.length;++index)
+    {
+        auto* form=list->ArrayOfForms[index];
+        if(!form||static_cast<uint32_t>(form->formType)!=32)return false;
+        const auto h=policy->GetHandleForObject(32,form);BoundScript recipe;
+        if(!h||!vm->FindBoundObject(h,"BYOHBuildingObjectTrophyScript",recipe.Value)||
+            !recipe.Value||recipe.Value->GetHandle()!=h||
+            ScriptPropertyForm(vm,recipe,"BYOHHouseBuilding",questFormType)!=master)return false;
+        if(!ExactInt(vm,recipe,"ID",e.PartId))continue;
+        if(form!=token)return false;
+        break;
+    }
+    if(index>=list->ArrayOfForms.length||(!describe&&e.Index!=index)||!placed->ArrayOfForms[index])return false;
+    if(describe)e.Index=index;
+    if(!HomeLumber::Valid(e))return false;
+    out={vm,mh,base,build,idle,placed,placed->ArrayOfForms[index]};return true;
+}
+Workbench::ExteriorState TrophyReadback(bool attached,bool destroyed,bool idleReady,bool idleInitial,
+    uint32_t matching,uint32_t other)
+{
+    using E=Workbench::ExteriorState;
+    if(matching==1&&!other&&destroyed&&idleReady)return E::Complete;
+    if(!matching&&!other&&attached&&!destroyed&&idleInitial)return E::Missing;
+    // A verified trophy can later unload. Its durable base/idle flags
+    // must still agree; an unverified partial state is not completion.
+    if(!attached&&destroyed&&idleReady&&!matching&&!other)return E::Deferred;
+    return E::Unknown;
+}
+Workbench::ExteriorState ReadTrophy(const HomeLumber::Exterior& e)
+{
+    using E=Workbench::ExteriorState;
+    auto copy=e;TrophyBinding b;
+    if(!ResolveTrophy(copy,b))return E::Unknown;
+    auto* cell=b.Build->GetParentCellEx();
+    if(!cell)return E::Unknown;
+    // PlaceAtMe creates a save-local reference. Never transfer its FF id.
+    // Check the actual created base form at the original placement marker.
+    // A missing/unattached cell cannot prove absence and authorize a spawn.
+    uint32_t matching=0,other=0;
+    for(uint32_t i=0;cell->refData.refArray&&i<cell->refData.capacity;++i)
+    {
+        auto* ref=cell->refData.refArray[i].Get();
+        if(!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
+            ref->GetParentCellEx()!=cell)continue;
+        const float dx=ref->position.x-b.Build->position.x,dy=ref->position.y-b.Build->position.y,
+            dz=ref->position.z-b.Build->position.z;
+        if(!std::isfinite(dx)||!std::isfinite(dy)||!std::isfinite(dz)||dx*dx+dy*dy+dz*dz>256.f)continue;
+        for(uint32_t k=0;k<b.PlaceList->ArrayOfForms.length;++k)
+            if(b.PlaceList->ArrayOfForms[k]==ref->baseForm)
+            {
+                if(ref->baseForm==b.Placed&&!ref->IsDisabled())++matching;
+                else ++other;
+                break;
+            }
+    }
+    // TESForm::RecordFlags::kDestroyed, CommonLibSSE-NG (1 << 23).
+    const bool attached=cell->IsAttached();
+    if(attached&&!cell->refData.refArray)return E::Unknown;
+    return TrophyReadback(attached,(b.Base->flags&(1u<<23))!=0,
+        !b.Idle||!b.Idle->IsDisabled(),!b.Base->IsDisabled()&&(!b.Idle||b.Idle->IsDisabled()),matching,other);
+}
+// Only pack an existing, verified original reference; no custom script
+// instances. CommonLibSSE-NG PackHandle/BindID, Object::type at 0x08,
+// ObjectBindPolicy::BindObject AE 104184. Transfer the owning reference
+// returned by FindBoundObject/CreateObject2 into the Variable.
+bool PackTrophyRef(BSScript::IVirtualMachine* vm,TESObjectREFR* ref,BSScript::Variable& value)
+{
+    value.Clear();
+    if(!ref)return true;
+    auto* policy=vm->GetObjectHandlePolicy();
+    const auto handle=policy?policy->GetHandleForObject(61,ref):0;
+    if(!handle||!policy->HandleIsType(61,handle)||!policy->IsHandleObjectAvailable(handle)||
+        policy->GetObjectForHandle(61,handle)!=ref)return false;
+    BoundScript object;
+    if(!vm->FindBoundObject(handle,"ObjectReference",object.Value))
+    {
+        if(object.Value)return false;
+        BSFixedString name("ObjectReference");
+        auto* bind=vm->GetObjectBindPolicy1();
+        if(!bind||!vm->CreateObject2(name,object.Value)||!object.Value)return false;
+        TP_THIS_FUNCTION(TBindObject,void,void,BSScript::Object*&,uint64_t);
+        POINTER_SKYRIMSE(TBindObject,bindObject,104184);
+        TiltedPhoques::ThisCall(bindObject,bind,object.Value,handle);
+    }
+    if(!object.Value||object.Value->GetHandle()!=handle)return false;
+    uint64_t type{};
+    std::memcpy(&type,reinterpret_cast<const uint8_t*>(object.Value)+0x08,sizeof(type));
+    if(type<=BSScript::Variable::kMax||(type&1))return false;
+    value.type=static_cast<BSScript::Variable::Type>(type);
+    value.data.pObj=object.Value;object.Value=nullptr;
+    return ExteriorObject(policy,&value,61)==ref;
+}
+constexpr std::array<const char*,3> TrophyProperties{"TrophyBase","TrophyBuildMarker","TrophyIdleMarker"};
+// Original SetTrophyBase is exactly these three assignments. Store actual
+// previous VM variables for rollback if dispatch cannot be accepted.
+bool SetTrophyContext(const TrophyBinding& b,BoundScript& building,
+    std::array<BSScript::Variable,3>& previous)
+{
+    if(!b.Vm->FindBoundObject(b.Handle,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=b.Handle)return false;
+    std::array<BSScript::Variable,3> next;
+    TESObjectREFR* refs[]={b.Base,b.Build,b.Idle};
+    for(size_t i=0;i<3;++i)
+        if(!b.Vm->GetPropertyValue(building.Value,TrophyProperties[i],previous[i])||
+            !PackTrophyRef(b.Vm,refs[i],next[i]))return false;
+    for(size_t i=0;i<3;++i)
+    {
+        if(!b.Vm->SetPropertyValue(building.Value,TrophyProperties[i],next[i])||
+            ScriptPropertyForm(b.Vm,building,TrophyProperties[i],61)!=refs[i])
+        {
+            for(size_t j=0;j<=i;++j)b.Vm->SetPropertyValue(building.Value,TrophyProperties[j],previous[j]);
+            return false;
+        }
+    }
+    return true;
+}
+struct TrophyObservation
+{
+    uint32_t Plot{},Token{},Part{},Base{},Build{},Idle{};uint64_t Epoch{};
+};
+std::optional<TrophyObservation> ObserveTrophyNative(BSScript::NativeFunctionBase* function,void* argument)
+{
+    if(!argument||!World::Exists()||World::Get().IsLoadingSave()||
+        !function->GetName().AsAscii()||_stricmp(function->GetName().AsAscii(),"SetValue")||
+        !function->GetObjectTypeName().AsAscii()||_stricmp(function->GetObjectTypeName().AsAscii(),"GlobalVariable"))return {};
+    auto* stack=*static_cast<DragonStackView**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* update=native?native->Previous:nullptr;
+    auto* master=update?update->Previous:nullptr;
+    auto* source=master?master->Previous:nullptr;
+    if(!ExteriorFrame(update,"BYOHHouseBuildingScript","UpdateLogCount",0)||
+        !ExteriorFrame(master,"BYOHHouseBuildingScript","BuildTrophy",1)||
+        native->Parent!=update->Parent||update->Parent!=master->Parent)return {};
+    auto* game=GameVM::Get();auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    auto* mods=ModManager::Get();auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if(!policy||!dlc||!dlc->IsLoaded()||dlc->IsLite())return {};
+    auto* quest=static_cast<TESQuest*>(ExteriorObject(policy,&master->Self,questFormType));
+    const auto* part=ExteriorArg(master,0);
+    if(!quest||quest->formID!=dlc->GetFormId(0x305D)||
+        ExteriorObject(policy,&update->Self,questFormType)!=quest||
+        !part||part->type!=BSScript::Variable::kInteger||part->data.i<0)return {};
+    const auto h=HouseHandle(vm,quest);BoundScript building;
+    if(!h||!vm->FindBoundObject(h,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=h)return {};
+    auto* base=static_cast<TESObjectREFR*>(ScriptPropertyForm(vm,building,"TrophyBase",61));
+    auto* build=static_cast<TESObjectREFR*>(ScriptPropertyForm(vm,building,"TrophyBuildMarker",61));
+    auto* idle=static_cast<TESObjectREFR*>(ScriptPropertyForm(vm,building,"TrophyIdleMarker",61));
+    const auto local=[&](const TESForm* form)->uint32_t{
+        if(!form||form->IsTemporary()||form->IsDeleted())return 0;
+        const auto id=form->formID&0xFFFFFFu;
+        return dlc->GetFormId(id)==form->formID?id:0;
+    };
+    const auto plot=TrophyPlot(base),b=local(base),m=local(build),i=local(idle);
+    if(!plot||!b||!m||(idle&&!i)||!(base->flags&(1u<<23)))return {};
+    uint32_t token=0;
+    if(source)
+    {
+        if(!ExteriorFrame(source,"BYOHBuildingObjectTrophyScript","OnContainerChanged",2)||
+            source->Parent!=master->Parent)return {};
+        auto* form=static_cast<TESForm*>(ExteriorObject(policy,&source->Self,32));
+        const auto* old=ExteriorArg(source,1);
+        if(!form||!old||old->GetObject()||!PlayerCharacter::Get()||
+            DragonFrameActor(ExteriorArg(source,0))!=PlayerCharacter::Get())return {};
+        token=local(form);if(!token)return {};
+    }
+    return TrophyObservation{plot,token,static_cast<uint32_t>(part->data.i),b,m,i,ScriptedTravelEpoch()};
+}
 bool StructureRecipe(BSScript::IVirtualMachine* vm,BoundScript& recipe,const HomeLumber::Exterior& e,bool describe)
 {
     BSScript::Variable layout;
@@ -1480,6 +1718,11 @@ bool Workbench::FinishInteriorContext(const HomeLumber::Exterior& e) noexcept
     try {return RestoreInteriorContext(e);}
     catch (...) {return false;}
 }
+bool Workbench::DescribeTrophy(HomeLumber::Exterior& e) noexcept
+{
+    try {TrophyBinding b;return ResolveTrophy(e,b,true);}
+    catch (...) {return false;}
+}
 bool Workbench::DescribeRemodel(HomeLumber::Exterior& e) noexcept
 {
     try {ExteriorBinding b;return e.Remodel&&ResolveConstruction(e,b,true);}
@@ -1494,6 +1737,7 @@ Workbench::ExteriorState Workbench::ReadExterior(const HomeLumber::Exterior& e) 
 {
     try
     {
+        if(e.Trophy)return ReadTrophy(e);
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
         if(!player||!ResolveExterior(e,b))return ExteriorState::Unknown;
         const auto count=b.InTrigger?player->GetItemCountInInventory(b.Token):b.Holding->GetItemCountInInventory(b.Token);
@@ -1547,6 +1791,21 @@ bool Workbench::DispatchExterior(const HomeLumber::Exterior& e) noexcept
 {
     try
     {
+        if(e.Trophy)
+        {
+            auto copy=e;TrophyBinding b;
+            if(ReadTrophy(e)!=ExteriorState::Missing||!ResolveTrophy(copy,b))return false;
+            auto* storage=Memory::Allocate(sizeof(ExteriorArguments));if(!storage)return false;
+            BoundScript building;std::array<BSScript::Variable,3> previous;
+            if(!SetTrophyContext(b,building,previous)){Memory::Free(storage);return false;}
+            BSFixedString scope("BYOHHouseBuildingScript"),method("BuildTrophy");void* callback=nullptr;
+            const bool accepted=b.Vm->DispatchMethodCall2(b.Handle,scope,method,::new(storage) ExteriorArguments(e.PartId),callback);
+            if(!accepted)
+                for(size_t i=0;i<3;++i)b.Vm->SetPropertyValue(building.Value,TrophyProperties[i],previous[i]);
+            // Accepted native replay keeps the latest context, just as
+            // SetTrophyBase normally does until the next activation.
+            return accepted;
+        }
         ExteriorBinding b;
         if(!ResolveExterior(e,b))return false;
         if(e.Remodel)
@@ -1586,6 +1845,7 @@ bool Workbench::RestoreExteriorToken(const HomeLumber::Exterior& e) noexcept
     try
     {
         ExteriorBinding b;auto* player=PlayerCharacter::Get();
+        if(e.Trophy)return false; // native base is destroyed; no recipe token persists
         if(e.LayoutSequence)return false; // original master creates the selection token
         if(e.ToggleSequence)
         {
@@ -1716,6 +1976,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     try {interior=ObserveInteriorNative(apThis,stackArgument);} catch (...) {}
     std::optional<RemodelObservation> remodel;
     try {remodel=ObserveRemodelNative(apThis,stackArgument);} catch (...) {}
+    std::optional<TrophyObservation> trophy;
+    try {trophy=ObserveTrophyNative(apThis,stackArgument);} catch (...) {}
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
     if(physical&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         ObserveQuestPhysicalEffect(physical->Form,physical->Instance,physical->Stage,physical->Effect,physical->Epoch);
@@ -1732,6 +1994,10 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
     if(remodel&&result==BSScript::CallResult::kCompleted)
         World::Get().GetRunner().Queue([e=*remodel]{
             Workbench::ObserveRemodel(e.Plot,e.Token,e.Part,e.Marker,e.Epoch);
+        });
+    if(trophy&&result==BSScript::CallResult::kCompleted)
+        World::Get().GetRunner().Queue([e=*trophy]{
+            Workbench::ObserveTrophy(e.Plot,e.Token,e.Part,e.Base,e.Build,e.Idle,e.Epoch);
         });
     bool paid=false;
     if (dragon&&!suppress&&result==BSScript::CallResult::kCompleted&&World::Exists()&&!World::Get().IsLoadingSave())
@@ -1794,6 +2060,7 @@ bool Workbench::Construction(const TESObjectREFR* ref) noexcept
     catch (...) {return false;}
 }
 #else
+bool Workbench::DescribeTrophy(HomeLumber::Exterior&) noexcept {return false;}
 bool Workbench::DescribeRemodel(HomeLumber::Exterior&) noexcept {return false;}
 bool Workbench::FinishInteriorContext(const HomeLumber::Exterior&) noexcept {return false;}
 bool Workbench::DescribeStructure(HomeLumber::Exterior&) noexcept {return false;}
@@ -1831,6 +2098,13 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     {
         cityFactionOwnerLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
         cityFactionOwner.store(apFunction->functionAddress,std::memory_order_release);
+    }
+    if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&!_stricmp(apFunction->functionName.AsAscii(),"GetLinkedRef")&&
+        apFunction->usesLongSignature<=1)
+    {
+        trophyLinkedRefLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+        trophyLinkedRef.store(apFunction->functionAddress,std::memory_order_release);
     }
     if (CampaignRewardPolicy::SupplementDragonSouls&&apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"Actor")&&
