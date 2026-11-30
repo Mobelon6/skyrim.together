@@ -99,28 +99,26 @@ bool DediRunner::LoadSettings(int argc, char** argv)
             return false;
         }
 
-        // Preserve the existing command-line settings mode.
+        // Create the normal INI even when a launcher supplies arguments.
+        // Explicit command-line mode retains its old settings semantics
+        // and must not overwrite persistent settings with temporary options.
+        m_SettingsPath=ExecutableSettingsPath();
+        PrepareSettingsPath(m_SettingsPath,fs::current_path()/kConfigPathName/kSettingsFileName);
+        const bool existed=fs::exists(m_SettingsPath);
+        if (!existed)
+            SaveSettingsToIni(m_console,m_SettingsPath);
+        if (!fs::is_regular_file(m_SettingsPath) || !fs::file_size(m_SettingsPath))
+            throw std::runtime_error("Server settings file was not created or is empty");
+        const auto utf8=m_SettingsPath.u8string();
+        spdlog::info("STM server configuration: {}",std::string(utf8.begin(),utf8.end()));
         if (argc > 1)
         {
             LoadSettingsFromCommand(m_console, argc, argv);
             return true;
         }
-
-        m_SettingsPath=ExecutableSettingsPath();
-        PrepareSettingsPath(m_SettingsPath,fs::current_path()/kConfigPathName/kSettingsFileName);
-        if (fs::exists(m_SettingsPath))
-        {
+        if (existed)
             LoadSettingsFromIni(m_console,m_SettingsPath);
-        }
-        else
-        {
-            SaveSettingsToIni(m_console,m_SettingsPath);
-            if (!fs::is_regular_file(m_SettingsPath) || !fs::file_size(m_SettingsPath))
-                throw std::runtime_error("Server settings file was not created");
-        }
         m_useIni=true;
-        const auto utf8=m_SettingsPath.u8string();
-        spdlog::info("STM server configuration: {}",std::string(utf8.begin(),utf8.end()));
         return true;
     }
     catch (const std::exception& e)

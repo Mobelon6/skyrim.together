@@ -1457,7 +1457,7 @@ bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint3
     if (!world.GetModSystem().GetServerModId(key.first,e.Item)) return false;
     e.Variant=key.second.c_str();e.BeforePlusOne=static_cast<uint32_t>(*before+1);
     if (!Send(e)) return false;
-    walletReady=false;
+    walletReady=false;pollAt={};
     if (nativeRequested)
     {
         nativeAwaiting=true;nativeReceiptDeadline=Clock::now()+15s;
@@ -2663,6 +2663,10 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         if (e.Peer>1) return;
         const int count=(e.Peer?1:-1)*int(e.Count);
         walletReady=false;
+        // A receipt can arrive ahead of its authoritative journal record.
+        // Retry promptly instead of waiting for the idle wallet poll.
+        const auto retry=Clock::now()+250ms;
+        if (pollAt>retry) pollAt=retry;
         const int64_t checkpoint=e.BeforePlusOne?static_cast<int64_t>(e.BeforePlusOne)-1:-1;
         if(e.Session)
         {
@@ -3056,7 +3060,10 @@ void OverlayService::UpdateTrade() noexcept
     ShowChestHud(*this,phase,session);
     const auto now=Clock::now();
     if (now<pollAt) return;
-    pollAt=now+((session||m_world.ctx().at<PlayerService>().LocalFallenToken())?1s:5s);
+    // Outstanding receipts are latency-sensitive. Idle wallets retain the
+    // old five-second maintenance interval; no unbounded per-frame polling.
+    pollAt=now+(!walletReady?250ms:
+        (session||m_world.ctx().at<PlayerService>().LocalFallenToken())?1s:5s);
     Wallet w;
     if (w.Load(m_world)) Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});
 }

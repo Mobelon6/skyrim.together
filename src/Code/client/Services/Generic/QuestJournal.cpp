@@ -191,6 +191,8 @@ bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& r
     try
     {
         if (world.IsLoadingSave()||!runtimeRoot.is_absolute()) return false;
+        const auto path=runtimeRoot.u8string();
+        spdlog::info("STM client campaign storage: {}",std::string(path.begin(),path.end()));
         TESGlobal* fields[FieldCount]{};
         const auto native=NativeIdentityFields(fields);
         if (!native) return false;
@@ -441,8 +443,12 @@ bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedS
         const auto identity=Current(world);
         if (!identity || stream!=identity->Save.Campaign) return false;
         TradeLedger view(campaignLink.Journal,stream);
-        return view.MatchesReceipt(std::to_string(identity->Save.Character),savedStream,cursor,receipt,
+        const bool matches=view.MatchesReceipt(std::to_string(identity->Save.Character),savedStream,cursor,receipt,
                                    std::string(plugin),base,count,before,std::string(variant),rescueFall);
+        // Keep the durable validation, but wake replication when a receipt
+        // arrives before its journal row. The in-flight nonce guard remains.
+        if (!matches) nextPull={};
+        return matches;
     }
     catch (...) { return false; }
 }
@@ -2035,7 +2041,9 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
         const bool newClaim=(deferredQuestPickup && !deferredQuestPickup->Nonce) ||
             (deferredQuestTurnIn && !deferredQuestTurnIn->Nonce);
         if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;
-        nextPull=now+std::chrono::seconds(2);
+        // For two players, a bounded 500ms idle refresh avoids multi-second
+        // visibility lag on the receiving client. Catch-up stays immediate.
+        nextPull=now+std::chrono::milliseconds(500);
         const auto credential=ActiveCredential();
         const auto stamp=credential ? ReadSave(m_world,*credential,true) : std::nullopt;
         if (!stamp)

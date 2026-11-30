@@ -238,3 +238,16 @@ assert 'if (!sharedTarget.load()&&!ClearShadow())' in client
 assert 'nativeDeadline=Clock::now()+5s;\n    open(object,0)' in client
 assert 'another native menu remained open until deadline' in client
 print("PASS native scratch chest empty state, stock integrity and menu admission diagnostics")
+
+# A missing replica row must wake replication without skipping validation.
+# The idle and busy wallet cadences remain bounded.
+journal=(root/"Code/client/Services/Generic/QuestJournal.cpp").read_text()
+assert "if (!matches) nextPull={};" in journal
+assert "nextPull=now+std::chrono::milliseconds(500);" in journal
+assert "if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;" in journal
+assert "const auto retry=Clock::now()+250ms;" in client
+assert "if (pollAt>retry) pollAt=retry;" in client
+assert "pollAt=now+(!walletReady?250ms:" in client
+assert "(session||m_world.ctx().at<PlayerService>().LocalFallenToken())?1s:5s);" in client
+assert "CampaignAccess::ConfirmReceipt(m_world,e.Stream,w.Stream(),w.Cursor(),e.Cursor," in client
+print("PASS bounded receipt retry/replication wakeup wiring (not measured in Skyrim)")

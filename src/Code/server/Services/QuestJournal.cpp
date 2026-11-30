@@ -25,6 +25,7 @@ namespace
 CampaignReplication::Link campaignLink;
 CampaignIdentity::Admission admission;
 bool admissionLoaded{};
+std::filesystem::path campaignRoot;
 const std::filesystem::path kJournal{"config/CoopJournal"};
 
 std::string Field(const String& value)
@@ -56,6 +57,22 @@ void Flush(PartyService::Party& party)
 }
 }
 
+bool CampaignAccess::InitializeStorage() noexcept
+{
+    try
+    {
+        const auto root=TiltedPhoques::GetPath()/"Campaigns";
+        if (!root.is_absolute()) throw std::runtime_error("campaign storage path is not absolute");
+        std::filesystem::create_directories(root);
+        if (!std::filesystem::is_directory(root)) throw std::runtime_error("campaign storage is not a directory");
+        const auto path=root.u8string();
+        spdlog::info("STM server campaign storage: {}",std::string(path.begin(),path.end()));
+        campaignRoot=root;
+        return true;
+    }
+    catch (const std::exception& e) {spdlog::error("STM server campaign storage initialization failed: {}",e.what());return false;}
+    catch (...) {spdlog::error("STM server campaign storage initialization failed");return false;}
+}
 CampaignReplication::Link& CampaignAccess::Authority() { campaignLink.Start(true); return campaignLink; }
 std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world,Player& player,
     const CampaignIdentity::Stamp& requested,std::string_view secret)
@@ -67,8 +84,8 @@ std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world
         if (!ValidSecret(secret)) return {};
         const bool blank=requested==Stamp{};
         if (!blank&&!Encode(requested)) return {};
-        const auto root=TiltedPhoques::GetPath()/"Campaigns";
-        if (!root.is_absolute()) return {};
+        if (campaignRoot.empty()&&!InitializeStorage()) return {};
+        const auto& root=campaignRoot;
         auto authorize=[&](CampaignReplication::Link& link,Admission& members)->std::optional<Stamp>
         {
             Stamp stamp=requested;
@@ -126,7 +143,8 @@ std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world
         admission=std::move(members);
         admissionLoaded=true;
         HomeEstateConstruction::EnableAutomaticSharedMode();
-        spdlog::info("STM campaign {} selected",id);
+        const auto path=campaignLink.Root.u8string();
+        spdlog::info("STM campaign {} selected at {}",id,std::string(path.begin(),path.end()));
         return stamp;
     }
     catch (...) {spdlog::error("STM campaign authentication failed");return {};}

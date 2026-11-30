@@ -52,3 +52,15 @@ int main(int argc,char** argv){
     subprocess.run(['g++','-std=c++20','-Wall','-Werror',str(code),'-o',str(exe)],check=True)
     subprocess.run([str(exe),str(work)],check=True)
 print('Server settings path: clean directory, migration, existing settings and invalid destination passed')
+
+# Normal creation must precede the command-line return; explicit generation
+# remains a separate branch and never starts a server.
+normal=source[source.index('        // Create the normal INI'):source.index('    catch (const std::exception& e)')]
+assert normal.index('SaveSettingsToIni(m_console,m_SettingsPath);') < normal.index('LoadSettingsFromCommand(m_console, argc, argv);')
+assert normal.index('LoadSettingsFromCommand(m_console, argc, argv);') < normal.index('m_useIni=true;')
+server=(root/'Code/server/GameServer.cpp').read_text()
+journal=(root/'Code/server/Services/QuestJournal.cpp').read_text()
+assert 'if (!CampaignAccess::InitializeStorage())' in server
+assert 'std::filesystem::create_directories(root);' in journal
+assert 'const auto& root=campaignRoot;' in journal
+print('Server startup: configuration in CLI mode and campaign root wiring checked')

@@ -228,6 +228,13 @@ void GameServer::Initialize()
     if (!CheckMoPo())
         return;
 
+    // Create the root at startup, even before the first player registers.
+    if (!CampaignAccess::InitializeStorage())
+    {
+        Kill();
+        return;
+    }
+
     if (bSyncPlayerCalendar)
         spdlog::warn(kCalendarSyncWarning);
 

@@ -7,6 +7,7 @@ struct RequestInventoryChanges;
 struct GameId;
 namespace CampaignAccess
 {
+bool InitializeStorage() noexcept;
 CampaignReplication::Link& Authority();
 std::optional<CampaignIdentity::Stamp> Authenticate(World&,Player&,const CampaignIdentity::Stamp&,std::string_view secret);
 bool Admit(World&, Player&, const CampaignIdentity::Stamp&, std::string_view profile, std::string_view secret);
