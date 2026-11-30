@@ -1012,9 +1012,13 @@ bool ChangeVariant(TESObjectREFR& object,const LocalItem& key,int delta)
 std::optional<std::map<uint32_t,int>> ShadowCounts(TESObjectREFR& object)
 {
     std::map<uint32_t,int> result;
+    // The scratch chest's base is deliberately empty. A native inventory
+    // without an allocated changes list is also a valid empty inventory.
+    // Never use this shortcut for a chest with base inventory.
+    const auto* base=object.GetContainer();
+    if (!base||base->count) return {};
     auto* changes=object.GetContainerChanges();
-    if (!changes) return result;
-    if (!changes->entries) return {};
+    if (!changes||!changes->entries) return result;
     for (const auto* entry:*changes->entries)
     {
         if (!entry || !entry->form || entry->count<0) return {};
@@ -1194,23 +1198,42 @@ void MaintainShadow()
     if (NativeMenuOpen()) {NativeHide();return;}
     shadowCleanupPending=!ClearShadow();
 }
+bool NativeOpenFailed(const char* reason)
+{
+    spdlog::error("STM native ContainerMenu open refused: {} (session {}, shared target {:X})",reason,session,sharedTarget.load());
+    return false;
+}
 bool OpenNative(World& world)
 {
-    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return false;
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return NativeOpenFailed("unsupported game version");
     auto* object=NativeTarget();
+    if (!object) return NativeOpenFailed("target reference unavailable (check SkyrimCoopTrade.esp / 0x812)");
+    if (!object->baseForm||object->baseForm->formType!=FormType::Container||object->IsDisabled()||object->IsDeleted())
+        return NativeOpenFailed("invalid container reference");
+    if (!object->GetHandle().handle.iBits) return NativeOpenFailed("target has no native handle");
     auto* ui=UI::Get();
+    if (!ui) return NativeOpenFailed("UI not initialized");
     using Open=void(const TESObjectREFR*,int32_t);
     auto* open=Address<Open>(51140); // RE::TESObjectREFR::OpenContainer, AE
     auto** queue=Address<void*>(400445);
-    if (!object || !ui || !open || !queue || !*queue || !Address<void>(13631) ||
-        !Address<uint32_t>(405962) || !Address<void>(52849) ||
-        ui->GetMenuOpen("ContainerMenu") || ui->IsUnpausedMenuOpen() ||
-        !GuardPlayer(PlayerCharacter::Get()) || !GuardTakeAll() || (rescueFall.load()&&!GuardRescueRows()) || !ClearShadow() || !SetShadow(world,buffer)) return false;
+    if (!open) return NativeOpenFailed("missing OpenContainer (51140)");
+    if (!queue||!*queue||!Address<void>(13631)) return NativeOpenFailed("UI message queue unavailable (400445/13631)");
+    if (!Address<uint32_t>(405962)) return NativeOpenFailed("missing ContainerMenu target (405962)");
+    if (!Address<void>(52849)) return NativeOpenFailed("missing inventory refresh (52849)");
+    if (ui->GetMenuOpen("ContainerMenu")||ui->IsUnpausedMenuOpen()) return NativeOpenFailed("another native menu is open");
+    if (!GuardPlayer(PlayerCharacter::Get())) return NativeOpenFailed("player inventory hooks unavailable");
+    if (!GuardTakeAll()) return NativeOpenFailed("TakeAll registration hook unavailable");
+    if (rescueFall.load()&&!GuardRescueRows()) return NativeOpenFailed("rescue item filter unavailable");
+    // A real shared chest has its own stock and does not depend on the
+    // scratch proxy. Never clear or change a real chest merely to open it.
+    if (!sharedTarget.load()&&!ClearShadow()) return NativeOpenFailed("scratch chest inventory cannot be cleared");
+    if (!SetShadow(world,buffer)) return NativeOpenFailed("cannot project server stock into target");
     shadowCleanupPending=true;
     takeAllRegistered=false;
     hudAvailable=sharedTarget.load()&&GuardChestHud();
     if(sharedTarget.load()&&!hudAvailable)spdlog::warn("STM: personal chest HUD input unavailable");
     nativeToken.store(session);
+    nativeDeadline=Clock::now()+5s;
     open(object,0); // ContainerMode::kLoot, no actor inventory or pickpocket
     return true;
 }
@@ -2911,10 +2934,27 @@ void OverlayService::UpdateTrade() noexcept
                 nativeOpened=true;
             }
             else if (nativeOpened || Clock::now()>=nativeDeadline)
-            {Send({TradeOp::Close,peer,session});ClearTrade();return;}
+            {
+                if (!nativeOpened)
+                {
+                    NativeOpenFailed("engine did not open ContainerMenu for expected handle");
+                    Utils::ShowHudMessage("Не удалось открыть штатное меню обмена.");
+                }
+                Send({TradeOp::Close,peer,session});ClearTrade();return;
+            }
         }
         else if (stockComplete)
         {
+            // The invitation can be accepted while a native menu is closing.
+            // Wait for that transition, bounded by the existing deadline.
+            auto* ui=UI::Get();
+            if (ui&&(ui->GetMenuOpen("ContainerMenu")||ui->IsUnpausedMenuOpen()))
+            {
+                if (Clock::now()<nativeDeadline) return;
+                NativeOpenFailed("another native menu remained open until deadline");
+                Utils::ShowHudMessage("Обмен: закройте открытое меню и повторите попытку.");
+                Send({TradeOp::Close,peer,session});ClearTrade();return;
+            }
             if (!OpenNative(m_world))
             {Utils::ShowHudMessage("Не удалось открыть штатное меню обмена.");Send({TradeOp::Close,peer,session});ClearTrade();return;}
         }

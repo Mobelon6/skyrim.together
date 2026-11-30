@@ -189,3 +189,52 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS confirmed rescue settlement, one-shot effect, stale fall, missing form, native failure and failed checkpoint")
+
+# Execute the actual scratch-inventory reader against the empty states
+# produced by a new container and one whose change data has been allocated.
+shadow_start=client.index("std::optional<std::map<uint32_t,int>> ShadowCounts(")
+shadow_end=client.index("std::optional<LocalStock> ShadowVariants(",shadow_start)
+shadow=client[shadow_start:shadow_end]
+with tempfile.TemporaryDirectory() as folder:
+    source=Path(folder,"shadow.cpp")
+    source.write_text(r'''
+#include <map>
+#include <optional>
+#include <vector>
+#include <cstdint>
+#include <climits>
+#include <cassert>
+struct Base {uint32_t count=0;};
+struct Form {uint32_t formID=1;};
+struct Entry {Form* form;int count;};
+struct Changes {std::vector<Entry*>* entries=nullptr;};
+struct TESObjectREFR {
+    Base* base{};Changes* changes{};
+    Base* GetContainer(){return base;}
+    Changes* GetContainerChanges(){return changes;}
+};
+'''+shadow+r'''
+int main(){
+    Base base;Changes changes;TESObjectREFR object{&base,nullptr};
+    assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
+    object.changes=&changes;
+    assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
+    std::vector<Entry*> rows;changes.entries=&rows;
+    assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
+    Form form;Entry stack{&form,2};rows.push_back(&stack);
+    assert(ShadowCounts(object)->at(1)==2);
+    stack.count=0;assert(ShadowCounts(object)->empty());
+    stack.count=-1;assert(!ShadowCounts(object));
+    stack.count=INT32_MAX;rows.push_back(&stack);assert(!ShadowCounts(object));
+    rows.clear();rows.push_back(nullptr);assert(!ShadowCounts(object));
+    base.count=1;changes.entries=nullptr;assert(!ShadowCounts(object));
+    object.base=nullptr;assert(!ShadowCounts(object));
+}
+''')
+    exe=Path(folder,"shadow-test")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(source),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert 'if (!sharedTarget.load()&&!ClearShadow())' in client
+assert 'nativeDeadline=Clock::now()+5s;\n    open(object,0)' in client
+assert 'another native menu remained open until deadline' in client
+print("PASS native scratch chest empty state, stock integrity and menu admission diagnostics")
