@@ -49,6 +49,11 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
     m_drawWeaponConnection = aDispatcher.sink<PacketEvent<DrawWeaponRequest>>().connect<&InventoryService::OnWeaponDrawnRequest>(this);
 }
 
+std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(const std::vector<uint64_t>& tokens)
+{
+    return liveDrops.Reconcile(tokens);
+}
+
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
 {
     auto& message = acMessage.Packet;

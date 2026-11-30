@@ -13,13 +13,15 @@ void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
     CellId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, Level);
     PlayerTime.Serialize(aWriter);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto2"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto3"))
     {
         Serialization::WriteVarInt(aWriter,CampaignSave.Campaign);
         Serialization::WriteVarInt(aWriter,CampaignSave.Character);
         Serialization::WriteVarInt(aWriter,CampaignSave.Applied.Revision);
         Serialization::WriteVarInt(aWriter,CampaignSave.Applied.Tag);
         Serialization::WriteString(aWriter,CampaignSecret);
+        Serialization::WriteVarInt(aWriter,DropTokens.size());
+        for (const auto token:DropTokens) Serialization::WriteVarInt(aWriter,token);
     }
 }
 
@@ -38,12 +40,16 @@ void AuthenticationRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     CellId.Deserialize(aReader);
     Level = Serialization::ReadVarInt(aReader) & 0xFFFF;
     PlayerTime.Deserialize(aReader);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto2"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto3"))
     {
         CampaignSave.Campaign=Serialization::ReadVarInt(aReader);
         CampaignSave.Character=Serialization::ReadVarInt(aReader);
         CampaignSave.Applied.Revision=Serialization::ReadVarInt(aReader)&0xffffffff;
         CampaignSave.Applied.Tag=Serialization::ReadVarInt(aReader);
         CampaignSecret=Serialization::ReadString(aReader);
+        const auto count=Serialization::ReadVarInt(aReader);
+        if (count>LiveDropRegistry::MaxRecoveryTokens) {CampaignSecret.clear();return;}
+        DropTokens.clear();
+        for (uint64_t i=0;i<count;++i) DropTokens.push_back(Serialization::ReadVarInt(aReader));
     }
 }

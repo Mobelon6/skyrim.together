@@ -2,6 +2,7 @@
 
 #include "Message.h"
 #include <common/CampaignIdentity.h>
+#include <common/LiveDropRegistry.h>
 #include <Structs/Mods.h>
 #include <Structs/ServerSettings.h>
 
@@ -28,7 +29,7 @@ struct AuthenticationResponse final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const AuthenticationResponse& achRhs) const noexcept { return GetOpcode() == achRhs.GetOpcode() && Type == achRhs.Type && UserMods == achRhs.UserMods && Settings == achRhs.Settings && PlayerId == achRhs.PlayerId && CampaignSave==achRhs.CampaignSave; }
+    bool operator==(const AuthenticationResponse& achRhs) const noexcept { return GetOpcode() == achRhs.GetOpcode() && Type == achRhs.Type && UserMods == achRhs.UserMods && Settings == achRhs.Settings && PlayerId == achRhs.PlayerId && CampaignSave==achRhs.CampaignSave && DropStatus==achRhs.DropStatus; }
 
     ResponseType Type{ResponseType::kAccepted};
     bool SKSEActive{false};
@@ -38,4 +39,5 @@ struct AuthenticationResponse final : ServerMessage
     ServerSettings Settings{};
     uint32_t PlayerId{};
     CampaignIdentity::Stamp CampaignSave{};
+    std::vector<LiveDropRegistry::Status> DropStatus{};
 };

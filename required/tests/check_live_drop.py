@@ -61,6 +61,12 @@ int main(){
     assert(state.PickUp(12,key,1)==0&&!state.PickUp(12,key,1));
     assert(!state.Drop(12,1,key,1)&&state.PickUp(11,key,3)==0);
     assert(state.Remaining(11)==0&&state.Remaining(12)==0&&!state.Remaining(99));
+    assert(state.Drop(13,1,key,5)&&state.PickUp(13,key,2)==3);
+    const auto statuses=state.Reconcile({11,13,99});
+    assert(statuses.size()==2&&statuses[0].Token==11&&statuses[0].Remaining==0);
+    assert(statuses[1].Token==13&&statuses[1].Remaining==3);
+    assert(State{}.Reconcile({11,13}).empty());
+    assert(state.Reconcile(std::vector<uint64_t>(MaxRecoveryTokens+1,13)).empty());
     BaseForm base;
     TESObjectREFR local,remote,unrelated;
     local.baseForm=remote.baseForm=unrelated.baseForm=&base;
@@ -71,6 +77,7 @@ int main(){
     assert(!LiveDropClient::RecordLocal(30,5));
     LiveDropClient::RecordRemote(71,31,5);
     assert(remote.skip&&LiveDropClient::Seen(71)&&LiveDropClient::TokenFor(&remote)==71);
+    assert(LiveDropClient::KnownTokens().size()==2);
     remote.extra.data.count=4; // mismatch: do not mark failed update applied
     LiveDropClient::ApplyPickup(71,3);assert(remote.extra.data.count==4);
     remote.extra.data.count=5;
@@ -80,6 +87,7 @@ int main(){
     assert(remote.extra.data.count==3);
     LiveDropClient::ApplyPickup(71,0);
     assert(remote.deleted&&remote.disabled&&!local.deleted&&!unrelated.deleted);
+    assert(LiveDropClient::KnownTokens().size()==1);
     LiveDropClient::ObservedPickup(t,2);
     local.extra.data.count=3; // actual native pickup already ran
     LiveDropClient::ApplyPickup(t,2);
@@ -89,7 +97,7 @@ int main(){
     LiveDropClient::ApplyPickup(t,0);
     assert(!unrelated.deleted);
     LiveDropClient::Forget();
-    assert(!LiveDropClient::Seen(71));
+    assert(!LiveDropClient::Seen(71)&&LiveDropClient::KnownTokens().empty());
     World::Get().online=false;
     assert(!LiveDropClient::RecordLocal(32,1));
 }
@@ -115,6 +123,14 @@ print("PASS native live drop identity, partial/full pickup, exact ref, no ordina
 
 assert server.index("liveDrops.Remaining(message.DropToken)) return;") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
 assert inventory.index("LiveDropClient::Seen(acMessage.DropToken)) return;") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
-assert 'BUILD_COMMIT "-stm-auto2"' in (root/"Code/server/GameServer.cpp").read_text()
-assert 'BUILD_COMMIT "-stm-auto2"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
+assert 'BUILD_COMMIT "-stm-auto3"' in (root/"Code/server/GameServer.cpp").read_text()
+assert 'BUILD_COMMIT "-stm-auto3"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
 print("PASS drop repeat guards, partial update retry and protocol version")
+
+auth=(root/"Code/client/Services/Generic/QuestJournal.cpp").read_text()
+assert "request.DropTokens=LiveDropClient::KnownTokens();" in auth
+assert "LiveDropClient::ApplyPickup(status.Token,status.Remaining);" in auth
+game=(root/"Code/server/GameServer.cpp").read_text()
+assert "InventoryService::ReconcileLiveDrops(acRequest->DropTokens)" in game
+assert "if (acRequest->CampaignSave.Campaign==campaign->Campaign &&" in game
+print("PASS same-world reconnect known-token reconciliation (mock engine/static wiring)")

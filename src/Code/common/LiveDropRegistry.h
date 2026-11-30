@@ -2,12 +2,20 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <vector>
 
 // Live, ordinary dropped references: no disk IO, no wallet or journal gate.
 // Token refers to one native drop, not to an item type or a player's inventory.
 // The caller has already checked actor ownership and campaign admission.
 namespace LiveDropRegistry
 {
+inline constexpr uint32_t MaxRecoveryTokens=256;
+struct Status
+{
+    uint64_t Token{};
+    uint32_t Remaining{};
+    bool operator==(const Status&) const = default;
+};
 struct Base
 {
     uint32_t Mod{},Form{};
@@ -28,6 +36,17 @@ public:
         const auto it=m_stacks.find(token);
         if (it==m_stacks.end()) return {};
         return it->second.Remaining;
+    }
+    std::vector<Status> Reconcile(const std::vector<uint64_t>& tokens) const
+    {
+        std::vector<Status> result;
+        if (tokens.size()>MaxRecoveryTokens) return result;
+        result.reserve(tokens.size());
+        for (const auto token:tokens)
+            if (const auto remaining=Remaining(token))
+                result.push_back({token,*remaining});
+        // Unknown does not mean consumed (e.g. after a server restart).
+        return result;
     }
     bool Drop(uint64_t token,uint64_t creator,Base item,uint32_t count)
     {

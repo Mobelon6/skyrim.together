@@ -1,6 +1,7 @@
 #include <Services/LiveDropClient.h>
 #include <Services/CampaignAccess.h>
 #include <CampaignIdentity.h>
+#include <LiveDropRegistry.h>
 #include <World.h>
 #include <TiltedOnlinePCH.h>
 #include <Games/Skyrim/TESObjectREFR.h>
@@ -122,6 +123,18 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
     if (auto it=drops.find(token);it!=drops.end()&&it->second.Handle==entry.Handle&&
         it->second.Form==entry.Form&&it->second.Base==entry.Base&&remaining<it->second.Remaining)
         it->second.Remaining=remaining;
+}
+std::vector<uint64_t> KnownTokens()
+{
+    std::vector<uint64_t> result;
+    std::scoped_lock lock(guard);
+    for (const auto& [token,entry]:drops)
+    {
+        if (!entry.Remaining) continue;
+        result.push_back(token);
+        if (result.size()==LiveDropRegistry::MaxRecoveryTokens) break;
+    }
+    return result;
 }
 void Forget() noexcept
 {

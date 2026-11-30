@@ -2,6 +2,7 @@
 
 #include "Message.h"
 #include <common/CampaignIdentity.h>
+#include <common/LiveDropRegistry.h>
 #include <Structs/Mods.h>
 #include <TiltedCore/Buffer.hpp>
 #include <Structs/GameId.h>
@@ -25,7 +26,7 @@ struct AuthenticationRequest final : ClientMessage
     {
         return GetOpcode() == achRhs.GetOpcode() && DiscordId == achRhs.DiscordId && SKSEActive == achRhs.SKSEActive && MO2Active == achRhs.MO2Active && Token == achRhs.Token && Version == achRhs.Version && UserMods == achRhs.UserMods && Username == achRhs.Username &&
                WorldSpaceId == achRhs.WorldSpaceId && CellId == achRhs.CellId && Level == achRhs.Level
-            && PlayerTime == achRhs.PlayerTime && CampaignSave==achRhs.CampaignSave && CampaignSecret==achRhs.CampaignSecret;
+            && PlayerTime == achRhs.PlayerTime && CampaignSave==achRhs.CampaignSave && CampaignSecret==achRhs.CampaignSecret && DropTokens==achRhs.DropTokens;
     }
 
     uint64_t DiscordId{};
@@ -41,4 +42,5 @@ struct AuthenticationRequest final : ClientMessage
     TimeModel PlayerTime{};
     CampaignIdentity::Stamp CampaignSave{};
     String CampaignSecret{};
+    std::vector<uint64_t> DropTokens{};
 };
