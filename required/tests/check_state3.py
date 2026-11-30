@@ -73,7 +73,7 @@ int main(){
 qs='client/Services/Generic/QuestService.cpp'
 receive=extract(qs,'void QuestService::ReceiveQuestProgress','QuestService::QuestService')
 run('automatic accepted party quest dispatch',headers+'''
-struct NotifyQuestUpdate {uint32_t Id{},LocalInstance{},SharedRun{},Encounter{};};
+struct NotifyQuestUpdate {uint32_t Id{},LocalInstance{},SharedRun{},Encounter{},Speaker{};std::string RecoveryWitness{};};
 struct TESForm { static TESForm* GetById(uint32_t); };
 struct TESQuest:TESForm {uint32_t currentInstanceID{17};bool personal{};} quest;
 TESForm* TESForm::GetById(uint32_t id){return id==10?&quest:nullptr;}
@@ -83,7 +83,10 @@ struct World {
     struct Mods {uint32_t GetGameId(uint32_t id){return id;}} mods;
     Party& GetPartyService(){return party;}
     Mods& GetModSystem(){return mods;}
+    struct Transport {uint32_t GetLocalPlayerId(){return 7;}} transport;
+    Transport& GetTransport(){return transport;}
 };
+namespace CampaignAccess {unsigned retained{};void RememberRecoveryWitness(World&,std::string_view){++retained;}}
 bool matching=true;
 bool MatchesQuestTargets(TESQuest*,const NotifyQuestUpdate&){return matching;}
 struct QuestService {
@@ -106,6 +109,10 @@ int main(){
     assert(service.applied.size()==1);
     notice.Id=10;notice.SharedRun=0;service.ReceiveQuestProgress(notice);
     assert(service.applied.size()==2);
+    notice.RecoveryWitness="opaque";notice.Speaker=7;service.ReceiveQuestProgress(notice);
+    assert(CampaignAccess::retained==1&&service.applied.size()==2);
+    notice.Speaker=8;service.ReceiveQuestProgress(notice);
+    assert(CampaignAccess::retained==2&&service.applied.size()==3);
 }
 ''')
 bodies = (extract(qs,'void QuestService::OnUpdate(', 'BSTEventResult QuestService::OnEvent(')

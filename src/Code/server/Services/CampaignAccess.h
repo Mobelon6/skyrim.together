@@ -8,6 +8,8 @@ struct GameId;
 namespace CampaignAccess
 {
 bool InitializeStorage() noexcept;
+std::string RecoveryPrefix() noexcept;
+std::string MakeRecoveryWitness(std::string_view prior) noexcept;
 CampaignReplication::Link& Authority();
 std::optional<CampaignIdentity::Stamp> Authenticate(World&,Player&,const CampaignIdentity::Stamp&,std::string_view secret);
 bool Admit(World&, Player&, const CampaignIdentity::Stamp&, std::string_view profile, std::string_view secret);

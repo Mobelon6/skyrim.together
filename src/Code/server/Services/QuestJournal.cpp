@@ -19,6 +19,11 @@
 #include <iomanip>
 #include <TiltedCore/Filesystem.hpp>
 #include <HomeEstateConstruction.h>
+#include <QuestRecoveryWitness.h>
+#include <cryptopp/hmac.h>
+#include <cryptopp/sha.h>
+#include <array>
+#include <set>
 
 namespace
 {
@@ -26,6 +31,76 @@ CampaignReplication::Link campaignLink;
 CampaignIdentity::Admission admission;
 bool admissionLoaded{};
 std::filesystem::path campaignRoot;
+std::string recoveryKey;
+std::string RecoveryHex(const std::array<CryptoPP::byte,CryptoPP::SHA256::DIGESTSIZE>& bytes)
+{
+    std::string hex;constexpr char digits[]="0123456789abcdef";
+    for(auto byte:bytes) {hex+=digits[byte>>4];hex+=digits[byte&15];}
+    return hex;
+}
+std::string RecoveryHash(std::string_view value)
+{
+    CryptoPP::SHA256 hash;
+    std::array<CryptoPP::byte,CryptoPP::SHA256::DIGESTSIZE> digest{};
+    hash.CalculateDigest(digest.data(),reinterpret_cast<const CryptoPP::byte*>(value.data()),value.size());
+    return RecoveryHex(digest);
+}
+std::string SignRecovery(std::string_view body)
+{
+    CryptoPP::HMAC<CryptoPP::SHA256> hmac(reinterpret_cast<const CryptoPP::byte*>(recoveryKey.data()),recoveryKey.size());
+    std::array<CryptoPP::byte,CryptoPP::SHA256::DIGESTSIZE> digest{};
+    hmac.CalculateDigest(digest.data(),reinterpret_cast<const CryptoPP::byte*>(body.data()),body.size());
+    return RecoveryHex(digest);
+}
+std::string GameplayPrefix()
+{
+    // The main server thread owns the journal vectors. Hash new rows once;
+    // the disk writer never mutates the vector or the prefix cache.
+    static uint64_t campaign{};
+    static size_t count{};
+    static CampaignJournal::Head previous{};
+    static std::string digest;
+    const auto& journal=campaignLink.Journal;
+    const auto& ops=journal.Operations();
+    const auto head=journal.Current();
+    if(campaign!=campaignLink.Campaign||digest.empty()||count>ops.size()||
+        (count==ops.size()&&previous!=head))
+    {
+        campaign=campaignLink.Campaign;count=0;digest=RecoveryHash("stm-quest-recovery-v1");
+    }
+    while(count<ops.size())
+    {
+        digest=QuestRecoveryWitness::Advance(digest,ops[count],RecoveryHash);
+        ++count;
+    }
+    previous=head;
+    return digest;
+}
+void RecoverWitness(std::string_view value,const CampaignReplication::Pull& pull)
+{
+    const auto receipt=QuestRecoveryWitness::Decode(value);
+    if(!receipt||recoveryKey.empty()||receipt->Campaign!=pull.Campaign) return;
+    const auto expected=SignRecovery(receipt->Body());
+    unsigned diff{};
+    for(size_t i=0;i<expected.size();++i) diff|=static_cast<unsigned char>(expected[i])^static_cast<unsigned char>(receipt->Signature[i]);
+    if(diff) return;
+    const auto decision=QuestRecoveryWitness::Classify(campaignLink.Journal,*receipt,GameplayPrefix());
+    if(decision==QuestRecoveryWitness::Decision::AlreadyRecorded) return;
+    if(decision==QuestRecoveryWitness::Decision::Conflict)
+    {
+        // A later gameplay row may be waiting for its predecessor. Retry via
+        // the existing pull; report the unresolved conflict only once.
+        static std::set<std::string> reported;
+        if(reported.size()<4096&&reported.insert(receipt->Signature).second)
+            spdlog::warn("STM recovery witness {}: incompatible or missing preceding gameplay history",receipt->Ordinal);
+        return;
+    }
+    const auto head=campaignLink.Journal.Current();
+    const auto result=campaignLink.Journal.AppendDeferred(head,{"quest-progress-"+std::to_string(head.Revision+1),
+        "quest-progress-v1",receipt->Payload});
+    if(result==CampaignJournal::Result::Accepted)
+        spdlog::info("STM restored ordinary quest result {} from participant witness",receipt->Ordinal);
+}
 // Legacy, non-campaign journal only. Resolve against the runtime directory
 // rather than the launcher's working directory. Do not migrate old streams.
 std::filesystem::path LegacyJournalRoot()
@@ -75,12 +150,41 @@ bool CampaignAccess::InitializeStorage() noexcept
         const auto path=root.u8string();
         spdlog::info("STM server campaign storage: {}",std::string(path.begin(),path.end()));
         campaignRoot=root;
+        // Reuse the existing persistent-secret helper. This server-only key
+        // is never sent. A missing key falls back to strict journal writes.
+        if(auto key=CampaignIdentity::InstallationSecret(root/"authority-witness")) recoveryKey=*key;
+        else spdlog::warn("STM recovery signing unavailable; quest writes remain synchronous");
         return true;
     }
     catch (const std::exception& e) {spdlog::error("STM server campaign storage initialization failed: {}",e.what());return false;}
     catch (...) {spdlog::error("STM server campaign storage initialization failed");return false;}
 }
 CampaignReplication::Link& CampaignAccess::Authority() { campaignLink.Start(true); return campaignLink; }
+std::string CampaignAccess::RecoveryPrefix() noexcept
+{
+    try
+    {
+        if(recoveryKey.empty()||!campaignLink.Automatic()||!campaignLink.Journal.Ready()) return {};
+        return GameplayPrefix();
+    }
+    catch (...) {return {};}
+}
+std::string CampaignAccess::MakeRecoveryWitness(std::string_view prior) noexcept
+{
+    try
+    {
+        const auto& journal=campaignLink.Journal;
+        if(recoveryKey.empty()||!campaignLink.Automatic()||!journal.Ready()||
+            !QuestRecoveryWitness::HexDigest(prior)||journal.Operations().empty()) return {};
+        const auto& op=journal.Operations().back();
+        if(op.Kind!="quest-progress-v1") return {};
+        QuestRecoveryWitness::Receipt receipt{campaignLink.Campaign,journal.Current().Revision,std::string(prior),{},op.Payload};
+        receipt.Signature=SignRecovery(receipt.Body());
+        auto value=receipt.Encode();
+        return QuestRecoveryWitness::Decode(value)?value:std::string{};
+    }
+    catch (...) {return {};}
+}
 std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world,Player& player,
     const CampaignIdentity::Stamp& requested,std::string_view secret)
 {
@@ -311,7 +415,11 @@ void QuestService::OnCampaignPull(const PacketEvent<RequestCampaignPull>& event)
         {
             if (!p.QuestReceipt.empty()&&CampaignIdentity::Known(campaignLink.Journal,campaignLink.Campaign,
                 {p.Campaign,p.Character,{p.Revision,p.Tag}}))
-                CampaignAccess::ReplayQuestReceipt(m_world,*event.pPlayer,{p.QuestReceipt.data(),p.QuestReceipt.size()});
+            {
+                const std::string_view receipt(p.QuestReceipt.data(),p.QuestReceipt.size());
+                if(receipt.starts_with(QuestRecoveryWitness::Prefix)) RecoverWitness(receipt,pull);
+                else CampaignAccess::ReplayQuestReceipt(m_world,*event.pPlayer,receipt);
+            }
             if (!p.Checkpoint.empty())
             {
                 const auto record=CampaignCheckpoint::Decode({p.Checkpoint.data(),p.Checkpoint.size()});

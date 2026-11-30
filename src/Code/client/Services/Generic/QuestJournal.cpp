@@ -80,11 +80,129 @@ uint32_t NativeUniqueRewardInstance() noexcept;
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/AuthenticationResponse.h>
 #include <Messages/NotifyCampaignRecord.h>
+#include <QuestRecoveryWitness.h>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 namespace
 {
 CampaignReplication::Link campaignLink;
 std::filesystem::path runtimeRoot;
+// Opaque, unconfirmed server receipts are kept beside the existing replica.
+// A single background worker reuses QuestJournalDisk's atomic record format.
+// It never reads Skyrim memory, modifies ESS or advances the replica cursor.
+class RecoveryWitnessWriter
+{
+    struct Job {std::filesystem::path Root;uint64_t Stream;std::string Value;bool Remove{};};
+    std::mutex Mutex;
+    std::condition_variable Changed;
+    std::deque<Job> Jobs;
+    bool Stopping{};
+    std::atomic_bool Failed{};
+    std::thread Worker;
+    void Run()
+    {
+        using namespace std::chrono_literals;
+        std::unique_lock lock(Mutex);
+        for(;;)
+        {
+            Changed.wait(lock,[&]{return Stopping||!Jobs.empty();});
+            if(Jobs.empty()) return;
+            auto job=std::move(Jobs.front());
+            Jobs.pop_front();
+            lock.unlock();
+            bool ok=false;
+            for(unsigned attempt=0;attempt<3&&!ok;++attempt)
+            {
+                try
+                {
+                    if(job.Remove)
+                    {
+                        // Only remove this exact witness after the replica has
+                        // durably received its matching authoritative payload.
+                        const auto dir=job.Root/std::to_string(job.Stream);
+                        std::error_code ec;
+                        std::string stored;
+                        if(QuestJournalDisk::Read(job.Root,job.Stream,1,stored))
+                        {
+                            if(stored==job.Value) {std::filesystem::remove(dir/"1.tsv",ec);ok=!ec;}
+                        }
+                        else ok=!std::filesystem::exists(dir/"1.tsv",ec)&&!ec;
+                        if(ok) std::filesystem::remove(dir,ec);
+                    }
+                    else ok=QuestJournalDisk::Store(job.Root,job.Stream,1,job.Value);
+                }
+                catch (...) {}
+                if(!ok&&attempt<2) std::this_thread::sleep_for(100ms);
+            }
+            if(!ok) Failed.store(true);
+            lock.lock();
+        }
+    }
+public:
+    RecoveryWitnessWriter():Worker([this]{Run();}) {}
+    ~RecoveryWitnessWriter()
+    {
+        {std::lock_guard lock(Mutex);Stopping=true;}
+        Changed.notify_all();Worker.join();
+    }
+    bool Push(std::filesystem::path root,uint64_t stream,std::string value,bool remove=false)
+    {
+        std::lock_guard lock(Mutex);
+        if(Jobs.size()>=4096) {Failed.store(true);return false;}
+        Jobs.push_back({std::move(root),stream,std::move(value),remove});
+        Changed.notify_one();return true;
+    }
+    bool TakeError(){return Failed.exchange(false);}
+};
+RecoveryWitnessWriter& WitnessWriter(){static RecoveryWitnessWriter writer;return writer;}
+struct PendingRecoveryWitness
+{
+    QuestRecoveryWitness::Receipt Receipt;
+    uint64_t Character{};
+};
+using RecoveryKey=std::pair<uint64_t,std::string>;
+std::map<RecoveryKey,PendingRecoveryWitness> recoveryWitnesses;
+size_t recoverySendCursor{};
+std::filesystem::path WitnessRoot(uint64_t campaign,uint64_t character)
+{return runtimeRoot/std::to_string(campaign)/"pending-quest-recovery"/std::to_string(character);}
+void CleanupRecoveryWitnesses(const CampaignIdentity::Stamp& stamp)
+{
+    for(auto it=recoveryWitnesses.begin();it!=recoveryWitnesses.end();)
+    {
+        const auto& entry=it->second;
+        if(entry.Receipt.Campaign!=stamp.Campaign||entry.Character!=stamp.Character||
+            !QuestRecoveryWitness::Recorded(campaignLink.Journal,entry.Receipt))
+        {++it;continue;}
+        // Preserve the record in memory if the cleanup queue is full.
+        if(!WitnessWriter().Push(WitnessRoot(stamp.Campaign,stamp.Character),entry.Receipt.Stream(),entry.Receipt.Encode(),true))
+        {++it;continue;}
+        it=recoveryWitnesses.erase(it);
+    }
+}
+void LoadRecoveryWitnesses(const CampaignIdentity::Stamp& stamp)
+{
+    recoverySendCursor=0;
+    const auto root=WitnessRoot(stamp.Campaign,stamp.Character);
+    std::error_code ec;
+    if(std::filesystem::is_directory(root,ec))
+    {
+        for(const auto& entry:std::filesystem::directory_iterator(root,ec))
+        {
+            if(ec||recoveryWitnesses.size()>=4096) break;
+            uint64_t stream{};
+            if(!QuestRecoveryWitness::Number(entry.path().filename().string(),stream)||!stream) continue;
+            std::string value;
+            if(!QuestJournalDisk::Read(root,stream,1,value)) continue;
+            auto receipt=QuestRecoveryWitness::Decode(value);
+            if(!receipt||receipt->Stream()!=stream||receipt->Campaign!=stamp.Campaign) continue;
+            auto signature=receipt->Signature;
+            recoveryWitnesses.try_emplace(RecoveryKey{stamp.Character,std::move(signature)},PendingRecoveryWitness{std::move(*receipt),stamp.Character});
+        }
+    }
+    CleanupRecoveryWitnesses(stamp);
+}
 std::string automaticSecret;
 CampaignIdentity::Stamp authRequested{};
 uint64_t authEpoch{};
@@ -259,6 +377,10 @@ bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationRespo
             if (!after||Decode(*after,current)!=SaveState::Valid||current!=stamp) return false;
         }
         campaignLink=std::move(candidate);
+        // Loading these small records is a reconnect operation, not a
+        // per-frame game action. Failure does not invalidate the ESS.
+        try {LoadRecoveryWitnesses(stamp);}
+        catch (...) {spdlog::warn("STM could not load local quest recovery witnesses");}
         authRequested=stamp;
         pending={};pendingSave={};nextPull={};
         automaticEpoch.store(authEpoch,std::memory_order_release);
@@ -276,6 +398,24 @@ CampaignReplication::Link::Mode CampaignAccess::Mode()
     return campaignLink.Start(false);
 }
 bool CampaignAccess::GameReady() { return SaveWorldReady(); }
+void CampaignAccess::RememberRecoveryWitness(World& world,std::string_view value) noexcept
+{
+    try
+    {
+        if(world.IsLoadingSave()||!Automatic()||Mode()!=CampaignReplication::Link::Mode::Ready) return;
+        auto receipt=QuestRecoveryWitness::Decode(value);
+        const auto id=LocalIdentity(world);
+        if(!receipt||!id||id->Save.Campaign!=receipt->Campaign||
+            QuestRecoveryWitness::Recorded(campaignLink.Journal,*receipt)) return;
+        const RecoveryKey key{id->Save.Character,receipt->Signature};
+        if(recoveryWitnesses.contains(key)) return;
+        if(recoveryWitnesses.size()>=4096) {spdlog::warn("STM recovery witness memory full");return;}
+        const auto stream=receipt->Stream();
+        recoveryWitnesses.emplace(key,PendingRecoveryWitness{std::move(*receipt),id->Save.Character});
+        WitnessWriter().Push(WitnessRoot(id->Save.Campaign,id->Save.Character),stream,std::string(value));
+    }
+    catch (...) {spdlog::warn("STM could not retain recovery witness");}
+}
 uint32_t CampaignAccess::HomeScope(uint64_t campaign,uint64_t character,std::string_view root)
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return 0;
@@ -1051,6 +1191,21 @@ struct PendingQuestReceipt
     uint64_t Campaign{},Character{};
 };
 std::vector<PendingQuestReceipt> pendingQuestReceipts;
+void SendRecoveryWitness(const CampaignIdentity::Stamp& stamp,RequestCampaignPull& request)
+{
+    if(!request.QuestReceipt.empty()||!campaignLink.Automatic()||recoveryWitnesses.empty()) return;
+    if(WitnessWriter().TakeError()) spdlog::warn("STM local recovery witness storage failed");
+    std::vector<std::pair<uint32_t,RecoveryKey>> candidates;
+    for(const auto& [key,entry]:recoveryWitnesses)
+        if(entry.Receipt.Campaign==stamp.Campaign&&entry.Character==stamp.Character)
+            candidates.emplace_back(entry.Receipt.Ordinal,key);
+    if(candidates.empty()) return;
+    std::sort(candidates.begin(),candidates.end());
+    // Retry in observed order; an incompatible witness must not starve
+    // other valid receipts. The server verifies the complete game prefix.
+    const auto& selected=candidates[recoverySendCursor++%candidates.size()];
+    request.QuestReceipt=recoveryWitnesses.at(selected.second).Receipt.Encode().c_str();
+}
 void SendQuestReceipt(const CampaignIdentity::Stamp& stamp,RequestCampaignPull& request)
 {
     std::erase_if(pendingQuestReceipts,[&](const auto& entry){
@@ -2074,6 +2229,7 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
         SendQuestReceipt(*stamp,request);
         SendKeywordRewards(m_world,*stamp,request);
         SendUniqueReward(m_world,*stamp,request);
+        SendRecoveryWitness(*stamp,request); // never displace a protected receipt
         ObserveLearnedWord(m_world,stamp->Character,request);
         SendDragonAbsorption(*stamp,request);
         if (deferredQuestPickup)
@@ -2132,7 +2288,13 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
         }
         auto result=CampaignReplication::Receive(campaignLink.Journal,pending,reply);
         pending={};
-        if (result==CampaignJournal::Result::Committed) nextPull={};
+        if (result==CampaignJournal::Result::Committed)
+        {
+            nextPull={};
+            // A witness is not an applied/durable acknowledgement. Remove
+            // it only once the same row is present in the durable replica.
+            CleanupRecoveryWitnesses(*stamp);
+        }
         else if (result!=CampaignJournal::Result::Duplicate)
         {
             campaignLink.Fail();

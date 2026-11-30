@@ -26,6 +26,7 @@ void SetRuntimeRoot(std::filesystem::path root);
 bool PrepareAuthentication(World&,AuthenticationRequest&) noexcept;
 bool AcceptAuthentication(World&,const AuthenticationResponse&) noexcept;
 bool Automatic();
+void RememberRecoveryWitness(World&,std::string_view) noexcept;
 std::optional<Identity> Current(World&);
 std::optional<Identity> LocalIdentity(World&);
 bool GameReady();

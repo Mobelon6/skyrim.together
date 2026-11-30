@@ -15,6 +15,7 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     TiltedPhoques::Serialization::WriteString(aWriter, Targets);
     aWriter.WriteBits(CheckInstance,1);
     TiltedPhoques::Serialization::WriteVarInt(aWriter,ExpectedInstance);
+    TiltedPhoques::Serialization::WriteString(aWriter,RecoveryWitness);
 }
 
 void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -39,4 +40,5 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     aReader.ReadBits(tmp,1);
     CheckInstance=tmp!=0;
     ExpectedInstance=static_cast<uint32_t>(TiltedPhoques::Serialization::ReadVarInt(aReader));
+    RecoveryWitness=TiltedPhoques::Serialization::ReadString(aReader);
 }

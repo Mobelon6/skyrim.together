@@ -802,8 +802,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         const auto instance=bind?std::optional<uint32_t>(message.Instance):std::nullopt;
         if(durable&&stage&&message.PhysicalStage&&targets.empty()&&
             !RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)) return;
-        const bool deferred=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
+        const bool eligible=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
             !message.PhysicalStage&&!HasPhysicalStages(authority.Journal,key,next.Generation);
+        const auto recoveryPrior=eligible?CampaignAccess::RecoveryPrefix():std::string{};
+        const bool deferred=!recoveryPrior.empty();
         if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred))
         {
             spdlog::error("STM could not persist quest progress {:X}", message.Id.LogFormat());
@@ -820,8 +822,16 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if (!durable)
             RecordQuest(pPlayer, notify);
         notify.Speaker = pPlayer->GetId();
+        if(deferred)
+        {
+            notify.RecoveryWitness=CampaignAccess::MakeRecoveryWitness(recoveryPrior).c_str();
+            if(notify.RecoveryWitness.empty()&&!authority.Journal.FlushPending()) return;
+        }
         if (durable || notify.Speaker == pParty->LeaderPlayerId)
             notify.SharedRun = run.Generation;
+        // Both participants retain the same accepted evidence. The sender
+        // only stores the witness; it never replays its own native action.
+        if(!notify.RecoveryWitness.empty()) pPlayer->Send(notify);
         for (auto* guest : pParty->Members)
             if (guest != pPlayer &&
                 (durable || (PartyService::WithinSyncRange(m_world, *pPlayer, *guest) &&

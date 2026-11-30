@@ -4,6 +4,8 @@ import sys, subprocess, tempfile
 common=Path(sys.argv[1],"Code/common").resolve()
 test=r"""
 #include "CampaignReplication.h"
+#include "QuestRecoveryWitness.h"
+#include "QuestJournalDisk.h"
 #include <cassert>
 #include <filesystem>
 #include <string>
@@ -78,6 +80,40 @@ int main(int argc,char** argv)
     }
     CampaignJournal::Journal reopened;
     assert(reopened.Open(root/"live",99,"profile",false)&&reopened.Current()==live.Current());
+    // The host and guest retain an identical opaque witness. If the
+    // authority loses the row before writing, either copy may supply it.
+    // The test uses an identity digest to exercise exact history framing;
+    // production verifies a server HMAC before entering Classify.
+    namespace W=QuestRecoveryWitness;
+    const auto digest=[](std::string s){return s;};
+    const std::string initial(64,'a');
+    CampaignJournal::Journal recovered;
+    assert(recovered.Open(root/"recovered",123,"profile",true));
+    W::Receipt witness{123,1,initial,std::string(64,'b'),"quest 1 0 10 8 101"};
+    const auto encoded=witness.Encode();
+    auto decoded=W::Decode(encoded);assert(decoded&&decoded->Body()==witness.Body());
+    assert(!W::Decode(encoded+"\n"));
+    assert(QuestJournalDisk::Store(root/"host-witness",witness.Stream(),1,encoded));
+    assert(QuestJournalDisk::Store(root/"guest-witness",witness.Stream(),1,encoded));
+    fs::remove_all(root/"host-witness");
+    std::string fromGuest;
+    assert(QuestJournalDisk::Read(root/"guest-witness",witness.Stream(),1,fromGuest));
+    decoded=W::Decode(fromGuest);assert(decoded&&decoded->Campaign==123);
+    // Reconnect may have recorded a personal save checkpoint first.
+    const CampaignJournal::Operation checkpoint{"checkpoint","save-checkpoint-v1","save"};
+    assert(recovered.Append(recovered.Current(),checkpoint)==Result::Committed);
+    assert(W::Advance(initial,checkpoint,digest)==initial);
+    assert(W::Classify(recovered,*decoded,initial)==W::Decision::Append);
+    assert(recovered.AppendDeferred(recovered.Current(),{"quest-progress-2","quest-progress-v1",decoded->Payload})==Result::Accepted);
+    auto next=W::Advance(initial,recovered.Operations().back(),digest);
+    assert(next!=initial);
+    assert(W::Classify(recovered,*decoded,next)==W::Decision::AlreadyRecorded);
+    auto conflict=*decoded;conflict.Payload="quest 1 0 20 8 202";
+    assert(W::Classify(recovered,conflict,next)==W::Decision::Conflict);
+    assert(recovered.FlushPending());
+    CampaignJournal::Journal recoveredRestart;
+    assert(recoveredRestart.Open(root/"recovered",123,"profile",false));
+    assert(W::Recorded(recoveredRestart,*decoded)&&recoveredRestart.Operations().size()==2);
     // Separate automatic campaigns under the installation's Campaigns directory.
     Link a,b,c;
     const auto base=root/"Campaigns";

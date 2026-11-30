@@ -195,6 +195,11 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
 void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcept
 {
     if (!m_world.GetPartyService().IsInParty()) return;
+    if(!notice.RecoveryWitness.empty())
+    {
+        CampaignAccess::RememberRecoveryWitness(m_world,{notice.RecoveryWitness.data(),notice.RecoveryWitness.size()});
+        if(notice.Speaker==m_world.GetTransport().GetLocalPlayerId()) return;
+    }
     auto update=notice;
     auto form = m_world.GetModSystem().GetGameId(update.Id);
     auto* quest = Cast<TESQuest>(TESForm::GetById(form));
