@@ -60,7 +60,35 @@ code=r"""
 #include <thread>
 #include <chrono>
 #include <string>
+#include <string_view>
 using Clock=std::chrono::steady_clock;
+using BSFixedString=std::string_view;
+struct UI {
+    static inline UI* instance{};
+    bool main{}, loading{};
+    static UI* Get(){return instance;}
+    bool GetMenuOpen(BSFixedString menu) const {
+        assert(menu=="Main Menu"||menu=="Loading Menu");
+        return menu=="Main Menu"?main:loading;
+    }
+};
+struct Actor {
+    bool dead{};
+    unsigned deathChecks{};
+    bool VirtIsDead(bool notEssential) {
+        assert(notEssential);
+        ++deathChecks;
+        return dead;
+    }
+    bool IsDead() const noexcept;
+};
+struct PlayerCharacter : Actor {
+    static inline PlayerCharacter* instance{};
+    static inline unsigned lookups{};
+    bool parentCell{true}, has3D{true};
+    static PlayerCharacter* Get(){++lookups;return instance;}
+    bool GetNiNode() const {return has3D;}
+};
 struct GameId{uint32_t ModId{},BaseId{};};
 namespace spdlog { template<class... T> void info(const char*,T...){} template<class... T> void warn(const char*,T...){} }
 namespace CampaignCheckpointClient { void ForgetLoaded() noexcept {} }
@@ -111,8 +139,25 @@ code+=shared_state
 code+=shared_cancel
 code+=trade_reset
 code+=calendar_disconnect
+code+=function("Games/Skyrim/Actor.cpp","bool Actor::IsDead() const noexcept")
+code+=function("Services/Generic/QuestJournal.cpp","bool SaveWorldReady()")
 code+=r"""
 int main(){
+    PlayerCharacter player;
+    PlayerCharacter::instance=&player;
+    assert(!SaveWorldReady()&&!PlayerCharacter::lookups);
+    UI ui;UI::instance=&ui;
+    ui.main=true;
+    assert(!SaveWorldReady()&&!PlayerCharacter::lookups);
+    ui.main=false;ui.loading=true;
+    assert(!SaveWorldReady()&&!PlayerCharacter::lookups&&!player.deathChecks);
+    ui.loading=false;
+    player.has3D=false;
+    assert(!SaveWorldReady()&&!player.deathChecks);
+    player.has3D=true;
+    assert(SaveWorldReady()&&player.deathChecks==1);
+    player.dead=true;
+    assert(!SaveWorldReady()&&player.deathChecks==2);
     CalendarService calendar;
     calendar.OnDisconnected({});
     assert(!calendar.s_gameClockLocked&&!calendar.m_lastTick&&!calendar.m_lastLogTick&&calendar.m_fadeTimer==0.f&&!calendar.m_generation&&calendar.restReset);
@@ -163,4 +208,4 @@ with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp,"test")
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print("PASS early save-load boundary, nested worker, failed load release, off-thread active refusal, deferred offline cleanup, shared stock upload cancellation, stale rescue context reset and post-load discovery hint")
+print("PASS new-game menu guard, VM-independent death check, early save-load boundary, nested worker, failed load release, off-thread active refusal, deferred offline cleanup, shared stock upload cancellation, stale rescue context reset and post-load discovery hint")

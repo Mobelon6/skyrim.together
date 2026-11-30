@@ -831,9 +831,8 @@ void Actor::GenerateMagicCasters() noexcept
 
 bool Actor::IsDead() const noexcept
 {
-    PAPYRUS_FUNCTION(bool, Actor, IsDead);
-
-    return s_pIsDead(this);
+    // This can run before Papyrus function registrations reach the runner.
+    return const_cast<Actor*>(this)->VirtIsDead(true);
 }
 
 bool Actor::IsDragon() const noexcept

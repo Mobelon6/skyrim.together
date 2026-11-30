@@ -101,11 +101,16 @@ uint64_t nonce{};
 std::chrono::steady_clock::time_point nextPull{};
 bool SaveWorldReady()
 {
-    auto* p=PlayerCharacter::Get();
-    auto* ui=UI::Get();
+    auto* ui = UI::Get();
+    if (!ui)
+        return false;
+
     static const BSFixedString main("Main Menu"), loading("Loading Menu");
-    return p && p->parentCell && p->GetNiNode() && !p->IsDead() && ui &&
-        !ui->GetMenuOpen(main) && !ui->GetMenuOpen(loading);
+    if (ui->GetMenuOpen(main) || ui->GetMenuOpen(loading))
+        return false;
+
+    auto* player = PlayerCharacter::Get();
+    return player && player->parentCell && player->GetNiNode() && !player->IsDead();
 }
 std::optional<CampaignIdentity::Stamp> ReadSave(World& world, const CampaignIdentity::Credential& credential, bool enroll)
 {
