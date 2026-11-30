@@ -76,11 +76,18 @@ uint32_t NativeUniqueRewardInstance() noexcept;
 #include <Interface/UI.h>
 #include <cstdlib>
 #include <Messages/RequestCampaignPull.h>
+#include <Messages/AuthenticationRequest.h>
+#include <Messages/AuthenticationResponse.h>
 #include <Messages/NotifyCampaignRecord.h>
 
 namespace
 {
 CampaignReplication::Link campaignLink;
+std::filesystem::path runtimeRoot;
+std::string automaticSecret;
+CampaignIdentity::Stamp authRequested{};
+uint64_t authEpoch{};
+std::atomic<uint64_t> automaticEpoch{};
 CampaignReplication::Pull pending;
 CampaignIdentity::Stamp pendingSave;
 uint64_t pendingLoadEpoch{};
@@ -112,23 +119,41 @@ bool SaveWorldReady()
     auto* player = PlayerCharacter::Get();
     return player && player->parentCell && player->GetNiNode() && !player->IsDead();
 }
-std::optional<CampaignIdentity::Stamp> ReadSave(World& world, const CampaignIdentity::Credential& credential, bool enroll)
+std::optional<CampaignIdentity::Credential> ActiveCredential()
+{
+    if (campaignLink.Automatic())
+    {
+        if (!authRequested.Character||automaticSecret.empty()) return {};
+        return CampaignIdentity::Credential{authRequested.Character,automaticSecret};
+    }
+    return CampaignIdentity::ReadCredential(campaignLink.Root);
+}
+std::optional<CampaignIdentity::Fields> NativeIdentityFields(TESGlobal* (&fields)[CampaignIdentity::FieldCount])
 {
     using namespace CampaignIdentity;
     if (!SaveWorldReady()) return {};
-    auto* plugin=ModManager::Get()->GetByName("SkyrimCoopTrade.esp");
-    if (!plugin || !plugin->IsLoaded()) return {};
-    TESGlobal* fields[FieldCount]{};
+    auto* manager=ModManager::Get();
+    auto* plugin=manager?manager->GetByName("SkyrimCoopTrade.esp"):nullptr;
+    if (!plugin||!plugin->IsLoaded()) return {};
     Fields values{};
     for (unsigned i=0;i<FieldCount;++i)
     {
         auto* f=TESForm::GetById(plugin->GetFormId(0x804+i));
-        if (!f || static_cast<unsigned>(f->formType)!=9) return {};
+        if (!f||static_cast<unsigned>(f->formType)!=9) return {};
         fields[i]=static_cast<TESGlobal*>(f);values[i]=fields[i]->f;
     }
+    return values;
+}
+std::optional<CampaignIdentity::Stamp> ReadSave(World& world, const CampaignIdentity::Credential& credential, bool enroll)
+{
+    using namespace CampaignIdentity;
+    TESGlobal* fields[FieldCount]{};
+    const auto native=NativeIdentityFields(fields);
+    if (!native) return {};
+    auto values=*native;
     Stamp stamp;
     auto state=Decode(values,stamp);
-    if (state==SaveState::Empty && enroll && !enrollmentUsed &&
+    if (!campaignLink.Automatic() && state==SaveState::Empty && enroll && !enrollmentUsed &&
         campaignLink.Journal.Current().Revision==0)
     {
         const auto* flag=std::getenv("STM_CAMPAIGN_ENROLL");
@@ -158,7 +183,89 @@ std::filesystem::path Mirror()
 }
 }
 
-CampaignReplication::Link::Mode CampaignAccess::Mode() { return campaignLink.Start(false); }
+void CampaignAccess::SetRuntimeRoot(std::filesystem::path root){runtimeRoot=std::move(root);}
+bool CampaignAccess::Automatic(){return automaticEpoch.load(std::memory_order_acquire)==dragonLoadEpoch.load(std::memory_order_acquire)&&campaignLink.Automatic();}
+bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& request) noexcept
+{
+    using namespace CampaignIdentity;
+    try
+    {
+        if (world.IsLoadingSave()||!runtimeRoot.is_absolute()) return false;
+        TESGlobal* fields[FieldCount]{};
+        const auto native=NativeIdentityFields(fields);
+        if (!native) return false;
+        Stamp stamp;
+        const auto state=Decode(*native,stamp);
+        if (state==SaveState::Invalid) return false;
+        if (state==SaveState::Empty)
+        {
+            // An unbound legacy wallet must not be merged into a new campaign.
+            auto* plugin=ModManager::Get()->GetByName("SkyrimCoopTrade.esp");
+            for (unsigned i=0;i<4;++i)
+            {
+                auto* f=TESForm::GetById(plugin->GetFormId(0x800+i));
+                if (!f||static_cast<unsigned>(f->formType)!=9||static_cast<TESGlobal*>(f)->f!=0.f) return false;
+            }
+        }
+        const auto secret=InstallationSecret(runtimeRoot);
+        if (!secret) return false;
+        authRequested=stamp;
+        authEpoch=dragonLoadEpoch.load(std::memory_order_acquire);
+        automaticSecret=*secret;
+        request.CampaignSave=stamp;request.CampaignSecret=secret->c_str();
+        return true;
+    }
+    catch (...) {return false;}
+}
+bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationResponse& reply) noexcept
+{
+    using namespace CampaignIdentity;
+    try
+    {
+        if (world.IsLoadingSave()||authEpoch!=dragonLoadEpoch.load(std::memory_order_acquire)||
+            !ValidSecret(automaticSecret)||!Encode(reply.CampaignSave)) return false;
+        TESGlobal* fields[FieldCount]{};
+        const auto native=NativeIdentityFields(fields);
+        if (!native) return false;
+        Stamp current;
+        const auto state=Decode(*native,current);
+        if (state==SaveState::Invalid||current!=authRequested) return false;
+        const auto& stamp=reply.CampaignSave;
+        if (state==SaveState::Valid&&stamp!=current) return false;
+        if (state==SaveState::Empty&&stamp.Applied.Revision!=0) return false;
+        CampaignReplication::Link candidate;
+        if (!candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,false))
+        {
+            if (std::filesystem::exists(runtimeRoot/std::to_string(stamp.Campaign)/"replica"/std::to_string(stamp.Campaign))||
+                !candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,true)) return false;
+        }
+        if (const auto known=candidate.Journal.At(stamp.Applied.Revision);known&&*known!=stamp.Applied) return false;
+        if (state==SaveState::Empty)
+        {
+            if (!Known(candidate.Journal,stamp.Campaign,stamp)) return false;
+            const auto encoded=Encode(stamp);
+            const auto* method=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
+            if (!encoded||!method) return false;
+            PapyrusFunction<void,TESGlobal,float> set(method);
+            for (unsigned i=0;i<FieldCount;++i) set(fields[i],(*encoded)[i]);
+            const auto after=NativeIdentityFields(fields);
+            if (!after||Decode(*after,current)!=SaveState::Valid||current!=stamp) return false;
+        }
+        campaignLink=std::move(candidate);
+        authRequested=stamp;
+        pending={};pendingSave={};nextPull={};
+        automaticEpoch.store(authEpoch,std::memory_order_release);
+        HomeEstateConstruction::EnableAutomaticSharedMode();
+        spdlog::info("STM campaign {} connected; character {}",stamp.Campaign,stamp.Character);
+        return true;
+    }
+    catch (...) {return false;}
+}
+CampaignReplication::Link::Mode CampaignAccess::Mode()
+{
+    if (campaignLink.Automatic()&&!Automatic()) return CampaignReplication::Link::Mode::Disabled;
+    return campaignLink.Start(false);
+}
 bool CampaignAccess::GameReady() { return SaveWorldReady(); }
 uint32_t CampaignAccess::HomeScope(uint64_t campaign,uint64_t character,std::string_view root)
 {
@@ -300,6 +407,7 @@ bool CampaignAccess::TradeEnabled()
     using Mode=CampaignReplication::Link::Mode;
     const auto mode=CampaignAccess::Mode();
     if (mode==Mode::Disabled) return true;
+    if (campaignLink.Automatic()) return mode==Mode::Ready;
     const auto* flag=std::getenv("STM_CAMPAIGN_TRADE");
     return mode==Mode::Ready && flag && std::string_view(flag)=="1";
 }
@@ -319,7 +427,7 @@ bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedS
 std::optional<CampaignAccess::Identity> CampaignAccess::LocalIdentity(World& world)
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready) return {};
-    const auto credential=CampaignIdentity::ReadCredential(campaignLink.Root);
+    const auto credential=ActiveCredential();
     const auto stamp=credential ? ReadSave(world,*credential,false) : std::nullopt;
     if (!stamp || !CampaignIdentity::Known(campaignLink.Journal,campaignLink.Campaign,*stamp)) return {};
     return Identity{*stamp,*credential,campaignLink.Profile};
@@ -1467,6 +1575,8 @@ void ResetQuestReplayForLoad()
     const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
     if (questObservedLoadEpoch==epoch) return;
     questObservedLoadEpoch=epoch;
+    if (campaignLink.Automatic()&&!CampaignAccess::Automatic())
+        HomeEstateConstruction::DisableAutomaticSharedMode();
     repeatJoins.clear();
     ResetKeywordRewards();
     uniqueRewardEpoch.store(0,std::memory_order_release);uniqueRewardChoices.clear();
@@ -1898,13 +2008,13 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
     }
     try
     {
-        if (campaignLink.Start(false)!=CampaignReplication::Link::Mode::Ready) return;
+        if (CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready) return;
         const auto now=std::chrono::steady_clock::now();
         const bool newClaim=(deferredQuestPickup && !deferredQuestPickup->Nonce) ||
             (deferredQuestTurnIn && !deferredQuestTurnIn->Nonce);
         if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;
         nextPull=now+std::chrono::seconds(2);
-        const auto credential=CampaignIdentity::ReadCredential(campaignLink.Root);
+        const auto credential=ActiveCredential();
         const auto stamp=credential ? ReadSave(m_world,*credential,true) : std::nullopt;
         if (!stamp)
         {
@@ -1964,7 +2074,7 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
     }
     try
     {
-        const auto credential=CampaignIdentity::ReadCredential(campaignLink.Root);
+        const auto credential=ActiveCredential();
         const auto stamp=credential ? ReadSave(m_world,*credential,false) : std::nullopt;
         if (!stamp || *stamp!=pendingSave) {pending={};return;}
         CampaignReplication::Reply reply;

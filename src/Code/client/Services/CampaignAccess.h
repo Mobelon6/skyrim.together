@@ -11,6 +11,8 @@
 #include <HomeLumber.h>
 #include <HomeSharedStorage.h>
 struct World;
+struct AuthenticationRequest;
+struct AuthenticationResponse;
 namespace CampaignAccess
 {
 struct Identity
@@ -20,6 +22,10 @@ struct Identity
     std::string Profile;
 };
 CampaignReplication::Link::Mode Mode();
+void SetRuntimeRoot(std::filesystem::path root);
+bool PrepareAuthentication(World&,AuthenticationRequest&) noexcept;
+bool AcceptAuthentication(World&,const AuthenticationResponse&) noexcept;
+bool Automatic();
 std::optional<Identity> Current(World&);
 std::optional<Identity> LocalIdentity(World&);
 bool GameReady();

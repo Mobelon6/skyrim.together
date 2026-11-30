@@ -4,6 +4,8 @@
 #include <fstream>
 #include <algorithm>
 #include <limits>
+#include <random>
+#include "QuestJournalDisk.h"
 
 namespace CampaignIdentity
 {
@@ -87,6 +89,90 @@ std::optional<Credential> ReadCredential(const std::filesystem::path& root)
         return value;
     }
     catch(...) {return {};}
+}
+bool ValidSecret(std::string_view secret){return SecretValid(secret);}
+uint64_t RandomId()
+{
+    std::random_device random;
+    for (unsigned attempt=0;attempt<16;++attempt)
+    {
+        const auto id=(uint64_t(random())<<32)|uint64_t(random());
+        if (id) return id;
+    }
+    return 0;
+}
+std::optional<std::string> InstallationSecret(const std::filesystem::path& root)
+{
+    try
+    {
+        if (!root.is_absolute()) return {};
+        const auto dir=root/"identity";
+        std::string value;
+        if (QuestJournalDisk::Read(dir,1,1,value))
+            return SecretValid(value)?std::optional<std::string>{value}:std::nullopt;
+        if (std::filesystem::exists(dir/"1")) return {};
+        std::random_device random;
+        constexpr char hex[]="0123456789abcdef";
+        for (unsigned i=0;i<32;++i)
+        {
+            const unsigned v=random()&255u;
+            value+=hex[v>>4];value+=hex[v&15u];
+        }
+        if (!QuestJournalDisk::Store(dir,1,1,value)) return {};
+        return value;
+    }
+    catch (...) {return {};}
+}
+bool Admission::LoadAutomatic(const std::filesystem::path& root,uint64_t campaign,bool newCampaign)
+{
+    m_credentials.clear();m_active.clear();
+    try
+    {
+        if (!campaign||!root.is_absolute()) return false;
+        const auto dir=root/std::to_string(campaign)/"participants";
+        if (!std::filesystem::exists(dir)) return newCampaign;
+        if (!std::filesystem::is_directory(dir)) return false;
+        std::map<uint64_t,std::string> next;
+        for (const auto& entry:std::filesystem::directory_iterator(dir))
+        {
+            uint64_t id{};
+            const auto name=entry.path().filename().string();
+            std::string secret;
+            if (!entry.is_directory()||!ParseId(name,id)||next.size()>=2||
+                !QuestJournalDisk::Read(dir,id,1,secret)||!SecretValid(secret)) return false;
+            for (const auto& other:next) if (EqualSecret(other.second,secret)) return false;
+            next.emplace(id,std::move(secret));
+        }
+        if (next.empty()&&!newCampaign) return false;
+        m_credentials=std::move(next);return true;
+    }
+    catch (...) {return false;}
+}
+std::optional<uint64_t> Admission::FindSecret(std::string_view secret) const
+{
+    if (!SecretValid(secret)) return {};
+    for (const auto& [id,key]:m_credentials) if (EqualSecret(key,secret)) return id;
+    return {};
+}
+std::optional<uint64_t> Admission::RegisterAutomatic(const std::filesystem::path& root,uint64_t campaign,std::string_view secret)
+{
+    try
+    {
+        if (!campaign||!root.is_absolute()||!SecretValid(secret)) return {};
+        if (const auto known=FindSecret(secret)) return known;
+        if (m_credentials.size()>=2) return {};
+        const auto dir=root/std::to_string(campaign)/"participants";
+        for (unsigned attempt=0;attempt<16;++attempt)
+        {
+            const auto id=RandomId();
+            if (!id||m_credentials.contains(id)||std::filesystem::exists(dir/std::to_string(id))) continue;
+            if (!QuestJournalDisk::Store(dir,id,1,secret)) return {};
+            m_credentials.emplace(id,secret);
+            return id;
+        }
+    }
+    catch (...) {}
+    return {};
 }
 bool Admission::Load(const std::filesystem::path& root)
 {

@@ -171,6 +171,7 @@ bool NativeEnabled()
 {
     // Storage admission switch only; player-to-player exchange always
     // opens the original ContainerMenu, never the CEF inventory.
+    if (CampaignAccess::Automatic()) return true;
     const auto* env=std::getenv("STM_NATIVE_TRADE");
     return env && std::string_view(env)=="1";
 }

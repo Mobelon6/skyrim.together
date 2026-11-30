@@ -30,10 +30,17 @@ struct Credential
     std::string Secret;
 };
 std::optional<Credential> ReadCredential(const std::filesystem::path& root);
+std::optional<std::string> InstallationSecret(const std::filesystem::path& root);
+uint64_t RandomId();
+bool ValidSecret(std::string_view);
 class Admission
 {
 public:
     bool Load(const std::filesystem::path& root);
+    bool LoadAutomatic(const std::filesystem::path& root,uint64_t campaign,bool newCampaign);
+    std::optional<uint64_t> FindSecret(std::string_view secret) const;
+    std::optional<uint64_t> RegisterAutomatic(const std::filesystem::path& root,uint64_t campaign,std::string_view secret);
+    size_t Count() const {return m_credentials.size();}
     bool Claim(uint32_t connection, const Credential&);
     void Release(uint32_t connection);
     const std::map<uint32_t,uint64_t>& Active() const {return m_active;}

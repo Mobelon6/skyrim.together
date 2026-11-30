@@ -33,6 +33,9 @@ class Link
 public:
     enum class Mode { Disabled, Failed, Ready };
     Mode Start(bool authority);
+    bool OpenAutomatic(const std::filesystem::path& root,bool authority,uint64_t campaign,bool create);
+    bool Automatic() const { return m_automatic; }
+    static constexpr std::string_view AutomaticProfile="stm-v1";
     Mode State() const { return m_mode; }
     void Fail() { m_mode=Mode::Failed; }
     uint64_t Campaign{};
@@ -41,6 +44,6 @@ public:
     CampaignJournal::Journal Journal;
 private:
     Mode m_mode{Mode::Disabled};
-    bool m_started{};
+    bool m_started{},m_automatic{};
 };
 }

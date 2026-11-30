@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include "HomeEstateCatalog.h"
 #include "HomeSnapshot.h"
 
@@ -124,8 +125,12 @@ inline SharedObservation ObserveShared(CampaignJournal::Journal& journal,const H
         "home-shared-construction-observed-v1",r.Encode()})==CampaignJournal::Result::Committed?
             SharedObservation::Accepted:SharedObservation::Invalid;
 }
+inline std::atomic_bool automaticSharedMode{false};
+inline void EnableAutomaticSharedMode() noexcept {automaticSharedMode.store(true,std::memory_order_release);}
+inline void DisableAutomaticSharedMode() noexcept {automaticSharedMode.store(false,std::memory_order_release);}
 inline bool SharedMode() noexcept
 {
+    if (automaticSharedMode.load(std::memory_order_acquire)) return true;
     const auto* flag=std::getenv("STM_SHARED_PROPERTY");
     return flag&&std::string_view(flag)=="1";
 }

@@ -39,10 +39,10 @@ TradeLedger& Ledger()
     if (link.State()==Mode::Disabled) return legacy;
     if (link.State()!=Mode::Ready) throw std::runtime_error("campaign storage unavailable");
     const auto* flag=std::getenv("STM_CAMPAIGN_TRADE");
-    if (!flag || std::string_view(flag)!="1") throw std::runtime_error("experimental campaign trade disabled");
+    if (!link.Automatic()&&(!flag || std::string_view(flag)!="1")) throw std::runtime_error("experimental campaign trade disabled");
     // Until an explicit migration is implemented, do not switch an existing
     // legacy account to a fresh stream. Keep its files untouched.
-    if (std::filesystem::exists("config/CoopTrade") && !std::filesystem::is_empty("config/CoopTrade"))
+    if (!link.Automatic()&&std::filesystem::exists("config/CoopTrade") && !std::filesystem::is_empty("config/CoopTrade"))
         throw std::runtime_error("legacy trade history requires migration");
     if (!persistent) persistent=std::make_unique<TradeLedger>(link.Journal,link.Campaign);
     return *persistent;

@@ -43,6 +43,19 @@ int main(int argc,char** argv)
     assert(other.Append(other.Current(),{"different","trade","branch"})==Result::Committed);
     p.Nonce=7;p.Base=other.Current();r=Serve(h,71,"profile",p);
     assert(r.State==Status::Conflict&&r.Row.empty());
+    // Separate automatic campaigns under the installation's Campaigns directory.
+    Link a,b,c;
+    const auto base=root/"Campaigns";
+    assert(a.OpenAutomatic(base,true,101,true)&&a.Automatic()&&a.Root==base/"101");
+    assert(b.OpenAutomatic(base,false,101,true)&&b.Journal.Current()==a.Journal.Current());
+    assert(a.Journal.Append(a.Journal.Current(),{"automatic","quest","stage"})==Result::Committed);
+    Pull req{101,10,a.Profile,b.Journal.Current()};
+    assert(Receive(b.Journal,req,Serve(a.Journal,101,a.Profile,req))==Result::Committed);
+    assert(c.OpenAutomatic(base,true,101,false)&&c.Journal.Current()==a.Journal.Current());
+    assert(!c.OpenAutomatic(base,true,101,true)&&c.Campaign==101);
+    assert(c.OpenAutomatic(base,true,102,true)&&c.Journal.Current().Revision==0);
+    assert(a.Journal.Current().Revision==1&&fs::is_directory(base/"101")&&fs::is_directory(base/"102"));
+    assert(!c.OpenAutomatic(base,true,103,false)&&c.Campaign==102);
 }
 """
 with tempfile.TemporaryDirectory() as folder:

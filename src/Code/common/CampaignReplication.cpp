@@ -48,6 +48,21 @@ Result Receive(CampaignJournal::Journal& journal, const Pull& request, const Rep
         return Result::Invalid;
     return journal.ImportExpected(request.Base,reply.Target,reply.Row);
 }
+bool Link::OpenAutomatic(const std::filesystem::path& root,bool authority,uint64_t campaign,bool create)
+{
+    if (!root.is_absolute()||!campaign) return false;
+    try
+    {
+        CampaignJournal::Journal journal;
+        const auto directory=root/std::to_string(campaign);
+        if (!journal.Open(directory/(authority?"authority":"replica"),campaign,AutomaticProfile,create)) return false;
+        Root=directory; Campaign=campaign; Profile=AutomaticProfile;
+        Journal=std::move(journal);
+        m_started=m_automatic=true; m_mode=Mode::Ready;
+        return true;
+    }
+    catch (...) { return false; }
+}
 Link::Mode Link::Start(bool authority)
 {
     if (m_started) return m_mode;

@@ -1,5 +1,7 @@
 
 #include <Services/TransportService.h>
+#include <Services/CampaignAccess.h>
+#include <Utils.h>
 
 #include <Events/ConnectedEvent.h>
 #include <Events/ConnectionErrorEvent.h>
@@ -191,7 +193,13 @@ void TransportService::OnConnected()
         return;
     }
     AuthenticationRequest request{};
-    request.Version = BUILD_COMMIT;
+    request.Version = BUILD_COMMIT "-stm-auto1";
+    if (!CampaignAccess::PrepareAuthentication(m_world,request))
+    {
+        Utils::ShowHudMessage("STM: не удалось подготовить сохранение кампании.");
+        spdlog::error("STM campaign authentication preparation failed");
+        CloseWorld();return;
+    }
     request.SKSEActive = IsScriptExtenderLoaded();
     request.MO2Active = GetModuleHandleW(kMO2DllName);
 
@@ -312,6 +320,12 @@ void TransportService::HandleAuthenticationResponse(const AuthenticationResponse
         if (m_connected) return; // ignore duplicate authentication replies
         if (!m_connectionRequested || AtTitle() || !ReadyToConnect())
         { CloseWorld(); return; }
+        if (!CampaignAccess::AcceptAuthentication(m_world,acMessage))
+        {
+            Utils::ShowHudMessage("STM: не удалось открыть данные кампании.");
+            spdlog::error("STM campaign authentication reply rejected");
+            CloseWorld();return;
+        }
         m_connected = true;
 
         m_world.SetServerSettings(acMessage.Settings);
@@ -371,6 +385,10 @@ void TransportService::HandleAuthenticationResponse(const AuthenticationResponse
         ErrorInfo += "\"error\": \"server_full\"";
         break;
     }
+    case AR::kCampaignUnavailable:
+        Utils::ShowHudMessage("STM: сохранение не соответствует кампании сервера или регистрация недоступна.");
+        ErrorInfo += "\"error\": \"no_reason\"";
+        break;
     default: ErrorInfo += "\"error\": \"no_reason\""; break;
     }
 

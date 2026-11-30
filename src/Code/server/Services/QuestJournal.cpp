@@ -17,6 +17,8 @@
 #include <Messages/NotifyCampaignRecord.h>
 #include <sstream>
 #include <iomanip>
+#include <TiltedCore/Filesystem.hpp>
+#include <HomeEstateConstruction.h>
 
 namespace
 {
@@ -55,6 +57,80 @@ void Flush(PartyService::Party& party)
 }
 
 CampaignReplication::Link& CampaignAccess::Authority() { campaignLink.Start(true); return campaignLink; }
+std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world,Player& player,
+    const CampaignIdentity::Stamp& requested,std::string_view secret)
+{
+    using namespace CampaignIdentity;
+    using Mode=CampaignReplication::Link::Mode;
+    try
+    {
+        if (!ValidSecret(secret)) return {};
+        const bool blank=requested==Stamp{};
+        if (!blank&&!Encode(requested)) return {};
+        const auto root=TiltedPhoques::GetPath()/"Campaigns";
+        if (!root.is_absolute()) return {};
+        auto authorize=[&](CampaignReplication::Link& link,Admission& members)->std::optional<Stamp>
+        {
+            Stamp stamp=requested;
+            if (blank)
+            {
+                const auto existing=members.FindSecret(secret);
+                // A blank save may join a new campaign, but never silently
+                // replace a previously saved participant or merge played worlds.
+                // The second participant may join an active campaign; their
+                // unstamped ESS starts at genesis and receives normal replay.
+                // A known participant cannot replace a saved character with
+                // an unmarked ESS. Only a retry before progress is allowed.
+                if (existing)
+                    for (const auto& op:link.Journal.Operations())
+                    {
+                        if (op.Kind!=CampaignCheckpoint::Kind) return {};
+                        const auto checkpoint=CampaignCheckpoint::Decode(op.Payload);
+                        if (!checkpoint||checkpoint->Save.Character==*existing) return {};
+                    }
+                const auto character=members.RegisterAutomatic(root,link.Campaign,secret);
+                const auto genesis=link.Journal.At(0);
+                if (!character||!genesis) return {};
+                stamp={link.Campaign,*character,*genesis};
+            }
+            if (!Known(link.Journal,link.Campaign,stamp)||
+                !members.Claim(player.GetId(),{stamp.Character,std::string(secret)})) return {};
+            return stamp;
+        };
+        if (campaignLink.Automatic())
+        {
+            if (campaignLink.State()!=Mode::Ready) return {};
+            std::vector<uint32_t> disconnected;
+            for (const auto& entry:admission.Active())
+                if (!world.GetPlayerManager().GetById(entry.first)) disconnected.push_back(entry.first);
+            for (const auto id:disconnected) admission.Release(id);
+            return authorize(campaignLink,admission);
+        }
+        // Select the campaign on the first successful connection to this server.
+        CampaignReplication::Link candidate;
+        Admission members;
+        uint64_t id=requested.Campaign;
+        if (blank)
+        {
+            for (unsigned attempt=0;attempt<16;++attempt)
+            {
+                id=RandomId();
+                if (id&&!std::filesystem::exists(root/std::to_string(id))) break;
+                id=0;
+            }
+        }
+        if (!id||!candidate.OpenAutomatic(root,true,id,blank)||!members.LoadAutomatic(root,id,blank)) return {};
+        const auto stamp=authorize(candidate,members);
+        if (!stamp) return {};
+        campaignLink=std::move(candidate);
+        admission=std::move(members);
+        admissionLoaded=true;
+        HomeEstateConstruction::EnableAutomaticSharedMode();
+        spdlog::info("STM campaign {} selected",id);
+        return stamp;
+    }
+    catch (...) {spdlog::error("STM campaign authentication failed");return {};}
+}
 bool CampaignAccess::Admit(World& world, Player& player, const CampaignIdentity::Stamp& stamp, std::string_view profile, std::string_view secret)
 {
     if (Authority().State()!=CampaignReplication::Link::Mode::Ready || profile!=campaignLink.Profile || secret.size()!=64)

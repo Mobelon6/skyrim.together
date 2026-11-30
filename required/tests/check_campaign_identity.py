@@ -94,6 +94,26 @@ int main(int argc,char** argv)
     assert(!admission.Load(root)&&!admission.Claim(1,*credential));
     {std::ofstream f(root/"CharacterLink.txt");f<<"1 "<<key1<<" unexpected\n";}
     assert(!ReadCredential(root));
+    // Automatic private installation credentials: never regenerate a corrupt one.
+    const auto host=root/"host"/"Campaigns",guest=root/"guest"/"Campaigns";
+    const auto hs=InstallationSecret(host),gs=InstallationSecret(guest);
+    assert(hs&&gs&&*hs!=*gs&&InstallationSecret(host)==hs&&InstallationSecret(guest)==gs);
+    Admission first;
+    assert(first.LoadAutomatic(host,100,true));
+    const auto h=first.RegisterAutomatic(host,100,*hs),g=first.RegisterAutomatic(host,100,*gs);
+    assert(h&&g&&*h!=*g&&first.RegisterAutomatic(host,100,*hs)==h);
+    assert(!first.RegisterAutomatic(host,100,key1));
+    assert(first.Claim(1,{*h,*hs})&&first.Claim(2,{*g,*gs}));
+    assert(!first.Claim(3,{*h,*hs}));
+    Admission reopened;
+    assert(reopened.LoadAutomatic(host,100,false));
+    assert(reopened.FindSecret(*hs)==h&&reopened.FindSecret(*gs)==g);
+    assert(!reopened.Claim(1,{*h,*gs})&&reopened.Claim(1,{*h,*hs}));
+    assert(!reopened.LoadAutomatic(host,200,false));
+    assert(reopened.LoadAutomatic(host,200,true));
+    assert(reopened.RegisterAutomatic(host,200,*hs)&&!reopened.FindSecret(*gs));
+    {std::ofstream f(host/"identity"/"1"/"1.tsv",std::ios::trunc);f<<"corrupt";}
+    assert(!InstallationSecret(host));
 }
 """
 with tempfile.TemporaryDirectory() as folder:
