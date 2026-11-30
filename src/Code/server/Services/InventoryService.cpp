@@ -4,6 +4,7 @@
 #include <World.h>
 #include <GameServer.h>
 #include <Services/CampaignAccess.h>
+#include <LiveDropRegistry.h>
 
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
@@ -19,7 +20,8 @@
 #include <cstdint>
 namespace
 {
-Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "(Experimental) Syncs dropped items by players", false};
+Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "Sync ordinary dropped items by players", true};
+LiveDropRegistry::State liveDrops;
 
 // Match exactly the same entries as Inventory::AddOrRemoveEntry. Never
 // broadcast a debit larger than the authoritative ordinary object stock.
@@ -144,9 +146,37 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     notify.OwnershipEpoch = message.OwnershipEpoch;
     notify.Item = appliedItem;
 
-    // Automatic campaigns project player drops through acknowledged
-    // placement receipts. Do not also create a second native copy.
-    notify.Drop = bEnableItemDrops && !CampaignAccess::Authority().Automatic() && !isRemoteNpcInteraction ? message.Drop : false;
+    // Keep the ordinary inventory event path. Native world copies are
+    // identified independently of the actor's inventory and the disk journal.
+    const bool automatic=CampaignAccess::Authority().Automatic();
+    const auto* character=m_world.try_get<CharacterComponent>(*it);
+    const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
+        pOwnerComponent->GetOwner()==acMessage.pPlayer;
+    notify.Drop=bEnableItemDrops&&!automatic&&!isRemoteNpcInteraction&&message.Drop;
+    if (automatic&&ownPlayer&&message.DropToken)
+    {
+        const LiveDropRegistry::Base base{appliedItem.BaseId.ModId,appliedItem.BaseId.BaseId};
+        if (bEnableItemDrops&&message.Drop&&appliedItem.Count<0&&
+            liveDrops.Drop(message.DropToken,CampaignAccess::Character(*acMessage.pPlayer),base,static_cast<uint32_t>(-appliedItem.Count)))
+        {
+            notify.Drop=true;
+            notify.DropToken=message.DropToken;
+            notify.DropRemaining=static_cast<uint32_t>(-appliedItem.Count);
+        }
+        else if (!message.Drop&&appliedItem.Count>0)
+        {
+            if (const auto remaining=liveDrops.PickUp(message.DropToken,base,static_cast<uint32_t>(appliedItem.Count)))
+            {
+                notify.DropToken=message.DropToken;
+                notify.DropRemaining=*remaining;
+                // The original drop owner may now be outside the picking
+                // actor's range. Every connected peer can retire its exact
+                // copy; normal actor ownership checks still apply to inventory.
+                GameServer::Get()->SendToPlayers(notify,acMessage.GetSender());
+                return;
+            }
+        }
+    }
 
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))

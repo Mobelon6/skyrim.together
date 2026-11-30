@@ -1,0 +1,110 @@
+"""Native event-driven ordinary drop identities and exact-reference retirement."""
+from pathlib import Path
+import tempfile, subprocess, sys
+root=Path(sys.argv[1])
+common=(root/"Code/common").resolve()
+client=(root/"Code/client/Services/Generic/LiveDropClient.cpp").read_text()
+native=client[client.index("namespace LiveDropClient\n"):]
+
+with tempfile.TemporaryDirectory() as work:
+    work=Path(work)
+    code=work/"test.cpp"
+    code.write_text(r'''
+#include "LiveDropRegistry.h"
+#include <cassert>
+#include <mutex>
+#include <climits>
+struct BaseForm {uint32_t formID=17;};
+enum class ExtraDataType {Count};
+struct ExtraCount{int16_t count=5;};
+struct ExtraDataList {
+    ExtraCount data; bool present=true;
+    ExtraCount* GetByType(ExtraDataType){return present?&data:nullptr;}
+    uint32_t GetCount(){return present?data.count:1;}
+};
+struct TESObjectREFR {
+    uint32_t formID=100,handle=30;BaseForm* baseForm{};
+    bool deleted=false,disabled=false,skip=false;
+    ExtraDataList extra;
+    bool IsTemporary()const{return true;}
+    bool IsDeleted()const{return deleted;}
+    struct Handle {struct{uint32_t iBits;}handle;};
+    Handle GetHandle()const{return {{handle}};}
+    static std::map<uint32_t,TESObjectREFR*> refs;
+    static TESObjectREFR* GetByHandle(uint32_t h){const auto i=refs.find(h);return i==refs.end()?nullptr:i->second;}
+    void SetSkipSaveFlag(bool b){skip=b;}
+    void Disable(){disabled=true;}
+    void Delete(){deleted=true;}
+    ExtraDataList* GetExtraDataList(){return &extra;}
+};
+std::map<uint32_t,TESObjectREFR*> TESObjectREFR::refs;
+struct World {
+    bool loading=false,online=true;
+    static bool Exists(){return true;}
+    static World& Get(){static World w;return w;}
+    World& GetTransport(){return *this;}
+    bool IsOnline(){return online;}
+    bool IsLoadingSave(){return loading;}
+};
+namespace CampaignAccess{bool Automatic(){return true;}}
+namespace CampaignIdentity{uint64_t RandomId(){static uint64_t n=10;return ++n;}}
+namespace spdlog{template<class...T>void error(T...){ }template<class...T>void warn(T...){ }}
+struct ScopedInventoryOverride{ScopedInventoryOverride(){}~ScopedInventoryOverride(){}};
+'''+native+r'''
+int main(){
+    using namespace LiveDropRegistry;
+    State state;Base key{0,17},other{0,18};
+    assert(!state.Drop(0,1,key,5)&&!state.Drop(2,0,key,5));
+    assert(state.Drop(11,1,key,5)&&state.Drop(12,2,key,1));
+    assert(!state.Drop(11,1,key,5)&&!state.PickUp(11,other,1));
+    assert(!state.PickUp(11,key,6)&&state.PickUp(11,key,2)==3);
+    assert(state.PickUp(12,key,1)==0&&!state.PickUp(12,key,1));
+    assert(!state.Drop(12,1,key,1)&&state.PickUp(11,key,3)==0);
+    BaseForm base;
+    TESObjectREFR local,remote,unrelated;
+    local.baseForm=remote.baseForm=unrelated.baseForm=&base;
+    remote.formID=101;remote.handle=31;unrelated.formID=102;unrelated.handle=32;
+    TESObjectREFR::refs={{30,&local},{31,&remote},{32,&unrelated}};
+    auto t=LiveDropClient::RecordLocal(30,5);
+    assert(t&&LiveDropClient::TokenFor(&local)==t&&!local.skip);
+    assert(!LiveDropClient::RecordLocal(30,5));
+    LiveDropClient::RecordRemote(71,31,5);
+    assert(remote.skip&&LiveDropClient::Seen(71)&&LiveDropClient::TokenFor(&remote)==71);
+    LiveDropClient::ApplyPickup(71,3);
+    assert(remote.extra.data.count==3&&!remote.deleted&&local.extra.data.count==5);
+    LiveDropClient::ApplyPickup(71,4);
+    assert(remote.extra.data.count==3);
+    LiveDropClient::ApplyPickup(71,0);
+    assert(remote.deleted&&remote.disabled&&!local.deleted&&!unrelated.deleted);
+    LiveDropClient::ObservedPickup(t,2);
+    local.extra.data.count=3; // actual native pickup already ran
+    LiveDropClient::ApplyPickup(t,2);
+    assert(local.extra.data.count==2);
+    // Reused handle with another reference must not affect that object.
+    TESObjectREFR::refs[30]=&unrelated;
+    LiveDropClient::ApplyPickup(t,0);
+    assert(!unrelated.deleted);
+    LiveDropClient::Forget();
+    assert(!LiveDropClient::Seen(71));
+    World::Get().online=false;
+    assert(!LiveDropClient::RecordLocal(32,1));
+}
+''')
+    exe=work/"test"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I"+str(common),str(code),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+
+trade=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
+gate=trade[trade.index("bool HomePlacementClient::InterceptDrop("):trade.index("void HomePlacementClient::Update(")]
+assert "if (!from||from->formID!=0x14||!Scoped(from)) return false;" in gate
+assert "OrdinaryPlacementCell(" not in gate and "WorldPlacements(" not in gate
+# Old durable stacks must still be projected and collectable.
+assert "CampaignAccess::WorldPlacements(displayCampaign,*ordinary)" in trade
+assert "CampaignAccess::WorldPlacements(id->Save.Campaign,*ordinary)" in trade
+inventory=(root/"Code/client/Services/Generic/InventoryService.cpp").read_text()
+assert "request.DropToken=acEvent.DropToken;" in inventory
+assert inventory.index("LiveDropClient::ApplyPickup(acMessage.DropToken") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
+server=(root/"Code/server/Services/InventoryService.cpp").read_text()
+assert "liveDrops.Drop(" in server and "liveDrops.PickUp(" in server
+assert "SendToPlayers(notify,acMessage.GetSender())" in server
+print("PASS native live drop identity, partial/full pickup, exact ref, no ordinary journal gate (mock engine)")

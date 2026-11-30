@@ -1,0 +1,123 @@
+#include <Services/LiveDropClient.h>
+#include <Services/CampaignAccess.h>
+#include <CampaignIdentity.h>
+#include <World.h>
+#include <TiltedOnlinePCH.h>
+#include <Games/Skyrim/TESObjectREFR.h>
+#include <Games/Skyrim/ExtraData/ExtraDataList.h>
+#include <Games/Skyrim/ExtraData/ExtraCount.h>
+#include <Games/Overrides.h>
+#include <map>
+#include <mutex>
+
+namespace LiveDropClient
+{
+namespace
+{
+struct Entry
+{
+    uint32_t Handle{},Form{},Base{},Remaining{};
+};
+std::mutex guard;
+std::map<uint64_t,Entry> drops;
+TESObjectREFR* Resolve(const Entry& e)
+{
+    auto* ref=e.Handle?TESObjectREFR::GetByHandle(e.Handle):nullptr;
+    return ref&&ref->formID==e.Form&&ref->IsTemporary()&&!ref->IsDeleted()&&
+        ref->baseForm&&ref->baseForm->formID==e.Base?ref:nullptr;
+}
+Entry Describe(uint32_t handle,uint32_t count)
+{
+    auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+    if (!count||!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm) return {};
+    return {handle,ref->formID,ref->baseForm->formID,count};
+}
+}
+uint64_t RecordLocal(uint32_t handle,uint32_t count) noexcept
+{
+    try
+    {
+        if (!World::Exists()||!World::Get().GetTransport().IsOnline()||!CampaignAccess::Automatic()) return 0;
+        auto entry=Describe(handle,count);
+        if (!entry.Handle) return 0;
+        std::scoped_lock lock(guard);
+        for (const auto& [id,e]:drops)
+            if (e.Handle==handle&&e.Form==entry.Form&&e.Base==entry.Base&&e.Remaining)
+            {spdlog::warn("STM: native drop returned an already tracked handle, token {}",id);return 0;}
+        for (unsigned attempt=0;attempt<16;++attempt)
+        {
+            const auto token=CampaignIdentity::RandomId();
+            if (token&&drops.emplace(token,entry).second) return token;
+        }
+    }
+    catch (...) {spdlog::error("STM: cannot track native drop");}
+    return 0;
+}
+uint64_t TokenFor(const TESObjectREFR* object) noexcept
+{
+    if (!object||!object->IsTemporary()||!object->baseForm) return 0;
+    std::scoped_lock lock(guard);
+    if (drops.empty()) return 0;
+    const auto handle=object->GetHandle().handle.iBits;
+    for (const auto& [token,e]:drops)
+        if (e.Remaining&&e.Handle==handle&&e.Form==object->formID&&e.Base==object->baseForm->formID) return token;
+    return 0;
+}
+void ObservedPickup(uint64_t token,uint32_t count) noexcept
+{
+    if (!token||!count) return;
+    std::scoped_lock lock(guard);
+    if (auto it=drops.find(token);it!=drops.end())
+        it->second.Remaining=count>=it->second.Remaining?0:it->second.Remaining-count;
+}
+bool Seen(uint64_t token) noexcept
+{
+    std::scoped_lock lock(guard);
+    return token&&drops.contains(token);
+}
+void RecordRemote(uint64_t token,uint32_t handle,uint32_t count) noexcept
+{
+    if (!token) return;
+    try
+    {
+        auto entry=Describe(handle,count);
+        if (!entry.Handle) return;
+        auto* ref=Resolve(entry);
+        if (!ref) return;
+        // The remote copy is a network projection, not a second ESS object.
+        ref->SetSkipSaveFlag(true);
+        std::scoped_lock lock(guard);
+        drops.emplace(token,entry);
+    }
+    catch (...) {spdlog::error("STM: cannot track remote native drop");}
+}
+void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
+{
+    if (!token||!World::Exists()||World::Get().IsLoadingSave()) return;
+    Entry entry;
+    {
+        std::scoped_lock lock(guard);
+        const auto it=drops.find(token);
+        if (it==drops.end()||remaining>=it->second.Remaining) return;
+        entry=it->second;
+        it->second.Remaining=remaining;
+    }
+    auto* ref=Resolve(entry);
+    if (!ref) return;
+    // Do not change another reference of the same base type. Use the exact
+    // observed native handle/form pair, and an absolute remaining count.
+    ScopedInventoryOverride scope;
+    if (!remaining) {ref->Disable();ref->Delete();return;}
+    auto* extra=ref->GetExtraDataList();
+    auto* count=extra?extra->GetByType(ExtraDataType::Count):nullptr;
+    if (count&&remaining<=INT16_MAX&&extra->GetCount()==entry.Remaining)
+        static_cast<ExtraCount*>(count)->count=static_cast<int16_t>(remaining);
+    else spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
+}
+void Forget() noexcept
+{
+    // An ESS load invalidates the old world's handles. Never delete them here.
+    std::scoped_lock lock(guard);
+    drops.clear();
+}
+}

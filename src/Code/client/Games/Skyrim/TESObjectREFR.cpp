@@ -11,6 +11,7 @@
 #include <Services/NativeTrade.h>
 #include <Services/HomeActorProtection.h>
 #include <Services/HomePlacementClient.h>
+#include <Services/LiveDropClient.h>
 #include <Services/Workbench.h>
 #include <Services/CityHomeClient.h>
 #include <Services/ScriptedTravelClient.h>
@@ -1215,6 +1216,29 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         }
 
         item.Count = -aCount;
+
+        // Some native drop routes enter RemoveItem rather than Actor::DropObject.
+        // Observe the actual outer operation and suppress nested inventory
+        // callbacks so a single physical reference publishes only one event.
+        if (apThis==PlayerCharacter::Get()&&aCount>0&&!apMoveToRef&&aReason==ITEM_REMOVE_REASON::kDropping)
+        {
+            const auto before=apThis->GetItemCountInInventory(apItem);
+            ScopedInventoryOverride inventory;
+            ScopedEquipOverride equip;
+            auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem,apThis,apResult,apItem,aCount,
+                aReason,apExtraList,apMoveToRef,apDropLoc,apRotate);
+            const auto actual=before-apThis->GetItemCountInInventory(apItem);
+            if (actual>0&&actual<=aCount)
+            {
+                item.Count=-static_cast<int32_t>(actual);
+                InventoryChangeEvent change(apThis->formID,std::move(item));
+                const auto handle=result?result->handle.iBits:0u;
+                change.Drop=handle!=0;
+                change.DropToken=LiveDropClient::RecordLocal(handle,static_cast<uint32_t>(actual));
+                QueueReferenceInventoryChange(std::move(change),nullptr);
+            }
+            return result;
+        }
 
         // A unique quest object removed by the player's native script is
         // observed only after the real inventory count has decreased.

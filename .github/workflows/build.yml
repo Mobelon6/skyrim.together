@@ -59,6 +59,7 @@ jobs:
           run_check python3 required/tests/check_world_epoch.py upstream
           run_check python3 required/tests/check_save_load_lifecycle.py upstream
           run_check python3 required/tests/check_inventory_evidence.py upstream
+          run_check python3 required/tests/check_live_drop.py upstream
           run_check python3 required/tests/check_encounter_combat.py upstream
           run_check python3 obsolete/tests/check_home_routes.py upstream
           run_check python3 obsolete/tests/check_home_registry.py upstream

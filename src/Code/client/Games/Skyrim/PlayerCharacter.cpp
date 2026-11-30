@@ -14,6 +14,7 @@
 
 #include <World.h>
 #include <Services/HomeActorProtection.h>
+#include <Services/LiveDropClient.h>
 #include <Services/OverlayService.h>
 #include <HomeSnapshot.h>
 
@@ -167,6 +168,7 @@ void PlayerCharacter::RemoveWaypoint() noexcept
 
 char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, bool aUnk2)
 {
+    if (!apObject||!apObject->baseForm||aCount<=0) return 0;
     if (HomeActorProtection::PickupBlocked(apObject))
     {
         // QuickLoot and other native pickup paths must use the same receipt.
@@ -177,6 +179,8 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
             World::Get().GetOverlayService().TryTrade(apObject->formID);
         return 0;
     }
+    if (ScopedInventoryOverride::IsOverriden())
+        return TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};
@@ -193,11 +197,21 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
     // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
     bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
 
-    World::Get().GetRunner().Trigger(InventoryChangeEvent(apThis->formID, std::move(item), false, shouldUpdateClients));
-
+    InventoryChangeEvent change(apThis->formID,std::move(item),false,shouldUpdateClients);
+    change.DropToken=LiveDropClient::TokenFor(apObject);
+    if (change.DropToken) change.UpdateClients=true;
+    auto* base=apObject->baseForm;
+    const auto before=apThis->GetItemCountInInventory(base);
     ScopedInventoryOverride _;
-
-    return TiltedPhoques::ThisCall(RealPickUpObject, apThis, apObject, aCount, aUnk1, aUnk2);
+    const auto result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+    const auto delta=apThis->GetItemCountInInventory(base)-before;
+    if (delta>0&&delta<=INT32_MAX)
+    {
+        change.Item.Count=static_cast<int32_t>(delta);
+        LiveDropClient::ObservedPickup(change.DropToken,static_cast<uint32_t>(delta));
+        World::Get().GetRunner().Trigger(std::move(change));
+    }
+    return result;
 }
 
 void TP_MAKE_THISCALL(HookSetBeastForm, void, void* apUnk1, void* apUnk2, bool aEntering)

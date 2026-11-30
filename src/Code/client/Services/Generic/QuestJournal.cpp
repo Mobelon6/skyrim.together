@@ -76,6 +76,7 @@ uint32_t NativeUniqueRewardInstance() noexcept;
 #include <Interface/UI.h>
 #include <cstdlib>
 #include <Messages/RequestCampaignPull.h>
+#include <Services/LiveDropClient.h>
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/AuthenticationResponse.h>
 #include <Messages/NotifyCampaignRecord.h>
@@ -1603,6 +1604,7 @@ void ResetQuestReplayForLoad()
     const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
     if (questObservedLoadEpoch==epoch) return;
     questObservedLoadEpoch=epoch;
+    LiveDropClient::Forget();
     if (campaignLink.Automatic()&&!CampaignAccess::Automatic())
         HomeEstateConstruction::DisableAutomaticSharedMode();
     repeatJoins.clear();

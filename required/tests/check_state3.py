@@ -795,7 +795,8 @@ struct ScopedInventoryOverride{static bool IsOverriden(){return false;}};
 struct ScopedActivateOverride{static bool IsOverriden(){return false;}};
 struct ModSystem{void GetServerModId(uint32_t id,uint32_t& out){out=id;}};
 struct World{static World& Get(){static World world;return world;}ModSystem mods;ModSystem& GetModSystem(){return mods;}};
-struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop,UpdateClients;uint32_t QuestId{},QuestRef{},QuestAlias{};};
+struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop,UpdateClients;uint32_t QuestId{},QuestRef{},QuestAlias{};uint64_t DropToken{};};
+namespace LiveDropClient{uint32_t picked{};uint64_t TokenFor(TESObjectREFR* o){return o->temporary?71:0;}void ObservedPickup(uint64_t token,uint32_t count){if(token){assert(token==71);picked+=count;}}}
 void CaptureQuestPickup(TESObjectREFR* object,InventoryChangeEvent& change){if(!object->temporary){change.QuestId=30;change.QuestRef=40;change.QuestAlias=3;}}
 std::vector<InventoryChangeEvent> sent;
 void QuestRewardInventoryTouched(Actor*,uint32_t) noexcept {}
@@ -816,7 +817,7 @@ int main(){
  assert(sent.size()==1&&sent[0].Item.Count==1&&sent[0].Item.IsQuestItem&&!sent[0].UpdateClients&&player->calls==2);
  assert(sent[0].QuestId==30&&sent[0].QuestRef==40&&sent[0].QuestAlias==3);
  object.temporary=true;player->actual=2;HookPickUpObject(player,&object,2,false,0);
- assert(sent.size()==2&&sent.back().Item.Count==2&&sent.back().UpdateClients&&!sent.back().QuestId);
+ assert(sent.size()==2&&sent.back().Item.Count==2&&sent.back().UpdateClients&&!sent.back().QuestId&&sent.back().DropToken==71&&LiveDropClient::picked==2);
  Actor npc;npc.actual=0;HookPickUpObject(&npc,&object,1,false,0);
  assert(sent.size()==3&&npc.calls==1);
  object.extra.quest=false;player->actual=0;HookPickUpObject(player,&object,1,false,0);
@@ -1666,7 +1667,8 @@ uint64_t ScriptedTravelEpoch(){return 1;}
 struct TESBoundObject{uint32_t formID=40;};
 struct ExtraDataList{bool quest{};};
 struct Inventory{struct Entry{uint32_t BaseId{};int32_t Count{};bool IsQuestItem{};};};
-struct InventoryChangeEvent{uint32_t FormId;Inventory::Entry Item;uint32_t QuestId{},QuestRef{},QuestAlias{};};
+struct InventoryChangeEvent{uint32_t FormId;Inventory::Entry Item;uint32_t QuestId{},QuestRef{},QuestAlias{};uint64_t DropToken{};bool Drop{};};
+namespace LiveDropClient{uint64_t RecordLocal(uint32_t handle,uint32_t count){return handle?1000+count:0;}}
 struct TESObjectREFR{
  uint32_t formID=14;int64_t count{};int add{},remove{},calls{};bool exact{};
  int64_t GetItemCountInInventory(TESBoundObject*){return count;}
@@ -1695,7 +1697,7 @@ bool IdentifyQuestRemoval(TESObjectREFR& owner,TESBoundObject*,ExtraDataList*,In
 std::vector<InventoryChangeEvent> sent;
 void QueueReferenceInventoryChange(InventoryChangeEvent e,TESObjectREFR*){sent.push_back(e);}
 void RealAddInventoryItem(TESObjectREFR* o,TESBoundObject*,ExtraDataList*,int32_t,TESObjectREFR*){o->count+=o->add;++o->calls;}
-BSPointerHandle<TESObjectREFR>* RealRemoveInventoryItem(TESObjectREFR* o,BSPointerHandle<TESObjectREFR>* out,TESBoundObject*,int32_t,ITEM_REMOVE_REASON,ExtraDataList*,TESObjectREFR*,const NiPoint3*,const NiPoint3*){o->count-=std::min<int64_t>(o->count,o->remove);++o->calls;return out;}
+BSPointerHandle<TESObjectREFR>* RealRemoveInventoryItem(TESObjectREFR* o,BSPointerHandle<TESObjectREFR>* out,TESBoundObject*,int32_t,ITEM_REMOVE_REASON reason,ExtraDataList*,TESObjectREFR*,const NiPoint3*,const NiPoint3*){o->count-=std::min<int64_t>(o->count,o->remove);++o->calls;if(out)out->handle.iBits=reason==ITEM_REMOVE_REASON::kDropping?42:0;return out;}
 namespace TiltedPhoques{template<class F,class...A>auto ThisCall(F f,A... a){return f(a...);}}
 '''+adds+removes+'''
 int main(){
@@ -1719,6 +1721,8 @@ int main(){
  const int calls=player->calls;assert(remove(20)==&out);assert(player->count==100&&player->calls==calls&&CityHomeClient::paid==0&&sent.size()==4);
  CityHomeClient::waive=0;remove(20);assert(player->count==80&&CityHomeClient::paid==20&&sent.size()==5);
  CityHomeClient::context=0;remove(20);assert(player->count==60&&CityHomeClient::paid==20&&sent.size()==6);
+ player->remove=2;HookRemoveInventoryItem(player,&out,&item,3,ITEM_REMOVE_REASON::kDropping,nullptr,nullptr,nullptr,nullptr);
+ assert(player->count==58&&sent.size()==7&&sent.back().Item.Count==-2&&sent.back().Drop&&sent.back().DropToken==1002);
 }
 ''',['-I'+str(code/'common')])
 server_inventory=(code/'server/Services/InventoryService.cpp').read_text()
@@ -3608,7 +3612,7 @@ assert 'inventoryComponent.Content.AddOrRemoveEntry(appliedItem);' in object_ser
 assert 'notify.Item = appliedItem;' in object_server
 
 
-drop_hook=extract('client/Games/Skyrim/Actor.cpp','void* TP_MAKE_THISCALL(HookDropObject,','void Actor::DropOrPickUpObject(')
+drop_hook=extract('client/Games/Skyrim/Actor.cpp','void* TP_MAKE_THISCALL(HookDropObject,','uint32_t Actor::DropOrPickUpObject(')
 run('local native drop relays only actual removal and native reference',headers+r'''
 #define TP_MAKE_THISCALL(name,cls,...) name(cls* apThis, __VA_ARGS__)
 struct TESBoundObject{uint32_t formID=10;};
@@ -3627,7 +3631,8 @@ struct ScopedInventoryOverride{inline static int depth=0;ScopedInventoryOverride
  static bool IsOverriden(){return depth!=0;}};
 struct ModSystem{void GetServerModId(uint32_t id,uint32_t& out){out=id;}};
 struct World{static World& Get(){static World w;return w;}ModSystem mods;ModSystem& GetModSystem(){return mods;}};
-struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop;};
+struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop;uint64_t DropToken{};};
+namespace LiveDropClient{uint64_t RecordLocal(uint32_t handle,uint32_t count){return handle?1000+count:0;}}
 std::vector<InventoryChangeEvent> sent;
 void QuestRewardInventoryTouched(Actor*,uint32_t){}
 void QueueActorInventoryChange(InventoryChangeEvent e){sent.push_back(e);}
@@ -3641,7 +3646,7 @@ int main(){
  auto drop=[&](int n){return HookDropObject(p,&out,&item,nullptr,n,nullptr,nullptr);};
  assert(drop(3)==&out&&sent.empty());
  p->actual=2;p->dropRef=12;drop(3);
- assert(sent.size()==1&&sent.back().Item.Count==-2&&sent.back().Drop);
+ assert(sent.size()==1&&sent.back().Item.Count==-2&&sent.back().Drop&&sent.back().DropToken==1002);
  p->actual=1;p->dropRef=0;drop(1);
  assert(sent.size()==2&&sent.back().Item.Count==-1&&!sent.back().Drop);
  {ScopedInventoryOverride guard;drop(1);}

@@ -12,6 +12,7 @@ void RequestInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     QuestRef.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, QuestAlias);
     Serialization::WriteBool(aWriter, QuestInitialEvidence);
+    Serialization::WriteVarInt(aWriter, DropToken);
 }
 
 void RequestInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -27,4 +28,5 @@ void RequestInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     QuestRef.Deserialize(aReader);
     QuestAlias = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     QuestInitialEvidence = Serialization::ReadBool(aReader);
+    DropToken = Serialization::ReadVarInt(aReader);
 }

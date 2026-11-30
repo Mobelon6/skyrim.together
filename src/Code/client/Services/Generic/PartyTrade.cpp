@@ -1924,24 +1924,21 @@ void HomePlacementClient::Clear() noexcept
 bool HomePlacementClient::InterceptDrop(const TESObjectREFR* from,const TESBoundObject* item,ExtraDataList* extra,
                                         int32_t count,const NiPoint3* drop,const NiPoint3* rotate) noexcept
 {
-    if (!from||from->formID!=0x14) return false;
-    const bool residential=Scoped(from);
-    // Solo play and internal native inventory adjustments retain their
-    // normal behavior. Only connected campaign drops enter the ledger.
-    if (ScopedInventoryOverride::IsOverriden()) return residential;
-    if (!residential&&(!World::Exists()||!World::Get().GetTransport().IsOnline()||
-        !CampaignAccess::Automatic())) return false;
+    // Only the specifically managed residence uses the durable placement
+    // transaction. Ordinary drops return to native Skyrim immediately.
+    if (!from||from->formID!=0x14||!Scoped(from)) return false;
+    if (ScopedInventoryOverride::IsOverriden()) return true;
     try
     {
         const auto slot=ScopedSlot(from);
         const auto* cell=from->GetParentCellEx();
-        const auto ordinary=residential?std::nullopt:OrdinaryPlacementCell(from);
-        if (!residential&&!ordinary) return false;
-        if ((residential&&!slot)||!cell||!item||item->IsTemporary()||count<=0||count>9999||
-            !HomeSnapshot::LooseType(static_cast<uint32_t>(item->formType))) return residential;
+        // Already recorded ordinary world stacks are still replayed and
+        // collected by the existing WorldPlacements path; no new ones here.
+        if (!slot||!cell||!item||item->IsTemporary()||count<=0||count>9999||
+            !HomeSnapshot::LooseType(static_cast<uint32_t>(item->formType))) return true;
         const auto selected=ReadExtra(extra);
         if (!selected || (extra && extra->HasQuestObjectAlias()) ||
-            (!selected->Variant.empty() && count>selected->Count)) return residential;
+            (!selected->Variant.empty() && count>selected->Count)) return true;
         const auto form=item->formID,cellId=cell->formID;
         auto position=from->position;
         if (drop) position=*drop;
@@ -1950,23 +1947,17 @@ bool HomePlacementClient::InterceptDrop(const TESObjectREFR* from,const TESBound
         const auto pose=PlacementPose(position,rotation);
         if (!HomePlacement::Valid(pose)) return true;
         const auto epoch=placementEpoch.load();
-        World::Get().GetRunner().Queue([slot,ordinary,cellId,form,count,selected,pose,epoch]()
+        World::Get().GetRunner().Queue([slot,cellId,form,count,selected,pose,epoch]()
         {
             auto& world=World::Get();auto* player=PlayerCharacter::Get();
             if (placementEpoch.load()!=epoch || !player || !player->GetParentCellEx() ||
                 player->GetParentCellEx()->formID!=cellId || ScopedSlot(player)!=slot ||
                 !CampaignAccess::GameReady() || !CampaignAccess::TradeEnabled()) return;
-            if (ordinary)
-            {
-                const auto current=OrdinaryPlacementCell(player);
-                if (!current||current->Encode()!=ordinary->Encode()) return;
-            }
             const auto id=CampaignAccess::Current(world);
             Wallet w;
             if (!id || !GuardPlayer(player) ||
                 (slot&&(!CampaignAccess::HomeCanModify(id->Save.Campaign,slot,id->Save.Character)||
                     !CampaignAccess::HomePlacements(id->Save.Campaign,slot)))||
-                (ordinary&&!CampaignAccess::WorldPlacements(id->Save.Campaign,*ordinary))||
                 session || !w.Load(world) || !Ready(w))
             {pollAt={};Utils::ShowHudMessage("Размещение предмета: ожидается готовность журнала. Повторите попытку.");return;}
             const LocalItem key{form,selected->Variant};
@@ -1975,7 +1966,7 @@ bool HomePlacementClient::InterceptDrop(const TESObjectREFR* from,const TESBound
             if (!props || !PropertiesAvailable(*props) || !before || *before<count) return;
             if (props->Created && !RecreateEnchant(*props->Created)) return;
             PartyTrade request{TradeOp::HomePlace,slot,0,w.Cursor(),static_cast<uint32_t>(count),w.Stream()};
-            request.Text=(ordinary?ordinary->Encode()+" "+HomePlacement::EncodePose(pose):HomePlacement::EncodePose(pose)).c_str();request.Variant=key.second.c_str();
+            request.Text=HomePlacement::EncodePose(pose).c_str();request.Variant=key.second.c_str();
             request.BeforePlusOne=static_cast<uint32_t>(*before+1);
             if (world.GetModSystem().GetServerModId(form,request.Item) && Send(request))
             {walletReady=false;pollAt={};}

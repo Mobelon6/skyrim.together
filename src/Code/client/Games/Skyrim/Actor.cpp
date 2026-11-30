@@ -27,6 +27,7 @@
 #include <World.h>
 #include <Services/HomeActorProtection.h>
 #include <Services/HomePlacementClient.h>
+#include <Services/LiveDropClient.h>
 #include <Services/NativeTrade.h>
 #include <Services/InnRentalClient.h>
 #include <Services/PapyrusService.h>
@@ -1290,6 +1291,8 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         {
             InventoryChangeEvent change(apThis->formID, std::move(item), false, shouldUpdateClients);
             if (change.Item.IsQuestItem) CaptureQuestPickup(apObject, change);
+            change.DropToken=LiveDropClient::TokenFor(apObject);
+            if (change.DropToken) change.UpdateClients=true;
             auto* base = apObject->baseForm;
             const auto before = apThis->GetItemCountInInventory(base);
             QuestPickupInventory::Scope pickupScope(apThis->formID,base->formID);
@@ -1298,6 +1301,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
             if (delta > 0 && delta <= INT32_MAX)
             {
                 change.Item.Count = static_cast<int32_t>(delta);
+                LiveDropClient::ObservedPickup(change.DropToken,static_cast<uint32_t>(delta));
                 QueueActorInventoryChange(std::move(change));
             }
             else
@@ -1350,7 +1354,9 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
         {
             item.Count=-static_cast<int32_t>(actual);
             // Without a native dropped reference do not spawn a remote drop.
-            QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),out->handle.iBits!=0));
+            InventoryChangeEvent change(apThis->formID,std::move(item),out->handle.iBits!=0);
+            change.DropToken=LiveDropClient::RecordLocal(out->handle.iBits,static_cast<uint32_t>(actual));
+            QueueActorInventoryChange(std::move(change));
         }
         return result;
     }
@@ -1361,11 +1367,11 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
     return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
 }
 
-void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
+uint32_t Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
     // Do not negate an unrepresentable signed count or allocate extra data
     // for the unsupported remote pickup path.
-    if (arEntry.Count>=0 || arEntry.Count==INT32_MIN) return;
+    if (arEntry.Count>=0 || arEntry.Count==INT32_MIN) return 0;
     ExtraDataList* pExtraData = GetExtraDataFromItem(arEntry);
 
     ModSystem& modSystem = World::Get().GetModSystem();
@@ -1375,21 +1381,20 @@ void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLoca
     if (!pObject)
     {
         spdlog::warn("Object to drop not found, {:X}:{:X}.", arEntry.BaseId.ModId, arEntry.BaseId.BaseId);
-        return;
+        return 0;
     }
 
-    if (arEntry.Count < 0)
-        DropObject(pObject, pExtraData, -arEntry.Count, apLocation, apRotation);
-    // TODO: pick up
+    return DropObject(pObject, pExtraData, -arEntry.Count, apLocation, apRotation);
 }
 
-void Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
+uint32_t Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
-    if (!apObject || aCount<=0) return;
-    if (HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return;
+    if (!apObject || aCount<=0) return 0;
+    if (HomeActorProtection::Resident(this) || HomePlacementClient::Scoped(this)) return 0;
     spdlog::debug("Dropping object, form id: {:X}, count: {}, actor: {:X}", apObject->formID, aCount, formID);
     BSPointerHandle<TESObjectREFR> result{};
     TiltedPhoques::ThisCall(RealDropObject, this, &result, apObject, apExtraData, aCount, apLocation, apRotation);
+    return result.handle.iBits;
 }
 
 TP_THIS_FUNCTION(TUpdateDetectionState, void, ActorKnowledge, void*);

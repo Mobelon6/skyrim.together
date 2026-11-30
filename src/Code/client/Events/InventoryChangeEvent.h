@@ -35,6 +35,7 @@ struct InventoryChangeEvent
     Inventory::Entry Item{};
     GameId QuestId{}, QuestRef{};
     uint32_t QuestAlias{};
+    uint64_t DropToken{}; // actual native dynamic reference identity
     bool Drop = false;
     bool UpdateClients = true;
     // The item moved to or from the local player, e.g. looting or pickpocketing an actor owned by someone else

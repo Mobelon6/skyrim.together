@@ -1,5 +1,6 @@
 #include <Services/InventoryService.h>
 #include <Services/NativeTrade.h>
+#include <Services/LiveDropClient.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
 #include <Messages/NotifyObjectInventoryChanges.h>
@@ -259,6 +260,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     bool reportStage=false;
     const auto* localPlayer=PlayerCharacter::Get();
     const bool own=localPlayer&&acEvent.FormId==localPlayer->formID;
+    if (own) request.DropToken=acEvent.DropToken;
     if (request.QuestId&&own)
     {
         const auto form=m_world.GetModSystem().GetGameId(request.QuestId);
@@ -393,6 +395,10 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
+    // Ground references may remain visible after the picking actor leaves
+    // our interest range, so remove/update the exact stack independently.
+    if (acMessage.DropToken&&!acMessage.Drop&&acMessage.Item.Count>0)
+        LiveDropClient::ApplyPickup(acMessage.DropToken,acMessage.DropRemaining);
     if (acMessage.OwnershipEpoch != 0)
     {
         Actor* pActor = nullptr;
@@ -426,10 +432,15 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 
         ScopedInventoryOverride _;
 
-        // Journal projections own the world stack. Preserve the inventory
-        // delta even when native drop replication is suppressed.
+        // Managed housing projections remain separate. Ordinary native
+        // drops use the actor's existing STR drop routine and returned handle.
         if (acMessage.Drop && !HomeActorProtection::Resident(pActor) && !HomePlacementClient::Scoped(pActor))
-            pActor->DropOrPickUpObject(acMessage.Item, nullptr, nullptr);
+        {
+            if (acMessage.DropToken&&LiveDropClient::Seen(acMessage.DropToken)) return;
+            const auto handle=pActor->DropOrPickUpObject(acMessage.Item,nullptr,nullptr);
+            if (acMessage.DropToken&&acMessage.Item.Count<0&&acMessage.Item.Count!=INT32_MIN)
+                LiveDropClient::RecordRemote(acMessage.DropToken,handle,static_cast<uint32_t>(-acMessage.Item.Count));
+        }
         else
             pActor->AddOrRemoveItem(acMessage.Item);
 
