@@ -2176,7 +2176,10 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
 
 void QuestService::PollJournal(const UpdateEvent&) noexcept
 {
-    if (!m_world.GetPartyService().IsInParty() || !m_world.GetTransport().IsConnected())
+    // Automatic campaigns already use PollCampaign. Never poll the old
+    // independent stream, even during a load or failed replica recovery.
+    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled ||
+        !m_world.GetPartyService().IsInParty() || !m_world.GetTransport().IsConnected())
     {
         m_journalStream = 0;
         m_journalConfirmed = 0;
@@ -2195,7 +2198,8 @@ void QuestService::PollJournal(const UpdateEvent&) noexcept
 
 void QuestService::OnJournalRecord(const NotifyQuestJournal& record) noexcept
 {
-    if (!record.Stream || !m_world.GetPartyService().IsInParty() || record.Sequence > record.Total)
+    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled ||
+        !record.Stream || !m_world.GetPartyService().IsInParty() || record.Sequence > record.Total)
         return;
     try
     {

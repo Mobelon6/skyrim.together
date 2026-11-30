@@ -40,5 +40,15 @@ with tempfile.TemporaryDirectory() as folder:
     binary = Path(folder, "journal_test")
     subprocess.run(["g++", "-std=c++20", "-pthread", "-I", common, common/"QuestJournalDisk.cpp", src, "-o", binary], check=True)
     subprocess.run([binary, folder], check=True)
-print("PASS durable records, retries, competing writers, partial file, gap, independent host and guest cursors")
+# Static routing regression: the old stream must not run in a ready or
+# failed campaign. This checks source guards, not native runtime behavior.
+client = (common.parent/"client/Services/Generic/QuestJournal.cpp").read_text(encoding="utf-8")
+server = (common.parent/"server/Services/QuestJournal.cpp").read_text(encoding="utf-8")
+guard = "campaignLink.State()!=CampaignReplication::Link::Mode::Disabled"
+for source, name in [(client, "PollJournal"), (client, "OnJournalRecord"),
+                     (server, "RecordQuest"), (server, "OnJournalRequest")]:
+    body = source.split("void QuestService::"+name+"(", 1)[1].split("{", 1)[1]
+    assert guard in body[:450], name
+assert 'TiltedPhoques::GetPath()/"config"/"CoopJournal"' in server
+print("PASS durable records, retries, competing writers, partial file, gap, independent host and guest cursors; legacy routing guards")
 

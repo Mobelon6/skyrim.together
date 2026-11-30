@@ -26,7 +26,12 @@ CampaignReplication::Link campaignLink;
 CampaignIdentity::Admission admission;
 bool admissionLoaded{};
 std::filesystem::path campaignRoot;
-const std::filesystem::path kJournal{"config/CoopJournal"};
+// Legacy, non-campaign journal only. Resolve against the runtime directory
+// rather than the launcher's working directory. Do not migrate old streams.
+std::filesystem::path LegacyJournalRoot()
+{
+    return TiltedPhoques::GetPath()/"config"/"CoopJournal";
+}
 
 std::string Field(const String& value)
 {
@@ -39,6 +44,8 @@ std::string Field(const String& value)
 
 void Flush(PartyService::Party& party)
 {
+    const auto kJournal=LegacyJournalRoot();
+    if (!kJournal.is_absolute()) return;
     if (!party.JournalStream)
         party.JournalStream = QuestJournalDisk::CreateStream(kJournal);
     if (!party.JournalStream)
@@ -232,6 +239,7 @@ void RecordCampaignDragonLife(World& world,Player& owner,entt::entity entity,boo
 
 void QuestService::RecordQuest(Player* player, const NotifyQuestUpdate& event) noexcept
 {
+    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled) return;
     auto* party = m_world.GetPartyService().GetPlayerParty(player);
     if (!party)
         return;
@@ -257,6 +265,7 @@ void QuestService::RecordQuest(Player* player, const NotifyQuestUpdate& event) n
 
 void QuestService::OnJournalRequest(const PacketEvent<RequestQuestJournal>& event) noexcept
 {
+    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled) return;
     auto* party = m_world.GetPartyService().GetPlayerParty(event.pPlayer);
     if (!party || party->JournalRows.empty())
         return;
