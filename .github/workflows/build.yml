@@ -114,6 +114,7 @@ jobs:
           run_check python3 required/tests/check.py upstream
           run_check python3 required/tests/check_state3.py upstream
           run_check python3 required/tools/patch_steward.py --help
+          run_check python3 required/tests/check_profile_release.py
           run_check python3 required/tests/check_dialogue2.py upstream
           exit "$failed"
 
@@ -176,14 +177,14 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm deploy:production
-      - name: Assemble complete MO2 mod
+      - name: Assemble intermediate MO2 build (without private profile PEX)
         run: |
           set -eu
           mkdir -p ../mo2/SkyrimTogetherReborn
           cp -R GameFiles/Skyrim/. ../mo2/
           python ../required/tools/build_trade_plugin.py ../mo2/SkyrimCoopTrade.esp
           cp ../docs/INSTALL-COOP-RU.md ../mo2/SkyrimTogetherReborn/
-          cp ../required/tools/patch_steward.py ../mo2/SkyrimTogetherReborn/patch_steward.py
+          printf '%s\n' "$GITHUB_SHA" > ../mo2/SkyrimTogetherReborn/BUILD-REVISION.txt
           test -s ../mo2/SkyrimCoopTrade.esp
           cp ../GPL-3.0.txt ../TiltedEvolution-LICENSE.txt ../mo2/
           cp -R build/windows/x64/release/. ../mo2/SkyrimTogetherReborn/
@@ -196,6 +197,9 @@ jobs:
           test -s TPProcess.exe
           test -s UI/index.html
           test -s ../SkyrimTogether.esp
+          test -s ../SkyrimTogetherQuestPatches.esp
+          test -s BUILD-REVISION.txt
+          test ! -e patch_steward.py
           cp SkyrimTogether.exe SkyrimSE.exe
           cd ..
           7z a -tzip ../Skyrim-Coop-SE-1170-Interaction07-dev-MO2.zip .
