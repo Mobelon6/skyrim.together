@@ -60,6 +60,7 @@ int main(){
     assert(!state.PickUp(11,key,6)&&state.PickUp(11,key,2)==3);
     assert(state.PickUp(12,key,1)==0&&!state.PickUp(12,key,1));
     assert(!state.Drop(12,1,key,1)&&state.PickUp(11,key,3)==0);
+    assert(state.Remaining(11)==0&&state.Remaining(12)==0&&!state.Remaining(99));
     BaseForm base;
     TESObjectREFR local,remote,unrelated;
     local.baseForm=remote.baseForm=unrelated.baseForm=&base;
@@ -70,6 +71,9 @@ int main(){
     assert(!LiveDropClient::RecordLocal(30,5));
     LiveDropClient::RecordRemote(71,31,5);
     assert(remote.skip&&LiveDropClient::Seen(71)&&LiveDropClient::TokenFor(&remote)==71);
+    remote.extra.data.count=4; // mismatch: do not mark failed update applied
+    LiveDropClient::ApplyPickup(71,3);assert(remote.extra.data.count==4);
+    remote.extra.data.count=5;
     LiveDropClient::ApplyPickup(71,3);
     assert(remote.extra.data.count==3&&!remote.deleted&&local.extra.data.count==5);
     LiveDropClient::ApplyPickup(71,4);
@@ -108,3 +112,9 @@ server=(root/"Code/server/Services/InventoryService.cpp").read_text()
 assert "liveDrops.Drop(" in server and "liveDrops.PickUp(" in server
 assert "SendToPlayers(notify,acMessage.GetSender())" in server
 print("PASS native live drop identity, partial/full pickup, exact ref, no ordinary journal gate (mock engine)")
+
+assert server.index("liveDrops.Remaining(message.DropToken)) return;") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
+assert inventory.index("LiveDropClient::Seen(acMessage.DropToken)) return;") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
+assert 'BUILD_COMMIT "-stm-auto2"' in (root/"Code/server/GameServer.cpp").read_text()
+assert 'BUILD_COMMIT "-stm-auto2"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
+print("PASS drop repeat guards, partial update retry and protocol version")

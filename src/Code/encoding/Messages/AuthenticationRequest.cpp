@@ -13,7 +13,7 @@ void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
     CellId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, Level);
     PlayerTime.Serialize(aWriter);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto1"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto2"))
     {
         Serialization::WriteVarInt(aWriter,CampaignSave.Campaign);
         Serialization::WriteVarInt(aWriter,CampaignSave.Character);
@@ -38,7 +38,7 @@ void AuthenticationRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     CellId.Deserialize(aReader);
     Level = Serialization::ReadVarInt(aReader) & 0xFFFF;
     PlayerTime.Deserialize(aReader);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto1"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto2"))
     {
         CampaignSave.Campaign=Serialization::ReadVarInt(aReader);
         CampaignSave.Character=Serialization::ReadVarInt(aReader);

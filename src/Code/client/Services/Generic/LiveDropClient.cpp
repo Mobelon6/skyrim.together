@@ -100,19 +100,28 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
         const auto it=drops.find(token);
         if (it==drops.end()||remaining>=it->second.Remaining) return;
         entry=it->second;
-        it->second.Remaining=remaining;
     }
     auto* ref=Resolve(entry);
     if (!ref) return;
-    // Do not change another reference of the same base type. Use the exact
-    // observed native handle/form pair, and an absolute remaining count.
+    // Commit local tracking only after updating the exact physical copy.
     ScopedInventoryOverride scope;
-    if (!remaining) {ref->Disable();ref->Delete();return;}
-    auto* extra=ref->GetExtraDataList();
-    auto* count=extra?extra->GetByType(ExtraDataType::Count):nullptr;
-    if (count&&remaining<=INT16_MAX&&extra->GetCount()==entry.Remaining)
-        static_cast<ExtraCount*>(count)->count=static_cast<int16_t>(remaining);
-    else spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
+    if (!remaining) {ref->Disable();ref->Delete();}
+    else
+    {
+        auto* extra=ref->GetExtraDataList();
+        auto* count=extra?extra->GetByType(ExtraDataType::Count):nullptr;
+        if (count&&remaining<=INT16_MAX&&extra->GetCount()==entry.Remaining)
+            static_cast<ExtraCount*>(count)->count=static_cast<int16_t>(remaining);
+        else if (!extra||extra->GetCount()!=remaining)
+        {
+            spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
+            return;
+        }
+    }
+    std::scoped_lock lock(guard);
+    if (auto it=drops.find(token);it!=drops.end()&&it->second.Handle==entry.Handle&&
+        it->second.Form==entry.Form&&it->second.Base==entry.Base&&remaining<it->second.Remaining)
+        it->second.Remaining=remaining;
 }
 void Forget() noexcept
 {

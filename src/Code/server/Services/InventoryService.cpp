@@ -110,6 +110,14 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return;
     }
 
+    const bool automatic=CampaignAccess::Authority().Automatic();
+    const auto* character=m_world.try_get<CharacterComponent>(*it);
+    const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
+        pOwnerComponent->GetOwner()==acMessage.pPlayer;
+    // A replayed drop token, including a consumed tombstone, must not
+    // debit the server's copy of the actor inventory a second time.
+    if (automatic&&ownPlayer&&message.Drop&&message.Item.Count<0&&message.DropToken&&
+        liveDrops.Remaining(message.DropToken)) return;
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
     auto appliedItem=message.Item;
     // Ordinary objects have one server-owned stock. Actors use their
@@ -148,10 +156,6 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
 
     // Keep the ordinary inventory event path. Native world copies are
     // identified independently of the actor's inventory and the disk journal.
-    const bool automatic=CampaignAccess::Authority().Automatic();
-    const auto* character=m_world.try_get<CharacterComponent>(*it);
-    const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
-        pOwnerComponent->GetOwner()==acMessage.pPlayer;
     notify.Drop=bEnableItemDrops&&!automatic&&!isRemoteNpcInteraction&&message.Drop;
     if (automatic&&ownPlayer&&message.DropToken)
     {

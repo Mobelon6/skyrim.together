@@ -23,6 +23,12 @@ class State
 {
     std::map<uint64_t,Stack> m_stacks;
 public:
+    std::optional<uint32_t> Remaining(uint64_t token) const noexcept
+    {
+        const auto it=m_stacks.find(token);
+        if (it==m_stacks.end()) return {};
+        return it->second.Remaining;
+    }
     bool Drop(uint64_t token,uint64_t creator,Base item,uint32_t count)
     {
         if (!token||!creator||!item.Form||!count||m_stacks.size()>=65536) return false;

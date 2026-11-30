@@ -15,6 +15,7 @@
 #include <World.h>
 #include <Services/HomeActorProtection.h>
 #include <Services/LiveDropClient.h>
+#include <QuestPickupInventoryScope.h>
 #include <Services/OverlayService.h>
 #include <HomeSnapshot.h>
 
@@ -179,7 +180,7 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
             World::Get().GetOverlayService().TryTrade(apObject->formID);
         return 0;
     }
-    if (ScopedInventoryOverride::IsOverriden())
+    if (ScopedInventoryOverride::IsOverriden()||QuestPickupInventory::IsNestedAdd(apThis->formID,apObject->baseForm->formID))
         return TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
     auto& modSystem = World::Get().GetModSystem();
 

@@ -397,6 +397,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 {
     // Ground references may remain visible after the picking actor leaves
     // our interest range, so remove/update the exact stack independently.
+    if (acMessage.DropToken&&acMessage.Drop&&LiveDropClient::Seen(acMessage.DropToken)) return;
     if (acMessage.DropToken&&!acMessage.Drop&&acMessage.Item.Count>0)
         LiveDropClient::ApplyPickup(acMessage.DropToken,acMessage.DropRemaining);
     if (acMessage.OwnershipEpoch != 0)
@@ -436,7 +437,6 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         // drops use the actor's existing STR drop routine and returned handle.
         if (acMessage.Drop && !HomeActorProtection::Resident(pActor) && !HomePlacementClient::Scoped(pActor))
         {
-            if (acMessage.DropToken&&LiveDropClient::Seen(acMessage.DropToken)) return;
             const auto handle=pActor->DropOrPickUpObject(acMessage.Item,nullptr,nullptr);
             if (acMessage.DropToken&&acMessage.Item.Count<0&&acMessage.Item.Count!=INT32_MIN)
                 LiveDropClient::RecordRemote(acMessage.DropToken,handle,static_cast<uint32_t>(-acMessage.Item.Count));
