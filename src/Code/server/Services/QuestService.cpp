@@ -160,7 +160,7 @@ bool RestoreQuestRun(const CampaignJournal::Journal& journal, const std::string&
 
 bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
                    uint64_t character, const QuestRun& run, const NotifyQuestUpdate& event,
-                   std::optional<uint32_t> instance,bool bindingOnly=false)
+                   std::optional<uint32_t> instance,bool bindingOnly=false,bool deferred=false)
 {
     if (!character || key.empty()) return false;
     const auto head = journal.Current();
@@ -169,8 +169,11 @@ bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
         std::to_string(event.ClientQuestType) + " " + std::to_string(character);
     if (!run.Targets.empty()) payload+=" "+run.Targets;
     if (instance) payload+=" @"+std::to_string(*instance);
-    return journal.Append(head, {"quest-progress-" + std::to_string(head.Revision + 1),
-        bindingOnly?"quest-binding-v1":run.CompletedRunOnce?"quest-completed-v1":"quest-progress-v1", payload}) == CampaignJournal::Result::Committed;
+    CampaignJournal::Operation op{"quest-progress-" + std::to_string(head.Revision + 1),
+        bindingOnly?"quest-binding-v1":run.CompletedRunOnce?"quest-completed-v1":"quest-progress-v1", payload};
+    if(deferred&&!bindingOnly&&!run.CompletedRunOnce)
+        return journal.AppendDeferred(head,op)==CampaignJournal::Result::Accepted;
+    return journal.Append(head,op)==CampaignJournal::Result::Committed;
 }
 
 bool CanRecordQuestPickup(const QuestRun& run,bool initialEvidence,int32_t count)
@@ -271,6 +274,8 @@ bool CampaignAccess::ReserveQuestPickup(World& world,Player& player,std::string_
         const auto character=Character(player);
         if (!character||authority.State()!=CampaignReplication::Link::Mode::Ready||
             !world.GetPartyService().GetPlayerParty(&player)) return false;
+        // Never authorize a protected item operation against an unflushed live prefix.
+        if(!authority.Journal.FlushPending()) return false;
         const bool turnIn=value.starts_with("turnin ");
         if (turnIn) value.remove_prefix(7);
         const auto claim=QuestPickupPermit::Decode(std::string(value));
@@ -763,7 +768,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             !QuestRunMember::Bound(run.Members,character,run.Generation,message.Instance))) return;
         if (bind&&!QuestRunMember::Admit(run.Members,character,run.Generation,message.Instance,
             run.Stopped,start,stage,!targets.empty()&&run.Targets!=targets,!targets.empty())) return;
-        // Do not mutate the accepted run until its authoritative row is stored.
+        // Validate the next run before accepting its ordinary live row or
+        // committing a protected row. The background writer preserves order.
         auto next = run;
         notify.Status = message.Status;
         const bool completed=durable && !bind && message.CompletedRunOnce && message.Status==RequestQuestUpdate::Stopped &&
@@ -796,7 +802,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         const auto instance=bind?std::optional<uint32_t>(message.Instance):std::nullopt;
         if(durable&&stage&&message.PhysicalStage&&targets.empty()&&
             !RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)) return;
-        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance))
+        const bool deferred=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
+            !message.PhysicalStage&&!HasPhysicalStages(authority.Journal,key,next.Generation);
+        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred))
         {
             spdlog::error("STM could not persist quest progress {:X}", message.Id.LogFormat());
             return;

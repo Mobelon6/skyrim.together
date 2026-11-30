@@ -4,6 +4,11 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 namespace CampaignJournal
 {
@@ -70,8 +75,95 @@ bool Decode(std::string_view row, Head parent, Operation& op)
     return Unhex(f[5],op.Payload) && Valid(op);
 }
 }
+// Only the server's ordinary quest-progress path opts in. The worker owns
+// immutable copies of encoded rows, never game objects or Journal vectors.
+// A protected append waits for the preceding prefix before writing its row.
+struct Journal::Writer
+{
+    struct Row {uint32_t Revision;std::string Record;};
+    std::filesystem::path Root;
+    uint64_t Campaign;
+    mutable std::mutex Mutex;
+    std::condition_variable Changed;
+    std::deque<Row> Rows;
+    uint32_t Written;
+    bool Failed{},Stopping{};
+    std::thread Thread;
+
+    Writer(const std::filesystem::path& root,uint64_t campaign,uint32_t written)
+        :Root(root),Campaign(campaign),Written(written),Thread([this]{Run();}) {}
+    ~Writer()
+    {
+        {std::lock_guard lock(Mutex);Stopping=true;}
+        Changed.notify_all();
+        Thread.join();
+    }
+    void Run()
+    {
+        using namespace std::chrono_literals;
+        std::unique_lock lock(Mutex);
+        for (;;)
+        {
+            Changed.wait(lock,[&]{return Stopping||!Rows.empty();});
+            if(Rows.empty()) return;
+            // Pushing at the back of a deque does not invalidate this reference.
+            // Only this worker removes rows; no mutex is held during disk I/O.
+            const auto& row=Rows.front();
+            lock.unlock();
+            bool ok=false;
+            try {ok=QuestJournalDisk::Store(Root,Campaign,row.Revision+1,row.Record);}
+            catch (...) {}
+            lock.lock();
+            if(ok)
+            {
+                Written=row.Revision;
+                Rows.pop_front();
+                Failed=false;
+                Changed.notify_all();
+                continue;
+            }
+            Failed=true;
+            Changed.notify_all();
+            if(Stopping) return; // no endless retries on shutdown
+            Changed.wait_for(lock,250ms,[&]{return Stopping;});
+        }
+    }
+    bool HasRoom() const
+    {
+        std::lock_guard lock(Mutex);
+        return Rows.size()<4096;
+    }
+    void Enqueue(uint32_t revision,const std::string& record)
+    {
+        {std::lock_guard lock(Mutex);Rows.push_back({revision,record});}
+        Changed.notify_all();
+    }
+    uint32_t Revision() const
+    {
+        std::lock_guard lock(Mutex);return Written;
+    }
+    bool Error() const
+    {
+        std::lock_guard lock(Mutex);return Failed;
+    }
+    bool Flush(uint32_t revision)
+    {
+        using namespace std::chrono_literals;
+        std::unique_lock lock(Mutex);
+        Changed.wait_for(lock,2s,[&]{return Written>=revision||Failed;});
+        return Written>=revision;
+    }
+    void MarkCommitted(uint32_t revision)
+    {
+        std::lock_guard lock(Mutex);
+        Written=revision;
+    }
+};
+
 bool Journal::Open(const std::filesystem::path& root, uint64_t campaign, std::string_view profile, bool create)
 {
+    // Do not discard an outstanding live prefix while switching journals.
+    if(m_writer&&!FlushPending()) return false;
     *this=Journal{};
     if (!campaign || !Token(profile,128)) return false;
     try
@@ -111,27 +203,64 @@ const Operation* Journal::Find(const std::string& id) const
     return m_ready && it!=m_ids.end() ? &m_operations[it->second-1] : nullptr;
 }
 Head Journal::Current() const { return m_ready ? m_heads.back() : Head{}; }
+Head Journal::DurableCurrent() const
+{
+    if(!m_ready) return {};
+    return m_writer?m_heads[m_writer->Revision()]:m_heads.back();
+}
+bool Journal::FlushPending()
+{return m_ready&&(!m_writer||m_writer->Flush(Current().Revision));}
+bool Journal::PendingStorageError() const
+{return m_writer&&m_writer->Error();}
 std::optional<Head> Journal::At(uint32_t revision) const
 {
-    if (!m_ready || revision>=m_heads.size()) return {};
+    if (!m_ready || revision>DurableCurrent().Revision) return {};
     return m_heads[revision];
 }
 std::optional<std::string> Journal::Export(uint32_t revision) const
 {
-    if (!m_ready || !revision || revision>m_records.size()) return {};
+    if (!m_ready || !revision || revision>DurableCurrent().Revision) return {};
     return m_records[revision-1];
 }
 Result Journal::Append(Head expected, const Operation& op)
 {
     if (!m_ready || !Valid(op)) return Result::Invalid;
     auto it=m_ids.find(op.Id);
-    if (it!=m_ids.end()) return m_operations[it->second-1]==op ? Result::Duplicate : Result::Conflict;
+    if (it!=m_ids.end())
+    {
+        if(m_operations[it->second-1]!=op) return Result::Conflict;
+        return FlushPending()?Result::Duplicate:Result::StorageError;
+    }
     if (expected!=Current() || expected.Revision>=UINT32_MAX-1) return Result::Conflict;
-    return Accept(expected.Revision+1,Encode(op,expected),true);
+    if(!FlushPending()) return Result::StorageError;
+    const auto result=Accept(expected.Revision+1,Encode(op,expected),true);
+    if(result==Result::Committed&&m_writer) m_writer->MarkCommitted(Current().Revision);
+    return result;
+}
+Result Journal::AppendDeferred(Head expected,const Operation& op)
+{
+    // No deferred inventory, reward, completion, binding or physical-barrier rows.
+    if(!m_ready||!Valid(op)||op.Kind!="quest-progress-v1") return Result::Invalid;
+    const auto it=m_ids.find(op.Id);
+    if(it!=m_ids.end()) return m_operations[it->second-1]==op?Result::Duplicate:Result::Conflict;
+    if(expected!=Current()||expected.Revision>=UINT32_MAX-1) return Result::Conflict;
+    try
+    {
+        if(!m_writer) m_writer=std::make_shared<Writer>(m_root,m_campaign,expected.Revision);
+        if(!m_writer->HasRoom()) return Result::StorageError;
+        auto record=Encode(op,expected);
+        const auto result=Accept(expected.Revision+1,record,false);
+        if(result!=Result::Committed) return result;
+        m_writer->Enqueue(expected.Revision+1,record);
+        return Result::Accepted; // not a durable acknowledgement
+    }
+    catch (...) {m_ready=false;return Result::StorageError;}
 }
 Result Journal::Import(uint32_t revision, std::string_view record)
 {
     if (!m_ready) return Result::Invalid;
+    // Replicas never use the deferred writer. Reject accidental mixing.
+    if(m_writer) return Result::Invalid;
     return Accept(revision,record,true);
 }
 Result Journal::ImportExpected(Head previous, Head target, std::string_view record)

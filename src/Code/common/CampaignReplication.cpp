@@ -13,7 +13,8 @@ Reply Serve(const CampaignJournal::Journal& journal, uint64_t campaign, std::str
     reply.Campaign=request.Campaign; reply.Nonce=request.Nonce; reply.Base=request.Base;
     if (!request.Nonce || !request.Campaign || request.Campaign!=campaign || request.Profile!=profile || !journal.Ready())
         return reply;
-    const auto head=journal.Current();
+    const auto head=journal.DurableCurrent();
+    if(request.Base.Revision>head.Revision) {reply.State=Status::Conflict;return reply;}
     const auto known=journal.At(request.Base.Revision);
     if (!known || *known!=request.Base)
     {

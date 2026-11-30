@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,13 +26,24 @@ struct Operation
     std::string Payload;
     bool operator==(const Operation&) const = default;
 };
-enum class Result { Committed, Duplicate, Conflict, Invalid, StorageError };
+enum class Result { Committed, Duplicate, Conflict, Invalid, StorageError, Accepted };
 class Journal
 {
 public:
+    Journal() = default;
+    Journal(const Journal&) = delete;
+    Journal& operator=(const Journal&) = delete;
+    Journal(Journal&&) noexcept = default;
+    Journal& operator=(Journal&&) noexcept = default;
     // Explicit creation only. Opening a missing or corrupted existing history fails.
     bool Open(const std::filesystem::path& root, uint64_t campaign, std::string_view profile, bool create);
+    // Current includes accepted live progress; only DurableCurrent/At/Export
+    // may be used for replication and durable save identity.
     Head Current() const;
+    Head DurableCurrent() const;
+    bool FlushPending();
+    bool PendingStorageError() const;
+    Result AppendDeferred(Head expected, const Operation& op);
     const Operation* Find(const std::string& id) const;
     std::optional<Head> At(uint32_t revision) const;
     Result Append(Head expected, const Operation& op);
@@ -51,5 +63,7 @@ private:
     std::vector<Head> m_heads;
     std::map<std::string, uint32_t> m_ids;
     bool m_ready{};
+    struct Writer;
+    std::shared_ptr<Writer> m_writer;
 };
 }

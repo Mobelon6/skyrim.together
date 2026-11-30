@@ -7,6 +7,9 @@ test=r"""
 #include <cassert>
 #include <filesystem>
 #include <string>
+#include <fstream>
+#include <chrono>
+#include <thread>
 using namespace CampaignReplication;
 using CampaignJournal::Result;
 namespace fs=std::filesystem;
@@ -43,6 +46,38 @@ int main(int argc,char** argv)
     assert(other.Append(other.Current(),{"different","trade","branch"})==Result::Committed);
     p.Nonce=7;p.Base=other.Current();r=Serve(h,71,"profile",p);
     assert(r.State==Status::Conflict&&r.Row.empty());
+    // Block the first row on disk, without blocking acceptance of ordinary
+    // progress. No replica or strict transaction can skip the missing prefix.
+    CampaignJournal::Journal live,mirror;
+    assert(live.Open(root/"live",99,"profile",true));
+    assert(mirror.Open(root/"mirror",99,"profile",true));
+    const auto genesis=live.Current();
+    const auto blocked=root/"live"/"99"/"2.tsv";
+    std::ofstream(blocked)<<"conflict";
+    assert(live.AppendDeferred(genesis,{"stage1","quest-progress-v1","stage 10"})==Result::Accepted);
+    assert(live.AppendDeferred(live.Current(),{"stage2","quest-progress-v1","stage 20"})==Result::Accepted);
+    assert(live.Current().Revision==2&&live.DurableCurrent()==genesis);
+    assert(!live.At(1)&&!live.Export(1));
+    assert(live.AppendDeferred(live.Current(),{"item","trade","item"})==Result::Invalid);
+    assert(!live.FlushPending()&&live.PendingStorageError());
+    assert(live.Append(live.Current(),{"trade","trade","protected"})==Result::StorageError);
+    Pull pending{99,1,"profile",genesis};
+    auto pendingReply=Serve(live,99,"profile",pending);
+    assert(pendingReply.State==Status::Current&&pendingReply.Total==0);
+    fs::remove(blocked);
+    for(int i=0;i<80&&live.DurableCurrent().Revision!=2;++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    assert(live.FlushPending()&&live.DurableCurrent()==live.Current());
+    assert(live.Append(live.Current(),{"trade","trade","protected"})==Result::Committed);
+    assert(live.DurableCurrent().Revision==3);
+    for(unsigned i=1;i<=3;++i)
+    {
+        pending.Nonce++;pending.Base=mirror.Current();
+        auto reply=Serve(live,99,"profile",pending);
+        assert(reply.Target.Revision==i&&Receive(mirror,pending,reply)==Result::Committed);
+    }
+    CampaignJournal::Journal reopened;
+    assert(reopened.Open(root/"live",99,"profile",false)&&reopened.Current()==live.Current());
     // Separate automatic campaigns under the installation's Campaigns directory.
     Link a,b,c;
     const auto base=root/"Campaigns";
@@ -61,6 +96,6 @@ int main(int argc,char** argv)
 with tempfile.TemporaryDirectory() as folder:
     src=Path(folder,"replication.cpp");src.write_text(test)
     exe=Path(folder,"test")
-    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-I",str(common),str(common/"CampaignReplication.cpp"),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(src),"-o",str(exe)],check=True)
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-I",str(common),str(common/"CampaignReplication.cpp"),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe),folder],check=True)
 print("PASS campaign replication, interruption, stale reply, corruption, wrong identity, divergence")
