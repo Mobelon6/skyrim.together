@@ -595,12 +595,16 @@ bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedS
         const auto identity=Current(world);
         if (!identity || stream!=identity->Save.Campaign) return false;
         TradeLedger view(campaignLink.Journal,stream);
-        const bool matches=view.MatchesReceipt(std::to_string(identity->Save.Character),savedStream,cursor,receipt,
-                                   std::string(plugin),base,count,before,std::string(variant),rescueFall);
-        // Keep the durable validation, but wake replication when a receipt
-        // arrives before its journal row. The in-flight nonce guard remains.
-        if (!matches) nextPull={};
-        return matches;
+        // OnTrade has already checked the authenticated campaign/character.
+        // Automatic servers send Receipt only from the committed TradeLedger.
+        // Use that confirmation directly while the replica catches up; an
+        // already replicated conflicting row still rejects the operation.
+        const auto user=std::to_string(identity->Save.Character);
+        const auto item=std::string(plugin),properties=std::string(variant);
+        const bool replicated=view.MatchesReceipt(user,savedStream,cursor,receipt,item,base,count,before,properties,rescueFall);
+        if (replicated) return true;
+        nextPull={};
+        return Automatic()&&view.AcceptServerReceipt(user,savedStream,cursor,receipt,item,base,count,before,properties,rescueFall);
     }
     catch (...) { return false; }
 }

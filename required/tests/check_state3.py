@@ -2360,6 +2360,34 @@ assert 'static_cast<uint32_t>(ledger.History(Name(*other)).size())' in shared_tr
 assert 'static_cast<uint32_t>(ledger.History(Name(peer)).size())' in shared_trade_server
 assert 'ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(peer))' in shared_trade_server
 assert 'peerActivation={form,id,fall,Clock::now()+5s}' in shared_trade_client
+assert 'glm::distance(glm::vec3(player->position),glm::vec3(target->position))' in shared_trade_client
+run('durable server receipt before asynchronous replica catch-up',headers+'''
+#include <TradeLedger.h>
+#include <filesystem>
+int main(){
+ const auto root=std::filesystem::temp_directory_path()/"stm-server-receipt-before-pull";
+ std::filesystem::remove_all(root);
+ CampaignJournal::Journal server,client;
+ assert(server.Open(root/"server",99,"test",true));
+ assert(client.Open(root/"client",99,"test",true));
+ TradeLedger authority(server,99);assert(authority.Stream()==99);
+ assert(authority.Commit({"11","22","skyrim.esm",400,-1,3},0));
+ TradeLedger stale(client,99);
+ assert(!stale.MatchesReceipt("11",0,0,1,"skyrim.esm",400,-1,3));
+ assert(stale.AcceptServerReceipt("11",0,0,1,"skyrim.esm",400,-1,3,"",0));
+ assert(!stale.AcceptServerReceipt("11",98,0,1,"skyrim.esm",400,-1,3,"",0));
+ assert(!stale.AcceptServerReceipt("11",0,0,2,"skyrim.esm",400,-1,3,"",0));
+ assert(!stale.AcceptServerReceipt("11",0,0,1,"skyrim.esm",400,-4,3,"",0));
+ assert(!stale.AcceptServerReceipt("11",0,0,1,"skyrim.esm",400,-1,-1,"",0));
+ assert(client.Append(client.Current(),server.Operations().back())==CampaignJournal::Result::Committed);
+ TradeLedger caughtUp(client,99);
+ assert(caughtUp.AcceptServerReceipt("11",0,0,1,"skyrim.esm",400,-1,3,"",0));
+ assert(!caughtUp.AcceptServerReceipt("11",0,0,1,"skyrim.esm",401,-1,3,"",0));
+ assert(!caughtUp.AcceptServerReceipt("11",0,0,1,"skyrim.esm",400,-1,4,"",0));
+ std::filesystem::remove_all(root);
+}
+''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
+
 witness_capture=extract('client/Services/Generic/QuestJournal.cpp',
     'void CampaignAccess::RememberRecoveryWitness(', 'uint32_t CampaignAccess::HomeScope(')
 assert 'ReadSave(world,*credential,false)' in witness_capture and '*stamp!=authRequested' in witness_capture

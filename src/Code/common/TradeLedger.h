@@ -166,6 +166,23 @@ public:
         const auto& r=accounts[user][receipt-1];
         return r.plugin==plugin && r.base==base && r.count==count && r.before==before && r.variant==variant && r.rescueFall==rescueFall;
     }
+    // Only for a Receipt received from the admitted authoritative server.
+    // The server emits this row from its ledger after strict Store succeeds.
+    // Local replication can lag, but may never contradict the receipt.
+    bool AcceptServerReceipt(const std::string& user,uint64_t savedStream,uint32_t cursor,uint32_t receipt,
+        const std::string& plugin,uint32_t base,int count,int64_t before,const std::string& variant,uint32_t rescueFall)
+    {
+        if (!authority || user.empty() || !Stream() || (savedStream && savedStream!=stream) ||
+            (!savedStream && cursor) || cursor>=0xFFFFFE || receipt!=cursor+1 ||
+            plugin.empty() || !base || !count || std::abs(static_cast<long long>(count))>9999 ||
+            before<0 || !ValidCounts(Row{user,"",plugin,base,count,before,false,variant,rescueFall})) return false;
+        // Already replicated rows must match exactly, including their cursor.
+        if (receipt<=accounts[user].size())
+            return MatchesReceipt(user,savedStream,cursor,receipt,plugin,base,count,before,variant,rescueFall);
+        // The server has independently checked this wallet cursor and the
+        // actual durable row. Do not wait for unrelated campaign rows.
+        return true;
+    }
     // This is a pure precondition check for a receipt whose cursor is not yet
     // applied. Never infer application from a matching after-count alone.
     static bool CanApply(const Row& row,int64_t current)

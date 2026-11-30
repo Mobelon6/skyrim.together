@@ -2948,7 +2948,7 @@ void OverlayService::UpdateTrade() noexcept
         if(session||rescueRequest.Fall||m_active||sharedOpening||HomeGuestSave::Busy()||
             !CampaignAccess::TradeEnabled()||!player||player->actorState.IsBleedingOut()||!target||
             TradePeer(a.Form)!=a.Peer||!sameFall||target->GetParentCellEx()!=player->GetParentCellEx()||
-            glm::distance(player->position,target->position)>(a.Fall?250.f:420.f))
+            glm::distance(glm::vec3(player->position),glm::vec3(target->position))>(a.Fall?250.f:420.f))
             peerActivation={};
         else if(Clock::now()>=a.Until)
         {
