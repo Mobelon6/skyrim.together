@@ -2013,7 +2013,7 @@ assert 'CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Di
 # HOME-01: actual durable per-house authorization and confirmation.
 # Real journal append/read/reopen; not a model of Papyrus execution.
 run('city house purchase journal serializes one buyer per original house',headers+'''
-#include <HomeCityPurchase.h>
+#include <HomeRoomChoice.h>
 #include <filesystem>
 namespace City=HomeCityPurchase;
 int main(){
@@ -2053,7 +2053,20 @@ int main(){
  assert(!City::Publish(j,{decor.Cell,d->Revision,300,22,City::Action::Confirm}));
  assert(!City::Publish(j,{a.Cell,owned->Revision,5000,22,City::Action::Reserve}));
  assert(!City::Publish(j,{a.Cell,s->Revision,5000,11,City::Action::Confirm}));
+ const auto& room=HomeRoomChoice::Rooms[0];
+ assert(!HomeRoomChoice::Publish(j,HomeRoomChoice::Rooms[1],0,true));
+ assert(HomeRoomChoice::Publish(j,room,0,true));
+ const auto first=HomeRoomChoice::Read(j,room);
+ assert(first.Child&&first.Revision);
+ assert(HomeRoomChoice::Publish(j,room,first.Revision,false));
+ const auto second=HomeRoomChoice::Read(j,room);
+ assert(!second.Child&&second.Revision>first.Revision);
+ assert(!HomeRoomChoice::Publish(j,room,first.Revision,true));
+ assert(HomeRoomChoice::Publish(j,room,first.Revision,false));
+ assert(j.Current().Revision==second.Revision);
  CampaignJournal::Journal reload;assert(reload.Open(root,17,"test",false));
+ auto latest=HomeRoomChoice::Read(reload,room);
+ assert(!latest.Child&&latest.Revision==second.Revision);
  auto restored=City::Read(reload,a.Cell);assert(restored&&restored->Status==City::Phase::Purchased&&restored->Buyer==11);
  assert(City::Read(reload,decor.Cell)->Status==City::Phase::Purchased&&City::Read(reload,decor.Cell)->Buyer==22);
  assert(City::Read(reload,next.Cell)->Status==City::Phase::Reserved);

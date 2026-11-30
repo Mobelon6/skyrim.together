@@ -38,5 +38,10 @@ uint32_t ChargeContext() noexcept;
 bool SkipCharge(uint32_t cell) noexcept;
 void ObservedDebit(uint32_t cell,uint32_t amount,uint64_t epoch) noexcept;
 bool DeferPurchase(uint32_t quest,uint32_t info,uint32_t target) noexcept;
+// Bit 0: child room enabled, bit 1: alternative enabled.
+std::optional<uint8_t> RoomMarkers(uint32_t cell) noexcept;
+bool ReplayRoom(uint32_t cell,bool child) noexcept;
+void ReconcileRooms(World& world);
+void ObservedRoom(uint32_t cell,bool child,uint64_t epoch);
 bool Busy() noexcept;
 }

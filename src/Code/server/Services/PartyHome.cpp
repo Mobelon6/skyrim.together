@@ -1,3 +1,4 @@
+#include <HomeRoomChoice.h>
 #include <GameServer.h>
 #include <World.h>
 #include <Game/Player.h>
@@ -275,6 +276,15 @@ void OverlayService::OnHome(const PacketEvent<RequestPartyHome>& packet) noexcep
             // Purchases also accept canonical plot+room operation keys.
             // All other home routes still require an original FormKey.
             const bool shared=HomeEstateConstruction::SharedMode();
+            if(e.AccessOp==HomeRoomChoice::Operation)
+            {
+                const auto* room=HomeRoomChoice::Find(e.House);
+                if(shared&&room&&e.Root.empty()&&e.Visible.empty()&&!e.AccessGuest&&e.AccessRight<=1&&
+                    !e.SnapshotDigest&&!e.SnapshotPart&&!e.SnapshotParts&&owner->GetCharacter()&&
+                    m_world.GetPartyService().GetPlayerParty(owner)&&CampaignAccess::Character(*owner)==e.Character)
+                    HomeRoomChoice::Publish(link.Journal,*room,e.AccessRevision,e.AccessRight!=0);
+                return;
+            }
             if(e.AccessOp==HomeStewardArrival::Operation)
             {if(shared)StewardPresence(m_world,*owner,e);return;}
             if (e.AccessOp==HomeCityPurchase::Operation)

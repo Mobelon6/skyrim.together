@@ -23,7 +23,7 @@
 #include <Services/QuestPhysicalStageClient.h>
 #include <AI/Movement/PlayerControls.h>
 #include <Games/Memory.h>
-#include <HomeCityPurchase.h>
+#include <HomeRoomChoice.h>
 #include <HomeLumber.h>
 #include <Games/Overrides.h>
 #include <Forms/TESBoundObject.h>
@@ -812,6 +812,31 @@ void* ExteriorObject(BSScript::IObjectHandlePolicy* policy,const BSScript::Varia
     const auto handle=object?object->GetHandle():0;
     return policy&&handle&&policy->HandleIsType(type,handle)&&policy->IsHandleObjectAvailable(handle)?
         policy->GetObjectForHandle(type,handle):nullptr;
+}
+// Only a real dialogue fragment calling the installed adoption helper may
+// publish. A direct replay has no TopicInfo parent.
+const HomeRoomChoice::Room* PurchasedRoom(const void* function,void* argument,bool& child)
+{
+    if(!argument||(function!=physicalNatives[0].load()&&function!=physicalNatives[1].load()))return nullptr;
+    auto* stack=*static_cast<DragonStackView**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* helper=native?native->Previous:nullptr;
+    auto* topic=helper?helper->Previous:nullptr;
+    if(!topic||!helper->Parent||topic->Parent!=helper->Parent||native->Parent!=helper->Parent||
+        !topic->Function||!helper->Function||helper->Function->GetParamCount()!=0)return nullptr;
+    const auto* script=helper->Function->GetObjectTypeName().AsAscii();
+    const auto* method=helper->Function->GetName().AsAscii();
+    if(!script||!method||_stricmp(script,HomeRoomChoice::Script))return nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    if(!policy||!ExteriorObject(policy,&topic->Self,0x4C)||
+        ExteriorObject(policy,&helper->Self,questFormType)!=HouseQuest()||!HouseQuest())return nullptr;
+    for(const auto& room:HomeRoomChoice::Rooms)
+        for(bool desired:{false,true})
+            if(!_stricmp(method,HomeRoomChoice::Method(room,desired).c_str()))
+            {child=desired;return &room;}
+    return nullptr;
 }
 std::optional<ExteriorObservation> ObserveExteriorNative(BSScript::NativeFunctionBase* function,void* argument)
 {
@@ -1781,6 +1806,42 @@ std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept
     try{StewardMasterBinding b;return StewardMaster(b)?ReadStewardRevision(b):std::nullopt;}
     catch(...){return {};}
 }
+std::optional<uint8_t> CityHomeClient::RoomMarkers(uint32_t cell) noexcept
+{
+    const auto* room=HomeRoomChoice::Find(cell);
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto h=HouseHandle(vm,HouseQuest());
+    BoundScript bound;
+    if(!room||!h||!vm->FindBoundObject(h,HomeRoomChoice::Script,bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=h)return {};
+    uint8_t bits=0,mask=1;
+    for(const auto* property:{room->Child,room->Alternative})
+    {
+        BSScript::Variable value;
+        if(!vm->GetPropertyValue(bound.Value,property,value))return {};
+        auto* ref=static_cast<TESObjectREFR*>(ExteriorObject(vm->GetObjectHandlePolicy(),&value,61));
+        if(!ref||ref->IsDeleted()||ref->IsTemporary())return {};
+        if(!ref->IsDisabled())bits|=mask;
+        mask<<=1;
+    }
+    return bits;
+}
+bool CityHomeClient::ReplayRoom(uint32_t cell,bool child) noexcept
+{
+    const auto* room=HomeRoomChoice::Find(cell);
+    if(!room||!RoomMarkers(cell).has_value()||ReadNative(cell)!=Local::Owned)return false;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto h=HouseHandle(vm,HouseQuest());
+    if(!h)return false;
+    BSFixedString scope(HomeRoomChoice::Script),method(HomeRoomChoice::Method(*room,child).c_str());
+    auto* storage=Memory::Allocate(sizeof(EmptyHouseArguments));
+    if(!storage)return false;
+    auto* args=::new(storage) EmptyHouseArguments;
+    void* callback=nullptr;
+    return vm->DispatchMethodCall2(h,scope,method,args,callback);
+}
 CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step& step) noexcept
 {
     try
@@ -2202,6 +2263,9 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
             }
         }
     }
+    bool childRoom=false;
+    const auto* room=PurchasedRoom(apThis,stackArgument,childRoom);
+    const auto roomEpoch=room?ScriptedTravelEpoch():0;
     std::optional<PhysicalCall> physical;
     try {physical=ObservePhysicalCall(apThis,stackArgument);} catch (...) {}
     std::optional<ExteriorObservation> exterior;
@@ -2232,6 +2296,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
         }
     }
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
+    if(room&&World::Exists()&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
+        World::Get().GetRunner().Queue([cell=room->Cell,childRoom,roomEpoch]{CityHomeClient::ObservedRoom(cell,childRoom,roomEpoch);});
     stewardInventory.reset();
     if(physical&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         ObserveQuestPhysicalEffect(physical->Form,physical->Instance,physical->Stage,physical->Effect,physical->Epoch);
@@ -2329,6 +2395,8 @@ uint32_t CityHomeClient::StewardOperation(uint32_t,uint32_t) noexcept {return 0;
 std::optional<uint32_t> CityHomeClient::StewardLocation() noexcept {return {};}
 bool CityHomeClient::EstateStorageCandidate(uint32_t,TESObjectREFR*) noexcept {return false;}
 std::optional<uint32_t> CityHomeClient::StewardRevision() noexcept {return {};}
+std::optional<uint8_t> CityHomeClient::RoomMarkers(uint32_t) noexcept {return {};}
+bool CityHomeClient::ReplayRoom(uint32_t,bool) noexcept {return false;}
 CityHomeClient::TifDispatch CityHomeClient::DispatchSteward(const HomeStewardArrival::Step&) noexcept {return TifDispatch::Unavailable;}
 CityHomeClient::Local CityHomeClient::ReadNative(uint32_t) noexcept {return Local::Unknown;}
 bool CityHomeClient::DispatchNative(uint32_t) noexcept {return false;}

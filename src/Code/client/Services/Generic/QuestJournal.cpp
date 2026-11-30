@@ -1,3 +1,4 @@
+#include <Services/CityHomeClient.h>
 #include <TiltedOnlinePCH.h>
 #include <World.h>
 #include <Services/QuestService.h>
@@ -256,6 +257,12 @@ std::optional<HomeCityPurchase::State> CampaignAccess::CityHome(uint64_t campaig
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign) return {};
     return HomeCityPurchase::Read(campaignLink.Journal,cell);
+}
+
+std::optional<HomeRoomChoice::State> CampaignAccess::RoomChoice(uint64_t campaign,const HomeRoomChoice::Room& room)
+{
+    if(Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign)return {};
+    return HomeRoomChoice::Read(campaignLink.Journal,room);
 }
 
 std::optional<HomeLumber::State> CampaignAccess::Lumber(uint64_t campaign)
@@ -1989,6 +1996,7 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
             // Only after the server confirmed the complete prefix for this save.
             try
             {
+                CityHomeClient::ReconcileRooms(m_world);
                 ApplySharedDragonGrants(m_world,campaignLink.Journal,stamp->Character);
                 UpdateUniqueRewards(m_world,*stamp);
                 UpdateKeywordRewards(m_world,*stamp);

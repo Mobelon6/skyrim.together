@@ -2126,6 +2126,58 @@ bool CityPurchaseEffects(const CityPending& p,const City::House& house)
     // not two contributions. Shared stock mutations are a separate step.
     return !house.EstateQuest||(p.PlotDone&&p.LogsBefore>=0&&CityLogs()==p.LogsBefore+City::InitialPlotLogs);
 }
+struct ObservedRoomChoice
+{
+    uint64_t Campaign{},Character{},Epoch{};
+    uint32_t Expected{};
+    bool Child{};
+    Clock::time_point Until{};
+};
+std::map<uint32_t,ObservedRoomChoice> observedRooms;
+std::map<uint32_t,uint32_t> replayedRooms;
+uint64_t roomEpoch{},roomCampaign{},roomCharacter{};
+void UpdateRoomChoices(World& world,const CampaignAccess::Identity& id)
+{
+    const auto epoch=ScriptedTravelEpoch();
+    if(epoch!=roomEpoch||roomCampaign!=id.Save.Campaign||roomCharacter!=id.Save.Character)
+    {
+        replayedRooms.clear();
+        roomEpoch=epoch;roomCampaign=id.Save.Campaign;roomCharacter=id.Save.Character;
+    }
+    for(const auto& room:HomeRoomChoice::Rooms)
+    {
+        auto state=CampaignAccess::RoomChoice(id.Save.Campaign,room);
+        if(!state)continue;
+        auto it=observedRooms.find(room.Cell);
+        if(it!=observedRooms.end())
+        {
+            const auto pending=it->second;
+            if(pending.Campaign==id.Save.Campaign&&pending.Character==id.Save.Character&&pending.Epoch==epoch&&
+                pending.Expected==state->Revision&&Clock::now()<pending.Until)
+            {
+                if(CityHomeClient::RoomMarkers(room.Cell)!=(pending.Child?1:2))continue;
+                if(!state->Revision||state->Child!=pending.Child)
+                {
+                    RequestPartyHome request;auto& e=request.Event;
+                    e.Campaign=id.Save.Campaign;e.Character=id.Save.Character;e.SaveRevision=id.Save.Applied.Revision;
+                    e.SaveTag=id.Save.Applied.Tag;e.Profile=id.Profile.c_str();e.Credential=id.Credential.Secret.c_str();
+                    e.AccessOp=HomeRoomChoice::Operation;e.House=room.Cell;
+                    e.AccessRevision=state->Revision;e.AccessRight=pending.Child?1:0;
+                    world.GetTransport().Send(request);
+                    continue;
+                }
+            }
+            observedRooms.erase(it);
+        }
+        if(!state->Revision||replayedRooms[room.Cell]==state->Revision)continue;
+        const auto markers=CityHomeClient::RoomMarkers(room.Cell);
+        if(!markers||*markers==(state->Child?1:2))continue;
+        if(CityHomeClient::ReadNative(room.Cell)!=CityHomeClient::Local::Owned)continue;
+        replayedRooms[room.Cell]=state->Revision;
+        if(!CityHomeClient::ReplayRoom(room.Cell,state->Child))
+            spdlog::warn("STM room replacement dispatch failed for house {:X} revision {}",room.Cell,state->Revision);
+    }
+}
 bool SendCity(World& world,const CampaignAccess::Identity& id,const City::State& state,
     uint32_t cell,uint32_t cost,City::Action action)
 {
@@ -2664,6 +2716,23 @@ void CityHomeClient::ObservedDebit(uint32_t cell,uint32_t amount,uint64_t epoch)
     RefreshCityEpoch();
     if(epoch==cityEpoch&&cityPending.Started&&cityPending.Cell==cell&&amount<=UINT32_MAX-cityPending.Paid)
         cityPending.Paid+=amount;
+}
+void CityHomeClient::ReconcileRooms(World& world)
+{
+    if(!HomeEstateConstruction::SharedMode()||world.IsLoadingSave()||!world.GetPartyService().IsInParty())return;
+    const auto identity=CampaignAccess::Current(world);
+    if(identity)UpdateRoomChoices(world,*identity);
+}
+void CityHomeClient::ObservedRoom(uint32_t cell,bool child,uint64_t epoch)
+{
+    if(epoch!=ScriptedTravelEpoch()||!HomeEstateConstruction::SharedMode()||!World::Exists())return;
+    auto& world=World::Get();
+    if(world.IsLoadingSave()||!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty())return;
+    const auto id=CampaignAccess::Current(world);
+    const auto* room=HomeRoomChoice::Find(cell);
+    if(!id||!room)return;
+    const auto state=CampaignAccess::RoomChoice(id->Save.Campaign,*room);
+    if(state)observedRooms[cell]={id->Save.Campaign,id->Save.Character,epoch,state->Revision,child,Clock::now()+30s};
 }
 uint32_t CityHomeClient::RuntimeInfo(uint32_t operation) noexcept
 {

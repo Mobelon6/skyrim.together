@@ -7,7 +7,7 @@
 #include <HomeObjects.h>
 #include <HomePlacement.h>
 #include <HomeEstateConstruction.h>
-#include <HomeCityPurchase.h>
+#include <HomeRoomChoice.h>
 #include <HomeLumber.h>
 #include <HomeSharedStorage.h>
 struct World;
@@ -39,6 +39,7 @@ std::optional<std::vector<HomePlacement::Stack>> HomePlacements(uint64_t campaig
 std::optional<HomeEstateConstruction::Record> EstateConstruction(uint64_t campaign,uint64_t owner,const std::string& plot);
 std::optional<HomeEstateConstruction::Record> SharedEstateConstruction(uint64_t campaign,const std::string& plot);
 std::optional<HomeCityPurchase::State> CityHome(uint64_t campaign,uint32_t cell);
+std::optional<HomeRoomChoice::State> RoomChoice(uint64_t campaign,const HomeRoomChoice::Room& room);
 std::optional<HomeLumber::State> Lumber(uint64_t campaign);
 bool NativeSharedCityHome(uint32_t cell);
 bool NativeSharedStorage(const HomeSharedStorage::Address&);
