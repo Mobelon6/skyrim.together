@@ -3,6 +3,7 @@
 
 #include <World.h>
 #include <Events/PapyrusFunctionRegisterEvent.h>
+#include <Services/PapyrusService.h>
 #include <Forms/TESForm.h>
 #include <Misc/GameVM.h>
 #include <Actor.h>
@@ -2481,11 +2482,13 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         teachWordAddress=apFunction->usesLongSignature<=1?apFunction->functionAddress:nullptr;
         teachWordLong=apFunction->usesLongSignature==1;
     }
-    auto& runner = World::Get().GetRunner();
-
-    PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(), apFunction->typeName.AsAscii(), apFunction->functionAddress);
-
-    runner.Trigger(std::move(event));
+    // Registration is an engine event, not a gameplay event. AI/job threads can
+    // invoke a callback before the main-thread runner drains its queue.
+    if (apFunction && apFunction->functionName.AsAscii() && apFunction->typeName.AsAscii())
+    {
+        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(), apFunction->typeName.AsAscii(), apFunction->functionAddress);
+        PapyrusService::HandlePapyrusFunctionEvent(event);
+    }
 
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
 }

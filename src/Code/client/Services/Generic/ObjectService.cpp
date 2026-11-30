@@ -304,6 +304,11 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     if (!m_transport.IsConnected() || LocalPhysicalActivation(acEvent.pObject))
         return;
 
+    // An unavailable Papyrus state is not evidence that two doors agree.
+    if (acEvent.pObject->baseForm && acEvent.pObject->baseForm->formType == FormType::Door &&
+        acEvent.PreActivationOpenState == TESObjectREFR::kNone)
+        return;
+
     if (Lock* pLock = acEvent.pObject->GetLock())
     {
         if (pLock->flags & 0xFF)
@@ -375,7 +380,8 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         auto remotePreActivationState = static_cast<TESObjectREFR::OpenState>(acMessage.PreActivationOpenState);
         TESObjectREFR::OpenState localState = pObject->GetOpenState();
 
-        if (remotePreActivationState != localState)
+        if (localState == TESObjectREFR::kNone || remotePreActivationState == TESObjectREFR::kNone ||
+            remotePreActivationState != localState)
         {
             // The doors are unsynced at this point. If we'll Activate the one on our side
             // it'll just continue to be unsynced (open remotely, closed locally and vice versa)
