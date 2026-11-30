@@ -1281,7 +1281,7 @@ template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
 struct Lock{bool locked=false;int lockLevel=0;bool IsLocked(){return locked;}void SetLock(bool b){locked=b;}};
 struct Actor{};
 struct TESObjectREFR:TESForm{
- enum OpenState{kClosed,kOpen};
+ enum OpenState{kNone=0,kOpen,kOpening,kClosed,kClosing};
  TESForm base{};TESForm* baseForm=&base;TESObjectCELL cell;Lock lock;
  bool hasLock=false;int lockChanges=0,activations=0;OpenState state=kClosed;Actor* activator{};
  TESObjectCELL* GetParentCellEx(){return &cell;}
@@ -1323,6 +1323,12 @@ int main(){
  svc.OnActivateNotify({1,2,TESObjectREFR::kOpen});
  assert(door.state==TESObjectREFR::kClosed&&door.activations==2);
  svc.OnActivateNotify({1,3,TESObjectREFR::kClosed});assert(door.activations==2);
+ // Missing native state must not be interpreted as matching peer state.
+ door.state=TESObjectREFR::kNone;
+ svc.OnActivateNotify({1,2,TESObjectREFR::kNone});assert(door.activations==2);
+ svc.OnActivateNotify({1,2,TESObjectREFR::kClosed});assert(door.activations==2);
+ door.state=TESObjectREFR::kClosed;
+ svc.OnActivateNotify({1,2,TESObjectREFR::kNone});assert(door.activations==2);
  svc.OnLockChangeNotify({1,true,50});
  assert(door.hasLock&&door.lock.locked&&door.lock.lockLevel==50&&door.lockChanges==1);
  svc.OnLockChangeNotify({1,false,50});assert(!door.lock.locked&&door.lockChanges==2);
