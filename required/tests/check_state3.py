@@ -2332,6 +2332,40 @@ assert 'TradeOp::HomeStockNeeded' in shared_trade_client and 'TradeOp::HomeStock
 assert 'u.Data.Complete()' in shared_trade_server
 assert 'NativeTrade::IsSharedContainer(pObject)) continue;' in (code/'client/Services/Generic/ObjectService.cpp').read_text()
 
+# An authoritative invitation/open is not tied to the last idle wallet poll.
+# The same actual local cursor and stream must still match, and a pending
+# native mutation or uncertain receipt can never be bypassed.
+adopt_peer_ready=extract('client/Services/Generic/PartyTrade.cpp',
+    'bool AdoptPeerSessionReady(', 'bool SendPeerActivation(')
+run('peer trade admission uses authoritative cursor without stale poll',headers+'''
+struct Wallet {uint64_t stream{};uint32_t cursor{};uint64_t Stream()const{return stream;}uint32_t Cursor()const{return cursor;}};
+struct PartyTrade {uint64_t Stream{};uint32_t Cursor{};};
+bool receiptFailure{},nativeAwaiting{},walletReady{};
+uint32_t readyCursor{},lastConflict{};
+uint64_t readyStream{};
+'''+adopt_peer_ready+'''
+int main(){
+ Wallet w{71,3};
+ assert(AdoptPeerSessionReady(w,{71,3})&&walletReady&&readyCursor==3&&readyStream==71);
+ walletReady=false;
+ assert(!AdoptPeerSessionReady(w,{71,2})&&!walletReady);
+ assert(!AdoptPeerSessionReady(w,{72,3})&&!walletReady);
+ assert(!AdoptPeerSessionReady(w,{0,3})&&!walletReady);
+ nativeAwaiting=true;assert(!AdoptPeerSessionReady(w,{71,3})&&!walletReady);
+ nativeAwaiting=false;receiptFailure=true;assert(!AdoptPeerSessionReady(w,{71,3})&&!walletReady);
+ receiptFailure=false;assert(AdoptPeerSessionReady({0,0},{71,0}));
+}
+''')
+assert 'static_cast<uint32_t>(ledger.History(Name(*other)).size())' in shared_trade_server
+assert 'static_cast<uint32_t>(ledger.History(Name(peer)).size())' in shared_trade_server
+assert 'ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(peer))' in shared_trade_server
+assert 'peerActivation={form,id,fall,Clock::now()+5s}' in shared_trade_client
+witness_capture=extract('client/Services/Generic/QuestJournal.cpp',
+    'void CampaignAccess::RememberRecoveryWitness(', 'uint32_t CampaignAccess::HomeScope(')
+assert 'ReadSave(world,*credential,false)' in witness_capture and '*stamp!=authRequested' in witness_capture
+assert 'LocalIdentity(world)' not in witness_capture
+
+
 
 run('large initial shared stock: chunk assembly, interrupted publication, existing receipt and restart',headers+'''
 #include <TradeLedger.h>

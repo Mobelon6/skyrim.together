@@ -132,6 +132,10 @@ void ResetNativeIntents()
 std::atomic_uint32_t proxyId{}, nativeToken{}, sharedTarget{}, rescueFall{};
 struct RescueRequest {uint32_t Peer{},Fall{};Clock::time_point Until{};};
 RescueRequest rescueRequest;
+// One native activation may wait briefly for an existing wallet refresh.
+// This is an intent, not an item transaction or a server reservation.
+struct PeerActivation {uint32_t Form{},Peer{},Fall{};Clock::time_point Until{};};
+PeerActivation peerActivation;
 struct RescueReceipt {uint64_t Stream{};uint32_t Cursor{},Fall{},Item{},Count{};int64_t Before{};uint32_t Session{};};
 RescueReceipt rescueReceipt;
 uint32_t sharedOpening{},innTarget{};
@@ -1355,6 +1359,26 @@ bool Ready(const Wallet& w)
 {
     return !receiptFailure && walletReady && !nativeAwaiting && readyCursor==w.Cursor() && (!w.Stream() || readyStream==w.Stream());
 }
+// A peer Offer/Open is issued only after the server checks outstanding
+// receipts for both accounts. Its actual cursor can replace an idle poll,
+// but cannot authorize a stale local ESS or bypass a pending mutation.
+bool AdoptPeerSessionReady(const Wallet& w,const PartyTrade& e)
+{
+    if(receiptFailure||nativeAwaiting||!e.Stream||e.Cursor!=w.Cursor()||
+        (w.Stream()&&w.Stream()!=e.Stream)) return false;
+    walletReady=true;readyCursor=e.Cursor;readyStream=e.Stream;lastConflict=UINT32_MAX;
+    return true;
+}
+bool SendPeerActivation(const Wallet& w,uint32_t id,uint32_t fall)
+{
+    if(fall)
+    {
+        if(!Send({TradeOp::RescueOpen,id,0,w.Cursor(),fall,w.Stream()})) return false;
+        rescueRequest={id,fall,Clock::now()+5s};
+        return true;
+    }
+    return Send({TradeOp::Invite,id,0,w.Cursor(),0,w.Stream()});
+}
 std::optional<int64_t> ReceiptCount(World& world,PlayerCharacter& player,const LocalItem& key,bool credit=false)
 {
     if (!UnambiguousBase(player,key.first)) return {};
@@ -2486,29 +2510,29 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
     if (id==UINT32_MAX) return false;
     auto& life = m_world.ctx().at<PlayerService>();
     if(auto* player=PlayerCharacter::Get();!player||player->actorState.IsBleedingOut())return true;
-    if (life.IsFallenPeer(id))
-    {
-        Wallet w;
-        if(!session&&!rescueRequest.Fall&&!m_active&&!sharedOpening&&w.Load(m_world)&&Ready(w))
-        {
-            const auto fall=life.FallenToken();
-            if(Send({TradeOp::RescueOpen,id,0,w.Cursor(),fall,w.Stream()}))
-                rescueRequest={id,fall,Clock::now()+5s};
-        }
-        else {pollAt={};Utils::ShowHudMessage("Лечение: дождитесь готовности обмена.");}
-        return true;
-    }
     Wallet w;
     if (receiptFailure) {Utils::ShowHudMessage("Обмен остановлен: загрузите сохранение до ошибки квитанции.");return true;}
     if (!CampaignAccess::TradeEnabled()) {Utils::ShowHudMessage("Обмен кампании отключён.");return true;}
-    if (!w.Load(m_world)) Utils::ShowHudMessage("Для обмена включите SkyrimCoopTrade.esp.");
-    else if (!Ready(w)) {pollAt={};Utils::ShowHudMessage("Обмен: проверка и восстановление квитанций.");}
-    else if (!session && !m_active) Send({TradeOp::Invite,id,0,w.Cursor(),0,w.Stream()});
+    if (!w.Load(m_world)) {Utils::ShowHudMessage("Не удалось прочитать данные обмена.");return true;}
+    if(session||rescueRequest.Fall||m_active||sharedOpening) return true;
+    const auto fallen=life.IsFallenPeer(id);
+    const auto fall=fallen?life.FallenToken():0u;
+    if(fallen&&!fall) return true;
+    if(Ready(w))
+    {
+        peerActivation={};
+        if(!SendPeerActivation(w,id,fall)) Utils::ShowHudMessage("Не удалось начать обмен.");
+    }
+    else
+    {
+        peerActivation={form,id,fall,Clock::now()+5s};
+        pollAt={}; // resume this exact activation when the wallet is ready
+    }
     return true;
 }
 void OverlayService::ClearTrade() noexcept
 {
-    rescueRequest={};rescueReceipt={};rescueFall.store(0);
+    peerActivation={};rescueRequest={};rescueReceipt={};rescueFall.store(0);
     nativeToken.store(0);
     ResetNativeIntents();takeAllRegistered=false;
     shadowCleanupPending=true;cleanupRetry={};
@@ -2525,7 +2549,7 @@ void OverlayService::ClearTrade() noexcept
 void OverlayService::RecheckTradeAfterLoad() noexcept
 {
     HomePlacementClient::Forget();
-    rescueReceipt={};rescueRequest={};
+    peerActivation={};rescueReceipt={};rescueRequest={};
     CancelSharedOpen();ResetSharedHud();
     ResetNativeIntents();
     shadowCleanupPending=true;cleanupRetry={};
@@ -2780,7 +2804,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             e.Session==rescueReceipt.Session&&e.Cursor==w.Cursor()&&
             rescueReceipt.Cursor==w.Cursor()+1)
             rescueReceipt={};
-        CancelSharedOpen();
+        peerActivation={};CancelSharedOpen();
         ResetNativeIntents();walletReady=false;pollAt={};
         Utils::ShowHudMessage(e.Text.empty()?"Сервер не подтвердил операцию обмена.":e.Text.c_str());return;
     }
@@ -2822,8 +2846,12 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
     {
         if(p->actorState.IsBleedingOut()|| (e.Count&&(e.Op!=TradeOp::Open||e.Item.BaseId||rescueRequest.Peer!=e.Peer||rescueRequest.Fall!=e.Count||Clock::now()>=rescueRequest.Until)))
         {Send({TradeOp::Close,e.Peer,e.Session});return;}
-        if (!Ready(w) || (session && session!=e.Session) || m_promptOpen || m_showingProgress || m_observerCamera || (GetActive() && !ownsUI))
+        if ((session && session!=e.Session) || m_promptOpen || m_showingProgress || m_observerCamera || (GetActive() && !ownsUI))
         {Send({TradeOp::Close,e.Peer,e.Session});return;}
+        const bool peerOpening=e.Op==TradeOp::Offer||(e.Op==TradeOp::Open&&e.Peer&&!e.Item.BaseId);
+        if(peerOpening?!AdoptPeerSessionReady(w,e):!Ready(w))
+        {Send({TradeOp::Close,e.Peer,e.Session});return;}
+        peerActivation={};
         if(e.Op==TradeOp::Open&&e.Item.BaseId)
         {
             const auto form=m_world.GetModSystem().GetGameId(e.Item);
@@ -2906,9 +2934,36 @@ void OverlayService::UpdateTrade() noexcept
     if (receiptFailure || !m_transport.IsOnline() || !m_inGame || !CampaignAccess::GameReady())
     {
         ShowChestHud(*this,HomeChestHud::Hidden,0);
-        CancelSharedOpen();walletReady=false;pollAt={};
+        peerActivation={};CancelSharedOpen();walletReady=false;pollAt={};
         if(innTarget&&session)ClearTrade();
         return;
+    }
+    if(peerActivation.Form)
+    {
+        const auto a=peerActivation;
+        auto* player=PlayerCharacter::Get();
+        auto* target=Cast<TESObjectREFR>(TESForm::GetById(a.Form));
+        auto& life=m_world.ctx().at<PlayerService>();
+        const bool sameFall=a.Fall?(life.IsFallenPeer(a.Peer)&&life.FallenToken()==a.Fall):!life.IsFallenPeer(a.Peer);
+        if(session||rescueRequest.Fall||m_active||sharedOpening||HomeGuestSave::Busy()||
+            !CampaignAccess::TradeEnabled()||!player||player->actorState.IsBleedingOut()||!target||
+            TradePeer(a.Form)!=a.Peer||!sameFall||target->GetParentCellEx()!=player->GetParentCellEx()||
+            glm::distance(player->position,target->position)>(a.Fall?250.f:420.f))
+            peerActivation={};
+        else if(Clock::now()>=a.Until)
+        {
+            peerActivation={};
+            Utils::ShowHudMessage("Обмен не начат: проверка имущества не завершилась.");
+        }
+        else
+        {
+            Wallet w;
+            if(w.Load(m_world)&&Ready(w))
+            {
+                peerActivation={};
+                if(!SendPeerActivation(w,a.Peer,a.Fall)) Utils::ShowHudMessage("Не удалось начать обмен.");
+            }
+        }
     }
     if(innPending&&!InnRentalClient::RentedRoom(Cast<TESObjectREFR>(TESForm::GetById(sharedOpening))))
         CancelSharedOpen();

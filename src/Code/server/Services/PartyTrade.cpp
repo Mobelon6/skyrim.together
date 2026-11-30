@@ -638,7 +638,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             do {if(!++serial)++serial;}while(sessions.count(serial)||homeSessions.count(serial));
             sessions[serial]={id,e.Peer,true,now+20s,user,Name(*other),e.Count,
                 uint64_t(p.GetConnectionId()),uint64_t(other->GetConnectionId())};
-            Send(p,{TradeOp::Open,e.Peer,serial,0,e.Count,uuid,{},other->GetUsername()});
+            Send(p,{TradeOp::Open,e.Peer,serial,e.Cursor,e.Count,uuid,{},other->GetUsername()});
             ShowStock(ledger,p,*other,serial);return;
         }
         if (e.Op==TradeOp::Invite)
@@ -650,7 +650,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             if (ActiveAccount(user) || ActiveAccount(Name(*other))) return;
             do {if (!++serial) ++serial;} while (sessions.count(serial)||homeSessions.count(serial));
             sessions[serial]={id,e.Peer,false,now+30s,user,Name(*other)};
-            Send(*other,{TradeOp::Offer,id,serial,0,0,uuid,{},p.GetUsername()});
+            Send(*other,{TradeOp::Offer,id,serial,static_cast<uint32_t>(ledger.History(Name(*other)).size()),0,uuid,{},p.GetUsername()});
             return;
         }
         // Only reached after the cursor check: a previously committed
@@ -696,9 +696,16 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         else if(e.Op==TradeOp::RescueTake)return;
         if (e.Op==TradeOp::Accept && id==s.b && !s.open)
         {
+            // An invitation does not authorize a transfer. Recheck both
+            // accounts before issuing their actual, current receipt cursors.
+            if(ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(peer)))
+            {
+                Send(p,{TradeOp::Close,0,e.Session});Send(peer,{TradeOp::Close,0,e.Session});
+                sessions.erase(found);return;
+            }
             s.open=true;
-            Send(p,{TradeOp::Open,peer.GetId(),e.Session,0,0,uuid,{},peer.GetUsername()});
-            Send(peer,{TradeOp::Open,id,e.Session,0,0,uuid,{},p.GetUsername()});
+            Send(p,{TradeOp::Open,peer.GetId(),e.Session,e.Cursor,0,uuid,{},peer.GetUsername()});
+            Send(peer,{TradeOp::Open,id,e.Session,static_cast<uint32_t>(ledger.History(Name(peer)).size()),0,uuid,{},p.GetUsername()});
         }
         if (!s.open) return;
         s.expires=now+20s;

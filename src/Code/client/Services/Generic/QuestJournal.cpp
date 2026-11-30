@@ -404,15 +404,20 @@ void CampaignAccess::RememberRecoveryWitness(World& world,std::string_view value
     {
         if(world.IsLoadingSave()||!Automatic()||Mode()!=CampaignReplication::Link::Mode::Ready) return;
         auto receipt=QuestRecoveryWitness::Decode(value);
-        const auto id=LocalIdentity(world);
-        if(!receipt||!id||id->Save.Campaign!=receipt->Campaign||
+        // Authentication already verified the ESS identity with the server.
+        // A freshly connected replica can still be behind that ESS. Do not
+        // discard signed, opaque recovery evidence during that catch-up.
+        // This only stores evidence; it never authorizes an item or a stage.
+        const auto credential=ActiveCredential();
+        const auto stamp=credential?ReadSave(world,*credential,false):std::nullopt;
+        if(!receipt||!stamp||*stamp!=authRequested||stamp->Campaign!=receipt->Campaign||
             QuestRecoveryWitness::Recorded(campaignLink.Journal,*receipt)) return;
-        const RecoveryKey key{id->Save.Character,receipt->Signature};
+        const RecoveryKey key{stamp->Character,receipt->Signature};
         if(recoveryWitnesses.contains(key)) return;
         if(recoveryWitnesses.size()>=4096) {spdlog::warn("STM recovery witness memory full");return;}
         const auto stream=receipt->Stream();
-        recoveryWitnesses.emplace(key,PendingRecoveryWitness{std::move(*receipt),id->Save.Character});
-        WitnessWriter().Push(WitnessRoot(id->Save.Campaign,id->Save.Character),stream,std::string(value));
+        recoveryWitnesses.emplace(key,PendingRecoveryWitness{std::move(*receipt),stamp->Character});
+        WitnessWriter().Push(WitnessRoot(stamp->Campaign,stamp->Character),stream,std::string(value));
     }
     catch (...) {spdlog::warn("STM could not retain recovery witness");}
 }

@@ -176,6 +176,7 @@ int main(){
     OverlayService overlay;
     receiptFailure=receiptFailureCampaign=walletReady=true;readyStream=7;readyCursor=9;
     rescueRequest={42,37,Clock::now()+std::chrono::seconds(15)};
+    peerActivation={100,42,37,Clock::now()+std::chrono::seconds(5)};
     rescueReceipt={7,10,37,321,2,3,42};
     sharedOpening=42;estateOpening.store(42);innPending=true;innTarget=43;sharedOpenUntil=Clock::now()+std::chrono::seconds(15);
     sharedPrompt=sharedSwitchPending=true;sharedControlsBlocked=true;sharedRevision=9;hudToken=42;hudPhase=3;
@@ -183,6 +184,7 @@ int main(){
     overlay.RecheckTradeAfterLoad();
     assert(!receiptFailure&&!receiptFailureCampaign&&!walletReady&&!readyStream&&!readyCursor);
     assert(!rescueRequest.Peer&&!rescueRequest.Fall&&rescueRequest.Until==Clock::time_point{});
+    assert(!peerActivation.Form&&!peerActivation.Peer&&!peerActivation.Fall&&peerActivation.Until==Clock::time_point{});
     assert(!rescueReceipt.Stream&&!rescueReceipt.Cursor&&!rescueReceipt.Fall&&!rescueReceipt.Item&&!rescueReceipt.Count&&!rescueReceipt.Before&&!rescueReceipt.Session);
     assert(!sharedOpening&&!estateOpening.load()&&!innPending&&!innTarget&&sharedOpenUntil==Clock::time_point{});
     assert(!sharedPrompt&&!sharedSwitchPending&&!sharedControlsBlocked&&!sharedRevision&&!hudToken&&!hudPhase);
