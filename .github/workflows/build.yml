@@ -105,6 +105,7 @@ jobs:
           run_check python3 reusable/tests/check_estate_catalog.py
           run_check python3 important/tests/check_home_linked_access.py upstream
           run_check python3 required/tests/check_papyrus_registry.py upstream
+          run_check python3 required/tests/check_server_settings_path.py upstream
           run_check python3 required/tests/check_life_confirmation.py upstream
           run_check python3 important/tests/check_observer.py upstream
           run_check python3 required/tests/check_replica_and_input.py upstream
@@ -158,6 +159,12 @@ jobs:
           cp -R distrib/bin/. build/windows/x64/release/
           build/windows/x64/release/SkyrimTogetherServer.exe --generate-config ../ci-STServer.ini
           test -s ../ci-STServer.ini
+          # From the checkout root, default generation must still target the server executable.
+          build/windows/x64/release/SkyrimTogetherServer.exe --generate-config
+          test -s build/windows/x64/release/config/STServer.ini
+          cmp ../ci-STServer.ini build/windows/x64/release/config/STServer.ini
+          rm build/windows/x64/release/config/STServer.ini
+          rmdir build/windows/x64/release/config
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: upstream/Code/skyrim_ui/package.json
