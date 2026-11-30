@@ -43,7 +43,8 @@ struct GameVM {
 #include <cassert>
 #include <thread>
 
-struct ObjectReference {};
+struct TESObjectREFR {};
+struct ObjectReference : TESObjectREFR {};
 int callOne(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+1; }
 int callTwo(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+2; }
 int read(ObjectReference* ref) {
