@@ -31,8 +31,24 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             raise AssertionError("incorrect revision accepted")
         assert not output.exists()
+    # A missing shipped configuration is a packaging failure, even though
+    # the server can generate defaults on startup.
+    missing = root / "no-config.zip"
+    config = release.RUNTIME + "config/STServer.ini"
+    with zipfile.ZipFile(build) as src, zipfile.ZipFile(missing, "w") as dst:
+        for entry in src.infolist():
+            if entry.filename != config:
+                dst.writestr(entry, src.read(entry))
+    try:
+        release.assemble(missing, profile, output, sha)
+    except ValueError as exc:
+        assert config in str(exc)
+    else:
+        raise AssertionError("missing STServer.ini accepted")
+    assert not output.exists()
     release.assemble(build, profile, output, sha)
     with zipfile.ZipFile(output) as z:
+        assert z.read(config) == b"component"
         assert z.read(release.PEX) == pex
         assert z.read(release.RUNTIME + "extra.dll") == b"unchanged"
         assert sha in z.read(release.MANIFEST).decode()

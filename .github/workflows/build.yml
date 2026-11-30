@@ -189,6 +189,10 @@ jobs:
           cp ../GPL-3.0.txt ../TiltedEvolution-LICENSE.txt ../mo2/
           cp -R build/windows/x64/release/. ../mo2/SkyrimTogetherReborn/
           cp -R Code/skyrim_ui/dist/UI ../mo2/SkyrimTogetherReborn/
+          # Ship the tested default configuration, not just the generator.
+          mkdir -p ../mo2/SkyrimTogetherReborn/config ../mo2/SkyrimTogetherReborn/Campaigns
+          cp ../ci-STServer.ini ../mo2/SkyrimTogetherReborn/config/STServer.ini
+          cmp ../ci-STServer.ini ../mo2/SkyrimTogetherReborn/config/STServer.ini
           cd ../mo2/SkyrimTogetherReborn
           rm -f *.pdb *.lib *.exp *Tests.exe
           test -s SkyrimTogether.exe
@@ -199,6 +203,8 @@ jobs:
           test -s ../SkyrimTogether.esp
           test -s ../SkyrimTogetherQuestPatches.esp
           test -s BUILD-REVISION.txt
+          test -s config/STServer.ini
+          test -d Campaigns
           test ! -e patch_steward.py
           cp SkyrimTogether.exe SkyrimSE.exe
           cd ..
@@ -210,7 +216,9 @@ jobs:
         working-directory: .
         run: |
           set -eu
-          7z x Skyrim-Coop-SE-1170-Interaction07-dev-MO2.zip 'SkyrimTogetherReborn/UI/*' -opackage-test
+          7z x Skyrim-Coop-SE-1170-Interaction07-dev-MO2.zip 'SkyrimTogetherReborn/UI/*' 'SkyrimTogetherReborn/config/STServer.ini' -opackage-test
+          test -s package-test/SkyrimTogetherReborn/config/STServer.ini
+          cmp ci-STServer.ini package-test/SkyrimTogetherReborn/config/STServer.ini
           python -m pip install playwright==1.55.0
           python -m playwright install chromium
           ui=package-test/SkyrimTogetherReborn/UI

@@ -21,6 +21,7 @@ REQUIRED = {
     RUNTIME + "SkyrimTogether.exe", RUNTIME + "SkyrimTogetherServer.exe",
     RUNTIME + "STServer.dll", RUNTIME + "TPProcess.exe",
     RUNTIME + "UI/index.html", RUNTIME + "INSTALL-COOP-RU.md",
+    RUNTIME + "config/STServer.ini",
     REVISION,
 }
 
