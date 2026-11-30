@@ -42,6 +42,7 @@ std::optional<std::map<std::string,std::array<uint32_t,3>>> HomeLockView(uint64_
 std::optional<HomeResidents::Residents> HomeResidentView(uint64_t campaign,uint32_t slot);
 std::optional<HomeObjects::Records> HomeObjectView(uint64_t campaign,uint32_t slot);
 std::optional<std::vector<HomePlacement::Stack>> HomePlacements(uint64_t campaign,uint32_t slot);
+std::optional<std::vector<HomePlacement::Stack>> WorldPlacements(uint64_t campaign,const TradeProperties::FormKey& cell);
 std::optional<HomeEstateConstruction::Record> EstateConstruction(uint64_t campaign,uint64_t owner,const std::string& plot);
 std::optional<HomeEstateConstruction::Record> SharedEstateConstruction(uint64_t campaign,const std::string& plot);
 std::optional<HomeCityPurchase::State> CityHome(uint64_t campaign,uint32_t cell);

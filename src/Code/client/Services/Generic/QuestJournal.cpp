@@ -322,6 +322,28 @@ std::optional<std::vector<HomePlacement::Stack>> CampaignAccess::HomePlacements(
     }
     catch (...) {return {};}
 }
+std::optional<std::vector<HomePlacement::Stack>> CampaignAccess::WorldPlacements(uint64_t campaign,const TradeProperties::FormKey& cell)
+{
+    if (Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign||!cell.Valid()) return {};
+    try
+    {
+        // Update reads at frame cadence; replay the durable ledger only
+        // when the journal head, selected campaign or current cell changes.
+        static uint64_t cachedCampaign{};
+        static CampaignJournal::Head cachedHead{};
+        static std::string cachedCell;
+        static std::optional<std::vector<HomePlacement::Stack>> cached;
+        const auto head=campaignLink.Journal.Current();
+        const auto cellKey=cell.Encode();
+        if (cached&&cachedCampaign==campaign&&cachedHead==head&&cachedCell==cellKey) return cached;
+        TradeLedger view(campaignLink.Journal,campaign);
+        auto stacks=view.WorldPlaced(cell);
+        cachedCampaign=campaign;cachedHead=head;cachedCell=cellKey;
+        cached=std::move(stacks);
+        return cached;
+    }
+    catch (...) {return {};}
+}
 bool CampaignAccess::HomeCanModify(uint64_t campaign,uint32_t slot,uint64_t character)
 {
     return Mode()==CampaignReplication::Link::Mode::Ready && campaign==campaignLink.Campaign &&

@@ -83,6 +83,30 @@ int main(int argc,char** argv)
         assert(!l.TakePlacement(101,account,item,variant,3,0,0));
         assert(!l.MovePlacement(101,move));
     }
+    // Ordinary world stacks are independent of any housing baseline.
+    const FormKey cell{"skyrim.esm",501},otherCell{"skyrim.esm",502};
+    std::string ground;
+    {
+        TradeLedger l(j,71);assert(l.Stream()==71);
+        assert(l.Ack("101",2));
+        assert(l.CommitWorldPlacement(101,cell,item,variant,4,4,2,initial));
+        assert(l.WorldPlaced(cell).empty());
+        assert(l.Ack("101",3)&&l.Ack("101",3));
+        assert(l.WorldPlaced(cell).size()==1&&l.WorldPlaced(otherCell).empty());
+        const auto stack=l.WorldPlaced(cell).front();
+        ground=stack.Id.Encode();
+        assert(HomePlacement::Decode(ground)&&!stack.Id.Slot);
+        assert(!l.TakeWorldPlacement(202,otherCell,ground,item,variant,4,0,1));
+        assert(!l.TakePlacement(202,ground,item,variant,4,0,1));
+        assert(!l.TakeWorldPlacement(202,cell,ground,item,variant,3,0,1));
+        HomePlacement::Move groundMove{ground,1,initial};
+        groundMove.Position[1]=std::bit_cast<uint32_t>(30.f);
+        assert(l.MovePlacement(202,groundMove)&&!l.MovePlacement(202,groundMove));
+        assert(l.WorldPlaced(cell).front().Position==groundMove.Position);
+        assert(l.TakeWorldPlacement(202,cell,ground,item,variant,4,0,1));
+        assert(!l.TakeWorldPlacement(101,cell,ground,item,variant,4,0,3));
+        assert(l.WorldPlaced(cell).empty());
+    }
     CampaignJournal::Journal restart,replica;
     assert(restart.Open(path,71,"profile",false));
     assert(replica.Open(path.parent_path()/"replica",71,"profile",true));
@@ -95,7 +119,9 @@ int main(int argc,char** argv)
         assert(l.MatchesReceipt("101",71,1,2,item.Plugin,item.Local,3,2,variant));
         assert(l.Ack("101",2)&&l.Ack("101",2));
         assert(l.AcceptCursor("202",71,0));
-        assert(l.History("202").size()==1&&!l.NextRefund("202"));
+        assert(l.History("202").size()==2&&!l.NextRefund("202"));
+        assert(l.WorldPlaced(cell).empty()&&!l.PlacedStack(ground));
+        assert(l.MatchesReceipt("202",71,1,2,item.Plugin,item.Local,4,0,variant));
         assert(HomeSnapshot::Read(*journal,a->Slot).Bytes==s.Encode());
     }
 }
@@ -136,3 +162,11 @@ assert "!HomePlacementClient::Scoped(pActor)" in remote
 assert "HomePlacementClient::CaptureLegacy(*ref)" in (root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
 assert "legacyScanned=authority->Operations().size()" in (common/"TradeLedger.h").read_text()
 assert "legacySources.insert(source.Source)" in client
+
+assert "ledger.CommitWorldPlacement(character,*cell,item,variant,e.Count" in server
+assert "ledger.TakeWorldPlacement(character,*cell,payload,item,variant,e.Count" in server
+assert "stack->Id.WorldCell.Encode()==cell->Encode()" in server
+assert "CampaignAccess::WorldPlacements(displayCampaign,*ordinary)" in client
+assert "CampaignAccess::WorldPlacements(id->Save.Campaign,*ordinary)" in client
+assert "CampaignAccess::Authority().Automatic()" in (root/"Code/server/Services/InventoryService.cpp").read_text()
+print("PASS ordinary drop ledger, cell isolation, receipt retry, contested pickup, replay and integration assertions")

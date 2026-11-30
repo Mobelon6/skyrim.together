@@ -52,20 +52,30 @@ struct Key
     uint32_t Receipt{};
     Pose Initial{};
     uint32_t LegacySource{};
+    TradeProperties::FormKey WorldCell{};
     std::string Encode() const
     {
-        return "home/"+std::to_string(Slot)+(LegacySource?"/legacy/":"/drop/")+std::to_string(Creator)+"/"+
+        const auto scope=WorldCell.Empty()?std::to_string(Slot):"world/"+WorldCell.Encode();
+        return "home/"+scope+(LegacySource?"/legacy/":"/drop/")+std::to_string(Creator)+"/"+
             std::to_string(LegacySource?LegacySource:Receipt)+"/"+EncodePose(Initial);
     }
 };
 inline std::optional<Key> Decode(std::string_view s)
 {
-    if (!s.starts_with("home/") || s.size()>180) return {};
+    if (!s.starts_with("home/") || s.size()>360) return {};
     const auto original=s;
     s.remove_prefix(5);
     auto sep=s.find('/');
     Key k;
-    if (sep==std::string_view::npos || !TradeProperties::Number(s.substr(0,sep),k.Slot) ||
+    if (s.starts_with("world/"))
+    {
+        s.remove_prefix(6);sep=s.find('/');
+        if (sep==std::string_view::npos) return {};
+        const auto cell=TradeProperties::DecodeForm(s.substr(0,sep));
+        if (!cell||!cell->Valid()) return {};
+        k.WorldCell=*cell;
+    }
+    else if (sep==std::string_view::npos || !TradeProperties::Number(s.substr(0,sep),k.Slot) ||
         !k.Slot || k.Slot>HomeRegistry::MaxSlot) return {};
     s.remove_prefix(sep+1);
     const bool legacy=s.starts_with("legacy/");
@@ -82,6 +92,7 @@ inline std::optional<Key> Decode(std::string_view s)
     if (sep==std::string_view::npos || !TradeProperties::Number(s.substr(0,sep),token)) return {};
     if (legacy)
     {
+        if (!k.WorldCell.Empty()) return {};
         if ((token>>24)!=0xFF || !(token&0xFFFFFFu)) return {};
         k.LegacySource=token;
     }

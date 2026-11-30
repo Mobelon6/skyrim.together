@@ -298,12 +298,31 @@ public:
         Row r{std::to_string(character),key.Encode(),item.Plugin,item.Local,-int(count),before,false,std::move(variant)};
         return CommitRow(r,cursor,true);
     }
+    // Ordinary player-dropped stacks reuse the same receipt and ACK path.
+    // The canonical cell replaces the private home's compact slot.
+    bool CommitWorldPlacement(uint64_t character,const TradeProperties::FormKey& cell,const TradeProperties::FormKey& item,
+                              std::string variant,uint32_t count,int64_t before,uint32_t cursor,
+                              const HomePlacement::Pose& pose)
+    {
+        if (!authority||!Stream()||!character||!cell.Valid()||!item.Valid()||
+            !count||count>9999||cursor>=0xFFFFFE||!HomePlacement::Valid(pose)) return false;
+        HomePlacement::Key key{0,character,cursor+1,pose,0,cell};
+        return CommitRow({std::to_string(character),key.Encode(),item.Plugin,item.Local,-int(count),before,false,std::move(variant)},cursor,true);
+    }
+    bool TakeWorldPlacement(uint64_t character,const TradeProperties::FormKey& cell,std::string_view account,
+                            const TradeProperties::FormKey& item,std::string variant,uint32_t count,int64_t before,uint32_t cursor)
+    {
+        const auto key=HomePlacement::Decode(account);
+        if (!authority||!Stream()||!character||!cell.Valid()||!key||key->Slot||
+            key->WorldCell.Encode()!=cell.Encode()||!item.Valid()||!count||count>9999) return false;
+        return CommitRow({std::to_string(character),std::string(account),item.Plugin,item.Local,int(count),before,false,std::move(variant)},cursor,true);
+    }
     bool TakePlacement(uint64_t character,std::string_view account,const TradeProperties::FormKey& item,
                        std::string variant,uint32_t count,int64_t before,uint32_t cursor)
     {
         const auto key=HomePlacement::Decode(account);
         if (!authority || !Stream() || !character || !key || !item.Valid() || !count || count>9999 ||
-            HomePermissions::Effective(*authority,key->Slot,character)!=HomePermissions::Right::Modify) return false;
+            !key->WorldCell.Empty()||HomePermissions::Effective(*authority,key->Slot,character)!=HomePermissions::Right::Modify) return false;
         Row r{std::to_string(character),std::string(account),item.Plugin,item.Local,int(count),before,false,std::move(variant)};
         return CommitRow(r,cursor,true);
     }
@@ -323,7 +342,16 @@ public:
         std::vector<HomePlacement::Stack> out;
         if (!authority || !Stream()) return out;
         for (const auto& [key,s]:placements)
-            if (s.Id.Slot==slot)
+            if (slot&&s.Id.Slot==slot)
+                if (auto active=PlacedStack(key)) out.push_back(std::move(*active));
+        return out;
+    }
+    std::vector<HomePlacement::Stack> WorldPlaced(const TradeProperties::FormKey& cell)
+    {
+        std::vector<HomePlacement::Stack> out;
+        if (!authority||!Stream()||!cell.Valid()) return out;
+        for (const auto& [key,s]:placements)
+            if (!s.Id.Slot&&s.Id.WorldCell.Encode()==cell.Encode())
                 if (auto active=PlacedStack(key)) out.push_back(std::move(*active));
         return out;
     }
@@ -332,7 +360,7 @@ public:
         const auto current=PlacedStack(move.Account);
         if (!current || !character || current->Revision==UINT32_MAX ||
             move.Revision!=current->Revision+1 || !HomePlacement::Valid(move.Position) ||
-            HomePermissions::Effective(*authority,current->Id.Slot,character)!=HomePermissions::Right::Modify ||
+            (current->Id.WorldCell.Empty()&&HomePermissions::Effective(*authority,current->Id.Slot,character)!=HomePermissions::Right::Modify) ||
             authority->Current().Revision==UINT32_MAX) return false;
         if (!HomePlacement::Different(current->Position,move.Position)) return true;
         if (authority->Append(authority->Current(),{"home-placement-"+std::to_string(authority->Current().Revision+1),
@@ -540,12 +568,16 @@ private:
                 // Only the creator's next backpack receipt may create this ID.
                 // Neither an old save nor an ACK retry can create a second stack.
                 if (placed->LegacySource || placed->Creator!=character || placed->Receipt!=accounts[r.user].size()+1 ||
-                    placements.count(r.peer) || !BaselinePublished(placed->Slot,beforePosition)) return false;
-                const auto baseline=HomeSnapshot::Read(*authority,placed->Slot);
-                if (baseline.State!=HomeSnapshot::Status::Ready || !HomeSnapshot::Decode(baseline.Bytes)) return false;
+                    placements.count(r.peer)) return false;
+                if (placed->WorldCell.Empty())
+                {
+                    if (!BaselinePublished(placed->Slot,beforePosition)) return false;
+                    const auto baseline=HomeSnapshot::Read(*authority,placed->Slot);
+                    if (baseline.State!=HomeSnapshot::Status::Ready || !HomeSnapshot::Decode(baseline.Bytes)) return false;
+                }
                 size_t active=0;
                 for (const auto& [key,s]:placements)
-                    if (s.Id.Slot==placed->Slot)
+                    if (s.Id.Slot==placed->Slot&&s.Id.WorldCell.Encode()==placed->WorldCell.Encode())
                     {
                         const auto& stock=homeStock.at(key);
                         const auto balance=stock.find({s.Item.Base.Plugin,s.Item.Base.Local,s.Item.Variant});

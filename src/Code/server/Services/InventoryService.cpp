@@ -144,7 +144,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     notify.OwnershipEpoch = message.OwnershipEpoch;
     notify.Item = appliedItem;
 
-    notify.Drop = bEnableItemDrops && !isRemoteNpcInteraction ? message.Drop : false;
+    // Automatic campaigns project player drops through acknowledged
+    // placement receipts. Do not also create a second native copy.
+    notify.Drop = bEnableItemDrops && !CampaignAccess::Authority().Automatic() && !isRemoteNpcInteraction ? message.Drop : false;
 
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))

@@ -175,6 +175,21 @@ bool PlacementNear(World& world,Player& player,uint32_t slot,const HomePlacement
     const glm::vec3 position{std::bit_cast<float>(pose[0]),std::bit_cast<float>(pose[1]),std::bit_cast<float>(pose[2])};
     return glm::distance(movement->Position,position)<=420.f;
 }
+std::optional<TradeProperties::FormKey> OrdinaryPlacementCell(World& world,Player& player)
+{
+    const auto& c=player.GetCellComponent();
+    if (!c.Cell||HomeScope::Private(c.Cell.ModId)||c.HasExteriorEstate()) return {};
+    TradeProperties::FormKey key{InventoryEvidence::CanonicalPlugin(Plugin(world,c.Cell.ModId)),c.Cell.BaseId};
+    return key.Valid()?std::optional{key}:std::nullopt;
+}
+bool OrdinaryPlacementNear(World& world,Player& player,const HomePlacement::Pose& pose)
+{
+    if (!player.GetCharacter()||!HomePlacement::Valid(pose)) return false;
+    const auto* movement=world.try_get<MovementComponent>(*player.GetCharacter());
+    if (!movement) return false;
+    const glm::vec3 position{std::bit_cast<float>(pose[0]),std::bit_cast<float>(pose[1]),std::bit_cast<float>(pose[2])};
+    return glm::distance(movement->Position,position)<=420.f;
+}
 bool OtherHomeSession(uint32_t token,const HomeSession& home)
 {
     for(const auto& [id,h]:homeSessions)
@@ -325,6 +340,52 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                 Send(p,{TradeOp::Error,0,0});return;
             }
             next();return;
+        }
+        // Zero slot selects the ordinary world, not a private home.
+        // Authenticate against the sender's live cell, never trust a
+        // client-provided cell or an FF runtime reference as identity.
+        if (!e.Peer&&(e.Op==TradeOp::HomePlace||e.Op==TradeOp::HomeTake||e.Op==TradeOp::HomeMove))
+        {
+            if (!campaign||e.Session||e.Text.size()>480||ActiveAccount(user)||ledger.HasOutstanding(user))
+            {Send(p,{TradeOp::Error,0,0});return;}
+            const auto cell=OrdinaryPlacementCell(m_world,p);
+            const auto character=CampaignAccess::Character(p);
+            const std::string_view payload(e.Text.data(),e.Text.size());
+            bool ok=false;
+            if (cell&&character)
+            {
+                if (e.Op==TradeOp::HomeMove)
+                {
+                    const auto move=HomePlacement::DecodeMove(payload);
+                    const auto stack=move?ledger.PlacedStack(move->Account):std::nullopt;
+                    if (move&&stack&&!stack->Id.Slot&&stack->Id.WorldCell.Encode()==cell->Encode()&&
+                        !e.Count&&!e.BeforePlusOne&&OrdinaryPlacementNear(m_world,p,stack->Position)&&
+                        OrdinaryPlacementNear(m_world,p,move->Position))
+                        ok=ledger.MovePlacement(character,*move);
+                }
+                else if (e.Count&&e.Count<=9999&&e.BeforePlusOne&&e.BeforePlusOne<=0x80000000u)
+                {
+                    const TradeProperties::FormKey item{InventoryEvidence::CanonicalPlugin(Plugin(m_world,e.Item.ModId)),e.Item.BaseId};
+                    const std::string variant(e.Variant.data(),e.Variant.size());
+                    if (e.Op==TradeOp::HomePlace)
+                    {
+                        const auto sep=payload.find(' ');
+                        const auto pose=sep!=std::string_view::npos?HomePlacement::DecodePose(payload.substr(sep+1)):std::nullopt;
+                        if (pose&&payload.substr(0,sep)==cell->Encode()&&OrdinaryPlacementNear(m_world,p,*pose)&&ledger.Ack(user,e.Cursor))
+                            ok=ledger.CommitWorldPlacement(character,*cell,item,variant,e.Count,int64_t(e.BeforePlusOne)-1,e.Cursor,*pose);
+                    }
+                    else
+                    {
+                        const auto stack=ledger.PlacedStack(payload);
+                        if (stack&&!stack->Id.Slot&&stack->Id.WorldCell.Encode()==cell->Encode()&&
+                            OrdinaryPlacementNear(m_world,p,stack->Position)&&ledger.Ack(user,e.Cursor))
+                            ok=ledger.TakeWorldPlacement(character,*cell,payload,item,variant,e.Count,int64_t(e.BeforePlusOne)-1,e.Cursor);
+                    }
+                }
+            }
+            if (!ok) Send(p,{TradeOp::Error,0,0});
+            else if (e.Op!=TradeOp::HomeMove) next();
+            return;
         }
         // A zero-session Take is a direct pickup from a stable house ref.
         // It never enters the ordinary trade or native container session.

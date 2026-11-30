@@ -1728,6 +1728,15 @@ uint32_t ScopedSlot(const TESObjectREFR* r) noexcept
     return cell && HomeInstance::Encode(cell->formID,mod,base) && HomeRegistry::Scoped(mod)?
         mod&HomeRegistry::MaxSlot:0;
 }
+std::optional<TradeProperties::FormKey> OrdinaryPlacementCell(const TESObjectREFR* r)
+{
+    const auto* cell=r?r->GetParentCellEx():nullptr;
+    if (!cell||cell->IsTemporary()||HomeInstance::PrivateCell(cell->formID)||
+        HomeInstance::ProjectionForm(cell->formID)||HomeInstance::NativeGuestCell(cell->formID)||
+        HomeInstance::ManagedCell(cell->formID)) return {};
+    auto key=PropertyKey(cell->formID);
+    return key&&key->Valid()?key:std::nullopt;
+}
 bool SameLegacyItem(const HomeSnapshot::LegacyStack& a,const HomeSnapshot::LegacyStack& b)
 {
     return a.Source==b.Source && a.Value.Base.Encode()==b.Value.Base.Encode() &&
@@ -1915,18 +1924,24 @@ void HomePlacementClient::Clear() noexcept
 bool HomePlacementClient::InterceptDrop(const TESObjectREFR* from,const TESBoundObject* item,ExtraDataList* extra,
                                         int32_t count,const NiPoint3* drop,const NiPoint3* rotate) noexcept
 {
-    if (!from || from->formID!=0x14 || !Scoped(from)) return false;
-    // Never let an ordinary native debit happen alongside the receipt.
-    if (ScopedInventoryOverride::IsOverriden()) return true;
+    if (!from||from->formID!=0x14) return false;
+    const bool residential=Scoped(from);
+    // Solo play and internal native inventory adjustments retain their
+    // normal behavior. Only connected campaign drops enter the ledger.
+    if (ScopedInventoryOverride::IsOverriden()) return residential;
+    if (!residential&&(!World::Exists()||!World::Get().GetTransport().IsOnline()||
+        !CampaignAccess::Automatic())) return false;
     try
     {
         const auto slot=ScopedSlot(from);
         const auto* cell=from->GetParentCellEx();
-        if (!slot || !cell || !item || item->IsTemporary() || count<=0 || count>9999 ||
-            !HomeSnapshot::LooseType(static_cast<uint32_t>(item->formType))) return true;
+        const auto ordinary=residential?std::nullopt:OrdinaryPlacementCell(from);
+        if (!residential&&!ordinary) return false;
+        if ((residential&&!slot)||!cell||!item||item->IsTemporary()||count<=0||count>9999||
+            !HomeSnapshot::LooseType(static_cast<uint32_t>(item->formType))) return residential;
         const auto selected=ReadExtra(extra);
         if (!selected || (extra && extra->HasQuestObjectAlias()) ||
-            (!selected->Variant.empty() && count>selected->Count)) return true;
+            (!selected->Variant.empty() && count>selected->Count)) return residential;
         const auto form=item->formID,cellId=cell->formID;
         auto position=from->position;
         if (drop) position=*drop;
@@ -1935,32 +1950,38 @@ bool HomePlacementClient::InterceptDrop(const TESObjectREFR* from,const TESBound
         const auto pose=PlacementPose(position,rotation);
         if (!HomePlacement::Valid(pose)) return true;
         const auto epoch=placementEpoch.load();
-        World::Get().GetRunner().Queue([slot,cellId,form,count,selected,pose,epoch]()
+        World::Get().GetRunner().Queue([slot,ordinary,cellId,form,count,selected,pose,epoch]()
         {
             auto& world=World::Get();auto* player=PlayerCharacter::Get();
             if (placementEpoch.load()!=epoch || !player || !player->GetParentCellEx() ||
                 player->GetParentCellEx()->formID!=cellId || ScopedSlot(player)!=slot ||
                 !CampaignAccess::GameReady() || !CampaignAccess::TradeEnabled()) return;
+            if (ordinary)
+            {
+                const auto current=OrdinaryPlacementCell(player);
+                if (!current||current->Encode()!=ordinary->Encode()) return;
+            }
             const auto id=CampaignAccess::Current(world);
             Wallet w;
             if (!id || !GuardPlayer(player) ||
-                !CampaignAccess::HomeCanModify(id->Save.Campaign,slot,id->Save.Character) ||
-                !CampaignAccess::HomePlacements(id->Save.Campaign,slot) ||
+                (slot&&(!CampaignAccess::HomeCanModify(id->Save.Campaign,slot,id->Save.Character)||
+                    !CampaignAccess::HomePlacements(id->Save.Campaign,slot)))||
+                (ordinary&&!CampaignAccess::WorldPlacements(id->Save.Campaign,*ordinary))||
                 session || !w.Load(world) || !Ready(w))
-            {pollAt={};Utils::ShowHudMessage("Размещение предмета: ожидается доступ к имуществу дома.");return;}
+            {pollAt={};Utils::ShowHudMessage("Размещение предмета: ожидается готовность журнала. Повторите попытку.");return;}
             const LocalItem key{form,selected->Variant};
             auto props=TradeProperties::Decode(key.second);
             const auto before=ReceiptCount(world,*player,key,false);
             if (!props || !PropertiesAvailable(*props) || !before || *before<count) return;
             if (props->Created && !RecreateEnchant(*props->Created)) return;
             PartyTrade request{TradeOp::HomePlace,slot,0,w.Cursor(),static_cast<uint32_t>(count),w.Stream()};
-            request.Text=HomePlacement::EncodePose(pose).c_str();request.Variant=key.second.c_str();
+            request.Text=(ordinary?ordinary->Encode()+" "+HomePlacement::EncodePose(pose):HomePlacement::EncodePose(pose)).c_str();request.Variant=key.second.c_str();
             request.BeforePlusOne=static_cast<uint32_t>(*before+1);
             if (world.GetModSystem().GetServerModId(form,request.Item) && Send(request))
             {walletReady=false;pollAt={};}
         });
     }
-    catch (...) {spdlog::error("STM: failed to queue residential drop");}
+    catch (...) {spdlog::error("STM: failed to queue campaign drop");}
     return true;
 }
 void HomePlacementClient::Update(World& world) noexcept
@@ -1971,10 +1992,11 @@ void HomePlacementClient::Update(World& world) noexcept
         auto* player=PlayerCharacter::Get();
         auto* cell=player?player->GetParentCellEx():nullptr;
         const auto slot=ScopedSlot(player);
-        const auto id=slot?CampaignAccess::Current(world):std::nullopt;
-        if (!id || !cell || !slot)
+        const auto ordinary=slot?std::nullopt:OrdinaryPlacementCell(player);
+        const auto id=(slot||ordinary)?CampaignAccess::Current(world):std::nullopt;
+        if (!id || !cell || (!slot&&!ordinary))
         {
-            if (displaySlot) Clear();
+            if (displayCell) Clear();
             return;
         }
         if (displayCampaign!=id->Save.Campaign || displayCharacter!=id->Save.Character ||
@@ -1987,12 +2009,12 @@ void HomePlacementClient::Update(World& world) noexcept
         const auto now=Clock::now();
         if (!cell->IsAttached() || now<placementAt) return;
         placementAt=now+200ms;
-        const auto bytes=CampaignAccess::HomeBaseline(displayCampaign,slot);
+        const auto bytes=slot?CampaignAccess::HomeBaseline(displayCampaign,slot):std::nullopt;
         const auto baseline=bytes?HomeSnapshot::Decode(*bytes):std::nullopt;
-        const auto stacks=CampaignAccess::HomePlacements(displayCampaign,slot);
-        if (!baseline || !stacks) return;
+        const auto stacks=slot?CampaignAccess::HomePlacements(displayCampaign,slot):CampaignAccess::WorldPlacements(displayCampaign,*ordinary);
+        if ((slot&&!baseline)||!stacks) return;
         std::set<uint32_t> conflicts;
-        if (!HomeInstance::ProjectionForm(cell->formID) && !HomeInstance::NativeGuestCell(cell->formID))
+        if (baseline&&!HomeInstance::ProjectionForm(cell->formID) && !HomeInstance::NativeGuestCell(cell->formID))
         {
             // Reserve the original even after its ledger balance is zero.
             for (const auto& source:baseline->Legacy)
@@ -2014,7 +2036,7 @@ void HomePlacementClient::Update(World& world) noexcept
                 Utils::ShowHudMessage("Не удалось сопоставить прежний предмет дома. Исходный объект сохранён.");
         legacyCheckedCell.store(cell->formID);
         const bool modify=CampaignAccess::TradeEnabled() &&
-            CampaignAccess::HomeCanModify(displayCampaign,slot,displayCharacter);
+            (!slot||CampaignAccess::HomeCanModify(displayCampaign,slot,displayCharacter));
         const auto grabbed=GrabbedHandle(*player);
         std::set<std::string> seen;
         for (const auto& stack:*stacks)
@@ -2355,12 +2377,13 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
         auto* player=PlayerCharacter::Get();
         const auto slot=ScopedSlot(player);
         Wallet w;
-        if (found==placedDisplays.end() || !id || !player || !slot || slot!=displaySlot ||
+        const auto ordinary=slot?std::nullopt:OrdinaryPlacementCell(player);
+        if (found==placedDisplays.end() || !id || !player || (!slot&&!ordinary) || slot!=displaySlot ||
             object->GetParentCellEx()!=player->GetParentCellEx() ||
             !CampaignAccess::TradeEnabled() || session || m_active || !w.Load(m_world) || !Ready(w) ||
-            !CampaignAccess::HomeCanModify(id->Save.Campaign,slot,id->Save.Character))
+            (slot&&!CampaignAccess::HomeCanModify(id->Save.Campaign,slot,id->Save.Character)))
         {pollAt={};return true;}
-        const auto stacks=CampaignAccess::HomePlacements(id->Save.Campaign,slot);
+        const auto stacks=slot?CampaignAccess::HomePlacements(id->Save.Campaign,slot):CampaignAccess::WorldPlacements(id->Save.Campaign,*ordinary);
         if (!stacks) return true;
         const auto stack=std::find_if(stacks->begin(),stacks->end(),[&](const auto& x){return x.Id.Encode()==found->first;});
         if (stack==stacks->end()) return true;
