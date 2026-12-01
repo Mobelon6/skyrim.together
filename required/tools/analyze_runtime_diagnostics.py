@@ -1,0 +1,147 @@
+"""Correlate two client reports and selected authoritative server events.
+
+Developer-side analyzer; never changes the game, profile, or reports.
+Usage: python analyze_runtime_diagnostics.py host.tsv guest.tsv STServerOut.log output.zip
+"""
+import argparse
+import csv
+import json
+import re
+import zipfile
+from pathlib import Path
+
+PATTERNS = {
+    "origin": r"STM drop observed: handle [0-9A-Fa-f]+, base [0-9A-Fa-f]+, count (\d+), debit (-?\d+), token (\d+)",
+    "sent": r"STM drop relay: token (\d+), count (-?\d+), drop (true|false), sent (true|false)",
+    "authority": r"STM drop relay: token (\d+), applied count (-?\d+), projected drop (true|false), relayed (true|false)",
+    "receiver": r"STM drop check: token (\d+), expected (\d+), observed (\d+), status (\w+)",
+    "pickup": r"STM pickup check: token (\d+), native inventory credit (\d+), tracked remaining (\d+)",
+    "claim": r"STM pickup authority: token (\d+), accepted (\d+), remaining (\d+)",
+    "retire": r"STM pickup retire: token (\d+), expected (\d+), status (\w+)",
+}
+PATTERNS = {k: re.compile(v) for k,v in PATTERNS.items()}
+
+def read_client(path):
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, delimiter="\t")
+        if reader.fieldnames != ["unix_ms","stage","evidence"]:
+            raise ValueError(f"Invalid report header: {path}")
+        rows = list(reader)
+    if any(None in r or any(v is None for v in r.values()) for r in rows):
+        raise ValueError(f"Malformed report: {path}")
+    begin = [r["evidence"] for r in rows if r["stage"]=="BEGIN"]
+    end = [r["evidence"] for r in rows if r["stage"]=="END"]
+    return {
+        "build": begin[0] if len(begin)==1 else "",
+        "complete": bool(rows and rows[0]["stage"]=="BEGIN" and
+                         rows[-1]["stage"]=="END" and len(begin)==1 and
+                         begin[0].startswith("build=") and
+                         end==["lost=0;io_error=0"]),
+        "events": [r["evidence"] for r in rows if r["stage"]=="native"],
+        "plugins": [r["evidence"] for r in rows if r["stage"]=="plugin_comparison"],
+    }
+
+def collect(lines, kinds):
+    result = {}
+    for line in lines:
+        for kind in kinds:
+            m = PATTERNS[kind].search(line)
+            if not m:
+                continue
+            fields = m.groups()
+            token = fields[-1] if kind=="origin" else fields[0]
+            if token=="0":
+                continue
+            value = fields[:-1] if kind=="origin" else fields[1:]
+            result.setdefault(token,{}).setdefault(kind,[]).append(value)
+    return result
+
+def analyze(host,guest,server):
+    clients=[host,guest]
+    events=[collect(c["events"],["origin","sent","receiver","pickup","retire"]) for c in clients]
+    authority=collect(server,["authority","claim"])
+    complete=all(c["complete"] for c in clients) and host["build"]==guest["build"] and bool(host["build"])
+    results=[]
+    for token in sorted(set(events[0])|set(events[1]),key=int):
+        a,b=[e.get(token,{}) for e in events]
+        origin=[i for i,e in enumerate((a,b)) if e.get("origin")]
+        row={"token":token,"drop":"NOT_VERIFIED","pickup":"NOT_VERIFIED","reason":[]}
+        if len(origin)!=1:
+            row["reason"].append("missing or ambiguous origin")
+            results.append(row)
+            continue
+        sender,receiver=(a,b) if origin==[0] else (b,a)
+        row["origin"]="host" if origin==[0] else "guest"
+        start=sender.get("origin",[])
+        relay=sender.get("sent",[])
+        auth=authority.get(token,{}).get("authority",[])
+        # Pickups also emit send events. Restrict drop evidence to the native
+        # outgoing drop flag, not later inventory credits.
+        relay=[x for x in relay if x[1]=="true"]
+        auth=[x for x in auth if int(x[0])<0]
+        check=receiver.get("receiver",[])
+        if not complete:
+            row["reason"].append("client report interrupted, incomplete or different build")
+        if len(start)==len(relay)==len(auth)==len(check)==1:
+            count,debit=map(int,start[0])
+            sent_count,drop,sent=relay[0]
+            applied,projected,relayed=auth[0]
+            expected,observed,status=check[0]
+            row["count"]=count
+            if (sent=="false" or projected=="false" or relayed=="false" or
+                status in ("WRONG_BASE","WRONG_COUNT") or
+                int(sent_count)!=-count or int(applied)!=-count or int(expected)!=count):
+                row["drop"]="FAIL"
+                row["reason"].append("explicit send, authority or reference/count mismatch")
+            elif complete and count>0 and debit==count and status=="MATCH" and int(observed)==count:
+                row["drop"]="PASS_OBSERVED"
+            else:
+                row["reason"].append("local debit or remote reference not independently confirmed")
+        else:
+            row["reason"].append("missing or repeated drop evidence; no inferred success")
+        claims=authority.get(token,{}).get("claim",[])
+        pickers=[i for i,e in enumerate((a,b)) if e.get("pickup")]
+        # First complete single-pickup scenario only. Partial/concurrent
+        # pickup needs its own conservation test, not a guessed PASS.
+        if len(claims)==1 and len(pickers)==1 and len(start)==1:
+            picker,other=(a,b) if pickers==[0] else (b,a)
+            credit=picker["pickup"]
+            retire=other.get("retire",[])
+            accepted,remaining=map(int,claims[0])
+            count=int(start[0][0])
+            if len(credit)==1 and len(retire)==1 and remaining==0:
+                local,tracked=map(int,credit[0])
+                expected,retired=retire[0]
+                if retired in ("COUNT_MISMATCH","STILL_RESOLVES") or accepted!=count or local!=accepted:
+                    row["pickup"]="FAIL"
+                    row["reason"].append("single pickup credit/retirement mismatch")
+                elif complete and row["drop"]=="PASS_OBSERVED" and tracked==0 and expected=="0" and retired=="REF_ABSENT":
+                    row["pickup"]="PASS_OBSERVED"
+        results.append(row)
+    return {"scope":"observed native drop and single full pickup only; not visual validation or full game acceptance",
+            "complete_compatible_client_reports":complete,
+            "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
+            "results":results,
+            "unexercised":"All other scenarios remain NOT_VERIFIED; absence of evidence is not PASS."}
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    for name in ("host","guest","server","output"):
+        parser.add_argument(name,type=Path)
+    args=parser.parse_args()
+    if args.output.resolve() in {args.host.resolve(),args.guest.resolve(),args.server.resolve()}:
+        parser.error("output must not overwrite an input")
+    host,guest=read_client(args.host),read_client(args.guest)
+    # Do not export the raw server log; select only known diagnostic lines.
+    server=[line for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines()
+            if PATTERNS["authority"].search(line) or PATTERNS["claim"].search(line)]
+    report=analyze(host,guest,server)
+    with zipfile.ZipFile(args.output,"x",compression=zipfile.ZIP_DEFLATED) as out:
+        out.writestr("Results.json",json.dumps(report,indent=2,ensure_ascii=False))
+        out.write(args.host,"Host.tsv")
+        out.write(args.guest,"Guest.tsv")
+        out.writestr("Server-events.log","\n".join(server)+"\n")
+    print(json.dumps(report,ensure_ascii=False,indent=2))
+
+if __name__=="__main__":
+    main()
