@@ -19,6 +19,7 @@
 
 #include <BranchInfo.h>
 #include <TiltedCore/Filesystem.hpp>
+#include <common/RuntimeDirectory.h>
 
 // These symbols are defined within the client code skyrimtogetherclient
 extern void InstallStartHook();
@@ -107,8 +108,17 @@ int StartUp(int argc, char** argv)
     if (!oobe::SelectInstall(askSelect))
         DIE_NOW(L"Failed to select game install.");
 
-    // Capture the launcher location before the game's paths are rerouted.
-    CampaignAccess::SetRuntimeRoot(TiltedPhoques::GetPath()/"Campaigns");
+    // Capture the physical launcher location before mapping Skyrim.
+    // Keep STR's own resource path and MO2's virtual Data unchanged.
+    try
+    {
+        CampaignAccess::SetRuntimeRoot(RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns");
+    }
+    catch (const std::exception&)
+    {
+        Die(L"Cannot resolve the physical STM installation directory.");
+        return -1;
+    }
     // Bind path environment.
     loader::InstallPathRouting(LC->gamePath);
     steam::Load(LC->gamePath);

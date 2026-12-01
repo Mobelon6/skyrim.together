@@ -18,6 +18,7 @@
 #include <sstream>
 #include <iomanip>
 #include <TiltedCore/Filesystem.hpp>
+#include <common/RuntimeDirectory.h>
 #include <HomeEstateConstruction.h>
 #include <QuestRecoveryWitness.h>
 #include <cryptopp/hmac.h>
@@ -105,7 +106,8 @@ void RecoverWitness(std::string_view value,const CampaignReplication::Pull& pull
 // rather than the launcher's working directory. Do not migrate old streams.
 std::filesystem::path LegacyJournalRoot()
 {
-    return TiltedPhoques::GetPath()/"config"/"CoopJournal";
+    if (campaignRoot.empty()) return {};
+    return campaignRoot.parent_path()/"config"/"CoopJournal";
 }
 
 std::string Field(const String& value)
@@ -143,7 +145,11 @@ bool CampaignAccess::InitializeStorage() noexcept
 {
     try
     {
+#if defined(_WIN32)
+        const auto root=RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns";
+#else
         const auto root=TiltedPhoques::GetPath()/"Campaigns";
+#endif
         if (!root.is_absolute()) throw std::runtime_error("campaign storage path is not absolute");
         std::filesystem::create_directories(root);
         if (!std::filesystem::is_directory(root)) throw std::runtime_error("campaign storage is not a directory");

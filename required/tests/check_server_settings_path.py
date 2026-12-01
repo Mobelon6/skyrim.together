@@ -64,3 +64,16 @@ assert 'if (!CampaignAccess::InitializeStorage())' in server
 assert 'std::filesystem::create_directories(root);' in journal
 assert 'const auto& root=campaignRoot;' in journal
 print('Server startup: configuration in CLI mode and campaign root wiring checked')
+
+# Verify that all Windows STM-owned storage routes share the physical
+# process-image path, not USVFS's reverse-routed module-name API.
+runtime=(root/'Code/common/RuntimeDirectory.h').read_text()
+launcher=(root/'Code/immersive_launcher/Launcher.cpp').read_text()
+assert 'QueryFullProcessImageNameW(GetCurrentProcess(),0,name.data(),&length)' in runtime
+assert 'GetModuleFileNameW(' not in runtime and 'current_path(' not in runtime
+assert 'RuntimeDirectory::PhysicalExecutableDirectory()/kConfigPathName/kSettingsFileName' in source
+assert 'RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns"' in journal
+assert 'campaignRoot.parent_path()/"config"/"CoopJournal"' in journal
+assert 'CampaignAccess::SetRuntimeRoot(RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns")' in launcher
+assert launcher.index('CampaignAccess::SetRuntimeRoot(')<launcher.index('loader::InstallPathRouting(')
+print('Windows path routing: physical executable path wired to client, server and configuration (static checks; no USVFS runtime)')

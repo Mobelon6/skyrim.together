@@ -1,5 +1,6 @@
 
 #include "DediRunner.h"
+#include <common/RuntimeDirectory.h>
 
 #include <console/CommandSettingsProvider.h>
 
@@ -15,10 +16,13 @@ namespace
 constexpr char kSettingsFileName[] = "STServer.ini";
 constexpr char kGenerateConfigArg[] = "--generate-config";
 
-// Resolve the actual executable path rather than argv[0] or the caller's
-// working directory. libuv returns UTF-8, including on Windows.
+// Windows: use the same physical executable directory as campaign storage.
+// Non-Windows: preserve the existing libuv executable-path lookup.
 fs::path ExecutableSettingsPath()
 {
+#if defined(_WIN32)
+    return RuntimeDirectory::PhysicalExecutableDirectory()/kConfigPathName/kSettingsFileName;
+#else
     std::vector<char> name(131072);
     size_t length=name.size();
     if (uv_exepath(name.data(), &length)!=0 || !length || length>=name.size())
@@ -27,6 +31,7 @@ fs::path ExecutableSettingsPath()
     if (!executable.is_absolute())
         throw std::runtime_error("Server executable path is not absolute");
     return executable.parent_path()/kConfigPathName/kSettingsFileName;
+#endif
 }
 
 // Import the former working-directory configuration once, without
