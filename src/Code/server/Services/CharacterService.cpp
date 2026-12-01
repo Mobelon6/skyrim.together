@@ -1017,15 +1017,30 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     const auto& characterComponent = view.get<CharacterComponent>(*it);
     const auto& cellIdComponent = view.get<CellIdComponent>(*it);
 
+    // Reuse the confirmed follower assignment when selecting a simulator
+    // after a relinquish/disconnect. The normal handoff remains the fallback
+    // when the hirer is offline, out of range or has declined this grant.
+    const auto eligible = [&](Player* player)
+    {
+        return player && player != ownerComponent.GetOwner() &&
+            std::find(ownerComponent.InvalidOwners.begin(), ownerComponent.InvalidOwners.end(), player) == ownerComponent.InvalidOwners.end() &&
+            player->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon());
+    };
+    Player* preferred = nullptr;
+    if (!characterComponent.IsPlayer() && !characterComponent.IsMount())
+        if (const auto* form=m_world.try_get<FormIdComponent>(*it))
+        {
+            const auto& followers=m_world.GetPartyService().Followers();
+            const auto follower=followers.find(form->Id.LogFormat());
+            if (follower!=followers.end() && follower->second.Confirmed && !follower->second.Detached)
+                preferred=m_world.GetPlayerManager().GetById(follower->second.Owner);
+        }
+    if (eligible(preferred) && TransferOwnership(preferred,aEntity,aReason,false))
+        return;
+
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
-        if (pPlayer == ownerComponent.GetOwner())
-            continue;
-
-        if (std::find(ownerComponent.InvalidOwners.begin(), ownerComponent.InvalidOwners.end(), pPlayer) != ownerComponent.InvalidOwners.end())
-            continue;
-
-        if (!pPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
+        if (pPlayer==preferred || !eligible(pPlayer))
             continue;
 
         // Retain every owner that declined this handoff chain so the actor cannot bounce between unloaded clients.

@@ -6,6 +6,7 @@ source=(root/"Services/CharacterService.cpp").read_text()
 start=source.index("bool CharacterService::CanClaimOwnership")
 end=source.index("void CharacterService::AssignInteractionOwner",start)
 rule=source[start:end]
+handoff=source[source.index("void CharacterService::TransferToNextOwner("):source.index("ActorData CharacterService::BuildActorData(")]
 mocks=r"""
 #include <algorithm>
 #include <cassert>
@@ -16,19 +17,24 @@ mocks=r"""
 #include <vector>
 #include <type_traits>
 namespace entt{using entity=unsigned;}
-namespace spdlog {template<class...T>void debug(T&&...){}}
+namespace spdlog {template<class...T>void debug(T&&...){}template<class...T>void warn(T&&...){}}
 struct GameId{unsigned n{};auto LogFormat()const{return uint64_t(n);}};
 struct FormIdComponent{GameId Id{81};};
 struct CellIdComponent{bool near=true;bool IsInRange(const CellIdComponent&,bool)const{return near;}};
 struct Player{unsigned id{};CellIdComponent cell;auto& GetCellComponent(){return cell;}auto GetId(){return id;}};
-struct OwnerComponent{Player* old{};unsigned OwnershipEpoch{6};auto* GetOwner()const{return old;}};
+struct OwnerComponent{Player* old{};unsigned OwnershipEpoch{6};std::vector<Player*>InvalidOwners;auto* GetOwner()const{return old;}};
 struct CharacterComponent{bool mount{},player{};bool IsMount()const{return mount;}bool IsPlayer()const{return player;}bool IsDragon()const{return false;}};
 struct PartyService{struct Party {struct Lease{unsigned Owner;bool Confirmed;std::chrono::steady_clock::time_point Expires;bool Detached{};};
  struct Fight{struct {GameId TargetForm;}Anchor;std::chrono::steady_clock::time_point Expires;};
  std::map<uint64_t,Lease> Followers;std::map<unsigned,Fight>Brawls;std::vector<Player*>Members;};
  Party party;auto& Followers(){return party.Followers;}bool IsPlayerInParty(Player*p){return std::find(party.Members.begin(),party.Members.end(),p)!=party.Members.end();}
  bool IsPlayerLeader(Player*p){return p->id==0;}Party* GetPlayerParty(Player*){return &party;}};
+struct CharacterRemoveEvent{unsigned id;};
 struct Registry{OwnerComponent o;CharacterComponent c;CellIdComponent loc;FormIdComponent f;PartyService ps;
+ struct Manager{std::vector<Player*> players;auto begin(){return players.begin();}auto end(){return players.end();}Player* GetById(unsigned id){for(auto* p:players)if(p->id==id)return p;return nullptr;}} manager;
+ struct Dispatcher{bool removed{};void trigger(CharacterRemoveEvent){removed=true;}} dispatcher;
+ auto& GetPlayerManager(){return manager;}auto& GetDispatcher(){return dispatcher;}
+ template<class T>const T* try_get(unsigned n)const{return &get<T>(n);}
  template<class...Ts> auto& view(){return *this;}const unsigned*find(unsigned)const{return &token;}const unsigned*end()const{return nullptr;}unsigned token{};
  template<class T>const T& get(unsigned)const{if constexpr(std::is_same_v<T,OwnerComponent>)return o;else if constexpr(std::is_same_v<T,CellIdComponent>)return loc;else if constexpr(std::is_same_v<T,FormIdComponent>)return f;else return c;}
  PartyService& GetPartyService(){return ps;}};
@@ -36,7 +42,9 @@ namespace CampaignAccess{bool RestoreFollowers(Registry&){return true;}}
 struct World{static unsigned ToInteger(unsigned n){return n;}};
 struct CharacterService{Registry&m_world;enum class OwnershipTransferReason{LeaderAssignment,LeaderClaim,PartyInteraction};
  static const char*GetOwnershipTransferReasonName(OwnershipTransferReason){return "";}
- bool CanClaimOwnership(Player*,entt::entity,uint32_t,OwnershipTransferReason)const noexcept;};
+ bool CanClaimOwnership(Player*,entt::entity,uint32_t,OwnershipTransferReason)const noexcept;
+ void TransferToNextOwner(entt::entity,OwnershipTransferReason)const noexcept;
+ bool TransferOwnership(Player* p,entt::entity,OwnershipTransferReason,bool reset)const noexcept{assert(!reset);m_world.o.old=p;return true;}};
 """
 checks=r"""
 int main(){Registry registry;Player leader{0},guest{2},stranger{3};registry.ps.party.Members={&leader,&guest};
@@ -55,10 +63,24 @@ int main(){Registry registry;Player leader{0},guest{2},stranger{3};registry.ps.p
  party.Followers[81]={2,true,{}};party.Members.clear();assert(can(&guest,Why::PartyInteraction));assert(!can(&leader,Why::LeaderClaim));
  party.Followers.clear();party.Members={&leader,&guest};
  registry.o.old=&leader;party.Brawls[2].Expires={};assert(!can(&guest,Why::PartyInteraction));
+ // A fallback handoff must try the real hirer before an arbitrary nearby peer.
+ registry.manager.players={&leader,&stranger,&guest};
+ party.Followers[81]={2,true,{}};
+ registry.o.old=&leader;s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&guest);
+ registry.o.old=&leader;registry.o.InvalidOwners={&guest};
+ s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&stranger);
+ registry.o.InvalidOwners.clear();registry.o.old=&leader;party.Followers[81].Detached=true;
+ s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&stranger);
+ registry.o.old=&leader;party.Followers[81].Detached=false;guest.cell.near=false;
+ s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&stranger);
 }
 """
 with tempfile.TemporaryDirectory() as temp:
     binary=Path(temp,"owner")
-    subprocess.run(["g++","-std=c++20","-x","c++","-","-o",binary],input=mocks+rule+checks,text=True,check=True)
+    subprocess.run(["g++","-std=c++20","-x","c++","-","-o",binary],input=mocks+rule+handoff+checks,text=True,check=True)
     subprocess.run([binary],check=True)
 print("PASS production ownership: leader default, follower owner, challenger, expiry, scope, player exclusion and stale epochs")
+client=(root.parent/"client/Services/Generic/CharacterService.cpp").read_text()
+teleport=client[client.index("void CharacterService::OnNotifyActorTeleport("):client.index("void CharacterService::OnPartyJoinedEvent(")]
+assert teleport.index("quest && quest->GetAliasedRef(0)==pActor")<teleport.index("MoveActor(pActor,")
+print("PASS follower hirer preference during fallback handoff and native alias teleport guard")

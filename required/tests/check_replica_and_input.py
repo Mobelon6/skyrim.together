@@ -18,13 +18,13 @@ harness = r"""
 #include <vector>
 #include <utility>
 using Clock=std::chrono::steady_clock;
-std::atomic_uint32_t confirmedOpponent{};std::atomic_int64_t confirmedUntil{};
+std::atomic_uint32_t confirmedOpponent{},localOpponent{};std::atomic_int64_t confirmedUntil{},localUntil{};
 struct Role{bool remote{},player{};bool IsRemote(){return remote;}bool IsPlayer(){return player;}};
 struct Actor{unsigned formID=1;Role role;Role*GetExtension(){return &role;}};
 thread_local Actor* applyingCoopDeath{};
 struct UI{bool modal=false;static UI*Get(){static UI ui;return &ui;}static bool ShouldUnpauseMenus(){return true;}bool IsUnpausedMenuOpen(){return modal;}};
 struct PlayerControls{struct {float MoveInputVec,PrevMoveVec;bool bAutoMove;} Data;};
-struct OverlayService{static inline bool watch=false;static bool ObservingDialogue(){return watch;}};
+struct OverlayService{static inline bool watch=false;static bool ObservingDialogue(){return watch;}static bool NonlethalOpponent(uint32_t)noexcept;};
 #define TP_MAKE_THISCALL(F,C,...) F(C* apThis,__VA_ARGS__)
 namespace TiltedPhoques { template<typename F,typename... A>auto ThisCall(F f,A&&... args){return f(static_cast<A&&>(args)...);} }
 """
@@ -47,6 +47,9 @@ int main(){
  confirmedOpponent=1;confirmedUntil=(Clock::now()+std::chrono::seconds(2)).time_since_epoch().count();
  ReplicaDeath(&npc,nullptr,2,true,true);assert(total==1);
  confirmedUntil=0;applyingCoopDeath=nullptr;npc.role.remote=false;
+ localOpponent=1;localUntil=(Clock::now()+std::chrono::seconds(2)).time_since_epoch().count();
+ ReplicaDeath(&npc,nullptr,2,true,true);assert(total==1);
+ localUntil=0;
  ReplicaDeath(&npc,nullptr,2,true,true);assert(total==2);
  npc.role.player=true;npc.role.remote=true;ReplicaDeath(&npc,nullptr,2,true,true);assert(total==3);
  PlayerControls c{{1,1,true}};InputEvent button{},mouse{};mouse.type=1;
@@ -61,9 +64,10 @@ int main(){
 }
 """
 death = life[life.index('using DeathFunction'):life.index('void GuardReplica')]
+nonlethal = life[life.index('bool OverlayService::NonlethalOpponent('):life.index('bool OverlayService::BeginHire(')]
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp, 'replica')
     subprocess.run(['g++','-std=c++20','-Wno-invalid-offsetof','-x','c++','-','-o',str(exe)],
-                   input=harness+death+defs+fake+native+tests,text=True,check=True)
+                   input=harness+nonlethal+death+defs+fake+native+tests,text=True,check=True)
     subprocess.run([str(exe)],check=True)
 print('PASS native death ownership, real death permission and brawl terminal guard; keyboard, mouse and two controller sticks')

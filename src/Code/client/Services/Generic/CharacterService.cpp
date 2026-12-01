@@ -1548,6 +1548,14 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
         return;
     }
 
+    // This notification describes a previous simulator's relinquished
+    // reference, not a native teleport requested by the follower's hirer.
+    // The local DialogueFollower alias owns the actual follow/package move.
+    // Do not drag that follower back to the other client's last cell.
+    if (const auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
+        quest && quest->GetAliasedRef(0)==pActor)
+        return;
+
     if (HomeScope::Private(acMessage.CellId.ModId)) return;
     if (const auto* cell=pActor->GetParentCellEx();cell &&
         (HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID))) return;
