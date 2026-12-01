@@ -72,20 +72,27 @@ inline std::optional<Address> FromRoom(const TradeProperties::FormKey& room,cons
     if(const auto* plot=NativeEstate(room))return Address{plot->Cell,ref};
     return {};
 }
-inline bool Owned(const CampaignJournal::Journal& j,const Address& a)
+// Common original estate routing shares the ownership and legacy exclusion
+// of its storage accounts, without requiring a container reference.
+inline bool NativeEstateRoute(const CampaignJournal::Journal& j,uint32_t cell)
 {
-    const auto* house=HomeCityPurchase::Find(a.Cell);
-    if(!house||house->Parent||!a.Ref.Valid())return false;
-    if(!house->EstateQuest)return HomeCityPurchase::NativeContainerRoute(j,a.Cell);
-    const auto state=HomeCityPurchase::Read(j,a.Cell);
+    const auto* house=HomeCityPurchase::Find(cell);
+    if(!house||house->Parent||!house->EstateQuest)return false;
+    const auto state=HomeCityPurchase::Read(j,cell);
     if(!state||state->Status!=HomeCityPurchase::Phase::Purchased)return false;
     const auto legacy=HomeRegistry::Read(j);
     if(!legacy)return false;
     const auto& catalog=HomeEstateCatalog::Host();
-    const auto* estate=catalog?Estate(a,*catalog):nullptr;
+    const auto* estate=catalog?Estate(Address{cell,{}},*catalog):nullptr;
     for(const auto& old:*legacy)
         if(NativeEstate(old.Root)==house||(estate&&estate->Rooms.count(old.Root.Encode())))return false;
     return true;
+}
+inline bool Owned(const CampaignJournal::Journal& j,const Address& a)
+{
+    const auto* house=HomeCityPurchase::Find(a.Cell);
+    if(!house||house->Parent||!a.Ref.Valid())return false;
+    return house->EstateQuest?NativeEstateRoute(j,a.Cell):HomeCityPurchase::NativeContainerRoute(j,a.Cell);
 }
 inline std::optional<HomeSnapshot::Ref> Validate(const Address& a,std::string_view bytes)
 {

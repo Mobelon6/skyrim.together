@@ -50,6 +50,7 @@ std::optional<HomeCityPurchase::State> CityHome(uint64_t campaign,uint32_t cell)
 std::optional<HomeRoomChoice::State> RoomChoice(uint64_t campaign,const HomeRoomChoice::Room& room);
 std::optional<HomeLumber::State> Lumber(uint64_t campaign);
 bool NativeSharedCityHome(uint32_t cell);
+bool NativeSharedEstateRoom(const TradeProperties::FormKey& room);
 bool NativeSharedStorage(const HomeSharedStorage::Address&);
 bool NativeEstateStorage(const HomeSharedStorage::Address&,const TradeProperties::FormKey& room,
                          const TradeProperties::FormKey& base,bool registered);

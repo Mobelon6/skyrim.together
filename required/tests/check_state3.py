@@ -2272,8 +2272,9 @@ namespace City=HomeCityPurchase;
 namespace CampaignReplication{struct Link{enum class Mode{Disabled,Ready,Blocked};};}
 namespace CampaignAccess{
  CampaignReplication::Link::Mode mode=CampaignReplication::Link::Mode::Ready;
- bool purchased=false;auto Mode(){return mode;}
+ bool purchased=false,estatePurchased=false;auto Mode(){return mode;}
  bool NativeSharedCityHome(uint32_t){return purchased&&mode==CampaignReplication::Link::Mode::Ready;}
+ bool NativeSharedEstateRoom(const TradeProperties::FormKey& key){return key.Plugin=="hearthfires.esm"&&key.Local==0x2FEC&&estatePurchased&&mode==CampaignReplication::Link::Mode::Ready;}
 }
 namespace HomeEstateConstruction{bool shared=true;bool SharedMode(){return shared;}}
 namespace HomeInstance{
@@ -2283,7 +2284,9 @@ namespace HomeInstance{
  bool ManagedCell(uint32_t)noexcept;
 }
 const int catalog=1;
-const int* CatalogCell(uint32_t id){return id==City::Houses[0].Cell||id==94?&catalog:nullptr;}
+const int* CatalogCell(uint32_t id){return id==City::Houses[0].Cell||id==94||id==96?&catalog:nullptr;}
+std::optional<TradeProperties::FormKey> NativeFormKey(uint32_t id)
+{return id==96?std::optional{TradeProperties::FormKey{"hearthfires.esm",0x2FEC}}:std::nullopt;}
 '''+managed_home_cell+'''
 int main(){
  const auto a=City::Houses[0].Cell,b=City::Houses[1].Cell;
@@ -2292,7 +2295,10 @@ int main(){
  assert(!HomeInstance::ManagedCell(a)&&!HomeInstance::ManagedCell(b));
  assert(HomeInstance::ManagedCell(91)&&HomeInstance::ManagedCell(92)&&HomeInstance::ManagedCell(93));
  assert(HomeInstance::ManagedCell(94)&&!HomeInstance::ManagedCell(95));
+ assert(HomeInstance::ManagedCell(96));
+ CampaignAccess::estatePurchased=true;assert(!HomeInstance::ManagedCell(96));
  CampaignAccess::mode=CampaignReplication::Link::Mode::Blocked;
+ assert(HomeInstance::ManagedCell(96));
  assert(HomeInstance::ManagedCell(a)&&HomeInstance::ManagedCell(b));
  CampaignAccess::mode=CampaignReplication::Link::Mode::Ready;
  HomeEstateConstruction::shared=false;
@@ -2324,6 +2330,8 @@ int main(){
  r.Items.push_back({sword,1,{}});
  HomeSnapshot::State seed;seed.Refs.push_back(r);
  assert(!S::Seed(j,a,seed.Encode()));
+ assert(!S::NativeEstateRoute(j,C::Plots[0].Cell));
+ assert(!S::NativeEstateRoute(j,a.Cell));
  assert(C::Publish(j,{a.Cell,0,5000,11,C::Action::Reserve}));
  auto reserved=C::Read(j,a.Cell);
  assert(reserved&&C::Publish(j,{a.Cell,reserved->Revision,5000,11,C::Action::Confirm}));
@@ -2356,6 +2364,13 @@ shared_trade_server=(code/'server/Services/PartyTrade.cpp').read_text()
 assert 'object&&SetOriginalStock(*object,desired)' in shared_trade_client
 assert 'open(object,0)' in shared_trade_client and 'auto* object=NativeTarget();' in shared_trade_client
 assert 'ledger.CommitShared(h.Character' in shared_trade_server
+common_publish=extract('server/Services/PartyTrade.cpp','void PublishCommonStock(', '\n}\n}\n\nvoid OverlayService::OnTrade')
+assert 'HomeSharedStorage::Decode(account)' in common_publish
+assert 'ledger.PersonalState(*address).Owner' in common_publish
+assert 'h.SharedCell!=address->Cell' in common_publish and 'h.Ref.Encode()!=address->Ref.Encode()' in common_publish
+assert 'HomeContainer(ledger,world,*recipient,h)' in common_publish
+assert 'if(row.count<0) PublishCommonStock(ledger,m_world,row.peer,id);' in shared_trade_server
+assert 'if(committed&&count>0&&h.SharedCell)' in shared_trade_server
 assert 'HomeSharedStorage::Seed(j,address,bytes,&room)' in shared_trade_server
 assert 'TradeOp::HomeStockNeeded' in shared_trade_client and 'TradeOp::HomeStockPart' in shared_trade_client
 assert 'u.Data.Complete()' in shared_trade_server

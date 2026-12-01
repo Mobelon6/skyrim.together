@@ -564,6 +564,13 @@ bool CampaignAccess::NativeSharedCityHome(uint32_t cell)
     return HomeCityPurchase::NativeContainerRoute(campaignLink.Journal,cell);
 }
 
+bool CampaignAccess::NativeSharedEstateRoom(const TradeProperties::FormKey& room)
+{
+    if(Mode()!=CampaignReplication::Link::Mode::Ready||!HomeEstateConstruction::SharedMode())return false;
+    const auto* plot=HomeSharedStorage::NativeEstate(room);
+    return plot&&HomeSharedStorage::NativeEstateRoute(campaignLink.Journal,plot->Cell);
+}
+
 bool CampaignAccess::NativeSharedStorage(const HomeSharedStorage::Address& address)
 {
     return Mode()==CampaignReplication::Link::Mode::Ready&&HomeEstateConstruction::SharedMode()&&

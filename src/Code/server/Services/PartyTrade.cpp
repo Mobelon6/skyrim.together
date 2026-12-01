@@ -233,6 +233,22 @@ void ShowHomeStock(Player& p,uint32_t session,const HomeSnapshot::Ref& ref,
         e.Variant=item.Variant.c_str();Send(p,e);
     }
 }
+// Reuse authorized sessions and stock messages; only the exact common
+// account is visible to other players, never personal or legacy balances.
+void PublishCommonStock(TradeLedger& ledger,World& world,const std::string& account,uint32_t source)
+{
+    const auto address=HomeSharedStorage::Decode(account);
+    if(!address||ledger.PersonalState(*address).Owner)return;
+    for(const auto& [token,h]:homeSessions)
+    {
+        if(h.Connection==source||h.Inn||h.SharedCell!=address->Cell||
+            h.Ref.Encode()!=address->Ref.Encode())continue;
+        auto* recipient=world.GetPlayerManager().GetById(h.Connection);
+        if(!recipient)continue;
+        if(auto stock=HomeContainer(ledger,world,*recipient,h))
+            ShowHomeStock(*recipient,token,*stock,&ledger,&h);
+    }
+}
 }
 
 void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexcept
@@ -325,6 +341,8 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                         else if(fromA) OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB));
                         break;
                     }
+                // Deposits become available only after the actual debit ACK.
+                if(row.count<0) PublishCommonStock(ledger,m_world,row.peer,id);
             }
             if (e.Cursor<ledger.History(user).size())
             {
@@ -644,12 +662,16 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                 const std::string variant(e.Variant.data(),e.Variant.size());
                 const auto count=(e.Op==TradeOp::Take?1:-1)*int(e.Count);
                 const auto before=int64_t(e.BeforePlusOne)-1;
-                if (!ledger.Ack(user,e.Cursor) || !(h.Inn?
+                const bool committed=ledger.Ack(user,e.Cursor)&&(h.Inn?
                     ledger.CommitInn(h.Character,*h.Inn,key,variant,count,before,e.Cursor):h.SharedCell?
                     ledger.CommitShared(h.Character,{h.SharedCell,h.Ref},key,variant,count,before,e.Cursor):
-                    ledger.CommitHome(h.Character,h.Slot,h.Ref,key,variant,count,before,e.Cursor)))
+                    ledger.CommitHome(h.Character,h.Slot,h.Ref,key,variant,count,before,e.Cursor));
+                if(!committed)
                     Send(p,{TradeOp::Error,0,e.Session});
                 next();
+                // A committed withdrawal has already reserved stock.
+                if(committed&&count>0&&h.SharedCell)
+                    PublishCommonStock(ledger,m_world,HomeSharedStorage::Address{h.SharedCell,h.Ref}.Encode(),id);
             }
             if (e.Op==TradeOp::Poll || e.Op==TradeOp::Deposit || e.Op==TradeOp::Take)
                 if (auto updated=HomeContainer(ledger,m_world,p,h))

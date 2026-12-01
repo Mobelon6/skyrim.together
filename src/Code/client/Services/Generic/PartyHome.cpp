@@ -3700,6 +3700,11 @@ bool HomeInstance::ManagedCell(uint32_t local) noexcept
             // per-owner ledger stay protected, even without that catalog.
             if (const auto* house=City::Find(local);house&&!house->Parent)
                 return !CampaignAccess::NativeSharedCityHome(local);
+            // Old catalog data is not a private instance for a purchased
+            // common Hearthfire interior. Preserve genuine legacy ownership.
+            if(CatalogCell(local))
+                if(const auto key=NativeFormKey(local);key&&CampaignAccess::NativeSharedEstateRoom(*key))
+                    return false;
         }
         return CatalogCell(local)!=nullptr;
     }
