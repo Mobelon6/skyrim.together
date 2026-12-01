@@ -117,6 +117,22 @@ void ShowStock(TradeLedger& ledger,Player& p,Player& q,uint32_t session)
         event.Item.BaseId=item.second; event.Text=item.first.c_str(); event.Variant=item.variant.c_str(); Send(p,event);
     }
 }
+// The recipient still checks its own saved cursor and live fall token.
+// A stale recipient ignores the offer and can request it through Poll.
+void OfferRescueStock(TradeLedger& ledger,Player& recipient,const Session& session,uint32_t token,uint64_t stream,uint32_t cursor)
+{
+    if(!session.RescueFall||!session.open||recipient.GetId()!=session.b||
+        cursor!=ledger.History(session.accountB).size()||
+        cursor!=ledger.ConfirmedCursor(session.accountB)) return;
+    for(const auto& [item,count]:ledger.Stock(session.accountA,session.accountB))
+        if(count>0)
+        {
+            PartyTrade offer{TradeOp::RescueOffer,session.a,token,cursor,
+                static_cast<uint32_t>(std::min<int64_t>(count,9999)),stream};
+            offer.Item.BaseId=item.second;offer.Text=item.first.c_str();offer.Variant=item.variant.c_str();
+            offer.BeforePlusOne=session.RescueFall;Send(recipient,offer);break;
+        }
+}
 std::optional<HomeSnapshot::Ref> HomeContainer(TradeLedger& ledger,World& world,Player& player,const HomeSession& h)
 {
     const auto& cell=player.GetCellComponent();
@@ -288,7 +304,28 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         { Send(p,{TradeOp::RecoveryConflict,0,e.Session,e.Cursor,0,uuid});return; }
         if (e.Op==TradeOp::Poll)
         {
+            const auto priorConfirmed=ledger.ConfirmedCursor(user);
             if (!ledger.Ack(user,e.Cursor)) return;
+            // A deposit enters escrow only after the actual inventory debit
+            // has been acknowledged. Publish that change to the other player
+            // immediately instead of waiting for their next wallet poll.
+            if(e.Cursor>priorConfirmed&&e.Cursor<=ledger.History(user).size())
+            {
+                const auto& row=ledger.History(user)[e.Cursor-1];
+                if(row.count<0)
+                    for(const auto& [token,active]:sessions)
+                    {
+                        if(!active.open) continue;
+                        const bool fromA=id==active.a&&user==active.accountA&&row.peer==active.accountB;
+                        const bool fromB=id==active.b&&user==active.accountB&&row.peer==active.accountA;
+                        if(!fromA&&!fromB) continue;
+                        auto* other=m_world.GetPlayerManager().GetById(fromA?active.b:active.a);
+                        if(!other) break;
+                        if(!active.RescueFall) ShowStock(ledger,*other,p,token);
+                        else if(fromA) OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB));
+                        break;
+                    }
+            }
             if (e.Cursor<ledger.History(user).size())
             {
                 // A stale save receives one receipt at a time. Ack of an already
@@ -308,14 +345,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             for(const auto& [token,s]:sessions)
                 if(s.RescueFall&&s.b==id&&s.open)
                 {
-                    const auto& items=ledger.Stock(s.accountA,s.accountB);
-                    for(const auto& [item,count]:items)if(count>0)
-                    {
-                        PartyTrade offer{TradeOp::RescueOffer,s.a,token,e.Cursor,
-                            static_cast<uint32_t>(std::min<int64_t>(count,9999)),uuid};
-                        offer.Item.BaseId=item.second;offer.Text=item.first.c_str();offer.Variant=item.variant.c_str();
-                        offer.BeforePlusOne=s.RescueFall;Send(p,offer);break;
-                    }
+                    OfferRescueStock(ledger,p,s,token,uuid,e.Cursor);
                     break;
                 }
         }

@@ -190,6 +190,11 @@ public:
         // A rescue consumption is an effect receipt, never an inventory credit.
         return !row.rescueFall && row.before>=0 && current==row.before && ValidCounts(row);
     }
+    uint32_t ConfirmedCursor(const std::string& user) const
+    {
+        const auto it=confirmed.find(user);
+        return it==confirmed.end()?0u:it->second;
+    }
     bool Ack(const std::string& user,uint32_t pos)
     {
         if (pos<=confirmed[user]) return true;

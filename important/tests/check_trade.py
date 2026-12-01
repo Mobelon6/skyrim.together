@@ -87,7 +87,10 @@ int main(){
  {
  TradeLedger own("ownership-ledger");assert(own.Stream());
  assert(own.Commit({"A","B","Skyrim.esm",17,-2,2,false,ownedKey},0));
+ assert(own.ConfirmedCursor("A")==0&&own.Stock("A","B").empty());
  assert(own.Ack("A",1));
+ assert(own.ConfirmedCursor("A")==1&&own.Stock("A","B").at({"Skyrim.esm",17,ownedKey})==2);
+ assert(own.Ack("A",1)&&own.ConfirmedCursor("A")==1&&own.Stock("A","B").at({"Skyrim.esm",17,ownedKey})==2);
  assert(!own.Commit({"B","A","Skyrim.esm",17,1,0},0));
  assert(!own.Commit({"B","A","Skyrim.esm",17,1,0,false,otherOwner.Encode()},0));
  assert(own.Commit({"B","A","Skyrim.esm",17,1,0,false,ownedKey},0));

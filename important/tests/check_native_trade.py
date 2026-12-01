@@ -239,10 +239,20 @@ assert 'nativeDeadline=Clock::now()+5s;\n    open(object,0)' in client
 assert 'another native menu remained open until deadline' in client
 print("PASS native scratch chest empty state, stock integrity and menu admission diagnostics")
 
-# A missing replica row must wake replication without skipping validation.
-# The idle and busy wallet cadences remain bounded.
+# Automatic campaign receipts use durable server confirmation while the
+# local replica catches up. The old explicit/nonautomatic path stays strict.
+# The executable ledger tests in check_state3 exercise matching/conflicts.
 journal=(root/"Code/client/Services/Generic/QuestJournal.cpp").read_text()
-assert "if (!matches) nextPull={};" in journal
+confirm=journal[journal.index("bool CampaignAccess::ConfirmReceipt("):journal.index("std::optional<CampaignAccess::Identity> CampaignAccess::LocalIdentity(")]
+assert confirm.index("view.MatchesReceipt(")<confirm.index("if (replicated) return true;")<confirm.index("nextPull={};")<confirm.index("return Automatic()&&view.AcceptServerReceipt(")
+assert "if (!identity || stream!=identity->Save.Campaign) return false;" in confirm
+# A confirmed deposit must be relayed on the very ACK that exposes it.
+poll=server[server.index("        if (e.Op==TradeOp::Poll)"):server.index("        if (e.Op==TradeOp::Return)")]
+assert poll.index("const auto priorConfirmed=ledger.ConfirmedCursor(user)")<poll.index("if (!ledger.Ack(user,e.Cursor)) return;")<poll.index("if(e.Cursor>priorConfirmed")
+assert "row.count<0" in poll and "ShowStock(ledger,*other,p,token)" in poll
+assert "OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB))" in poll
+assert "OfferRescueStock(ledger,p,s,token,uuid,e.Cursor)" in poll
+
 assert "nextPull=now+std::chrono::milliseconds(500);" in journal
 assert "if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;" in journal
 assert "const auto retry=Clock::now()+250ms;" in client
