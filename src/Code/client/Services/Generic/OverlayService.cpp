@@ -383,6 +383,15 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                     diagnosticBaselineValid=!diagnosticPlugins.empty();
                     recorder.Record("preflight","report write/read observed");
                     recorder.Record("preflight",std::string("runtime=")+VersionDb::Get().GetLoadedVersionString());
+                    // The package carries an exact source SHA separately from
+                    // the human-facing STR build tag. Read only the fixed
+                    // marker beside the executable, never the MO2 profile.
+                    std::ifstream revision(root.parent_path()/"BUILD-REVISION.txt");
+                    std::string sourceRevision;
+                    std::getline(revision,sourceRevision);
+                    if(sourceRevision.size()==40&&sourceRevision.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos)
+                        recorder.Record("preflight","source_revision="+sourceRevision);
+                    else recorder.Record("preflight","source_revision=UNKNOWN");
                     recorder.Record("preflight",m_transport.IsOnline()?"authenticated transport online":"transport offline");
                     recorder.Record("preflight",CampaignAccess::Automatic()?"automatic campaign active":"automatic campaign not active");
                     recorder.Record("preflight","plugin_count="+std::to_string(diagnosticPlugins.size()));

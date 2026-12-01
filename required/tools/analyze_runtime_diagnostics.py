@@ -9,6 +9,7 @@ import json
 import re
 import zipfile
 from pathlib import Path
+from diagnostic_findings import model_findings, model_readme
 
 PATTERNS = {
     "origin": r"STM drop observed: handle [0-9A-Fa-f]+, base [0-9A-Fa-f]+, count (\d+), debit (-?\d+), token (\d+)",
@@ -22,18 +23,32 @@ PATTERNS = {
 PATTERNS = {k: re.compile(v) for k,v in PATTERNS.items()}
 
 def read_client(path):
-    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream, delimiter="\t")
-        if reader.fieldnames != ["unix_ms","stage","evidence"]:
+    # Recover complete rows even after a crash truncates the final write.
+    # A malformed or truncated row invalidates completeness, not the earlier evidence.
+    with Path(path).open(encoding="utf-8-sig",errors="replace",newline="") as stream:
+        if stream.readline().rstrip("\r\n")!="unix_ms\tstage\tevidence":
             raise ValueError(f"Invalid report header: {path}")
-        rows = list(reader)
-    if any(None in r or any(v is None for v in r.values()) for r in rows):
-        raise ValueError(f"Malformed report: {path}")
+        rows=[];malformed=[];native_rows=[];active=None
+        for line_no,line in enumerate(stream,2):
+            cols=line.rstrip("\r\n").split("\t",2)
+            if len(cols)!=3 or not cols[0].isdigit() or not line.endswith("\n") or "\ufffd" in line:
+                malformed.append(line_no)
+                continue
+            row=dict(zip(("unix_ms","stage","evidence"),cols));rows.append(row)
+            if row["stage"]=="scenario_begin":
+                active=row["evidence"]
+            elif row["stage"]=="scenario_result":
+                active=None
+            elif row["stage"]=="native":
+                native_rows.append({"line":line_no,"unix_ms":int(row["unix_ms"]),"scenario":active,"message":row["evidence"]})
     begin = [r["evidence"] for r in rows if r["stage"]=="BEGIN"]
     end = [r["evidence"] for r in rows if r["stage"]=="END"]
     return {
         "build": begin[0] if len(begin)==1 else "",
-        "complete": bool(rows and rows[0]["stage"]=="BEGIN" and
+        "preflight": [r["evidence"] for r in rows if r["stage"] in ("preflight","preflight_party")],
+        "malformed_lines": malformed,
+        "native_rows": native_rows,
+        "complete": bool(not malformed and rows and rows[0]["stage"]=="BEGIN" and
                          rows[-1]["stage"]=="END" and len(begin)==1 and
                          begin[0].startswith("build=") and
                          end==["lost=0;io_error=0"]),
@@ -84,6 +99,15 @@ def analyze(host,guest,server):
         check=receiver.get("receiver",[])
         if not complete:
             row["reason"].append("client report interrupted, incomplete or different build")
+        row["stage_evidence"]={"origin":len(start),"client_send":len(relay),"authority_relay":len(auth),"peer_native_stack":len(check)}
+        # Explicit failures survive an absent downstream event. Repeated
+        # attempts remain ambiguous rather than being silently collapsed.
+        if len(relay)==1 and relay[0][2]=="false":
+            row["drop"]="FAIL";row["reason"].append("client Send returned false")
+        if len(auth)==1 and (auth[0][1]=="false" or auth[0][2]=="false"):
+            row["drop"]="FAIL";row["reason"].append("authority did not project or relay requested ground stack")
+        if len(check)==1 and check[0][2] in ("WRONG_BASE","WRONG_COUNT"):
+            row["drop"]="FAIL";row["reason"].append("peer observed wrong base or count")
         if len(start)==len(relay)==len(auth)==len(check)==1:
             count,debit=map(int,start[0])
             sent_count,drop,sent=relay[0]
@@ -120,7 +144,19 @@ def analyze(host,guest,server):
                 elif complete and row["drop"]=="PASS_OBSERVED" and tracked==0 and expected=="0" and retired=="REF_ABSENT":
                     row["pickup"]="PASS_OBSERVED"
         results.append(row)
-    return {"scope":"observed native drop and single full pickup only; not visual validation or full game acceptance",
+    findings=model_findings(host,guest,server,results)
+    # Tokenized explicit gate refusals are reported even without a receiving
+    # event. Do not apply a pickup gate to a previous drop with the same token.
+    for result in results:
+        gates=[f for f in findings if f["code"] in ("DROP_SEND_BLOCKED","DROP_AUTHORITY_BLOCKED","DROP_RECEIVE_BLOCKED")
+               and f["actual"].get("token")==result["token"] and f["actual"].get("drop")=="true"]
+        if gates and result["drop"]=="NOT_VERIFIED":
+            result["drop"]="FAIL"
+            result["reason"].extend(f["code"]+": "+f["actual"].get("reason","") for f in gates)
+    return {"schema_version":2,"repository":"Mobelon6/skyrim.together",
+            "client_metadata":{role:{k:c.get(k) for k in ("build","complete","preflight","malformed_lines")} for role,c in zip(("host","guest"),clients)},
+            "findings":findings,
+            "scope":"observed native drop and single full pickup only; source-linked diagnostics for additional observed failures; not visual validation or full game acceptance",
             "complete_compatible_client_reports":complete,
             "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
             "results":results,
@@ -137,11 +173,19 @@ def main():
         parser.error("output must not overwrite an input")
     host,guest=read_client(args.host),read_client(args.guest)
     # Do not export the raw server log; select only known diagnostic lines.
-    server=[line for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines()
-            if PATTERNS["authority"].search(line) or PATTERNS["claim"].search(line)]
+    # Keep only recognized diagnostic payloads (no unrelated raw server log,
+    # IP/password/chat). Preserve the message from its STM prefix.
+    allowed=("STM drop relay:","STM pickup authority:","STM drop authority blocked:","STM checkpoint authority:")
+    server=[]
+    for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines():
+        for prefix in allowed:
+            if prefix in line:
+                server.append(line[line.index(prefix):])
+                break
     report=analyze(host,guest,server)
     with zipfile.ZipFile(args.output,"x",compression=zipfile.ZIP_DEFLATED) as out:
         out.writestr("Results.json",json.dumps(report,indent=2,ensure_ascii=False))
+        out.writestr("MODEL-README.md",model_readme(report))
         out.write(args.host,"Host.tsv")
         out.write(args.guest,"Guest.tsv")
         out.writestr("Server-events.log","\n".join(server)+"\n")

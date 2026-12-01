@@ -302,7 +302,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     if (!m_transport.IsConnected())
     {
         if(request.Drop||request.DropToken)
-            spdlog::info("STM drop relay: token {}, blocked: transport not connected",request.DropToken);
+            spdlog::info("STM drop relay: token {}, blocked: transport not connected, drop {}, count {}",request.DropToken,request.Drop,request.Item.Count);
         return;
     }
 
@@ -313,7 +313,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     if (iter == std::end(view))
     {
         if(request.Drop||request.DropToken)
-            spdlog::info("STM drop relay: token {}, blocked: local form not tracked",request.DropToken);
+            spdlog::info("STM drop relay: token {}, blocked: local form not tracked, drop {}, count {}",request.DropToken,request.Drop,request.Item.Count);
         return;
     }
 
@@ -326,7 +326,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         if (!ownership)
         {
             if(request.Drop||request.DropToken)
-                spdlog::info("STM drop relay: token {}, blocked: outgoing ownership unavailable",request.DropToken);
+                spdlog::info("STM drop relay: token {}, blocked: outgoing ownership unavailable, drop {}, count {}",request.DropToken,request.Drop,request.Item.Count);
             spdlog::debug("Discarded an inventory change for actor {:X} that isn't owned locally (item {:X}, count {})", acEvent.FormId, acEvent.Item.BaseId.BaseId, acEvent.Item.Count);
             return;
         }
@@ -440,7 +440,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         if (!pActor)
         {
             if(acMessage.Drop||acMessage.DropToken)
-                spdlog::info("STM drop receive blocked: token {}, reason ownership or actor unresolved, entity {}, epoch {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch);
+                spdlog::info("STM drop receive blocked: token {}, reason ownership or actor unresolved, entity {}, epoch {}, drop {}, count {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch,acMessage.Drop,acMessage.Item.Count);
             spdlog::debug("Discarded an inventory update for actor {:X} because epoch {} is no longer current", acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
@@ -485,7 +485,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         else
         {
             if(acMessage.Drop)
-                spdlog::info("STM drop receive blocked: token {}, reason managed actor or housing scope, entity {}, epoch {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch);
+                spdlog::info("STM drop receive blocked: token {}, reason managed actor or housing scope, entity {}, epoch {}, drop {}, count {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch,acMessage.Drop,acMessage.Item.Count);
             pActor->AddOrRemoveItem(acMessage.Item);
         }
 

@@ -60,7 +60,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     const auto dropBlocked=[&](const char* reason)
     {
         if(message.Drop||message.DropToken)
-            spdlog::info("STM drop authority blocked: token {}, reason {}, entity {}, epoch {}",message.DropToken,reason,message.ServerId,message.OwnershipEpoch);
+            spdlog::info("STM drop authority blocked: token {}, reason {}, entity {}, epoch {}, drop {}, count {}",message.DropToken,reason,message.ServerId,message.OwnershipEpoch,message.Drop,message.Item.Count);
     };
     // INT32_MIN cannot be negated by the native signed count API.
     if(!message.Item.Count||message.Item.Count==INT32_MIN){dropBlocked("invalid count");return;}

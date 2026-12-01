@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile, subprocess, sys, zipfile, json
 tool=Path(__file__).resolve().parents[1]/"tools/analyze_runtime_diagnostics.py"
+sys.path.insert(0,str(tool.parent))
 spec=importlib.util.spec_from_file_location("diag",tool)
 diag=importlib.util.module_from_spec(spec);spec.loader.exec_module(diag)
 def report(lines,complete=True,build="build=x"):
@@ -25,6 +26,21 @@ assert diag.analyze(report([origin.replace("debit 2","debit 0"),sent]),b,[author
 assert diag.analyze(a,report([receiver.replace("MATCH","WRONG_COUNT")]),[authority])["results"][0]["drop"]=="FAIL"
 assert diag.analyze(a,b,[authority.replace("projected drop true","projected drop false")])["results"][0]["drop"]=="FAIL"
 assert diag.analyze(a,b,[authority,claim,claim])["results"][0]["pickup"]=="NOT_VERIFIED"
+# Failures must be localized even when no receiver event follows.
+failed=diag.analyze(report([origin,sent.replace("sent true","sent false")]),report([]),[])
+assert failed["results"][0]["drop"]=="FAIL"
+assert any(f["code"]=="DROP_SEND_FAILED" and f["certainty"]=="CONFIRMED_FAILURE" for f in failed["findings"])
+gate="STM drop authority blocked: token 123, reason stale ownership epoch, entity 5, epoch 2, drop true, count -2"
+blocked=diag.analyze(report([origin,sent]),report([]),[gate])
+assert blocked["results"][0]["drop"]=="FAIL"
+finding=next(f for f in blocked["findings"] if f["code"]=="DROP_AUTHORITY_BLOCKED")
+assert finding["actual"]["reason"]=="stale ownership epoch" and finding["evidence"][0]["line"]==1
+assert finding["source"]["path"].endswith("server/Services/InventoryService.cpp")
+assert diag.analyze(report([origin,sent]),report([]),[gate.replace("drop true","drop false")])["results"][0]["drop"]=="NOT_VERIFIED"
+refusal="STM native ContainerMenu open refused: scratch chest inventory cannot be cleared (session 7, shared target 0)"
+trade=diag.analyze(report([refusal]),report([]),[])
+assert trade["findings"][0]["actual"]["reason"]=="scratch chest inventory cannot be cleared"
+assert trade["findings"][0]["certainty"]=="CONFIRMED_GATE"
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp)
     def write(path,data):
@@ -37,7 +53,14 @@ with tempfile.TemporaryDirectory() as tmp:
     out=root/"report.zip"
     subprocess.run([sys.executable,str(tool),str(root/"host.tsv"),str(root/"guest.tsv"),str(root/"server.log"),str(out)],check=True,capture_output=True)
     with zipfile.ZipFile(out) as z:
-        assert set(z.namelist())=={"Results.json","Host.tsv","Guest.tsv","Server-events.log"}
+        assert set(z.namelist())=={"Results.json","Host.tsv","Guest.tsv","Server-events.log","MODEL-README.md"}
         assert json.loads(z.read("Results.json"))["results"][0]["pickup"]=="PASS_OBSERVED"
         assert b"secret" not in z.read("Server-events.log")
-print("PASS independent client/authority correlation, fail/incomplete distinction and diagnostic archive")
+    truncated=root/"truncated.tsv"
+    truncated.write_text("unix_ms\tstage\tevidence\n1\tBEGIN\tbuild=x\n2\tscenario_begin\tTRADE-01\n3\tnative\t"+refusal+"\n4\tnat",encoding="utf-8")
+    parsed=diag.read_client(truncated)
+    assert not parsed["complete"] and parsed["malformed_lines"]==[5]
+    assert parsed["native_rows"][0]["scenario"]=="TRADE-01" and parsed["native_rows"][0]["line"]==4
+    finding=diag.analyze(parsed,report([]),[])["findings"][0]
+    assert finding["evidence"][0]["line"]==4 and finding["active_scenario"]=="TRADE-01"
+print("PASS source-linked evidence, explicit upstream failure, scenario context, partial report recovery and diagnostic archive")
