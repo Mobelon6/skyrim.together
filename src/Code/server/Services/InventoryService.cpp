@@ -211,7 +211,10 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
 
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
-    if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
+    const bool relayed=GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender());
+    if(message.Drop||message.DropToken)
+        spdlog::info("STM drop relay: token {}, applied count {}, projected drop {}, relayed {}",message.DropToken,appliedItem.Count,notify.Drop,relayed);
+    if (!relayed)
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
 }
 

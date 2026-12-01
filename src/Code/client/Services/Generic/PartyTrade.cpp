@@ -3008,6 +3008,7 @@ void OverlayService::UpdateTrade() noexcept
                 if (!takeAllRegistered)
                 {Utils::ShowHudMessage("Не удалось защитить штатное меню обмена.");Send({TradeOp::Close,peer,session});ClearTrade();return;}
                 nativeOpened=true;
+                spdlog::info("STM native trade opened: session {}",session);
             }
             else if (nativeOpened || Clock::now()>=nativeDeadline)
             {

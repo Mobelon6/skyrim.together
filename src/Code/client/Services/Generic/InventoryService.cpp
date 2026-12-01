@@ -300,14 +300,22 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         QueueQuestItemReceipt(m_world,request);
     }
     if (!m_transport.IsConnected())
+    {
+        if(request.Drop||request.DropToken)
+            spdlog::info("STM drop relay: token {}, blocked: transport not connected",request.DropToken);
         return;
+    }
 
     auto view = m_world.view<FormIdComponent>();
 
     const auto iter = std::find_if(std::begin(view), std::end(view), [view, formId = acEvent.FormId](auto entity) { return view.get<FormIdComponent>(entity).Id == formId; });
 
     if (iter == std::end(view))
+    {
+        if(request.Drop||request.DropToken)
+            spdlog::info("STM drop relay: token {}, blocked: local form not tracked",request.DropToken);
         return;
+    }
 
     uint32_t serverId = 0;
     uint32_t ownershipEpoch = 0;
@@ -338,7 +346,9 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
 
     request.ServerId = serverId;
     request.OwnershipEpoch = ownershipEpoch;
-    m_transport.Send(request);
+    const bool sent=m_transport.Send(request);
+    if(request.Drop||request.DropToken)
+        spdlog::info("STM drop relay: token {}, count {}, drop {}, sent {}",request.DropToken,request.Item.Count,request.Drop,sent);
     // Inventory evidence is sent first. If the native stage event already
     // arrived, the existing server deduplicator ignores this observation.
     if (reportStage)
@@ -454,6 +464,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         if (acMessage.Drop && !HomeActorProtection::Resident(pActor) && !HomePlacementClient::Scoped(pActor))
         {
             const auto handle=pActor->DropOrPickUpObject(acMessage.Item,nullptr,nullptr);
+            spdlog::info("STM drop receive: token {}, count {}, native handle {:X}",acMessage.DropToken,acMessage.Item.Count,handle);
             if (acMessage.DropToken&&acMessage.Item.Count<0&&acMessage.Item.Count!=INT32_MIN)
                 LiveDropClient::RecordRemote(acMessage.DropToken,handle,static_cast<uint32_t>(-acMessage.Item.Count));
         }
