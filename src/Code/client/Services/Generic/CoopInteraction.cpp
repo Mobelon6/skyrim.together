@@ -170,7 +170,7 @@ DeathFunction originalDeath{};
 void ReplicaDeath(Actor* npc, Actor* attacker, float damage, bool sendEvent, bool ragdoll)
 {
     auto* role = npc->GetExtension();
-    const bool protectedBrawl = npc->formID == confirmedOpponent.load() && Clock::now().time_since_epoch().count() < confirmedUntil.load();
+    const bool protectedBrawl = OverlayService::NonlethalOpponent(npc->formID);
     if (role && !role->IsPlayer() && (protectedBrawl || (role->IsRemote() && applyingCoopDeath != npc)))
         return;
     originalDeath(npc, attacker, damage, sendEvent, ragdoll);
@@ -211,6 +211,14 @@ TESObjectREFR* Alias(uint32_t questId)
 {
     auto* quest = Cast<TESQuest>(TESForm::GetById(questId));
     return quest && !quest->IsStopped() ? quest->GetAliasedRef(0) : nullptr;
+}
+bool CanRepairForeignFollowerRank(TESQuest* quest, Actor* actor)
+{
+    if (!quest || !actor || !actor->GetNiNode() || actor->IsDead()) return false;
+    const auto handle = quest->GetAliasedHandle(0);
+    if (!handle || handle == *TESObjectREFR::GetNullHandle()) return true;
+    const auto* localFollower = quest->GetAliasedRef(0);
+    return localFollower && localFollower != actor;
 }
 std::optional<int32_t> BrawlFactionRank(Actor* npc, TESFaction* faction)
 {
@@ -322,6 +330,10 @@ void OverlayService::ClearInteraction() noexcept
     localOpponent.store(0);
     m_pendingJoin = m_requestedTalk = 0;
     recoveries.clear();
+    // These keys belong to the previous party/connection's dialogue sessions.
+    m_peaceSession.clear();
+    m_favorSettlements.clear();
+    m_followerPoll = {};
     ClearCombatSettlements();
     ClearTrade();
     ClearHomes();
@@ -399,31 +411,32 @@ void OverlayService::OnInteraction(const NotifyCoopInteraction& packet) noexcept
     }
     if (e.Kind == Interaction::FollowerReserved || e.Kind == Interaction::FollowerReleased)
     {
-        bool newlyReserved = false;
         {
             std::lock_guard guard(rightsMutex);
             if (e.Kind == Interaction::FollowerReserved)
-            {
-                auto& until = occupied[form];
-                newlyReserved = until <= now;
-                until = now + 10s;
-            }
+                occupied[form] = now + 10s;
             else
                 occupied.erase(form);
             occupiedCount.store(static_cast<uint32_t>(occupied.size()), std::memory_order_relaxed);
         }
-        if (newlyReserved)
+        if (e.Kind == Interaction::FollowerReserved && !m_world.IsLoadingSave())
         {
-            // Repair a rank copied by previous STR builds, while preserving a pre-existing personal follower.
+            // The first notice may arrive before the actor materializes.
+            // Recheck on the existing reservation refresh; change the rank
+            // only when it is actually wrong. Never clear a local alias or
+            // interpret a non-null but unresolved alias as a dismissal.
             auto* quest = Cast<TESQuest>(TESForm::GetById(0x750BA));
             auto* actor = Cast<Actor>(TESForm::GetById(form));
-            auto* faction = Cast<TESFaction>(TESForm::GetById(0x5C84E));
-            auto* method = m_world.ctx().at<PapyrusService>().Get("Actor", "GetFactionRank");
-            if (actor && quest && quest->GetAliasedRef(0) != actor && faction && method)
+            if (CanRepairForeignFollowerRank(quest, actor))
             {
-                PapyrusFunction<int32_t, Actor, TESFaction*> rank(method);
-                if (rank(actor, faction) >= 0)
-                    actor->SetFactionRank(faction, -1);
+                auto* faction = Cast<TESFaction>(TESForm::GetById(0x5C84E));
+                auto* method = m_world.ctx().at<PapyrusService>().Get("Actor", "GetFactionRank");
+                if (faction && method)
+                {
+                    PapyrusFunction<int32_t, Actor, TESFaction*> rank(method);
+                    if (rank(actor, faction) >= 0)
+                        actor->SetFactionRank(faction, -1);
+                }
             }
         }
         return;
@@ -620,6 +633,10 @@ void OverlayService::BrawlBleedout(uint32_t form) noexcept
     if (!actor || (Alias(0x47AE6) != actor && (!m_watch.Brawl || m_watch.State >= 2))) return;
     const auto npc = NetworkForm(form);
     if (!npc) return;
+    // The engine can enter bleedout before the next 100 ms interaction update.
+    // Arm the same local nonlethal guard on this verified native event.
+    PublishAlive(localOpponent, localUntil, form);
+    GuardReplica(actor);
     if (!m_watch.Brawl) Transmit(Interaction::Brawl, 0, m_watch.Session, npc);
     m_watch.Brawl = true;
     spdlog::info("Co-op encounter {}: Skyrim reported opponent {:X} entering bleedout", m_watch.Session, form);

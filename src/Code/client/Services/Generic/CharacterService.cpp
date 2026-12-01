@@ -308,7 +308,7 @@ void CharacterService::ReconcileActorData(
         }
         // Respawn resets the reference, which re-rolls leveled actors and reloads their 3D. The owner would
         // rediscover it as a new actor, so keep the local death and let the death state sync report it.
-        else if (aIsLocalOwner)
+        else if (aIsLocalOwner && !OverlayService::NonlethalOpponent(apActor->formID))
             spdlog::warn("Keeping actor {:X} dead although the server has it alive", apActor->formID);
         else
         {

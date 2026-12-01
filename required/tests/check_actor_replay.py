@@ -97,3 +97,76 @@ int main(){GameHeap heap;
         subprocess.run(['g++','-std=c++20','-x','c++','-','-o',str(binary)],input='#include <initializer_list>\n'+mock+allocate+tests,text=True,check=True)
         subprocess.run([str(binary)],check=True)
     print("PASS only genuine actor allocations receive the animation extension")
+
+if not previous:
+    interaction=(root/'Services/Generic/CoopInteraction.cpp').read_text()
+    character=(root/'Services/Generic/CharacterService.cpp').read_text()
+    death=interaction[interaction.index("void ReplicaDeath("):interaction.index("void GuardReplica(")]
+    repair=interaction[interaction.index("bool CanRepairForeignFollowerRank("):interaction.index("std::optional<int32_t> BrawlFactionRank(")]
+    life=character[character.index("    if ((aIsLocalOwner || !pWaitingFor3D) && apActor->IsDead() != acActorData.IsDead)"):character.index("    if (aIsLocalOwner)",character.index("    if ((aIsLocalOwner || !pWaitingFor3D) && apActor->IsDead() != acActorData.IsDead)"))]
+    harness=r"""
+#include <cassert>
+#include <cstdint>
+struct TESObjectREFR { static const unsigned* GetNullHandle(){static const unsigned n=0xffffffffu;return &n;} };
+struct Actor:TESObjectREFR {
+    unsigned formID=81;
+    struct Role {bool player{},remote{};bool IsPlayer(){return player;}bool IsRemote(){return remote;}} role;
+    bool alive=true,loaded=true;unsigned revivals{},kills{};
+    Role* GetExtension(){return &role;}bool IsDead(){return !alive;}
+    void* GetNiNode(){return loaded?this:nullptr;}
+    void RestoreRemoteLife(){alive=true;++revivals;}
+    void Kill(){alive=false;++kills;}
+};
+struct TESQuest {
+    unsigned handle{};TESObjectREFR* ref{};
+    unsigned GetAliasedHandle(unsigned){return handle;}
+    TESObjectREFR* GetAliasedRef(unsigned){return ref;}
+};
+struct OverlayService {static inline unsigned protectedForm{};static bool NonlethalOpponent(unsigned id){return id==protectedForm;}};
+Actor* applyingCoopDeath{};
+unsigned deaths{};
+void (*originalDeath)(Actor*,Actor*,float,bool,bool)=[](Actor*,Actor*,float,bool,bool){++deaths;};
+namespace spdlog {template<class...T>void info(T...){ }template<class...T>void warn(T...){ }}
+"""
+    life_wrapper="void reconcile(Actor* apActor,bool aIsLocalOwner,bool waiting,bool dead){struct Data{bool IsDead;};Data acActorData{dead};const bool pWaitingFor3D=waiting;"+life+"}\n"
+    checks=r"""
+int main(){
+    Actor npc,other;other.formID=82;
+    OverlayService::protectedForm=npc.formID;
+    ReplicaDeath(&npc,nullptr,100,true,true);assert(!deaths);
+    ReplicaDeath(&other,nullptr,100,true,true);assert(deaths==1);
+    npc.role.player=true;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==2);
+    npc.role.player=false;npc.role.remote=true;OverlayService::protectedForm=0;
+    ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==2);
+    applyingCoopDeath=&npc;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==3);
+    applyingCoopDeath=nullptr;
+    // Do not turn a genuine local corpse into a living actor on ownership grant.
+    npc.role.remote=false;npc.alive=false;
+    reconcile(&npc,true,false,false);assert(npc.IsDead()&&!npc.revivals);
+    // A verified nonlethal opponent can be corrected without resetting it.
+    OverlayService::protectedForm=npc.formID;
+    reconcile(&npc,true,false,false);assert(!npc.IsDead()&&npc.revivals==1);
+    // A normal remote corpse is still accepted from the owner.
+    OverlayService::protectedForm=0;
+    reconcile(&npc,false,false,true);assert(npc.IsDead()&&npc.kills==1);
+    TESQuest quest;Actor follower;
+    follower.loaded=false;assert(!CanRepairForeignFollowerRank(&quest,&follower));
+    follower.loaded=true;assert(CanRepairForeignFollowerRank(&quest,&follower));
+    quest.handle=19;assert(!CanRepairForeignFollowerRank(&quest,&follower));
+    quest.ref=&follower;assert(!CanRepairForeignFollowerRank(&quest,&follower));
+    quest.ref=&other;assert(CanRepairForeignFollowerRank(&quest,&follower));
+    follower.alive=false;assert(!CanRepairForeignFollowerRank(&quest,&follower));
+    follower.alive=true;quest.handle=*TESObjectREFR::GetNullHandle();quest.ref=nullptr;
+    assert(CanRepairForeignFollowerRank(&quest,&follower));
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        binary=Path(tmp,'follower_life')
+        subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror','-x','c++','-','-o',str(binary)],input=harness+death+repair+life_wrapper+checks,text=True,check=True)
+        subprocess.run([str(binary)],check=True)
+    assert 'if (e.Kind == Interaction::FollowerReserved && !m_world.IsLoadingSave())' in interaction
+    assert 'CanRepairForeignFollowerRank(quest, actor)' in interaction
+    assert 'm_peaceSession.clear();' in interaction and 'm_favorSettlements.clear();' in interaction
+    brawl=interaction[interaction.index('void OverlayService::BrawlBleedout('):interaction.index('void OverlayService::UpdateInteraction(')]
+    assert brawl.index('PublishAlive(localOpponent, localUntil, form);')<brawl.index('Transmit(Interaction::OpponentState')
+    print("PASS nonlethal local/remote life guard, ownership handoff, late follower loading and alias protection (mock engine)")
