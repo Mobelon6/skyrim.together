@@ -130,6 +130,32 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     if(!pOwnerComponent&&m_world.try_get<ObjectComponent>(*it))
         appliedItem.Count=BoundObjectInventoryDelta(inventoryComponent.Content,message.Item);
     if(!appliedItem.Count)return;
+    std::optional<LiveDropRegistry::State::Claim> pickup;
+    if(automatic&&ownPlayer&&!message.Drop&&message.DropToken&&appliedItem.Count>0)
+    {
+        const LiveDropRegistry::Base base{appliedItem.BaseId.ModId,appliedItem.BaseId.BaseId};
+        pickup=liveDrops.ClaimPickup(message.DropToken,base,static_cast<uint32_t>(appliedItem.Count));
+        if(pickup)
+        {
+            const auto excess=appliedItem.Count-static_cast<int32_t>(pickup->Accepted);
+            appliedItem.Count=static_cast<int32_t>(pickup->Accepted);
+            // The picker already received its native delta. Correct only the
+            // rejected part using the existing owner-inventory notification.
+            // No pre-pickup permit, journal write or receipt is introduced.
+            if(excess>0)
+            {
+                NotifyInventoryChanges correction;
+                correction.ServerId=message.ServerId;
+                correction.OwnershipEpoch=message.OwnershipEpoch;
+                correction.Item=message.Item;
+                correction.Item.Count=-excess;
+                correction.DropToken=message.DropToken;
+                correction.DropRemaining=pickup->Remaining;
+                acMessage.pPlayer->Send(correction);
+            }
+        }
+    }
+    if(!appliedItem.Count)return;
     inventoryComponent.Content.AddOrRemoveEntry(appliedItem);
     bool sharedOriginal=false;
     if (message.QuestId && message.QuestRef && message.Item.IsQuestItem &&
@@ -172,18 +198,15 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             notify.DropToken=message.DropToken;
             notify.DropRemaining=static_cast<uint32_t>(-appliedItem.Count);
         }
-        else if (!message.Drop&&appliedItem.Count>0)
+        else if (pickup)
         {
-            if (const auto remaining=liveDrops.PickUp(message.DropToken,base,static_cast<uint32_t>(appliedItem.Count)))
-            {
-                notify.DropToken=message.DropToken;
-                notify.DropRemaining=*remaining;
-                // The original drop owner may now be outside the picking
-                // actor's range. Every connected peer can retire its exact
-                // copy; normal actor ownership checks still apply to inventory.
-                GameServer::Get()->SendToPlayers(notify,acMessage.GetSender());
-                return;
-            }
+            notify.DropToken=message.DropToken;
+            notify.DropRemaining=pickup->Remaining;
+            // The original drop owner may now be outside the picking
+            // actor's range. Every connected peer can retire its exact
+            // copy; normal actor ownership checks still apply to inventory.
+            GameServer::Get()->SendToPlayers(notify,acMessage.GetSender());
+            return;
         }
     }
 

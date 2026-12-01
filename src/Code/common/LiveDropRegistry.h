@@ -53,6 +53,17 @@ public:
         if (!token||!creator||!item.Form||!count||m_stacks.size()>=65536) return false;
         return m_stacks.emplace(token,Stack{creator,item,count}).second;
     }
+    struct Claim {uint32_t Accepted{},Remaining{};};
+    // Ordinary pickup has already executed natively. Limit only the known
+    // stack; an unknown token after restart is not proof of duplication.
+    std::optional<Claim> ClaimPickup(uint64_t token,Base item,uint32_t count)
+    {
+        const auto it=m_stacks.find(token);
+        if (!token||it==m_stacks.end()||it->second.Item!=item||!count) return {};
+        const auto accepted=count<it->second.Remaining?count:it->second.Remaining;
+        it->second.Remaining-=accepted;
+        return Claim{accepted,it->second.Remaining};
+    }
     std::optional<uint32_t> PickUp(uint64_t token,Base item,uint32_t count)
     {
         const auto it=m_stacks.find(token);

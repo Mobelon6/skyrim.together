@@ -398,7 +398,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     // Ground references may remain visible after the picking actor leaves
     // our interest range, so remove/update the exact stack independently.
     if (acMessage.DropToken&&acMessage.Drop&&LiveDropClient::Seen(acMessage.DropToken)) return;
-    if (acMessage.DropToken&&!acMessage.Drop&&acMessage.Item.Count>0)
+    if (acMessage.DropToken&&!acMessage.Drop&&acMessage.Item.Count!=0)
         LiveDropClient::ApplyPickup(acMessage.DropToken,acMessage.DropRemaining);
     if (acMessage.OwnershipEpoch != 0)
     {
@@ -432,6 +432,22 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         }
 
         ScopedInventoryOverride _;
+
+        // A negative non-drop token notification is the rejected part of
+        // our own optimistic pickup. Never apply it to a remote actor.
+        if(acMessage.DropToken&&!acMessage.Drop&&acMessage.Item.Count<0)
+        {
+            if(pActor!=PlayerCharacter::Get()||acMessage.Item.Count==INT32_MIN) return;
+            const auto id=m_world.GetModSystem().GetGameId(acMessage.Item.BaseId);
+            auto* form=TESForm::GetById(id);
+            if(!form) return;
+            const auto before=pActor->GetItemCountInInventory(form);
+            pActor->AddOrRemoveItem(acMessage.Item);
+            const auto after=pActor->GetItemCountInInventory(form);
+            if(int64_t{before}-int64_t{after}!=-int64_t{acMessage.Item.Count})
+                spdlog::warn("STM ordinary pickup correction incomplete: token {}, requested {}, removed {}",acMessage.DropToken,-int64_t{acMessage.Item.Count},int64_t{before}-int64_t{after});
+            return;
+        }
 
         // Managed housing projections remain separate. Ordinary native
         // drops use the actor's existing STR drop routine and returned handle.

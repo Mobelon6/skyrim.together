@@ -62,6 +62,17 @@ int main(){
     assert(!state.Drop(12,1,key,1)&&state.PickUp(11,key,3)==0);
     assert(state.Remaining(11)==0&&state.Remaining(12)==0&&!state.Remaining(99));
     assert(state.Drop(13,1,key,5)&&state.PickUp(13,key,2)==3);
+    State simultaneous;
+    assert(simultaneous.Drop(20,1,key,5));
+    const auto a=simultaneous.ClaimPickup(20,key,3);
+    const auto b=simultaneous.ClaimPickup(20,key,4);
+    const auto late=simultaneous.ClaimPickup(20,key,1);
+    assert(a&&a->Accepted==3&&a->Remaining==2);
+    assert(b&&b->Accepted==2&&b->Remaining==0);
+    assert(late&&late->Accepted==0&&late->Remaining==0);
+    assert(a->Accepted+b->Accepted+late->Accepted==5);
+    assert(!simultaneous.ClaimPickup(99,key,1)&&!simultaneous.ClaimPickup(20,other,1));
+    assert(!simultaneous.Drop(20,1,key,5));
     const auto statuses=state.Reconcile({11,13,99});
     assert(statuses.size()==2&&statuses[0].Token==11&&statuses[0].Remaining==0);
     assert(statuses[1].Token==13&&statuses[1].Remaining==3);
@@ -117,7 +128,13 @@ inventory=(root/"Code/client/Services/Generic/InventoryService.cpp").read_text()
 assert "request.DropToken=acEvent.DropToken;" in inventory
 assert inventory.index("LiveDropClient::ApplyPickup(acMessage.DropToken") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
 server=(root/"Code/server/Services/InventoryService.cpp").read_text()
-assert "liveDrops.Drop(" in server and "liveDrops.PickUp(" in server
+assert "liveDrops.Drop(" in server and "liveDrops.ClaimPickup(" in server
+assert server.index("pickup=liveDrops.ClaimPickup(")<server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
+assert "appliedItem.Count=static_cast<int32_t>(pickup->Accepted);" in server
+assert "correction.Item.Count=-excess;" in server and "acMessage.pPlayer->Send(correction);" in server
+assert "notify.DropRemaining=pickup->Remaining;" in server
+assert "pActor!=PlayerCharacter::Get()||acMessage.Item.Count==INT32_MIN" in inventory
+assert "STM ordinary pickup correction incomplete" in inventory
 assert "SendToPlayers(notify,acMessage.GetSender())" in server
 print("PASS native live drop identity, partial/full pickup, exact ref, no ordinary journal gate (mock engine)")
 
