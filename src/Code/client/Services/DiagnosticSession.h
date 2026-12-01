@@ -30,6 +30,17 @@ inline bool Relevant(std::string_view s)
         "Campaign replica refused server history",
         "Campaign replica import failed",
         "STM deferred guest save failed",
+        "STM physical stage observation timed out", "STM quest ",
+        "Quest start/stop event:", "Quest stage event:", "Remote quest ",
+        "Held quest ", "Failed to update the client quest state",
+        "Failed to find quest, base id:", "Brawl stage ", "Party dialogue topic ",
+        "Co-op encounter ", "Rebuilt stuck co-op actor model ",
+        "Keeping actor ", "Declined ownership of actor ",
+        "Gained ownership of actor ", "Actor ", 
+        "STM: eligible shared sleep", "STM: local sleep-effect dispatch failed",
+        "STM rest admission unavailable",
+        "STM: residential NPC recovery conflict", "STM room replacement dispatch failed",
+        "STM city house ", "STM TIF operation ", "STM could not dispatch native city home",
         "VectoredExceptionHandler: crash occurred",
         "VectoredExceptionHandler: exception code", "Disconnected from server"})
         if (s.starts_with(prefix)) return true;

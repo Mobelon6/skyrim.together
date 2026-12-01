@@ -378,7 +378,11 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                 else
                 {
                     diagnosticPlan.Reset();
-                    for(const auto& item:RuntimeDiagnostics::Plan)recorder.Record("scenario_plan",item.Id);
+                    for(const auto& item:RuntimeDiagnostics::Plan)
+                    {
+                        recorder.Record("scenario_plan",item.Id);
+                        recorder.Record("scenario_expectation",std::string(item.Id)+" "+std::string(item.Instruction));
+                    }
                     diagnosticPlugins=DiagnosticPlugins();
                     diagnosticBaselineValid=!diagnosticPlugins.empty();
                     recorder.Record("preflight","report write/read observed");

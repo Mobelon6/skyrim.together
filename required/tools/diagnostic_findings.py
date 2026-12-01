@@ -101,6 +101,48 @@ RULES=[
      "No native exception terminates the game.",
      "Obtain the matching crash stack/minidump. Temporal proximity is not proof of the crash cause.", "OBSERVATION_GAP"),
 ]
+RULES += [
+    ("PHYSICAL_STAGE_TIMEOUT","Q-14",CLIENT+"QuestService.cpp","FlushPhysicalQuestStages",
+     r"STM physical stage observation timed out (?P<quest>[0-9A-Fa-f]+):(?P<stage>\d+)",
+     "Native physical stage classification completes.",
+     "Inspect the quest fragment's pending observation and native completion callbacks.", "OBSERVATION_GAP"),
+    ("QUEST_BRANCH_CONFLICT","Q-01",CLIENT+"QuestService.cpp","ApplyNextHeldStage / QuestService::OnQuestUpdate",
+     r"STM quest (?P<quest>[0-9A-Fa-f]+): local branch excludes shared stage (?P<stage>\d+)",
+     "The shared stage is compatible with the local branch.",
+     "Inspect both clients' actual quest stages, branch conditions and instance/target evidence; do not force excluded fragments.", "CONFIRMED_GATE"),
+    ("QUEST_STAGE_NOT_REACHED","Q-01",CLIENT+"QuestService.cpp","ApplyNextHeldStage",
+     r"Held quest (?P<quest>[0-9A-Fa-f]+) stage (?P<stage>\d+) not reached; retaining it for retry",
+     "Applying the held stage reaches that stage in Skyrim.",
+     "Inspect native stage call, fragment and local quest state; later retries may still succeed.", "CONFIRMED_CONDITION"),
+    ("BRAWL_POSE_TIMEOUT","NPC-01",CLIENT+"CoopInteraction.cpp","VerifyStanding",
+     r"Co-op encounter (?P<session>\d+): pose verification expired \(actor (?P<actor>[0-9A-Fa-f]+), model loaded (?P<model>true|false), rebuilt (?P<rebuilt>true|false)\)",
+     "The recovered NPC is observed standing.",
+     "Inspect model/animation graph and native bleedout state of this actor/session; timeout is not proof of death.", "OBSERVATION_GAP"),
+    ("SLEEP_BONUS_HANDLER_MISSING","TIME-01",CLIENT+"CalendarService.cpp","CalendarService::OnTimeUpdate",
+     r"STM: eligible shared sleep has no verified local bonus handler",
+     "The eligible player's native sleep benefit has a verified handler.",
+     "Inspect the actual local sleep effect and handler rather than synthesizing a bonus.", "CONFIRMED_GATE"),
+    ("CITY_HOME_DEBIT_MISMATCH","HOME-01",CLIENT+"PartyHome.cpp","UpdateCityHomes",
+     r"STM city house (?P<cell>[0-9A-Fa-f]+): expected debit (?P<expected>-?\d+), observed (?P<observed>-?\d+)",
+     "Native housing gold debit matches the agreed payer/waiver.",
+     "Inspect exact TIF execution, charge context and real gold delta.", "CONFIRMED_FAILURE"),
+    ("CITY_HOME_TIF_REJECTED","HOME-01",CLIENT+"PartyHome.cpp","UpdateCityHomes",
+     r"STM TIF operation (?P<cell>[0-9A-Fa-f]+): dispatch rejected; no fallback",
+     "The native furniture/purchase fragment can be invoked safely.",
+     "Inspect the winning TIF and its dispatch prerequisites, without executing a second fallback after rejection.", "CONFIRMED_GATE"),
+    ("QUEST_PERSIST_FAILED","Q-01",SERVER+"QuestService.cpp","QuestService (authoritative quest progression)",
+     r"STM could not persist quest progress (?P<quest>[0-9A-Fa-f:]+)",
+     "The authoritative quest transition is recorded.",
+     "Inspect the actual journal result and progression request for that quest.", "CONFIRMED_FAILURE"),
+    ("QUEST_REWARD_COMMIT_FAILED","Q-13",SERVER+"QuestService.cpp","authoritative reward commit",
+     r"STM (?P<reason>unique quest reward choice|keyword reward) could not be committed",
+     "The agreed reward choice/result is committed.",
+     "Inspect the corresponding journal commit and reward identity; do not duplicate the reward.", "CONFIRMED_FAILURE"),
+    ("SCRIPTED_TRAVEL_COMMIT_FAILED","TRAVEL-01",SERVER+"QuestService.cpp","authoritative scripted travel commit",
+     r"STM scripted travel record could not be committed",
+     "Required shared travel evidence is committed.",
+     "Inspect the initiating quest stage and authoritative journal result.", "CONFIRMED_FAILURE"),
+]
 RULES=[(*r[:4],re.compile(r[4]),*r[5:]) for r in RULES]
 
 def evidence_rows(client, filename):
@@ -112,7 +154,8 @@ def evidence_rows(client, filename):
             for m in client["events"]]
 
 def server_rows(server):
-    return [{"file":"Server-events.log","line":i,"unix_ms":None,"scenario":None,"message":m}
+    return [{"file":"Server-events.log","line":i,"unix_ms":None,"scenario":None,
+             "time_text":m.split(" | ",1)[0] if " | " in m else None,"message":m}
             for i,m in enumerate(server,1)]
 
 def model_findings(host,guest,server,results):
@@ -145,6 +188,21 @@ def model_findings(host,guest,server,results):
             "actual":{"token":token,"reasons":result["reason"],"stage_evidence":result.get("stage_evidence",{})},
             "evidence":matching,"next_check":"Inspect the first missing or ambiguous stage; missing log evidence is not proof that execution never occurred.",
             "root_cause":"UNDETERMINED"})
+    # Every explicitly reported player failure stays visible, even if the
+    # subsystem has no automated postcondition yet.
+    for client,filename in ((host,"Host.tsv"),(guest,"Guest.tsv")):
+        for mark in client.get("scenario_marks",[]):
+            if not mark["message"].endswith(" USER_REPORTED_FAIL"):
+                continue
+            case=mark["message"].split(" ",1)[0]
+            related=[r for r in evidence if r["file"]==filename and r["scenario"]==case]
+            findings.append({"code":"SCENARIO_USER_REPORTED_FAIL","scenario_family":case,"active_scenario":case,
+                "certainty":"OBSERVATION_GAP","source":{"path":None,"symbol":None},
+                "expected":client.get("scenario_expectations",{}).get(case,"See agreed scenario in DiagnosticPlan.h"),
+                "actual":{"reported":"USER_REPORTED_FAIL","native_rows_in_scenario":len(related)},
+                "evidence":[dict(mark,file=filename)]+related[-30:],
+                "next_check":"Inspect source-linked findings in this scenario, then its complete TSV interval. If none establish a cause, ask for the specific missing observation or instrument that native path.",
+                "root_cause":"UNDETERMINED; player-reported failure is not an automatic causal finding"})
     return findings
 
 def model_readme(report):

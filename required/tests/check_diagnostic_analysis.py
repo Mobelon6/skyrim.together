@@ -63,4 +63,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert parsed["native_rows"][0]["scenario"]=="TRADE-01" and parsed["native_rows"][0]["line"]==4
     finding=diag.analyze(parsed,report([]),[])["findings"][0]
     assert finding["evidence"][0]["line"]==4 and finding["active_scenario"]=="TRADE-01"
+    manual=root/"manual.tsv"
+    manual.write_text("unix_ms\tstage\tevidence\n1\tBEGIN\tbuild=x\n2\tscenario_plan\tHOME-01\n3\tscenario_expectation\tHOME-01 gold debit once\n4\tscenario_begin\tHOME-01\n5\tnative\tSTM city house A2: expected debit 0, observed 500\n6\tscenario_result\tHOME-01 USER_REPORTED_FAIL\n7\tEND\tlost=0;io_error=0\n",encoding="utf-8")
+    findings=diag.analyze(diag.read_client(manual),report([]),[])["findings"]
+    assert any(f["code"]=="CITY_HOME_DEBIT_MISMATCH" and f["actual"]["observed"]=="500" for f in findings)
+    assert any(f["code"]=="SCENARIO_USER_REPORTED_FAIL" and f["expected"]=="gold debit once" and len(f["evidence"])==2 for f in findings)
+    left=dict(a,preflight=["source_revision="+"a"*40]);right=dict(b,preflight=["source_revision="+"b"*40])
+    mismatch=diag.analyze(left,right,[authority,claim])
+    assert mismatch["source_revision_mismatch"] and mismatch["results"][0]["drop"]=="NOT_VERIFIED"
 print("PASS source-linked evidence, explicit upstream failure, scenario context, partial report recovery and diagnostic archive")

@@ -28,7 +28,7 @@ def read_client(path):
     with Path(path).open(encoding="utf-8-sig",errors="replace",newline="") as stream:
         if stream.readline().rstrip("\r\n")!="unix_ms\tstage\tevidence":
             raise ValueError(f"Invalid report header: {path}")
-        rows=[];malformed=[];native_rows=[];active=None
+        rows=[];malformed=[];native_rows=[];marks=[];expectations={};active=None
         for line_no,line in enumerate(stream,2):
             cols=line.rstrip("\r\n").split("\t",2)
             if len(cols)!=3 or not cols[0].isdigit() or not line.endswith("\n") or "\ufffd" in line:
@@ -38,7 +38,11 @@ def read_client(path):
             if row["stage"]=="scenario_begin":
                 active=row["evidence"]
             elif row["stage"]=="scenario_result":
+                marks.append({"line":line_no,"unix_ms":int(row["unix_ms"]),"scenario":active,"message":row["evidence"]})
                 active=None
+            elif row["stage"]=="scenario_expectation":
+                case,_,expected=row["evidence"].partition(" ")
+                expectations[case]=expected
             elif row["stage"]=="native":
                 native_rows.append({"line":line_no,"unix_ms":int(row["unix_ms"]),"scenario":active,"message":row["evidence"]})
     begin = [r["evidence"] for r in rows if r["stage"]=="BEGIN"]
@@ -48,6 +52,8 @@ def read_client(path):
         "preflight": [r["evidence"] for r in rows if r["stage"] in ("preflight","preflight_party")],
         "malformed_lines": malformed,
         "native_rows": native_rows,
+        "scenario_marks": marks,
+        "scenario_expectations": expectations,
         "complete": bool(not malformed and rows and rows[0]["stage"]=="BEGIN" and
                          rows[-1]["stage"]=="END" and len(begin)==1 and
                          begin[0].startswith("build=") and
@@ -77,7 +83,9 @@ def analyze(host,guest,server):
     clients=[host,guest]
     events=[collect(c["events"],["origin","sent","receiver","pickup","retire"]) for c in clients]
     authority=collect(server,["authority","claim"])
-    complete=all(c["complete"] for c in clients) and host["build"]==guest["build"] and bool(host["build"])
+    revisions=[next((x.split("=",1)[1] for x in c.get("preflight",[]) if x.startswith("source_revision=")),None) for c in clients]
+    revision_mismatch=all(x is not None and x!="UNKNOWN" for x in revisions) and revisions[0]!=revisions[1]
+    complete=all(c["complete"] for c in clients) and host["build"]==guest["build"] and bool(host["build"]) and not revision_mismatch
     results=[]
     for token in sorted(set(events[0])|set(events[1]),key=int):
         a,b=[e.get(token,{}) for e in events]
@@ -156,6 +164,7 @@ def analyze(host,guest,server):
     return {"schema_version":2,"repository":"Mobelon6/skyrim.together",
             "client_metadata":{role:{k:c.get(k) for k in ("build","complete","preflight","malformed_lines")} for role,c in zip(("host","guest"),clients)},
             "findings":findings,
+            "source_revision_mismatch":revision_mismatch,
             "scope":"observed native drop and single full pickup only; source-linked diagnostics for additional observed failures; not visual validation or full game acceptance",
             "complete_compatible_client_reports":complete,
             "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
@@ -175,12 +184,17 @@ def main():
     # Do not export the raw server log; select only known diagnostic lines.
     # Keep only recognized diagnostic payloads (no unrelated raw server log,
     # IP/password/chat). Preserve the message from its STM prefix.
-    allowed=("STM drop relay:","STM pickup authority:","STM drop authority blocked:","STM checkpoint authority:")
+    allowed=("STM drop relay:","STM pickup authority:","STM drop authority blocked:","STM checkpoint authority:",
+             "STM could not persist quest progress","STM unique quest reward choice could not be committed",
+             "STM keyword reward could not be committed","STM scripted travel record could not be committed",
+             "STM steward arrival evidence:")
     server=[]
     for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines():
         for prefix in allowed:
             if prefix in line:
-                server.append(line[line.index(prefix):])
+                # Preserve only the timestamp, not unrelated logger prefixes.
+                stamp=re.search(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?",line[:line.index(prefix)])
+                server.append((stamp.group(0)+" | " if stamp else "")+line[line.index(prefix):])
                 break
     report=analyze(host,guest,server)
     with zipfile.ZipFile(args.output,"x",compression=zipfile.ZIP_DEFLATED) as out:
