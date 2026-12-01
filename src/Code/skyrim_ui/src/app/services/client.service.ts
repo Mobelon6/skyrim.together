@@ -24,7 +24,7 @@ interface PartyConversation {
   providedIn: 'root',
 })
 export class ClientService implements OnDestroy {
-  readonly diagnosticsStatus = new BehaviorSubject({running: false, text: 'Диагностика выключена.'});
+  readonly diagnosticsStatus = new BehaviorSubject({running: false, text: 'Диагностика выключена.', step: '', instruction: '', started: false, completed: 0, total: 0});
   readonly rescueReturn = new BehaviorSubject(false);
   public readonly partyConversation = new BehaviorSubject<PartyConversation | null>(null);
 
@@ -149,7 +149,7 @@ export class ClientService implements OnDestroy {
     private readonly translocoService: TranslocoService,
     private readonly chatService: ChatService,
   ) {
-    skyrimtogether.on('diagnosticsStatus', (running, text) => this.zone.run(() => this.diagnosticsStatus.next({running,text})));
+    skyrimtogether.on('diagnosticsStatus', (running, text, step, instruction, started, completed, total) => this.zone.run(() => this.diagnosticsStatus.next({running,text,step: step ?? '',instruction: instruction ?? '',started: !!started,completed: completed ?? 0,total: total ?? 0})));
     skyrimtogether.on('init', this.onInit.bind(this));
     skyrimtogether.on('activate', this.onActivate.bind(this));
     skyrimtogether.on('deactivate', this.onDeactivate.bind(this));

@@ -6,10 +6,20 @@ with tempfile.TemporaryDirectory() as tmp:
     src=Path(tmp)/"test.cpp"
     src.write_text(r'''
 #include <Services/DiagnosticSession.h>
+#include <Services/DiagnosticPlan.h>
 #include <cassert>
 #include <iterator>
 int main(int argc,char** argv){
  using namespace RuntimeDiagnostics;
+ GuidedPlan plan;
+ assert(plan.Current()->Id=="REC-01"&&!plan.Finish(4));
+ assert(plan.Begin()&&!plan.Begin()&&plan.Finish(4));
+ assert(plan.Current()->Id=="LOOT-01"&&!plan.Finish(5));
+ assert(plan.Finish(6)&&plan.Position()==2);
+ for(;!plan.Finished();)assert(plan.Begin()&&plan.Finish(5));
+ assert(!plan.Begin()&&!plan.Finish(6)&&plan.Position()==Plan.size());
+ plan.Reset();assert(plan.Position()==0&&!plan.Active());
+ for(size_t i=0;i<Plan.size();++i)for(size_t j=i+1;j<Plan.size();++j)assert(Plan[i].Id!=Plan[j].Id);
  Session s;
  assert(!s.Running());s.Record("ignored","secret");
  assert(!Relevant("connect secret")&&!Relevant("password")&&Relevant("STM drop relay: token 17"));

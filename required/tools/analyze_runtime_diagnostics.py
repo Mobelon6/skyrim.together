@@ -39,6 +39,8 @@ def read_client(path):
                          end==["lost=0;io_error=0"]),
         "events": [r["evidence"] for r in rows if r["stage"]=="native"],
         "plugins": [r["evidence"] for r in rows if r["stage"]=="plugin_comparison"],
+        "scenario_plan": [r["evidence"] for r in rows if r["stage"]=="scenario_plan"],
+        "scenario_results": [r["evidence"] for r in rows if r["stage"]=="scenario_result"],
     }
 
 def collect(lines, kinds):
@@ -122,6 +124,8 @@ def analyze(host,guest,server):
             "complete_compatible_client_reports":complete,
             "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
             "results":results,
+            "guided_scenarios":{role:{case:next((r.split(" ",1)[1] for r in c.get("scenario_results",[]) if r.startswith(case+" ")),"NOT_VERIFIED") for case in c.get("scenario_plan",[])}
+                for role,c in zip(("host","guest"),clients)},
             "unexercised":"All other scenarios remain NOT_VERIFIED; absence of evidence is not PASS."}
 
 def main():

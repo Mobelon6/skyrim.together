@@ -2,6 +2,7 @@
 
 #include <Services/OverlayService.h>
 #include <Services/DiagnosticSession.h>
+#include <Services/DiagnosticPlan.h>
 #include <Services/CampaignAccess.h>
 #include <Games/TES.h>
 
@@ -341,6 +342,7 @@ namespace
 std::filesystem::path diagnosticReport;
 std::vector<std::string> diagnosticPlugins;
 bool diagnosticBaselineValid{};
+RuntimeDiagnostics::GuidedPlan diagnosticPlan;
 std::vector<std::string> DiagnosticPlugins()
 {
     std::vector<std::string> rows;
@@ -375,6 +377,8 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                 if(diagnosticReport.empty())status="Не удалось создать отчёт диагностики.";
                 else
                 {
+                    diagnosticPlan.Reset();
+                    for(const auto& item:RuntimeDiagnostics::Plan)recorder.Record("scenario_plan",item.Id);
                     diagnosticPlugins=DiagnosticPlugins();
                     diagnosticBaselineValid=!diagnosticPlugins.empty();
                     recorder.Record("preflight","report write/read observed");
@@ -383,9 +387,28 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                     recorder.Record("preflight","plugin_count="+std::to_string(diagnosticPlugins.size()));
                     for(const auto& row:diagnosticPlugins)recorder.Record("plugin_before",row);
                     recorder.Record("scope","native evidence only; unexercised scenarios not verified");
-                    status="Запись началась. Выполните игровые действия на копии профиля; затем завершите запись.";
+                    status="Запись началась. Выполняйте одинаковую последовательность на обоих клиентах.";
+                    if(!m_transport.IsOnline()||!m_world.GetPartyService().IsInParty()||m_world.GetPartyService().GetPartyMembers().size()!=2)
+                        recorder.Record("preflight_party","BLOCKED: two-player party not ready");
+                    else if(auto identity=CampaignAccess::Current(m_world);identity&&CampaignAccess::Automatic())
+                        recorder.Record("preflight_party","OBSERVED: two members, campaign="+std::to_string(identity->Save.Campaign)+" character="+std::to_string(identity->Save.Character));
+                    else recorder.Record("preflight_party","NOT_VERIFIED: authenticated campaign identity unavailable");
                 }
             }
+        }
+        else if(action>=3&&action<=6&&recorder.Running())
+        {
+            if(const auto* item=diagnosticPlan.Current())
+            {
+                if(action==3&&diagnosticPlan.Begin())
+                    recorder.Record("scenario_begin",item->Id);
+                else if(diagnosticPlan.CanFinish(action))
+                {
+                    recorder.Record("scenario_result",std::string(item->Id)+" "+std::string(RuntimeDiagnostics::GuidedPlan::Result(action)));
+                    diagnosticPlan.Finish(action);
+                }
+            }
+            status=diagnosticPlan.Finished()?"Все сценарии отмечены. Завершите запись.":"Выполняйте текущий сценарий. Ручная отметка не является автоматическим PASS.";
         }
         else if(action==2&&recorder.Running())
         {
@@ -396,6 +419,11 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                 recorder.Record("plugin_comparison",!diagnosticBaselineValid||current.empty()?"NOT_VERIFIED":current==diagnosticPlugins?"MATCH":"MISMATCH");
             }
             else recorder.Record("plugin_comparison","NOT_VERIFIED: game not ready");
+            if(diagnosticPlan.Active())
+                recorder.Record("scenario_result",std::string(diagnosticPlan.Current()->Id)+" INCOMPLETE");
+            const auto firstUnfinished=diagnosticPlan.Position()+(diagnosticPlan.Active()?1u:0u);
+            for(auto i=firstUnfinished;i<RuntimeDiagnostics::Plan.size();++i)
+                recorder.Record("scenario_result",std::string(RuntimeDiagnostics::Plan[i].Id)+" NOT_RUN");
             const bool ok=recorder.Stop();
             status=ok?"Отчёт сохранён. Это свидетельства выполнения, не полная игровая приёмка.":"Отчёт неполный: ошибка записи или переполнение.";
         }
@@ -409,6 +437,12 @@ void OverlayService::DiagnosticsAction(int action) noexcept
     catch(...){status="Ошибка диагностики. Игровое состояние не изменено.";}
     auto args=CefListValue::Create();
     args->SetBool(0,recorder.Running());args->SetString(1,status);
+    const auto* item=recorder.Running()?diagnosticPlan.Current():nullptr;
+    args->SetString(2,item?std::string(item->Id):std::string{});
+    args->SetString(3,item?std::string(item->Instruction):std::string{});
+    args->SetBool(4,item&&diagnosticPlan.Active());
+    args->SetInt(5,static_cast<int>(diagnosticPlan.Position()));
+    args->SetInt(6,static_cast<int>(RuntimeDiagnostics::Plan.size()));
     m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
 }
 void OverlayService::OnUpdate(const UpdateEvent&) noexcept

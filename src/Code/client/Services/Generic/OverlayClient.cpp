@@ -81,7 +81,7 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
         else if (eventName == "diagnosticsAction")
         {
             const int action=eventArgs->GetInt(0);
-            if(action>=0&&action<=2)
+            if(action>=0&&action<=6)
                 World::Get().GetRunner().Queue([action]{World::Get().GetOverlayService().DiagnosticsAction(action);});
         }
         else if (eventName == "travelPreferences")

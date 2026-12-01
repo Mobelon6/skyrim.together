@@ -127,7 +127,7 @@ interface SkyrimTogether {
   on(event: 'hideCarriage', callback: () => void): void;
   off(event: 'offerCarriage' | 'hideCarriage'): void;
   diagnosticsAction(action: number): void;
-  on(event: 'diagnosticsStatus', callback: (running: boolean, text: string) => void): void;
+  on(event: 'diagnosticsStatus', callback: (running: boolean, text: string, step?: string, instruction?: string, started?: boolean, completed?: number, total?: number) => void): void;
   off(event: 'diagnosticsStatus'): void;
   travelPreferences(npc: number, markers: number): void;
   answerCarriage(rider: number, trip: number, decision: number): void;

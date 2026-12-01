@@ -182,6 +182,15 @@
         <div class="setting"><button data-style-ornament="simple" [disabled]="report.running" (click)="diagnosticsAction(1)">Начать диагностику</button></div>
         <div class="setting"><button data-style-ornament="simple" [disabled]="!report.running" (click)="diagnosticsAction(2)">Завершить и сохранить отчёт</button></div>
         <p style="overflow-wrap:anywhere">{{ report.text }}</p>
+        @if (report.running && report.step) {
+          <p>Проверено/отмечено: {{ report.completed }} из {{ report.total }}. {{ report.step }}</p>
+          <p>{{ report.instruction }}</p>
+          <div class="setting"><button data-style-ornament="simple" [disabled]="report.started" (click)="diagnosticsAction(3)">Начать текущий сценарий</button></div>
+          <div class="setting"><button data-style-ornament="simple" [disabled]="!report.started" (click)="diagnosticsAction(4)">Результат наблюдался</button></div>
+          <div class="setting"><button data-style-ornament="simple" [disabled]="!report.started" (click)="diagnosticsAction(5)">Обнаружен отказ</button></div>
+          <div class="setting"><button data-style-ornament="simple" (click)="diagnosticsAction(6)">Нет условий для проверки</button></div>
+          <p>После запуска закройте настройки, выполните штатное игровое действие, затем отметьте результат. Ручная отметка не означает автоматическое прохождение теста.</p>
+        }
       }
       <p>На обоих клиентах: подключение, обмен, дроп и подбор, сохранение и загрузка. Невыполненные сценарии не считаются пройденными.</p>
     </section>
