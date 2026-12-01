@@ -82,6 +82,8 @@ private:
     std::chrono::steady_clock::time_point m_nextJournalPoll{};
     entt::scoped_connection m_journalClock, m_journalRecords;
     void OnConnected(const ConnectedEvent&) noexcept;
+    bool PrepareQuestEvent() noexcept;
+    uint64_t m_questEventEpoch{};
     void OnUpdate(const UpdateEvent&) noexcept;
     void OnDisconnected(const DisconnectedEvent&) noexcept;
     void OnPartyLeft(const PartyLeftEvent&) noexcept;

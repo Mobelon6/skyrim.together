@@ -115,7 +115,7 @@ int main(){
     assert(CampaignAccess::retained==2&&service.applied.size()==3);
 }
 ''')
-bodies = (extract(qs,'void QuestService::OnUpdate(', 'BSTEventResult QuestService::OnEvent(')
+bodies = (extract(qs,'bool QuestService::PrepareQuestEvent(', 'BSTEventResult QuestService::OnEvent(')
         +extract(qs,'void QuestService::HoldStage','void QuestService::NotifyOverlayOfQuestUpdate')
         +extract(qs,'bool QuestService::StopQuest','static constexpr std::array kNonSyncableQuestIds'))
 # Exercise the real adapter to Papyrus, not a replacement ScriptSetStage.
@@ -183,13 +183,15 @@ enum class BSTEventResult{kOk};
 template<class T> struct EventDispatcher{};
 struct TESQuestStageItemDoneEvent{uint32_t formId;uint16_t stageId;};
 void QuestRewardStageDone(uint32_t,uint16_t) noexcept {}
-uint64_t ScriptedTravelEpoch(){return 1;}
+uint64_t saveEpoch=1;
+uint64_t ScriptedTravelEpoch(){return saveEpoch;}
 namespace CityHomeClient{bool ManagedPlotQuest(uint32_t){return false;}void PlotStageDone(uint32_t,uint16_t,uint64_t){}}
 TESForm* TESForm::GetById(uint32_t id){return id==2?&quest:nullptr;}
 struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}};
 struct Party{bool leader=true;bool IsLeader(){return leader;}};
 struct World{static World& Get(){static World w;return w;}ModSystem mods;Party party;ModSystem& GetModSystem(){return mods;}Party& GetPartyService(){return party;}
- struct Runner{template<class F> void Queue(F f){f();}} runner;
+ bool loading{};bool IsLoadingSave(){return loading;}
+ struct Runner{bool defer{};std::vector<std::function<void()>> jobs;template<class F> void Queue(F f){if(defer)jobs.emplace_back(f);else f();}} runner;
  Runner& GetRunner(){return runner;}
 };
 namespace spdlog{
@@ -204,14 +206,17 @@ std::map<uint32_t,uint32_t> m_branchConflicts;
 static std::string CaptureQuestTargets(TESQuest* q){return q->targets;}
 Map<uint32_t,HeldStages> m_heldStages; Map<uint32_t,Vector<NotifyQuestUpdate>> m_afterHeldStages;
 Map<uint32_t,std::chrono::steady_clock::time_point> m_questRetryAt;
+bool PrepareQuestEvent() noexcept;uint64_t m_questEventEpoch{};
 void OnUpdate(const UpdateEvent&) noexcept;void OnDisconnected(const DisconnectedEvent&) noexcept;void OnPartyLeft(const PartyLeftEvent&) noexcept;
 void HoldStage(TESQuest*,uint16_t) noexcept;HeldStages* GetHeldStages(uint32_t,TESQuest*) noexcept;
 void OnQuestUpdate(const NotifyQuestUpdate&) noexcept;static bool StopQuest(uint32_t);
 BSTEventResult OnEvent(const TESQuestStageItemDoneEvent*,const EventDispatcher<TESQuestStageItemDoneEvent>*);
 };
 void FlushPhysicalQuestStages(World&){}
-void FinishPhysicalQuestStage(World&,uint32_t,uint16_t){}
+unsigned physicalDone{},physicalEpochRefreshes{};
+void FinishPhysicalQuestStage(World&,uint32_t,uint16_t){++physicalDone;}
 void ClearPhysicalQuestStages(){}
+void RefreshPhysicalEpoch(){++physicalEpochRefreshes;}
 using HeldStages=QuestService::HeldStages;
 static bool MatchesQuestTargets(TESQuest* q,const NotifyQuestUpdate& u){return q&&(!u.CheckInstance||(!q->stopped&&q->currentInstanceID==u.ExpectedInstance))&&(u.Targets.empty()||(!q->stopped&&q->currentInstanceID==u.LocalInstance&&q->targets==u.Targets));}
 static void ReleaseStagesForWaitingPhases(TESQuest*,HeldStages&) noexcept;
@@ -287,6 +292,30 @@ int main(int argc,char** argv){
     service.m_heldStages.at(2).PendingItems.clear();
     service.OnUpdate({});service.OnUpdate({});
     assert((quest.actions==Vector<int>{100,20,-1}));
+    // Loading an older ESS can retain the same native quest instance.
+    // Neither old queued stage/stop nor late fragment completion is valid.
+    service.OnPartyLeft({});
+    quest.stopped=false;quest.reached.clear();quest.actions.clear();
+    scene.isPlaying=true;scene.ready=false;
+    send(100,0);send(20,0);send(20,2);
+    assert(service.m_heldStages.count(2)&&service.m_afterHeldStages.count(2));
+    auto& runner=service.m_world.GetRunner();
+    runner.defer=true;
+    TESQuestStageItemDoneEvent done{2,100};
+    service.OnEvent(&done,nullptr);
+    assert(runner.jobs.size()==1);
+    const auto oldDone=physicalDone;
+    ++saveEpoch;service.m_world.loading=true;scene.isPlaying=false;
+    service.OnUpdate({});send(30,0);
+    assert(service.m_heldStages.empty()&&service.m_afterHeldStages.empty()&&quest.actions.empty());
+    service.m_world.loading=false;
+    send(100,0);
+    assert(service.m_heldStages.at(2).PendingItems.size()==1);
+    runner.jobs.front()();runner.jobs.clear();runner.defer=false;
+    assert(physicalDone==oldDone&&service.m_heldStages.at(2).PendingItems.size()==1);
+    service.OnEvent(&done,nullptr);
+    assert(physicalDone==oldDone+1&&service.m_heldStages.at(2).PendingItems.empty());
+    service.OnPartyLeft({});
     // A queued result must not survive a change of native quest instance.
     quest.stopped=false;quest.reached.clear();quest.actions.clear();quest.targets="2:r:616263.1;";
     quest.currentInstanceID=7;scene.isPlaying=true;scene.ready=false;

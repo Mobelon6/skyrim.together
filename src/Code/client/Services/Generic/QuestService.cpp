@@ -395,8 +395,27 @@ void SubmitObservedQuestStage(World& world,TESQuest* quest,const RequestQuestUpd
     catch (...) {}
 }
 
+bool QuestService::PrepareQuestEvent() noexcept
+{
+    // An ESS can reuse the same quest form, native instance and stage
+    // numbers. A previous world's deferred fragments cannot authorize replay.
+    const auto epoch=ScriptedTravelEpoch();
+    if(m_questEventEpoch!=epoch)
+    {
+        m_questEventEpoch=epoch;
+        m_afterHeldStages.clear();
+        m_heldStages.clear();
+        m_questRetryAt.clear();
+        m_lastQuestTargets.clear();
+        m_branchConflicts.clear();
+        RefreshPhysicalEpoch();
+    }
+    return !m_world.IsLoadingSave();
+}
+
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
+    if(!PrepareQuestEvent()) return;
     FlushPhysicalQuestStages(m_world);
     if (m_heldStages.empty() && m_afterHeldStages.empty())
         return;
@@ -490,7 +509,7 @@ void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 
 BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, const EventDispatcher<TESQuestStartStopEvent>*)
 {
-    if (ScopedQuestOverride::IsOverriden())
+    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
     // The quest only failed to start here (e.g. a required alias didn't fill), others may be running it
@@ -528,9 +547,10 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         
         m_world.GetRunner().Queue(
             [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type,
-                instance = pQuest->currentInstanceID, itemCount=pQuest->GetStageItemCount(pQuest->currentStage), completedRunOnce = pQuest->IsStopped() && (pQuest->flags & TESQuest::RunOnce) &&
+                instance = pQuest->currentInstanceID, epoch=ScriptedTravelEpoch(), itemCount=pQuest->GetStageItemCount(pQuest->currentStage), completedRunOnce = pQuest->IsStopped() && (pQuest->flags & TESQuest::RunOnce) &&
                     (pQuest->flags & TESQuest::Completed) && !(pQuest->flags & (TESQuest::Failed | TESQuest::AllowRepeatStages))]()
             {
+                if(epoch!=ScriptedTravelEpoch()||!PrepareQuestEvent()||!m_world.GetPartyService().IsInParty()) return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -555,7 +575,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
-    if (ScopedQuestOverride::IsOverriden())
+    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
     if (!m_world.Get().GetPartyService().IsInParty())
@@ -590,8 +610,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 
         m_world.GetRunner().Queue(
             [&, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, instance = pQuest->currentInstanceID,
-                itemCount=pQuest->GetStageItemCount(apEvent->stageId)]()
+                epoch=ScriptedTravelEpoch(), itemCount=pQuest->GetStageItemCount(apEvent->stageId)]()
             {
+                if(epoch!=ScriptedTravelEpoch()||!PrepareQuestEvent()||!m_world.GetPartyService().IsInParty()) return;
                 // Observe the actual opponent picked by the vanilla brawl quest without changing its scripts.
                 if (formId == 0x47AE6)
                 {
@@ -628,9 +649,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, const EventDispatcher<TESQuestStageItemDoneEvent>*)
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
+    if(m_world.IsLoadingSave()) return BSTEventResult::kOk;
     m_world.GetRunner().Queue(
         [this, questFormId = apEvent->formId, stage = apEvent->stageId, epoch=ScriptedTravelEpoch()]()
         {
+            if(epoch!=ScriptedTravelEpoch()||!PrepareQuestEvent()) return;
             CityHomeClient::PlotStageDone(questFormId,stage,epoch);
             FinishPhysicalQuestStage(m_world,questFormId,stage);
             QuestRewardStageDone(questFormId,stage);
@@ -652,8 +675,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
 
 BSTEventResult QuestService::OnEvent(const TESEnterBleedoutEvent* event, const EventDispatcher<TESEnterBleedoutEvent>*)
 {
-    if (event && event->actor && m_world.GetPartyService().IsInParty())
-        m_world.GetRunner().Queue([this, form = event->actor->formID] { m_world.GetOverlayService().BrawlBleedout(form); });
+    if (event && event->actor && !m_world.IsLoadingSave() && m_world.GetPartyService().IsInParty())
+        m_world.GetRunner().Queue([this, form = event->actor->formID,epoch=ScriptedTravelEpoch()] {
+            if(epoch==ScriptedTravelEpoch()&&PrepareQuestEvent())
+                m_world.GetOverlayService().BrawlBleedout(form);
+        });
     return BSTEventResult::kOk;
 }
 
@@ -1022,6 +1048,7 @@ HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if(!PrepareQuestEvent()) return;
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(formId));
