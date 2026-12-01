@@ -128,3 +128,56 @@ assert "CampaignCheckpointFile::Digest(path)==before" in native
 assert "0x60FD40" in native and "0x605880" in native
 assert "HomeInstance::ProjectionForm(cell->formID)" in client
 print("PASS exact checkpoint identity, immutable retry, authority, replication, old save, restart, owned and historical guest scope, revocation and regrant")
+
+
+# Exercise the actual native-load wrapper. Its digest observer is independent
+# of the campaign environment; a failed/changed/unreadable ESS must not become
+# a confirmed checkpoint. The engine and filesystem reader are substituted.
+load_start=native.index("bool LoadWorldWithCheckpoint(")
+load_end=native.index("template <class Fn,class... Args>",load_start)
+load_wrapper=native[load_start:load_end]
+assert "_wgetenv" not in load_wrapper and "STM_CAMPAIGN_ROOT" not in load_wrapper
+assert "const auto path=CampaignCheckpointFile::Path(data);" in load_wrapper
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"load.cpp");exe=Path(tmp,"load")
+    src.write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+struct BGSSaveLoadManager {};
+namespace CampaignCheckpointFile{
+std::filesystem::path file="test.ess";
+std::optional<std::string> digest=std::string(64,'a');
+int paths{},reads{};
+std::filesystem::path Path(const uint64_t*){++paths;return file;}
+std::optional<std::string> Digest(const std::filesystem::path& path){
+ ++reads;return path.empty()?std::nullopt:digest;
+}
+}
+namespace CampaignCheckpointClient{
+std::string observed;
+int notes{};
+void NoteLoadedFile(std::string d){observed=d;++notes;}
+}
+bool success=true,mutate=false;int loads{};
+bool realLoadWorld(BGSSaveLoadManager*,uint64_t*,uint32_t,uint32_t,void*){
+ ++loads;if(mutate)CampaignCheckpointFile::digest=std::string(64,'b');return success;
+}
+'''+load_wrapper+r'''
+int main(){
+ using namespace CampaignCheckpointFile;
+ using namespace CampaignCheckpointClient;
+ BGSSaveLoadManager manager;uint64_t data{};
+ auto load=[&]{return LoadWorldWithCheckpoint(&manager,&data,0,0,nullptr);};
+ assert(load()&&loads==1&&paths==1&&reads==2&&notes==1&&observed==std::string(64,'a'));
+ success=false;assert(!load()&&loads==2&&notes==1);
+ success=true;mutate=true;assert(load()&&loads==3&&notes==1);
+ mutate=false;digest.reset();assert(load()&&loads==4&&notes==1);
+ digest=std::string(64,'a');file.clear();assert(load()&&loads==5&&notes==1);
+}
+''')
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS automatic ESS load observation without environment variable; native result preserved, unstable/failed/unreadable load not confirmed")

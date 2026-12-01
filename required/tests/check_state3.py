@@ -1704,7 +1704,13 @@ struct TESBoundObject{uint32_t formID=40;};
 struct ExtraDataList{bool quest{};};
 struct Inventory{struct Entry{uint32_t BaseId{};int32_t Count{};bool IsQuestItem{};};};
 struct InventoryChangeEvent{uint32_t FormId;Inventory::Entry Item;uint32_t QuestId{},QuestRef{},QuestAlias{};uint64_t DropToken{};bool Drop{};};
-namespace LiveDropClient{uint64_t RecordLocal(uint32_t handle,uint32_t count){return handle?1000+count:0;}}
+// The real ObserveLocal implementation is exercised by check_live_drop.py.
+namespace LiveDropClient{
+struct Observation{int32_t Count{};uint64_t Token{};bool Drop{};};
+Observation ObserveLocal(uint32_t handle,uint32_t,int32_t requested,int64_t debit){
+ if(debit<=0||debit>requested)return {};
+ return {static_cast<int32_t>(debit),handle?1000+static_cast<uint64_t>(debit):0,handle!=0};
+}}
 struct TESObjectREFR{
  uint32_t formID=14;int64_t count{};int add{},remove{},calls{};bool exact{};
  int64_t GetItemCountInInventory(TESBoundObject*){return count;}
@@ -3745,7 +3751,13 @@ struct ScopedInventoryOverride{inline static int depth=0;ScopedInventoryOverride
 struct ModSystem{void GetServerModId(uint32_t id,uint32_t& out){out=id;}};
 struct World{static World& Get(){static World w;return w;}ModSystem mods;ModSystem& GetModSystem(){return mods;}};
 struct InventoryChangeEvent{uint32_t id;Inventory::Entry Item;bool Drop;uint64_t DropToken{};};
-namespace LiveDropClient{uint64_t RecordLocal(uint32_t handle,uint32_t count){return handle?1000+count:0;}}
+// The real ObserveLocal implementation is exercised by check_live_drop.py.
+namespace LiveDropClient{
+struct Observation{int32_t Count{};uint64_t Token{};bool Drop{};};
+Observation ObserveLocal(uint32_t handle,uint32_t,int32_t requested,int64_t debit){
+ if(debit<=0||debit>requested)return {};
+ return {static_cast<int32_t>(debit),handle?1000+static_cast<uint64_t>(debit):0,handle!=0};
+}}
 std::vector<InventoryChangeEvent> sent;
 void QuestRewardInventoryTouched(Actor*,uint32_t){}
 void QueueActorInventoryChange(InventoryChangeEvent e){sent.push_back(e);}

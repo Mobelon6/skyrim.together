@@ -18,7 +18,6 @@
 #include <atomic>
 #include <chrono>
 #include <Games/CampaignCheckpointFile.h>
-#include <cstdlib>
 
 #include <TiltedCore/Serialization.hpp>
 #include <TiltedCore/Buffer.hpp>
@@ -273,8 +272,10 @@ bool HookSaveRequest(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,c
 }
 bool LoadWorldWithCheckpoint(BGSSaveLoadManager* manager,uint64_t* data,uint32_t flags,uint32_t mode,void* context)
 {
-    const auto* root=_wgetenv(L"STM_CAMPAIGN_ROOT");
-    const auto path=root&&*root?CampaignCheckpointFile::Path(data):std::filesystem::path{};
+    // The resolved ESS name belongs to the native load, not to the
+    // campaign directory. Automatic campaigns need the same read-only
+    // evidence even when loading offline before authentication.
+    const auto path=CampaignCheckpointFile::Path(data);
     const auto before=CampaignCheckpointFile::Digest(path);
     const bool ok=realLoadWorld(manager,data,flags,mode,context);
     if (ok&&before&&CampaignCheckpointFile::Digest(path)==before)
