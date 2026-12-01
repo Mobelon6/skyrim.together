@@ -466,7 +466,17 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             const auto handle=pActor->DropOrPickUpObject(acMessage.Item,nullptr,nullptr);
             spdlog::info("STM drop receive: token {}, count {}, native handle {:X}",acMessage.DropToken,acMessage.Item.Count,handle);
             if (acMessage.DropToken&&acMessage.Item.Count<0&&acMessage.Item.Count!=INT32_MIN)
-                LiveDropClient::RecordRemote(acMessage.DropToken,handle,static_cast<uint32_t>(-acMessage.Item.Count));
+            {
+                const auto expected=static_cast<uint32_t>(-acMessage.Item.Count);
+                const auto base=m_world.GetModSystem().GetGameId(acMessage.Item.BaseId);
+                const auto check=LiveDropClient::InspectStack(handle,base,expected);
+                using State=LiveDropClient::StackCheck::State;
+                const char* status=check.Result==State::Match?"MATCH":
+                    check.Result==State::WrongBase?"WRONG_BASE":
+                    check.Result==State::WrongCount?"WRONG_COUNT":"UNAVAILABLE";
+                spdlog::info("STM drop check: token {}, expected {}, observed {}, status {}",acMessage.DropToken,expected,check.ActualCount,status);
+                LiveDropClient::RecordRemote(acMessage.DropToken,handle,expected);
+            }
         }
         else
             pActor->AddOrRemoveItem(acMessage.Item);

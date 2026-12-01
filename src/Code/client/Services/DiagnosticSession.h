@@ -19,7 +19,8 @@ inline bool Relevant(std::string_view s)
         "STM checkpoint ", "STM exact ESS checkpoint ",
         "STM save load ", "STM native ContainerMenu ",
         "STM drop:", "STM drop observed:", "STM drop relay:",
-        "STM drop receive:", "STM native trade opened",
+        "STM drop receive:", "STM drop check:", "STM pickup check:",
+        "STM pickup retire:", "STM native trade opened",
         "Trade recovery conflict", "Trade receipt ", "Rescue receipt ",
         "VectoredExceptionHandler: crash occurred",
         "VectoredExceptionHandler: exception code", "Disconnected from server"})

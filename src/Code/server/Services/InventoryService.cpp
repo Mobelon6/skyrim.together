@@ -206,6 +206,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             // actor's range. Every connected peer can retire its exact
             // copy; normal actor ownership checks still apply to inventory.
             GameServer::Get()->SendToPlayers(notify,acMessage.GetSender());
+            spdlog::info("STM pickup authority: token {}, accepted {}, remaining {}",message.DropToken,pickup->Accepted,pickup->Remaining);
             return;
         }
     }

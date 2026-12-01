@@ -100,6 +100,11 @@ int main(){
     assert(!LiveDropClient::RecordLocal(30,5));
     LiveDropClient::RecordRemote(71,31,5);
     assert(remote.skip&&LiveDropClient::Seen(71)&&LiveDropClient::TokenFor(&remote)==71);
+    using StackState=LiveDropClient::StackCheck::State;
+    assert(LiveDropClient::InspectStack(31,17,5).Result==StackState::Match);
+    assert(LiveDropClient::InspectStack(31,18,5).Result==StackState::WrongBase);
+    assert(LiveDropClient::InspectStack(31,17,4).Result==StackState::WrongCount);
+    assert(LiveDropClient::InspectStack(0,17,5).Result==StackState::Unavailable);
     assert(LiveDropClient::KnownTokens().size()==2);
     remote.extra.data.count=4; // mismatch: do not mark failed update applied
     LiveDropClient::ApplyPickup(71,3);assert(remote.extra.data.count==4);
@@ -110,6 +115,7 @@ int main(){
     assert(remote.extra.data.count==3);
     LiveDropClient::ApplyPickup(71,0);
     assert(remote.deleted&&remote.disabled&&!local.deleted&&!unrelated.deleted);
+    assert(LiveDropClient::InspectStack(31,17,5).Result==StackState::Unavailable);
     assert(LiveDropClient::KnownTokens().size()==1);
     LiveDropClient::ObservedPickup(t,2);
     local.extra.data.count=3; // actual native pickup already ran
@@ -169,3 +175,7 @@ for p in ("Actor.cpp","TESObjectREFR.cpp"):
     assert "LiveDropClient::ObserveLocal(" in source
     assert "change.DropToken=observed.Token;" in source
 print("PASS shared native drop observation: physical stack with deferred debit, failed action, invalid base and count, repeat observation")
+
+assert 'LiveDropClient::InspectStack(handle,base,expected)' in inventory
+assert 'STM drop check:' in inventory and 'STM pickup authority:' in server
+print('PASS read-only native postcondition checks: exact base/count, mismatched and unavailable reference')

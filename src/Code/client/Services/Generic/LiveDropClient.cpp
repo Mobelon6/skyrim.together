@@ -88,6 +88,18 @@ Observation ObserveLocal(uint32_t handle,uint32_t base,int32_t requested,int64_t
     // unverified ground stack. A failed native action sends nothing.
     return {static_cast<int32_t>(debit),0,false};
 }
+StackCheck InspectStack(uint32_t handle,uint32_t expectedBase,uint32_t expectedCount) noexcept
+{
+    auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+    if(!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm)
+        return {};
+    const auto* extra=ref->GetExtraDataList();
+    const auto count=extra?extra->GetCount():1u;
+    const auto base=ref->baseForm->formID;
+    const auto state=base!=expectedBase?StackCheck::State::WrongBase:
+        count!=expectedCount?StackCheck::State::WrongCount:StackCheck::State::Match;
+    return {state,base,count};
+}
 uint64_t TokenFor(const TESObjectREFR* object) noexcept
 {
     if (!object||!object->IsTemporary()||!object->baseForm) return 0;
@@ -103,7 +115,10 @@ void ObservedPickup(uint64_t token,uint32_t count) noexcept
     if (!token||!count) return;
     std::scoped_lock lock(guard);
     if (auto it=drops.find(token);it!=drops.end())
+    {
         it->second.Remaining=count>=it->second.Remaining?0:it->second.Remaining-count;
+        spdlog::info("STM pickup check: token {}, native inventory credit {}, tracked remaining {}",token,count,it->second.Remaining);
+    }
 }
 bool Seen(uint64_t token) noexcept
 {
@@ -137,7 +152,11 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
         entry=it->second;
     }
     auto* ref=Resolve(entry);
-    if (!ref) return;
+    if (!ref)
+    {
+        spdlog::info("STM pickup retire: token {}, expected {}, status UNAVAILABLE",token,remaining);
+        return;
+    }
     // Commit local tracking only after updating the exact physical copy.
     ScopedInventoryOverride scope;
     if (!remaining) {ref->Disable();ref->Delete();}
@@ -150,8 +169,19 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
         else if (!extra||extra->GetCount()!=remaining)
         {
             spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
+            spdlog::info("STM pickup retire: token {}, expected {}, status COUNT_MISMATCH",token,remaining);
             return;
         }
+    }
+    // Do not dereference a deleted native object. Re-resolve the exact
+    // original identity; absence is observed, not a proof of visual state.
+    if(!remaining)
+        spdlog::info("STM pickup retire: token {}, expected 0, status {}",token,Resolve(entry)?"STILL_RESOLVES":"REF_ABSENT");
+    else
+    {
+        const auto check=InspectStack(entry.Handle,entry.Base,remaining);
+        spdlog::info("STM pickup retire: token {}, expected {}, status {}",token,remaining,
+            check.Result==StackCheck::State::Match?"COUNT_MATCH":"UNVERIFIED");
     }
     std::scoped_lock lock(guard);
     if (auto it=drops.find(token);it!=drops.end()&&it->second.Handle==entry.Handle&&
