@@ -325,6 +325,8 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         const auto ownership = OwnershipSystem::GetOutgoingOwnership(m_world, *iter, acEvent.IsPlayerTransfer);
         if (!ownership)
         {
+            if(request.Drop||request.DropToken)
+                spdlog::info("STM drop relay: token {}, blocked: outgoing ownership unavailable",request.DropToken);
             spdlog::debug("Discarded an inventory change for actor {:X} that isn't owned locally (item {:X}, count {})", acEvent.FormId, acEvent.Item.BaseId.BaseId, acEvent.Item.Count);
             return;
         }
@@ -437,6 +439,8 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 
         if (!pActor)
         {
+            if(acMessage.Drop||acMessage.DropToken)
+                spdlog::info("STM drop receive blocked: token {}, reason ownership or actor unresolved, entity {}, epoch {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch);
             spdlog::debug("Discarded an inventory update for actor {:X} because epoch {} is no longer current", acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
@@ -479,7 +483,11 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             }
         }
         else
+        {
+            if(acMessage.Drop)
+                spdlog::info("STM drop receive blocked: token {}, reason managed actor or housing scope, entity {}, epoch {}",acMessage.DropToken,acMessage.ServerId,acMessage.OwnershipEpoch);
             pActor->AddOrRemoveItem(acMessage.Item);
+        }
 
         return;
     }

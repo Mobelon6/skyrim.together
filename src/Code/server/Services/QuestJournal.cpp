@@ -433,6 +433,10 @@ void QuestService::OnCampaignPull(const PacketEvent<RequestCampaignPull>& event)
                 {
                     const auto result=CampaignCheckpoint::Publish(campaignLink.Journal,campaignLink.Campaign,
                         CampaignAccess::Character(*event.pPlayer),*record);
+                    const char* outcome=result==CampaignJournal::Result::Committed?"COMMITTED":
+                        result==CampaignJournal::Result::Duplicate?"DUPLICATE":"REFUSED";
+                    spdlog::info("STM checkpoint authority: campaign {}, character {}, digest {}, result {}, journal_code {}",
+                        record->Save.Campaign,record->Save.Character,record->Digest,outcome,static_cast<int>(result));
                     if (result!=CampaignJournal::Result::Committed&&result!=CampaignJournal::Result::Duplicate)
                         spdlog::warn("STM checkpoint refused for character {}",p.Character);
                 }

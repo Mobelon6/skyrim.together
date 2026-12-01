@@ -57,21 +57,28 @@ std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(const
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
 {
     auto& message = acMessage.Packet;
+    const auto dropBlocked=[&](const char* reason)
+    {
+        if(message.Drop||message.DropToken)
+            spdlog::info("STM drop authority blocked: token {}, reason {}, entity {}, epoch {}",message.DropToken,reason,message.ServerId,message.OwnershipEpoch);
+    };
     // INT32_MIN cannot be negated by the native signed count API.
-    if(!message.Item.Count||message.Item.Count==INT32_MIN)return;
+    if(!message.Item.Count||message.Item.Count==INT32_MIN){dropBlocked("invalid count");return;}
 
     auto view = m_world.view<InventoryComponent>();
 
     const auto it = view.find(static_cast<entt::entity>(message.ServerId));
 
     if (it == view.end())
-        return;
+    {dropBlocked("server entity not tracked");return;}
 
     if (const auto* cell=m_world.try_get<CellIdComponent>(*it);
-        cell && !HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell)) return;
+        cell && !HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell))
+    {dropBlocked("incompatible home scope");return;}
     if (const auto* cell=m_world.try_get<CellIdComponent>(*it);
         cell && (!acMessage.pPlayer->GetCellComponent().SamePresence(*cell)||
-            cell->HasExteriorEstate()||acMessage.pPlayer->GetCellComponent().HasExteriorEstate())) return;
+            cell->HasExteriorEstate()||acMessage.pPlayer->GetCellComponent().HasExteriorEstate()))
+    {dropBlocked("different presence or exterior estate");return;}
 
     bool isRemoteNpcInteraction = false;
 
@@ -81,6 +88,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         const auto* pOwner = pOwnerComponent->GetOwner();
         if (pOwnerComponent->OwnershipEpoch != message.OwnershipEpoch)
         {
+            dropBlocked("stale ownership epoch");
             const uint32_t ownerId = pOwner ? pOwner->GetId() : 0;
             spdlog::debug(
                 "Rejected inventory change from player {:X} for actor {:X} at stale epoch {}; current owner is {:X} at epoch {}",
@@ -100,6 +108,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
 
             if (!isRemoteNpcInteraction)
             {
+                dropBlocked("sender is not authorized inventory owner");
                 const uint32_t ownerId = pOwner ? pOwner->GetId() : 0;
                 spdlog::debug(
                     "Rejected inventory change from player {:X} for actor {:X} because it is owned by player {:X}", acMessage.pPlayer->GetId(), message.ServerId, ownerId);
@@ -109,6 +118,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
     else if (message.OwnershipEpoch != 0)
     {
+        dropBlocked("non-actor carried ownership epoch");
         spdlog::warn(
             "Rejected inventory change from player {:X} because object {:X} unexpectedly carried ownership epoch {}",
             acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
@@ -164,7 +174,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         sharedOriginal=CampaignAccess::RecordQuestItemChange(m_world,*acMessage.pPlayer,message);
 
     if (!message.UpdateClients && !isRemoteNpcInteraction)
-        return;
+    {dropBlocked("UpdateClients flag disabled");return;}
 
     // The old positive quest-item delta auto-copies a remote player's item
     // into the local backpack. A confirmed original already has a holder.
@@ -211,6 +221,15 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         }
     }
 
+    if(message.Drop&&!notify.Drop)
+    {
+        const char* reason=!bEnableItemDrops?"server item drops disabled":
+            isRemoteNpcInteraction?"remote NPC interaction":
+            automatic&&!ownPlayer?"automatic mode requires player ownership":
+            automatic&&!message.DropToken?"automatic mode requires native stack token":
+            appliedItem.Count>=0?"non-negative drop delta":"live drop registry rejected projection";
+        dropBlocked(reason);
+    }
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
     const bool relayed=GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender());
     if(message.Drop||message.DropToken)

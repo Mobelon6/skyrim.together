@@ -19,9 +19,17 @@ inline bool Relevant(std::string_view s)
         "STM checkpoint ", "STM exact ESS checkpoint ",
         "STM save load ", "STM native ContainerMenu ",
         "STM drop:", "STM drop observed:", "STM drop relay:",
-        "STM drop receive:", "STM drop check:", "STM pickup check:",
+        "STM drop receive:", "STM drop receive blocked:", "STM drop check:", "STM pickup check:",
         "STM pickup retire:", "STM native trade opened",
         "Trade recovery conflict", "Trade receipt ", "Rescue receipt ",
+        "Trade: engine could not recreate item properties",
+        "STM could not load local quest recovery witnesses",
+        "STM could not queue quest item receipt",
+        "STM pending quest item receipt capacity reached",
+        "Campaign replica initialization/poll failed",
+        "Campaign replica refused server history",
+        "Campaign replica import failed",
+        "STM deferred guest save failed",
         "VectoredExceptionHandler: crash occurred",
         "VectoredExceptionHandler: exception code", "Disconnected from server"})
         if (s.starts_with(prefix)) return true;

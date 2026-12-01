@@ -1302,6 +1302,7 @@ std::string NextCheckpoint(const CampaignIdentity::Stamp& stamp)
         if (auto known=CampaignCheckpoint::Find(campaignLink.Journal,stamp.Campaign,stamp.Character,r.Digest))
         {
             if (known->Encode()!=r.Encode()) spdlog::warn("STM checkpoint digest already has different metadata");
+            else spdlog::info("STM checkpoint confirmed: campaign {}, character {}, digest {}",r.Save.Campaign,r.Save.Character,r.Digest);
             it=checkpointOutbox.erase(it);continue;
         }
         if (CampaignCheckpoint::Known(campaignLink.Journal,stamp.Campaign,r)) return r.Encode();
@@ -1366,6 +1367,7 @@ bool CampaignCheckpointClient::Queue(CampaignCheckpoint::Record r) noexcept
             local&&local->Encode()!=payload)
         {spdlog::warn("STM checkpoint conflicts with stored exact ESS metadata");return false;}
         const auto saved=CampaignCheckpoint::StoreLocal(campaignLink.Root,r);
+        spdlog::info("STM checkpoint captured: campaign {}, character {}, digest {}, durable {}",r.Save.Campaign,r.Save.Character,r.Digest,saved);
         checkpointOutbox.try_emplace(id,std::move(r));nextPull={};
         if (!saved)
         {

@@ -382,6 +382,7 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                     diagnosticPlugins=DiagnosticPlugins();
                     diagnosticBaselineValid=!diagnosticPlugins.empty();
                     recorder.Record("preflight","report write/read observed");
+                    recorder.Record("preflight",std::string("runtime=")+VersionDb::Get().GetLoadedVersionString());
                     recorder.Record("preflight",m_transport.IsOnline()?"authenticated transport online":"transport offline");
                     recorder.Record("preflight",CampaignAccess::Automatic()?"automatic campaign active":"automatic campaign not active");
                     recorder.Record("preflight","plugin_count="+std::to_string(diagnosticPlugins.size()));
