@@ -23,6 +23,7 @@ struct Identity
 };
 CampaignReplication::Link::Mode Mode();
 void SetRuntimeRoot(std::filesystem::path root);
+const std::filesystem::path& RuntimeRoot() noexcept;
 bool PrepareAuthentication(World&,AuthenticationRequest&) noexcept;
 bool AcceptAuthentication(World&,const AuthenticationResponse&) noexcept;
 bool Automatic();

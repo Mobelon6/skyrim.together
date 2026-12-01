@@ -78,6 +78,12 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
             uint32_t aPlayerId = eventArgs->GetInt(0);
             World::Get().GetRunner().Queue([aPlayerId]() { World::Get().GetPartyService().ChangePartyLeader(aPlayerId); });
         }
+        else if (eventName == "diagnosticsAction")
+        {
+            const int action=eventArgs->GetInt(0);
+            if(action>=0&&action<=2)
+                World::Get().GetRunner().Queue([action]{World::Get().GetOverlayService().DiagnosticsAction(action);});
+        }
         else if (eventName == "travelPreferences")
         {
             bool npc = eventArgs->GetInt(0) == 1, markers = eventArgs->GetInt(1) == 1;

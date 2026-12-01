@@ -176,6 +176,16 @@
     </section>
 
     <section>
+      <h2>Диагностика STM</h2>
+      <p>Запись фактических событий. Для действий с игровым прогрессом используйте копию профиля и отдельную кампанию.</p>
+      @if (diagnosticsStatus | async; as report) {
+        <div class="setting"><button data-style-ornament="simple" [disabled]="report.running" (click)="diagnosticsAction(1)">Начать диагностику</button></div>
+        <div class="setting"><button data-style-ornament="simple" [disabled]="!report.running" (click)="diagnosticsAction(2)">Завершить и сохранить отчёт</button></div>
+        <p style="overflow-wrap:anywhere">{{ report.text }}</p>
+      }
+      <p>На обоих клиентах: подключение, обмен, дроп и подбор, сохранение и загрузка. Невыполненные сценарии не считаются пройденными.</p>
+    </section>
+    <section>
       <h2>{{ 'COMPONENT.SETTINGS.DEBUG' | transloco }}</h2>
       <div class="setting">
         <label for="showDebug">{{

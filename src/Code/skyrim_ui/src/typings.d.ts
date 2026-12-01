@@ -126,6 +126,9 @@ interface SkyrimTogether {
   on(event: 'offerCarriage', callback: (rider: number, trip: number, name: string, marker: number) => void): void;
   on(event: 'hideCarriage', callback: () => void): void;
   off(event: 'offerCarriage' | 'hideCarriage'): void;
+  diagnosticsAction(action: number): void;
+  on(event: 'diagnosticsStatus', callback: (running: boolean, text: string) => void): void;
+  off(event: 'diagnosticsStatus'): void;
   travelPreferences(npc: number, markers: number): void;
   answerCarriage(rider: number, trip: number, decision: number): void;
   on(event: 'partyConversation', callback: (mode: number, x: number, y: number, speaker: string,

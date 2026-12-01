@@ -123,6 +123,7 @@ export class SkyrimtogetherMock extends EventEmitter implements SkyrimTogether {
     throw new Error('NOT YET IMPLEMENTED');
   }
 
+  diagnosticsAction(_action: number): void {}
   travelPreferences(_npc: number, _markers: number): void {}
   answerProgress(_token: number, _accept: number): void {}
   chooseHome(_token: number, _choice: number): void {}

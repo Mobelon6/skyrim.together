@@ -74,6 +74,7 @@ struct OverlayService
     OverlayApp* GetOverlayApp() const noexcept { return m_pOverlay.get(); }
 
     void SendSystemMessage(const std::string& acMessage);
+    void DiagnosticsAction(int action) noexcept;
 
     void NoteActivation(uint32_t form) noexcept;
     uint32_t TradePeer(uint32_t form) const noexcept;

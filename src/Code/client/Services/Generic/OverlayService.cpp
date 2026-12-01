@@ -1,6 +1,9 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/OverlayService.h>
+#include <Services/DiagnosticSession.h>
+#include <Services/CampaignAccess.h>
+#include <Games/TES.h>
 
 #include <OverlayApp.hpp>
 #include <Messages/NotifyCoopInteraction.h>
@@ -333,6 +336,81 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
     m_pOverlay->ExecuteAsync("setHealth", pArguments);
 }
 
+namespace
+{
+std::filesystem::path diagnosticReport;
+std::vector<std::string> diagnosticPlugins;
+bool diagnosticBaselineValid{};
+std::vector<std::string> DiagnosticPlugins()
+{
+    std::vector<std::string> rows;
+    auto* manager=ModManager::Get();
+    if(!manager)return rows;
+    for(const auto* mod:manager->mods)
+    {
+        if(!mod||!mod->IsLoaded())continue;
+        const auto* end=std::find(mod->filename,mod->filename+sizeof(mod->filename),'\0');
+        if(end!=mod->filename+sizeof(mod->filename))
+            rows.push_back(std::string(mod->IsLite()?"light ":"full ")+
+                std::to_string(mod->GetId())+" "+std::string(mod->filename,end));
+    }
+    return rows;
+}
+}
+void OverlayService::DiagnosticsAction(int action) noexcept
+{
+    if(!m_pOverlay)return;
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    std::string status;
+    try
+    {
+        if(action==1&&!recorder.Running())
+        {
+            const auto& root=CampaignAccess::RuntimeRoot();
+            if(!root.is_absolute()||!CampaignAccess::GameReady())
+                status="Откройте загруженную игру. Диагностика не запущена.";
+            else
+            {
+                diagnosticReport=recorder.Start(root.parent_path()/"Diagnostics",BUILD_COMMIT);
+                if(diagnosticReport.empty())status="Не удалось создать отчёт диагностики.";
+                else
+                {
+                    diagnosticPlugins=DiagnosticPlugins();
+                    diagnosticBaselineValid=!diagnosticPlugins.empty();
+                    recorder.Record("preflight","report write/read observed");
+                    recorder.Record("preflight",m_transport.IsOnline()?"authenticated transport online":"transport offline");
+                    recorder.Record("preflight",CampaignAccess::Automatic()?"automatic campaign active":"automatic campaign not active");
+                    recorder.Record("preflight","plugin_count="+std::to_string(diagnosticPlugins.size()));
+                    for(const auto& row:diagnosticPlugins)recorder.Record("plugin_before",row);
+                    recorder.Record("scope","native evidence only; unexercised scenarios not verified");
+                    status="Запись началась. Выполните игровые действия на копии профиля; затем завершите запись.";
+                }
+            }
+        }
+        else if(action==2&&recorder.Running())
+        {
+            if(CampaignAccess::GameReady())
+            {
+                const auto current=DiagnosticPlugins();
+                for(const auto& row:current)recorder.Record("plugin_after",row);
+                recorder.Record("plugin_comparison",!diagnosticBaselineValid||current.empty()?"NOT_VERIFIED":current==diagnosticPlugins?"MATCH":"MISMATCH");
+            }
+            else recorder.Record("plugin_comparison","NOT_VERIFIED: game not ready");
+            const bool ok=recorder.Stop();
+            status=ok?"Отчёт сохранён. Это свидетельства выполнения, не полная игровая приёмка.":"Отчёт неполный: ошибка записи или переполнение.";
+        }
+        else status=recorder.Running()?"Запись диагностических событий активна.":"Диагностика выключена.";
+        if(!diagnosticReport.empty())
+        {
+            const auto path=diagnosticReport.u8string();
+            status+=" "+std::string(path.begin(),path.end());
+        }
+    }
+    catch(...){status="Ошибка диагностики. Игровое состояние не изменено.";}
+    auto args=CefListValue::Create();
+    args->SetBool(0,recorder.Running());args->SetString(1,status);
+    m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
+}
 void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 {
     RunDebugDataUpdates();

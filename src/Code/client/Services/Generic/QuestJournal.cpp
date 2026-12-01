@@ -303,6 +303,7 @@ std::filesystem::path Mirror()
 }
 
 void CampaignAccess::SetRuntimeRoot(std::filesystem::path root){runtimeRoot=std::move(root);}
+const std::filesystem::path& CampaignAccess::RuntimeRoot() noexcept{return runtimeRoot;}
 bool CampaignAccess::Automatic(){return automaticEpoch.load(std::memory_order_acquire)==dragonLoadEpoch.load(std::memory_order_acquire)&&campaignLink.Automatic();}
 bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& request) noexcept
 {
