@@ -19,6 +19,10 @@ def function(path,signature):
 
 world="World.cpp"
 source=(root/world).read_text()
+# BeginMain constructs World on the native main thread. Engine job callbacks
+# must not overwrite that identity before a normal menu Load_Internal request.
+assert source.count('m_gameThreadId=GetCurrentThreadId();') == 1
+assert source.index('m_gameThreadId=GetCurrentThreadId();') < source.index('void World::Update()')
 assert "if (!lock.owns_lock() || IsLoadingSave() || m_inWorldFrame) return;" in source
 assert source.index("if (!lock.owns_lock() || IsLoadingSave()")<source.index("m_dispatcher.trigger(PreUpdateEvent")
 assert source.index("m_transport.CloseWorld();\n        ResetWorldTracking();")<source.index('spdlog::info("STM save load begin')

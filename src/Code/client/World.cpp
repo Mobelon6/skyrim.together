@@ -33,7 +33,10 @@ World::World()
     , m_modSystem(m_dispatcher)
     , m_lastFrameTime{std::chrono::high_resolution_clock::now()}
 {
+    // World is constructed from TiltedOnlineApp::BeginMain, before Skyrim's
+    // frame jobs. This is the native main thread, not the last update worker.
     m_gameThreadId=GetCurrentThreadId();
+    spdlog::info("STM native main thread: {}",m_gameThreadId);
     ctx().emplace<ImguiService>();
     ctx().emplace<DiscoveryService>(*this, m_dispatcher);
     ctx().emplace<OverlayService>(*this, m_transport, m_dispatcher);
@@ -158,7 +161,8 @@ void World::Update() noexcept
     if (!lock.owns_lock() || IsLoadingSave() || m_inWorldFrame) return;
     m_inWorldFrame=true;
     struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
-    m_gameThreadId=GetCurrentThreadId();
+    // STR's update callback may run on different engine job threads.
+    // Never replace the main thread identity with a frame worker's ID.
     if (m_disconnectBeforeLoad.exchange(false,std::memory_order_acq_rel) && m_transport.HasWorldSession())
         m_transport.CloseWorld();
     if (m_resetAfterLoad)

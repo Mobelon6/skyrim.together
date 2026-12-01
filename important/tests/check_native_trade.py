@@ -195,6 +195,13 @@ print("PASS confirmed rescue settlement, one-shot effect, stale fall, missing fo
 shadow_start=client.index("std::optional<std::map<uint32_t,int>> ShadowCounts(")
 shadow_end=client.index("std::optional<LocalStock> ShadowVariants(",shadow_start)
 shadow=client[shadow_start:shadow_end]
+# Compile the actual pinned upstream GameList implementation, whose empty
+# begin() returns a null-valued embedded head (unlike std::vector).
+primitives=(root/"Code/client/Games/Primitives.h").read_text()
+list_start=primitives.index("struct GameList")
+list_start=primitives.rfind("template",0,list_start)
+list_end=primitives.index("\n};",list_start)+3
+game_list=primitives[list_start:list_end]
 with tempfile.TemporaryDirectory() as folder:
     source=Path(folder,"shadow.cpp")
     source.write_text(r'''
@@ -204,10 +211,13 @@ with tempfile.TemporaryDirectory() as folder:
 #include <cstdint>
 #include <climits>
 #include <cassert>
+#include <cstddef>
+using std::size_t;
+''' + game_list + r'''
 struct Base {uint32_t count=0;};
 struct Form {uint32_t formID=1;};
 struct Entry {Form* form;int count;};
-struct Changes {std::vector<Entry*>* entries=nullptr;};
+struct Changes {GameList<Entry>* entries=nullptr;};
 struct TESObjectREFR {
     Base* base{};Changes* changes{};
     Base* GetContainer(){return base;}
@@ -219,14 +229,16 @@ int main(){
     assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
     object.changes=&changes;
     assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
-    std::vector<Entry*> rows;changes.entries=&rows;
+    GameList<Entry> rows{};changes.entries=&rows;
     assert(ShadowCounts(object)&&ShadowCounts(object)->empty());
-    Form form;Entry stack{&form,2};rows.push_back(&stack);
+    Form form;Entry stack{&form,2};rows.entry.data=&stack;
     assert(ShadowCounts(object)->at(1)==2);
     stack.count=0;assert(ShadowCounts(object)->empty());
     stack.count=-1;assert(!ShadowCounts(object));
-    stack.count=INT32_MAX;rows.push_back(&stack);assert(!ShadowCounts(object));
-    rows.clear();rows.push_back(nullptr);assert(!ShadowCounts(object));
+    stack.count=INT32_MAX;GameList<Entry>::Entry tail{&stack,nullptr};
+    rows.entry.next=&tail;assert(!ShadowCounts(object));
+    rows.entry.data=nullptr;assert(!ShadowCounts(object));
+    rows.entry.next=nullptr;assert(ShadowCounts(object)->empty());
     base.count=1;changes.entries=nullptr;assert(!ShadowCounts(object));
     object.base=nullptr;assert(!ShadowCounts(object));
 }

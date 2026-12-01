@@ -1023,6 +1023,9 @@ std::optional<std::map<uint32_t,int>> ShadowCounts(TESObjectREFR& object)
     if (!base||base->count) return {};
     auto* changes=object.GetContainerChanges();
     if (!changes||!changes->entries) return result;
+    // GameList::begin() returns its embedded head even for an empty list.
+    // The single null head is the native empty-list sentinel, not a row.
+    if (!changes->entries->entry.data && !changes->entries->entry.next) return result;
     for (const auto* entry:*changes->entries)
     {
         if (!entry || !entry->form || entry->count<0) return {};
