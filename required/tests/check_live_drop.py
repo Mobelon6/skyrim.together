@@ -11,6 +11,7 @@ with tempfile.TemporaryDirectory() as work:
     code=work/"test.cpp"
     code.write_text(r'''
 #include "LiveDropRegistry.h"
+#include "Services/LiveDropClient.h"
 #include <cassert>
 #include <mutex>
 #include <climits>
@@ -20,7 +21,7 @@ struct ExtraCount{int16_t count=5;};
 struct ExtraDataList {
     ExtraCount data; bool present=true;
     ExtraCount* GetByType(ExtraDataType){return present?&data:nullptr;}
-    uint32_t GetCount(){return present?data.count:1;}
+    uint32_t GetCount() const {return present?data.count:1;}
 };
 struct TESObjectREFR {
     uint32_t formID=100,handle=30;BaseForm* baseForm{};
@@ -48,7 +49,7 @@ struct World {
 };
 namespace CampaignAccess{bool Automatic(){return true;}}
 namespace CampaignIdentity{uint64_t RandomId(){static uint64_t n=10;return ++n;}}
-namespace spdlog{template<class...T>void error(T...){ }template<class...T>void warn(T...){ }}
+namespace spdlog{template<class...T>void error(T...){ }template<class...T>void warn(T...){ }template<class...T>void info(T...){ }}
 struct ScopedInventoryOverride{ScopedInventoryOverride(){}~ScopedInventoryOverride(){}};
 '''+native+r'''
 int main(){
@@ -83,8 +84,19 @@ int main(){
     local.baseForm=remote.baseForm=unrelated.baseForm=&base;
     remote.formID=101;remote.handle=31;unrelated.formID=102;unrelated.handle=32;
     TESObjectREFR::refs={{30,&local},{31,&remote},{32,&unrelated}};
-    auto t=LiveDropClient::RecordLocal(30,5);
-    assert(t&&LiveDropClient::TokenFor(&local)==t&&!local.skip);
+    // A native reference can be created before the outer inventory debit.
+    const auto delayed=LiveDropClient::ObserveLocal(30,17,5,0);
+    const auto t=delayed.Token;
+    assert(delayed.Drop&&delayed.Count==5&&t&&LiveDropClient::TokenFor(&local)==t&&!local.skip);
+    assert(!LiveDropClient::ObserveLocal(30,17,5,0).Count);
+    assert(!LiveDropClient::ObserveLocal(32,18,5,0).Count);
+    assert(!LiveDropClient::ObserveLocal(32,17,2,0).Count);
+    const auto debitOnly=LiveDropClient::ObserveLocal(0,17,3,2);
+    assert(debitOnly.Count==2&&!debitOnly.Token&&!debitOnly.Drop);
+    assert(!LiveDropClient::ObserveLocal(0,17,3,0).Count);
+    assert(!LiveDropClient::ObserveLocal(32,17,3,4).Count);
+    const auto mismatch=LiveDropClient::ObserveLocal(32,17,5,2);
+    assert(mismatch.Count==2&&!mismatch.Drop&&!mismatch.Token);
     assert(!LiveDropClient::RecordLocal(30,5));
     LiveDropClient::RecordRemote(71,31,5);
     assert(remote.skip&&LiveDropClient::Seen(71)&&LiveDropClient::TokenFor(&remote)==71);
@@ -114,7 +126,7 @@ int main(){
 }
 ''')
     exe=work/"test"
-    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I"+str(common),str(code),"-o",str(exe)],check=True)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I"+str(common),"-I"+str(root/"Code/client"),str(code),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
 trade=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
@@ -151,3 +163,9 @@ game=(root/"Code/server/GameServer.cpp").read_text()
 assert "InventoryService::ReconcileLiveDrops(acRequest->DropTokens)" in game
 assert "if (acRequest->CampaignSave.Campaign==campaign->Campaign &&" in game
 print("PASS same-world reconnect known-token reconciliation (mock engine/static wiring)")
+
+for p in ("Actor.cpp","TESObjectREFR.cpp"):
+    source=(root/"Code/client/Games/Skyrim"/p).read_text()
+    assert "LiveDropClient::ObserveLocal(" in source
+    assert "change.DropToken=observed.Token;" in source
+print("PASS shared native drop observation: physical stack with deferred debit, failed action, invalid base and count, repeat observation")

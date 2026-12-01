@@ -1350,12 +1350,12 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
         ScopedInventoryOverride _;
         auto* result=TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
         const auto actual=before-apThis->GetItemCountInInventory(apObject);
-        if(actual>0&&actual<=aCount)
+        const auto observed=LiveDropClient::ObserveLocal(out->handle.iBits,apObject->formID,aCount,actual);
+        if(observed.Count>0)
         {
-            item.Count=-static_cast<int32_t>(actual);
-            // Without a native dropped reference do not spawn a remote drop.
-            InventoryChangeEvent change(apThis->formID,std::move(item),out->handle.iBits!=0);
-            change.DropToken=LiveDropClient::RecordLocal(out->handle.iBits,static_cast<uint32_t>(actual));
+            item.Count=-observed.Count;
+            InventoryChangeEvent change(apThis->formID,std::move(item),observed.Drop);
+            change.DropToken=observed.Token;
             QueueActorInventoryChange(std::move(change));
         }
         return result;

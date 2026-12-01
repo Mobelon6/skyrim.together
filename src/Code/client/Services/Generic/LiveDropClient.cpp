@@ -1,5 +1,4 @@
 #include <Services/LiveDropClient.h>
-#include <Services/CampaignAccess.h>
 #include <CampaignIdentity.h>
 #include <LiveDropRegistry.h>
 #include <World.h>
@@ -38,7 +37,7 @@ uint64_t RecordLocal(uint32_t handle,uint32_t count) noexcept
 {
     try
     {
-        if (!World::Exists()||!World::Get().GetTransport().IsOnline()||!CampaignAccess::Automatic()) return 0;
+        if (!World::Exists()||!World::Get().GetTransport().IsOnline()) return 0;
         auto entry=Describe(handle,count);
         if (!entry.Handle) return 0;
         std::scoped_lock lock(guard);
@@ -53,6 +52,41 @@ uint64_t RecordLocal(uint32_t handle,uint32_t count) noexcept
     }
     catch (...) {spdlog::error("STM: cannot track native drop");}
     return 0;
+}
+Observation ObserveLocal(uint32_t handle,uint32_t base,int32_t requested,int64_t debit) noexcept
+{
+    if (!World::Exists()||!World::Get().GetTransport().IsOnline()) return {};
+    if (requested<=0||debit<0||debit>requested)
+    {
+        spdlog::warn("STM drop: invalid native debit {}, requested {}",debit,requested);
+        return {};
+    }
+    auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+    if (ref&&ref->IsTemporary()&&!ref->IsDeleted()&&ref->baseForm&&ref->baseForm->formID==base)
+    {
+        const auto* extra=ref->GetExtraDataList();
+        const uint32_t count=extra?extra->GetCount():1u;
+        if (count&&count<=static_cast<uint32_t>(requested)&&(!debit||debit==count))
+        {
+            // A second observation of the same physical reference is not
+            // another world drop. In particular do not synthesize a debit
+            // if the enclosing native hook already reported the reference.
+            if (TokenFor(ref))
+            {
+                spdlog::warn("STM drop: already observed native handle {:X}, debit {}",handle,debit);
+                return {static_cast<int32_t>(debit),0,false};
+            }
+            const auto token=RecordLocal(handle,count);
+            spdlog::info("STM drop observed: handle {:X}, base {:X}, count {}, debit {}, token {}",handle,base,count,debit,token);
+            return {static_cast<int32_t>(count),token,true};
+        }
+        spdlog::warn("STM drop: native stack count {}, debit {}, requested {} disagree",count,debit,requested);
+    }
+    else
+        spdlog::warn("STM drop: no matching native ground reference for handle {:X}, base {:X}, debit {}",handle,base,debit);
+    // Keep an independently verified inventory change, but never spawn an
+    // unverified ground stack. A failed native action sends nothing.
+    return {static_cast<int32_t>(debit),0,false};
 }
 uint64_t TokenFor(const TESObjectREFR* object) noexcept
 {

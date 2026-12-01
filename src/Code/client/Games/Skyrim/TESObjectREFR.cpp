@@ -1228,13 +1228,13 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
             auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem,apThis,apResult,apItem,aCount,
                 aReason,apExtraList,apMoveToRef,apDropLoc,apRotate);
             const auto actual=before-apThis->GetItemCountInInventory(apItem);
-            if (actual>0&&actual<=aCount)
+            const auto handle=apResult?apResult->handle.iBits:0u;
+            const auto observed=LiveDropClient::ObserveLocal(handle,apItem->formID,aCount,actual);
+            if (observed.Count>0)
             {
-                item.Count=-static_cast<int32_t>(actual);
-                InventoryChangeEvent change(apThis->formID,std::move(item));
-                const auto handle=result?result->handle.iBits:0u;
-                change.Drop=handle!=0;
-                change.DropToken=LiveDropClient::RecordLocal(handle,static_cast<uint32_t>(actual));
+                item.Count=-observed.Count;
+                InventoryChangeEvent change(apThis->formID,std::move(item),observed.Drop);
+                change.DropToken=observed.Token;
                 QueueReferenceInventoryChange(std::move(change),nullptr);
             }
             return result;
