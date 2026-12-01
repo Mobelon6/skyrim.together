@@ -1350,11 +1350,27 @@ bool CampaignCheckpointClient::Queue(CampaignCheckpoint::Record r) noexcept
 {
     try
     {
-        if (!CampaignCheckpoint::Known(campaignLink.Journal,campaignLink.Campaign,r)) return false;
-        if (!CampaignCheckpoint::StoreLocal(campaignLink.Root,r))
-        {spdlog::warn("STM checkpoint local outbox write failed");return false;}
+        if (!CampaignCheckpoint::Known(campaignLink.Journal,campaignLink.Campaign,r))
+        {spdlog::warn("STM checkpoint rejected: incompatible save or observed journal prefix");return false;}
         const auto id=CampaignCheckpoint::Id(r.Save.Character,r.Digest);
-        checkpointOutbox.insert_or_assign(id,std::move(r));nextPull={};
+        const auto payload=r.Encode();
+        // Preserve the first immutable record for this exact ESS. A local
+        // write failure is not a reason to discard valid evidence while
+        // the authoritative server is reachable.
+        if (const auto* op=campaignLink.Journal.Find(id))
+            return op->Kind==CampaignCheckpoint::Kind&&op->Payload==payload;
+        if (const auto it=checkpointOutbox.find(id);it!=checkpointOutbox.end()&&it->second.Encode()!=payload)
+        {spdlog::warn("STM checkpoint conflicts with pending exact ESS metadata");return false;}
+        if (auto local=CampaignCheckpoint::ReadLocal(campaignLink.Root,r.Save.Campaign,r.Save.Character,r.Digest);
+            local&&local->Encode()!=payload)
+        {spdlog::warn("STM checkpoint conflicts with stored exact ESS metadata");return false;}
+        const auto saved=CampaignCheckpoint::StoreLocal(campaignLink.Root,r);
+        checkpointOutbox.try_emplace(id,std::move(r));nextPull={};
+        if (!saved)
+        {
+            spdlog::warn("STM checkpoint local outbox write failed; retained in memory for server delivery (not durable)");
+            return false;
+        }
         spdlog::info("STM exact ESS checkpoint queued");return true;
     }
     catch (...) {spdlog::warn("STM checkpoint queue failed");return false;}

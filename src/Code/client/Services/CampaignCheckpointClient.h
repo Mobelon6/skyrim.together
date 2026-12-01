@@ -4,6 +4,8 @@ struct World;
 namespace CampaignCheckpointClient
 {
 std::optional<CampaignCheckpoint::Record> Capture(World&) noexcept;
+// True only if locally durable or already confirmed by the replica.
+// A valid record may still be pending in memory when the local write fails.
 bool Queue(CampaignCheckpoint::Record) noexcept;
 // Native load target may execute on a worker. Exchange metadata only.
 void ForgetLoaded() noexcept;

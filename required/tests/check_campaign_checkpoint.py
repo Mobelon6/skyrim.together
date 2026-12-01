@@ -181,3 +181,65 @@ int main(){
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS automatic ESS load observation without environment variable; native result preserved, unstable/failed/unreadable load not confirmed")
+
+
+# Compile the actual client enqueue and next-pull routines with the real
+# disk/journal code. Force disk failure using a regular file as the outbox
+# root: valid evidence still reaches the authoritative server, but Queue
+# does not report local durability. Conflicting metadata is never replaced.
+queue_start=client.index("bool CampaignCheckpointClient::Queue(")
+queue_end=client.index("void CampaignCheckpointClient::ForgetLoaded(",queue_start)
+queue_impl=client[queue_start:queue_end]
+next_start=client.index("std::string NextCheckpoint(")
+next_end=client.index("\n}\n}",next_start)+2
+next_impl=client[next_start:next_end]
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"queue.cpp");exe=Path(tmp,"queue")
+    src.write_text(r'''
+#include "CampaignCheckpoint.h"
+#include <cassert>
+#include <chrono>
+#include <fstream>
+#include <map>
+namespace spdlog{
+template<class... T> void warn(T...){}
+template<class... T> void info(T...){}
+}
+struct Link {CampaignJournal::Journal Journal;std::filesystem::path Root;uint64_t Campaign=71;} campaignLink;
+std::map<std::string,CampaignCheckpoint::Record> checkpointOutbox;
+std::chrono::steady_clock::time_point nextPull;
+namespace CampaignCheckpointClient{bool Queue(CampaignCheckpoint::Record) noexcept;}
+'''+queue_impl+next_impl+r'''
+int main(int argc,char** argv){
+ using namespace CampaignJournal;
+ std::filesystem::path root=argv[1];
+ assert(campaignLink.Journal.Open(root/"replica",71,"profile",true));
+ Journal server;
+ assert(server.Open(root/"server",71,"profile",true));
+ campaignLink.Root=root/"blocked";
+ {std::ofstream f(campaignLink.Root);f<<"not a directory";}
+ CampaignCheckpoint::Record r;
+ r.Save={71,5,campaignLink.Journal.Current()};r.Observed=r.Save.Applied;
+ r.Digest=std::string(64,'a');r.Cell={"skyrim.esm",0x1234};
+ assert(r.Valid()&&!CampaignCheckpointClient::Queue(r));
+ assert(checkpointOutbox.size()==1&&NextCheckpoint(r.Save)==r.Encode());
+ auto conflict=r;conflict.Pose[0]=1;
+ assert(!CampaignCheckpointClient::Queue(conflict)&&NextCheckpoint(r.Save)==r.Encode());
+ assert(CampaignCheckpoint::Publish(server,71,5,r)==Result::Committed);
+ assert(campaignLink.Journal.Import(1,*server.Export(1))==Result::Committed);
+ assert(NextCheckpoint(r.Save).empty()&&checkpointOutbox.empty());
+ assert(CampaignCheckpointClient::Queue(r)&&!CampaignCheckpointClient::Queue(conflict));
+ campaignLink.Root=root/"valid";
+ auto second=r;second.Digest=std::string(64,'b');
+ second.Observed=campaignLink.Journal.Current();
+ assert(CampaignCheckpointClient::Queue(second));
+ assert(CampaignCheckpoint::ReadLocal(campaignLink.Root,71,5,second.Digest)->Encode()==second.Encode());
+ assert(NextCheckpoint(second.Save)==second.Encode());
+ checkpointOutbox.clear();
+ conflict=second;conflict.Pose[0]=1;
+ assert(!CampaignCheckpointClient::Queue(conflict)&&checkpointOutbox.empty());
+}
+''')
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-I",str(common),str(common/"CampaignIdentity.cpp"),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe),tmp],check=True)
+print("PASS checkpoint delivery after local I/O failure, confirmed ACK, immutable pending/disk metadata")

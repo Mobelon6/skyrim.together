@@ -1703,7 +1703,12 @@ uint64_t ScriptedTravelEpoch(){return 1;}
 struct TESBoundObject{uint32_t formID=40;};
 struct ExtraDataList{bool quest{};};
 struct Inventory{struct Entry{uint32_t BaseId{};int32_t Count{};bool IsQuestItem{};};};
-struct InventoryChangeEvent{uint32_t FormId;Inventory::Entry Item;uint32_t QuestId{},QuestRef{},QuestAlias{};uint64_t DropToken{};bool Drop{};};
+struct InventoryChangeEvent{
+ uint32_t FormId;Inventory::Entry Item;uint32_t QuestId{},QuestRef{},QuestAlias{};uint64_t DropToken{};bool Drop{};
+ // Match the real InventoryChangeEvent constructors: the third argument
+ // sets Drop, not QuestId as aggregate initialization would.
+ InventoryChangeEvent(uint32_t form,Inventory::Entry item,bool drop=false):FormId(form),Item(std::move(item)),Drop(drop){}
+};
 // The real ObserveLocal implementation is exercised by check_live_drop.py.
 namespace LiveDropClient{
 struct Observation{int32_t Count{};uint64_t Token{};bool Drop{};};

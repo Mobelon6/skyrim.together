@@ -255,7 +255,12 @@ bool HookSaveRequest(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,c
         catch (...) {spdlog::warn("STM could not defer guest save");}
         return false;
     }
-    if (!world||!world->BeginCheckpointWrite()) return realSaveRequest(manager,device,stats,name);
+    if (!world||!world->BeginCheckpointWrite())
+    {
+        if (world&&world->GetTransport().IsOnline())
+            spdlog::warn("STM checkpoint skipped: native save observation boundary unavailable (thread {})",GetCurrentThreadId());
+        return realSaveRequest(manager,device,stats,name);
+    }
     struct Guard
     {
         World* Instance;
@@ -264,6 +269,8 @@ bool HookSaveRequest(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,c
     auto record=CampaignCheckpointClient::Capture(*world);
     if (!record)
     {
+        if (world->GetTransport().IsOnline())
+            spdlog::warn("STM checkpoint skipped: authenticated save identity or cell unavailable");
         world->EndCheckpointWrite();guard.Instance=nullptr;
         return realSaveRequest(manager,device,stats,name);
     }
