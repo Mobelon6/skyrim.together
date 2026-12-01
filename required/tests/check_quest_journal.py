@@ -49,6 +49,14 @@ for source, name in [(client, "PollJournal"), (client, "OnJournalRecord"),
                      (server, "RecordQuest"), (server, "OnJournalRequest")]:
     body = source.split("void QuestService::"+name+"(", 1)[1].split("{", 1)[1]
     assert guard in body[:450], name
-assert 'TiltedPhoques::GetPath()/"config"/"CoopJournal"' in server
+# Legacy storage must use the same initialized physical root as campaigns,
+# not the reverse-routed executable name or working directory under MO2.
+legacy = server.split("std::filesystem::path LegacyJournalRoot()", 1)[1].split("\n}", 1)[0]
+assert 'if (campaignRoot.empty()) return {};' in legacy
+assert 'return campaignRoot.parent_path()/"config"/"CoopJournal";' in legacy
+assert 'GetPath()' not in legacy and 'current_path()' not in legacy
+assert 'const auto kJournal=LegacyJournalRoot();' in server
+assert 'if (!kJournal.is_absolute()) return;' in server
+assert 'campaignRoot=root;' in server
 print("PASS durable records, retries, competing writers, partial file, gap, independent host and guest cursors; legacy routing guards")
 
