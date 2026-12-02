@@ -1133,28 +1133,45 @@ bool SetShadow(World&,const LocalStock& desired,bool* refreshRequested=nullptr)
     auto current=ShadowVariants(*object);
     if (!current) return false;
     if (*current==desired) return true;
-    auto keys=*current;
-    for (const auto& [key,count]:desired) keys.try_emplace(key,0);
+    std::set<uint32_t> changed, variantBases;
+    for (const auto& [key,count]:*current)
+    {
+        const auto next=desired.find(key);
+        if (next==desired.end() || next->second!=count) changed.insert(key.first);
+        if (!key.second.empty()) variantBases.insert(key.first);
+    }
+    for (const auto& [key,count]:desired)
+    {
+        const auto before=current->find(key);
+        if (before==current->end() || before->second!=count) changed.insert(key.first);
+        if (!key.second.empty()) variantBases.insert(key.first);
+    }
     using Refresh=void(TESObjectREFR*,const TESBoundObject*);
     auto* refresh=Address<Refresh>(52849);
     if (!refresh) return false;
-    // Remove variants before plain stacks; adding happens only after removals.
-    // If a plain stack shares a base with a variant, rebuild the scratch chest
-    // instead of using an ambiguous plain RemoveItem.
+    // Keep unaffected rows alive. The native menu may still hold their
+    // inventory entries. Rebuild only a changed base that has variants.
     {
         ShadowWrite guard;
         const auto totals=ShadowCounts(*object);
         if (!totals) return false;
-        for (const auto& [id,count]:*totals)
+        for (const auto id:changed)
         {
             auto* form=Cast<TESBoundObject>(TESForm::GetById(id));
-            if (!form || count<=0) return false;
-            object->RemoveItem(form,count,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+            if (!form) return false;
+            const auto prior=totals->find(id);
+            const int before=prior==totals->end()?0:prior->second;
+            const auto next=desired.find({id,{}});
+            const int desiredPlain=next==desired.end()?0:next->second;
+            const bool rebuild=variantBases.contains(id);
+            const int delta=rebuild?-before:desiredPlain-before;
+            if (delta<0) object->RemoveItem(form,-delta,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+            if (delta>0) object->AddObjectToContainer(form,nullptr,delta,nullptr);
+            if (rebuild&&object->GetItemCountInInventory(form)!=0) return false;
         }
-        auto empty=ShadowCounts(*object);
-        if (!empty || !empty->empty()) return false;
         for (const auto& [key,count]:desired)
         {
+            if (!changed.contains(key.first) || !variantBases.contains(key.first)) continue;
             if (count<=0) return false;
             if (!key.second.empty())
             {
@@ -1171,8 +1188,8 @@ bool SetShadow(World&,const LocalStock& desired,bool* refreshRequested=nullptr)
     auto updated=ShadowVariants(*object);
     if (!updated || *updated!=desired) return false;
     if (NativeMenuOpen())
-        for (const auto& [key,_]:keys)
-            if (auto* form=Cast<TESBoundObject>(TESForm::GetById(key.first)))
+        for (const auto id:changed)
+            if (auto* form=Cast<TESBoundObject>(TESForm::GetById(id)))
             {
                 refresh(object,form);
                 if (refreshRequested) *refreshRequested=true;
@@ -2355,7 +2372,7 @@ bool NativeTrade::BlockRemove(const TESObjectREFR* from,const TESObjectREFR* to,
     {
         auto& world=World::Get();
         if (nativeToken.load()!=token || !world.GetTransport().IsOnline() ||
-            !CampaignAccess::GameReady() || !NativeMenuOpen() || !stockComplete || sharedControlsBlocked.load()) return;
+            !CampaignAccess::GameReady() || !NativeMenuOpen() || sharedControlsBlocked.load()) return;
         if (!selected || (!selected->Variant.empty() && count>selected->Count))
         {
             Utils::ShowHudMessage("Этот экземпляр пока нельзя передать через обмен.");
@@ -2948,8 +2965,10 @@ void OverlayService::UpdateTrade() noexcept
     {
         auto* player=PlayerCharacter::Get();
         auto& life=m_world.ctx().at<PlayerService>();
+        const auto fall=rescueFall.load();
+        const bool peerFallen=peer&&life.IsFallenPeer(peer);
         if(!player||player->actorState.IsBleedingOut()||
-            (rescueFall.load()&&(!life.IsFallenPeer(peer)||life.FallenToken()!=rescueFall.load())))
+            (fall?(!peerFallen||life.FallenToken()!=fall):peerFallen))
         {Send({TradeOp::Close,peer,session});ClearTrade();}
     }
     if(sharedOpening&&Clock::now()>=sharedOpenUntil)

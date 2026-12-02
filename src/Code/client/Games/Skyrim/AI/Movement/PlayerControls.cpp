@@ -2,6 +2,8 @@
 #include "AI/Movement/PlayerControls.h"
 
 #include <Games/Skyrim/Interface/UI.h>
+#include <World.h>
+#include <cstring>
 #include <vector>
 #include <Services/OverlayService.h>
 
@@ -16,8 +18,15 @@ struct ObserverThumbstick : InputEvent
     const char* userEvent;
     uint32_t id;
 };
+struct ActivateButton : InputEvent
+{
+    const char* userEvent;
+    uint32_t id, padding;
+    float value, heldDownSecs;
+};
 static_assert(offsetof(InputEvent, next) == 0x10);
 static_assert(offsetof(ObserverThumbstick, id) == 0x20);
+static_assert(sizeof(ActivateButton) == 0x30);
 
 PlayerControls* PlayerControls::GetInstance()
 {
@@ -88,6 +97,27 @@ static uint32_t TP_MAKE_THISCALL(HookProcessInputEvent, PlayerControls, InputEve
         for (const auto& link : look)
             link.first->next = link.second;
         return result;
+    }
+    if (pUI && !pUI->BlocksPartyHud() && apEvents && World::Exists() &&
+        !apThis->bBlockPlayerInput && apThis->pActivateHandler && apThis->pActivateHandler->isEnabled)
+    {
+        auto* first = *apEvents;
+        auto** next = &first;
+        for (; *next; next = &(*next)->next)
+        {
+            if ((*next)->type != 0) continue; // INPUT_EVENT_TYPE::kButton
+            const auto* button = static_cast<ActivateButton*>(*next);
+            if (button->value <= 0.f || button->heldDownSecs != 0.f ||
+                !button->userEvent || std::strcmp(button->userEvent, "Activate") != 0)
+                continue;
+            if (!World::Get().GetOverlayService().TryActivateFallenPeer())
+                break;
+            auto* handled = *next;
+            *next = handled->next;
+            const auto result = TiltedPhoques::ThisCall(RealProcessInputEvent, apThis, &first, apSource);
+            *next = handled;
+            return result;
+        }
     }
     return TiltedPhoques::ThisCall(RealProcessInputEvent, apThis, apEvents, apSource);
 }

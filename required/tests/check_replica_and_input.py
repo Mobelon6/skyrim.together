@@ -15,6 +15,7 @@ harness = r"""
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <utility>
 using Clock=std::chrono::steady_clock;
@@ -22,9 +23,20 @@ std::atomic_uint32_t confirmedOpponent{},localOpponent{};std::atomic_int64_t con
 struct Role{bool remote{},player{};bool IsRemote(){return remote;}bool IsPlayer(){return player;}};
 struct Actor{unsigned formID=1;Role role;Role*GetExtension(){return &role;}};
 thread_local Actor* applyingCoopDeath{};
-struct UI{bool modal=false;static UI*Get(){static UI ui;return &ui;}static bool ShouldUnpauseMenus(){return true;}bool IsUnpausedMenuOpen(){return modal;}};
-struct PlayerControls{struct {float MoveInputVec,PrevMoveVec;bool bAutoMove;} Data;};
-struct OverlayService{static inline bool watch=false;static bool ObservingDialogue(){return watch;}static bool NonlethalOpponent(uint32_t)noexcept;};
+struct UI{bool modal=false;static UI*Get(){static UI ui;return &ui;}static bool ShouldUnpauseMenus(){return true;}bool IsUnpausedMenuOpen(){return modal;}bool BlocksPartyHud(){return modal;}};
+struct ActivateHandler{bool isEnabled=true;};
+struct PlayerControls{struct {float MoveInputVec,PrevMoveVec;bool bAutoMove;} Data;bool bBlockPlayerInput=false;ActivateHandler* pActivateHandler{};};
+struct OverlayService{
+    static inline bool watch=false,fallen=false;static inline int attempts=0;
+    static bool ObservingDialogue(){return watch;}static bool NonlethalOpponent(uint32_t)noexcept;
+    bool TryActivateFallenPeer(){++attempts;return fallen;}
+};
+struct World{
+    static bool Exists(){return true;}
+    static World& Get(){static World world;return world;}
+    OverlayService& GetOverlayService(){return overlay;}
+    OverlayService overlay;
+};
 #define TP_MAKE_THISCALL(F,C,...) F(C* apThis,__VA_ARGS__)
 namespace TiltedPhoques { template<typename F,typename... A>auto ThisCall(F f,A&&... args){return f(static_cast<A&&>(args)...);} }
 """
@@ -61,6 +73,17 @@ int main(){
  assert(!c.Data.MoveInputVec&&!c.Data.PrevMoveVec&&!c.Data.bAutoMove);
  OverlayService::watch=false;HookProcessInputEvent(&c,&head,nullptr);assert(received.size()==4);
  UI::Get()->modal=true;HookProcessInputEvent(&c,&head,nullptr);assert(received.empty());
+ UI::Get()->modal=false;
+ ActivateHandler handler;c.pActivateHandler=&handler;
+ ActivateButton activate{};activate.userEvent="Activate";activate.value=1;activate.next=&right;
+ mouse.next=&activate;head=&mouse;
+ HookProcessInputEvent(&c,&head,nullptr);assert(received.size()==3&&OverlayService::attempts==1);
+ OverlayService::fallen=true;HookProcessInputEvent(&c,&head,nullptr);
+ assert((received==std::vector<InputEvent*>{&mouse,&right}));
+ assert(mouse.next==&activate&&activate.next==&right&&OverlayService::attempts==2);
+ activate.heldDownSecs=1;HookProcessInputEvent(&c,&head,nullptr);assert(OverlayService::attempts==2&&received.size()==3);
+ activate.heldDownSecs=0;handler.isEnabled=false;HookProcessInputEvent(&c,&head,nullptr);
+ assert(OverlayService::attempts==2&&received.size()==3);
 }
 """
 death = life[life.index('using DeathFunction'):life.index('void GuardReplica')]
@@ -70,4 +93,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['g++','-std=c++20','-Wno-invalid-offsetof','-x','c++','-','-o',str(exe)],
                    input=harness+nonlethal+death+defs+fake+native+tests,text=True,check=True)
     subprocess.run([str(exe)],check=True)
-print('PASS native death ownership, real death permission and brawl terminal guard; keyboard, mouse and two controller sticks')
+print('PASS native death ownership, observer controls and one mapped rescue press')

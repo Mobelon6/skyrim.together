@@ -1083,9 +1083,15 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
             World::Get().GetOverlayService().TryTrade(apThis->formID);
         return false;
     }
+    // A native drop is tracked by its token. A queued ActivateEvent would
+    // retain the reference after native pickup can detach or destroy it.
+    if (apActivator && apActivator==PlayerCharacter::Get() && LiveDropClient::TokenFor(apThis))
+        return TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
     if (apActivator && apActivator == PlayerCharacter::Get() && apThis)
     {
         auto& service = World::Get().GetOverlayService();
+        if (!ScopedActivateOverride::IsOverriden() && service.TryActivateFallenPeer(apThis->formID))
+            return true;
         if (service.TryJoinConversation(apThis->formID))
             return true;
         if (aCount==1&&!apObjectToGet&&!ScopedActivateOverride::IsOverriden()&&

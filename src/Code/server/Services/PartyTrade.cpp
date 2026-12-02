@@ -798,14 +798,13 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             if (refusal) Send(p,{TradeOp::Error,0,e.Session});
             next();
         }
-        // A pending deposit is not yet in escrow. Publishing its old
-        // stock here can only overwrite the displayed buffer with stale
-        // data; the verified debit ACK publishes the new stock to both.
-        // Takes reserve stock at Commit and remain immediately visible.
-        if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Take)
+        // Reliable stock snapshots are sent on opening, confirmed deposits,
+        // and withdrawals. Wallet polls keep the session alive without
+        // resetting an open menu or overwriting the tagged ACK snapshot.
+        if (e.Op==TradeOp::Accept || e.Op==TradeOp::Take)
         {
             ShowStock(ledger,p,peer,e.Session);
-            if (e.Op!=TradeOp::Poll&&!s.RescueFall) ShowStock(ledger,peer,p,e.Session);
+            if (!s.RescueFall) ShowStock(ledger,peer,p,e.Session);
         }
     }
     catch(const std::exception& ex) {spdlog::error("Co-op trade: {}",ex.what()); Send(*packet.pPlayer,{TradeOp::Error,0,packet.Packet.Event.Session});}

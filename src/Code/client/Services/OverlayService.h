@@ -78,6 +78,7 @@ struct OverlayService
 
     void NoteActivation(uint32_t form) noexcept;
     uint32_t TradePeer(uint32_t form) const noexcept;
+    bool TryActivateFallenPeer(uint32_t form = 0) noexcept;
     void ShowRescueReturn(bool visible) noexcept;
     bool TryTrade(uint32_t form) noexcept;
     void TradeAction(uint32_t session, int action, uint32_t row, uint32_t count) noexcept;

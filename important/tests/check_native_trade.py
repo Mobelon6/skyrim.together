@@ -255,6 +255,85 @@ assert 'nativeDeadline=Clock::now()+5s;\n    open(object,0)' in client
 assert 'another native menu remained open until deadline' in client
 print("PASS native scratch chest empty state, stock integrity and menu admission diagnostics")
 
+project_stock = client[client.index("bool SetShadow("):client.index("// The scratch copy is not authoritative.")]
+with tempfile.TemporaryDirectory() as folder:
+    source = Path(folder, "project_stock.cpp")
+    source.write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+using LocalStock=std::map<std::pair<uint32_t,std::string>,int>;
+struct World {};
+struct TESBoundObject;
+struct TESForm { static TESBoundObject* GetById(uint32_t); };
+struct TESBoundObject:TESForm { uint32_t formID; };
+TESBoundObject sword{{},1}, potion{{},2};
+TESBoundObject* TESForm::GetById(uint32_t id){return id==1?&sword:id==2?&potion:nullptr;}
+template<class T> T* Cast(TESBoundObject* p){return p;}
+enum class ITEM_REMOVE_REASON { kRemove };
+struct TESObjectREFR {
+    LocalStock rows;
+    std::vector<uint32_t> writes;
+    int GetItemCountInInventory(const TESBoundObject* form) {
+        int n=0;for(const auto& [key,count]:rows) if(key.first==form->formID)n+=count;return n;
+    }
+    void AddObjectToContainer(TESBoundObject* form,void*,int delta,void*) {
+        writes.push_back(form->formID);
+        rows[{form->formID,{}}]+=delta;
+    }
+    void RemoveItem(TESBoundObject* form,int n,ITEM_REMOVE_REASON,void*,void*) {
+        writes.push_back(form->formID);
+        if(n==GetItemCountInInventory(form))
+            std::erase_if(rows,[&](const auto& row){return row.first.first==form->formID;});
+        else rows.at({form->formID,{}})-=n;
+    }
+};
+TESObjectREFR object;
+struct {bool load(){return false;}} sharedTarget;
+TESObjectREFR* NativeTarget(){return nullptr;}
+bool SetOriginalStock(TESObjectREFR&,const LocalStock&){return false;}
+TESObjectREFR* Proxy(){return &object;}
+bool UnownedProxy(TESObjectREFR&){return true;}
+std::optional<LocalStock> ShadowVariants(const TESObjectREFR& ref){return ref.rows;}
+std::optional<std::map<uint32_t,int>> ShadowCounts(const TESObjectREFR& ref){
+    std::map<uint32_t,int> n;for(const auto& [key,count]:ref.rows)n[key.first]+=count;return n;
+}
+bool ChangeVariant(TESObjectREFR& ref,const LocalStock::key_type& key,int n){
+    ref.writes.push_back(key.first);return ref.rows.emplace(key,n).second;
+}
+struct ShadowWrite { ~ShadowWrite(){} };
+bool menuOpen=true;
+bool NativeMenuOpen(){return menuOpen;}
+std::vector<uint32_t> refreshed;
+void refresh(TESObjectREFR*,const TESBoundObject* form){refreshed.push_back(form->formID);}
+template<class Fn> Fn* Address(unsigned){return refresh;}
+''' + project_stock + r'''
+int main(){
+    World world;
+    const LocalStock::key_type tempered{1,"tempered"}, normal{2,{}}, enchanted{2,"enchanted"};
+    object.rows={{tempered,1},{normal,2}};
+    auto desired=object.rows;desired[normal]=3;
+    bool requested=false;
+    assert(SetShadow(world,desired,&requested) && requested);
+    assert(object.rows==desired && object.writes==std::vector<uint32_t>{2} && refreshed==std::vector<uint32_t>{2});
+    requested=false;object.writes.clear();refreshed.clear();
+    assert(SetShadow(world,desired,&requested) && !requested && object.writes.empty());
+    desired[enchanted]=1;
+    assert(SetShadow(world,desired,&requested) && requested && object.rows==desired);
+    assert((object.writes==std::vector<uint32_t>{2,2,2}) && refreshed==std::vector<uint32_t>{2});
+    requested=false;menuOpen=false;desired.erase(normal);desired.erase(enchanted);
+    assert(SetShadow(world,desired,&requested) && !requested && object.rows==desired);
+}
+''')
+    exe = Path(folder, "project_stock")
+    subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print("PASS native trade projection preserves unaffected rows and refreshes each changed base once")
+
 # Automatic campaign receipts use durable server confirmation while the
 # local replica catches up. The old explicit/nonautomatic path stays strict.
 # The executable ledger tests in check_state3 exercise matching/conflicts.
@@ -270,7 +349,9 @@ assert "ShowStock(ledger,p,*other,token,id,e.Cursor)" in poll
 assert "reset.BeforePlusOne=depositor" in server and "reset.Cursor=receipt" in server
 assert "StockReceipt{e.BeforePlusOne,e.Cursor}" in client
 assert 'const bool acknowledged=Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});' in client
-assert 'if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Take)' in server
+assert 'if (e.Op==TradeOp::Accept || e.Op==TradeOp::Take)' in server
+assert poll.count("ShowStock(")==2
+assert "for (const auto id:changed)" in client and "const int delta=rebuild?-before:desiredPlain-before" in client
 assert "OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB))" in poll
 assert "OfferRescueStock(ledger,p,s,token,uuid,e.Cursor)" in poll
 

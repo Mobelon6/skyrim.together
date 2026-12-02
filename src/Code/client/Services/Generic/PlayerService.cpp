@@ -534,15 +534,29 @@ void PlayerService::ReportRescueState(bool down) noexcept
 
 void PlayerService::OnRescueState(const CoopInteraction& e) noexcept
 {
-    if (e.Kind == Interaction::PlayerDown)
+    const bool down = e.Kind == Interaction::PlayerDown;
+    const bool up = e.Kind == Interaction::PlayerUp && m_peerId == e.Speaker && m_peerToken == e.Session;
+    if (down || up)
     {
-        if(m_peerId!=e.Speaker||m_peerToken!=e.Session)
-            spdlog::info("STM rescue peer fall received: peer {}, token {}, party members {}",e.Speaker,e.Session,m_world.GetPartyService().GetPartyMembers().size());
-        m_peerId = e.Speaker;
-        m_peerToken = e.Session;
+        const auto& members = m_world.GetPartyService().GetPartyMembers();
+        if (members.size()!=2 || e.Speaker==m_transport.GetLocalPlayerId() ||
+            std::find(members.begin(),members.end(),e.Speaker)==members.end()) return;
+        if (down && m_peerId==e.Speaker && m_peerToken==e.Session) return;
+        if (down)
+            spdlog::info("STM rescue peer fall received: peer {}, token {}, party members {}",e.Speaker,e.Session,members.size());
+        m_peerId = down ? e.Speaker : 0;
+        m_peerToken = down ? e.Session : 0;
+        // Player replicas are spawned with recovery disabled. Release that
+        // gate on the authority-matched rise so Skyrim can play recovery.
+        auto peers = m_world.view<PlayerComponent,FormIdComponent,RemoteComponent>();
+        for (auto entity : peers)
+        {
+            if (peers.get<PlayerComponent>(entity).Id!=e.Speaker) continue;
+            if (auto* actor=Cast<Actor>(TESForm::GetById(peers.get<FormIdComponent>(entity).Id)))
+                actor->SetNoBleedoutRecovery(down);
+            break;
+        }
     }
-    if (e.Kind == Interaction::PlayerUp && m_peerId == e.Speaker && m_peerToken == e.Session)
-        m_peerToken = 0;
     if (e.Kind == Interaction::PartyWipe && m_waitingRescue && e.Session == m_rescueToken)
         m_returnRequested = true;
 }

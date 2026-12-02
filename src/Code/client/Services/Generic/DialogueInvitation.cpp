@@ -14,12 +14,13 @@
 namespace
 {
 // CrosshairPickData::target, AE address library and TESNPC::GetActivateText (CommonLibSSE-NG).
-struct PickData { uint32_t padding, target; };
-TESObjectREFR* Picked()
+struct PickData { uint32_t padding, target, targetActor; };
+TESObjectREFR* Picked(bool actor = false)
 {
     POINTER_SKYRIMSE(PickData*, singleton, 401585);
     const auto* pick = *singleton.Get();
-    return pick && pick->target ? TESObjectREFR::GetByHandle(pick->target) : nullptr;
+    const auto handle = pick ? (pick->target ? pick->target : actor ? pick->targetActor : 0u) : 0u;
+    return handle ? TESObjectREFR::GetByHandle(handle) : nullptr;
 }
 using ActivateText = bool (*)(TESNPC*, TESObjectREFR*, BSString&);
 ActivateText nextText{};
@@ -27,7 +28,7 @@ std::atomic_uint32_t invitedNpc{}, invitedSpeaker{};
 bool JoinText(TESNPC* base, TESObjectREFR* ref, BSString& destination)
 {
     const bool result = nextText(base, ref, destination);
-    const auto* pick = Picked();
+    const auto* pick = Picked(true);
     if (!pick || pick->baseForm != base) return result;
     const bool join = invitedNpc.load() && (pick->formID == invitedNpc.load() || pick->formID == invitedSpeaker.load());
     if (!join && World::Get().GetOverlayService().TradePeer(pick->formID)==UINT32_MAX)
@@ -107,4 +108,23 @@ bool OverlayService::TryJoinConversation(uint32_t form) noexcept
     m_pendingJoin = m_invitedTalk;
     m_transport.Send(request);
     return true;
+}
+
+bool OverlayService::TryActivateFallenPeer(uint32_t form) noexcept
+{
+    // Skyrim may suppress reference activation for an actor in bleedout.
+    // Use the mapped Activate press and the native crosshair pick in that case.
+    if (!m_transport.IsOnline() || !m_inGame || m_world.IsLoadingSave() || m_active)
+        return false;
+    auto* player = PlayerCharacter::Get();
+    auto* actor = form ? Cast<Actor>(TESForm::GetById(form)) : Cast<Actor>(Picked(true));
+    if (!player || player->actorState.IsBleedingOut() || !actor ||
+        actor->IsDisabled() || actor->IsDeleted() ||
+        !actor->GetParentCellEx() || actor->GetParentCellEx()!=player->GetParentCellEx() ||
+        glm::distance(glm::vec3(player->position),glm::vec3(actor->position))>250.f)
+        return false;
+    auto& life = m_world.ctx().at<PlayerService>();
+    if (!life.IsFallenPeer(TradePeer(actor->formID)))
+        return false;
+    return TryTrade(actor->formID);
 }
