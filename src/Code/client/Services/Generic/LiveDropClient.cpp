@@ -26,6 +26,12 @@ TESObjectREFR* Resolve(const Entry& e)
     return ref&&ref->formID==e.Form&&ref->IsTemporary()&&!ref->IsDeleted()&&
         ref->baseForm&&ref->baseForm->formID==e.Base?ref:nullptr;
 }
+// STR ExtraDataList::GetCount counts linked BSExtraData nodes, NOT items.
+uint32_t StackCount(const ExtraDataList* extra)
+{
+    const auto* count=extra?static_cast<const ExtraCount*>(extra->GetByType(ExtraDataType::Count)):nullptr;
+    return count?(count->count>0?static_cast<uint32_t>(count->count):0u):1u;
+}
 Entry Describe(uint32_t handle,uint32_t count)
 {
     auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
@@ -65,7 +71,7 @@ Observation ObserveLocal(uint32_t handle,uint32_t base,int32_t requested,int64_t
     if (ref&&ref->IsTemporary()&&!ref->IsDeleted()&&ref->baseForm&&ref->baseForm->formID==base)
     {
         const auto* extra=ref->GetExtraDataList();
-        const uint32_t count=extra?extra->GetCount():1u;
+        const uint32_t count=StackCount(extra);
         if (count&&count<=static_cast<uint32_t>(requested)&&(!debit||debit==count))
         {
             // A second observation of the same physical reference is not
@@ -94,7 +100,7 @@ StackCheck InspectStack(uint32_t handle,uint32_t expectedBase,uint32_t expectedC
     if(!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm)
         return {};
     const auto* extra=ref->GetExtraDataList();
-    const auto count=extra?extra->GetCount():1u;
+    const auto count=StackCount(extra);
     const auto base=ref->baseForm->formID;
     const auto state=base!=expectedBase?StackCheck::State::WrongBase:
         count!=expectedCount?StackCheck::State::WrongCount:StackCheck::State::Match;
@@ -164,9 +170,9 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
     {
         auto* extra=ref->GetExtraDataList();
         auto* count=extra?extra->GetByType(ExtraDataType::Count):nullptr;
-        if (count&&remaining<=INT16_MAX&&extra->GetCount()==entry.Remaining)
+        if (count&&remaining<=INT16_MAX&&StackCount(extra)==entry.Remaining)
             static_cast<ExtraCount*>(count)->count=static_cast<int16_t>(remaining);
-        else if (!extra||extra->GetCount()!=remaining)
+        else if (StackCount(extra)!=remaining)
         {
             spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
             spdlog::info("STM pickup retire: token {}, expected {}, status COUNT_MISMATCH",token,remaining);

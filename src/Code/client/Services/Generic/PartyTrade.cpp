@@ -2778,6 +2778,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             Utils::ShowHudMessage("Обмен остановлен: ошибка квитанции. Не сохраняйте игру.");
             return;
         }
+        spdlog::info("STM native trade receipt applied: session {}, cursor {}, base {:X}, before {}, after {}",session,e.Cursor,id,*before,*after);
         nativeAwaiting=false;nativeReceiptDeadline={};
         lastConflict=UINT32_MAX;
         pollAt={}; return;
@@ -2904,6 +2905,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             sharedRevision=e.Cursor;sharedMode=e.Peer;sharedEligible=e.BeforePlusOne;sharedStockVersion=version;
         }
         incomingStock.clear();stockRemaining=e.Count;stockComplete=stockRemaining==0;
+        spdlog::info("STM native trade stock reset: session {}, rows {}",session,e.Count);
         if (stockComplete) buffer.clear();
     }
     else if (e.Op==TradeOp::Entry)
@@ -2915,6 +2917,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             !TradeProperties::Decode(variant) || (!nativeRequested && !variant.empty()) ||
             !incomingStock.emplace(LocalItem{mod->GetFormId(e.Item.BaseId),variant},int(e.Count)).second)
         {Send({TradeOp::Close,peer,session});ClearTrade();return;}
+        spdlog::info("STM native trade stock entry: session {}, base {:X}, count {}",session,e.Item.BaseId,e.Count);
         if (!--stockRemaining) {buffer=std::move(incomingStock);stockComplete=true;}
     }
     dirty=true;
@@ -3007,8 +3010,11 @@ void OverlayService::UpdateTrade() noexcept
             {
                 if (!takeAllRegistered)
                 {Utils::ShowHudMessage("Не удалось защитить штатное меню обмена.");Send({TradeOp::Close,peer,session});ClearTrade();return;}
-                nativeOpened=true;
-                spdlog::info("STM native trade opened: session {}",session);
+                if(!nativeOpened)
+                {
+                    nativeOpened=true;
+                    spdlog::info("STM native trade opened: session {}",session);
+                }
             }
             else if (nativeOpened || Clock::now()>=nativeDeadline)
             {
@@ -3041,6 +3047,7 @@ void OverlayService::UpdateTrade() noexcept
         {
             if (!SetShadow(m_world,buffer))
             {Utils::ShowHudMessage("Обмен закрыт: ошибка отображения буфера.");Send({TradeOp::Close,peer,session});ClearTrade();return;}
+            spdlog::info("STM native trade stock projected: session {}, rows {}",session,buffer.size());
             dirty=false;
             if(sharedSwitchPending&&sharedSwitchReply&&sharedRevision==sharedExpectedRevision)
             {sharedSwitchPending=sharedSwitchReply=false;sharedControlsBlocked=false;}

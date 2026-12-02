@@ -400,8 +400,8 @@ void OverlayService::DiagnosticsAction(int action) noexcept
                     recorder.Record("preflight",CampaignAccess::Automatic()?"automatic campaign active":"automatic campaign not active");
                     recorder.Record("preflight","plugin_count="+std::to_string(diagnosticPlugins.size()));
                     for(const auto& row:diagnosticPlugins)recorder.Record("plugin_before",row);
-                    recorder.Record("scope","native evidence only; unexercised scenarios not verified");
-                    status="Запись началась. Выполняйте одинаковую последовательность на обоих клиентах.";
+                    recorder.Record("scope","passive native evidence; manual scenario selection not required; unexercised scenarios not verified");
+                    status="Запись началась. Закройте настройки и играйте обычным способом. События фиксируются автоматически.";
                     if(!m_transport.IsOnline()||!m_world.GetPartyService().IsInParty()||m_world.GetPartyService().GetPartyMembers().size()!=2)
                         recorder.Record("preflight_party","BLOCKED: two-player party not ready");
                     else if(auto identity=CampaignAccess::Current(m_world);identity&&CampaignAccess::Automatic())

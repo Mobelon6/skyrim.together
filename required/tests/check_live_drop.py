@@ -20,8 +20,9 @@ enum class ExtraDataType {Count};
 struct ExtraCount{int16_t count=5;};
 struct ExtraDataList {
     ExtraCount data; bool present=true;
-    ExtraCount* GetByType(ExtraDataType){return present?&data:nullptr;}
-    uint32_t GetCount() const {return present?data.count:1;}
+    ExtraCount* GetByType(ExtraDataType) const {return present?const_cast<ExtraCount*>(&data):nullptr;}
+    // Pinned STR counts the extra-data nodes; unrelated metadata can exist.
+    uint32_t GetCount() const {return 2;}
 };
 struct TESObjectREFR {
     uint32_t formID=100,handle=30;BaseForm* baseForm{};
@@ -127,6 +128,12 @@ int main(){
     assert(!unrelated.deleted);
     LiveDropClient::Forget();
     assert(!LiveDropClient::Seen(71)&&LiveDropClient::KnownTokens().empty());
+    unrelated.extra.present=false;
+    const auto single=LiveDropClient::ObserveLocal(32,17,1,1);
+    assert(single.Count==1&&single.Drop&&single.Token);
+    assert(LiveDropClient::InspectStack(32,17,1).Result==LiveDropClient::StackCheck::State::Match);
+    unrelated.extra.present=true;unrelated.extra.data.count=0;
+    assert(LiveDropClient::InspectStack(32,17,1).Result==LiveDropClient::StackCheck::State::WrongCount);
     World::Get().online=false;
     assert(!LiveDropClient::RecordLocal(32,1));
 }
