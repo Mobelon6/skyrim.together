@@ -341,6 +341,7 @@ void PlayerService::RunRespawnUpdates() noexcept
         m_respawnTimerStarted = true;
         m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
         m_waitingRescue = m_world.GetPartyService().GetPartyMembers().size() == 2;
+        spdlog::info("STM rescue local fall: health {}, bleedout {}, dead {}, party members {}, waiting {}",pPlayer->GetActorValue(ActorValueInfo::kHealth),pPlayer->actorState.IsBleedingOut(),pPlayer->IsDead(),m_world.GetPartyService().GetPartyMembers().size(),m_waitingRescue);
         if (m_waitingRescue)
         {
             if (!++m_rescueToken) ++m_rescueToken;
@@ -522,13 +523,16 @@ void PlayerService::ReportRescueState(bool down) noexcept
 {
     RequestCoopInteraction packet;
     packet.Event = {down ? Interaction::PlayerDown : Interaction::PlayerUp, 0, m_rescueToken};
-    m_transport.Send(packet);
+    const bool sent=m_transport.Send(packet);
+    spdlog::info("STM rescue state sent: token {}, down {}, sent {}",m_rescueToken,down,sent);
 }
 
 void PlayerService::OnRescueState(const CoopInteraction& e) noexcept
 {
     if (e.Kind == Interaction::PlayerDown)
     {
+        if(m_peerId!=e.Speaker||m_peerToken!=e.Session)
+            spdlog::info("STM rescue peer fall received: peer {}, token {}, party members {}",e.Speaker,e.Session,m_world.GetPartyService().GetPartyMembers().size());
         m_peerId = e.Speaker;
         m_peerToken = e.Session;
     }

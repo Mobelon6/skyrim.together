@@ -20,7 +20,7 @@ inline bool Relevant(std::string_view s)
         "STM save load ", "STM native ContainerMenu ",
         "STM drop:", "STM drop observed:", "STM drop relay:",
         "STM drop receive:", "STM drop receive blocked:", "STM drop check:", "STM pickup check:",
-        "STM pickup retire:", "STM native trade opened",
+        "STM pickup retire:", "STM native trade ", "STM rescue ", "Remote life state actor ", "Sending death state ", "Applying death state ",
         "Trade recovery conflict", "Trade receipt ", "Rescue receipt ",
         "Trade: engine could not recreate item properties",
         "STM could not load local quest recovery witnesses",

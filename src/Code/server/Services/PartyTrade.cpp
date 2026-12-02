@@ -337,7 +337,12 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                         if(!fromA&&!fromB) continue;
                         auto* other=m_world.GetPlayerManager().GetById(fromA?active.b:active.a);
                         if(!other) break;
-                        if(!active.RescueFall) ShowStock(ledger,*other,p,token);
+                        if(!active.RescueFall)
+                        {
+                            ShowStock(ledger,p,*other,token);
+                            ShowStock(ledger,*other,p,token);
+                            spdlog::info("STM native trade stock acknowledged: session {}, cursor {}, rows {}",token,e.Cursor,ledger.Stock(user,row.peer).size());
+                        }
                         else if(fromA) OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB));
                         break;
                     }
@@ -773,7 +778,11 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             if (!ok) Send(p,{TradeOp::Error,0,e.Session});
             next();
         }
-        if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Deposit || e.Op==TradeOp::Take)
+        // A pending deposit is not yet in escrow. Publishing its old
+        // stock here can only overwrite the displayed buffer with stale
+        // data; the verified debit ACK publishes the new stock to both.
+        // Takes reserve stock at Commit and remain immediately visible.
+        if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Take)
         {
             ShowStock(ledger,p,peer,e.Session);
             if (e.Op!=TradeOp::Poll&&!s.RescueFall) ShowStock(ledger,peer,p,e.Session);

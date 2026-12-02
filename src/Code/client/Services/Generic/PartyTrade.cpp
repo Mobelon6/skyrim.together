@@ -2781,7 +2781,12 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         spdlog::info("STM native trade receipt applied: session {}, cursor {}, base {:X}, before {}, after {}",session,e.Cursor,id,*before,*after);
         nativeAwaiting=false;nativeReceiptDeadline={};
         lastConflict=UINT32_MAX;
-        pollAt={}; return;
+        // The native debit/credit and cursor have been verified. Acknowledge
+        // now, rather than waiting for another UI action or frame poll.
+        // Keep the existing poll as a retry if transport delivery fails.
+        const bool acknowledged=Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});
+        spdlog::info("STM native trade receipt ack: session {}, cursor {}, sent {}",session,e.Cursor,acknowledged);
+        pollAt=acknowledged?Clock::now()+250ms:Clock::time_point{}; return;
     }
     if (e.Op==TradeOp::Ready)
     {

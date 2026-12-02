@@ -262,6 +262,9 @@ assert "if (!identity || stream!=identity->Save.Campaign) return false;" in conf
 poll=server[server.index("        if (e.Op==TradeOp::Poll)"):server.index("        if (e.Op==TradeOp::Return)")]
 assert poll.index("const auto priorConfirmed=ledger.ConfirmedCursor(user)")<poll.index("if (!ledger.Ack(user,e.Cursor)) return;")<poll.index("if(e.Cursor>priorConfirmed")
 assert "row.count<0" in poll and "ShowStock(ledger,*other,p,token)" in poll
+assert "ShowStock(ledger,p,*other,token)" in poll
+assert 'const bool acknowledged=Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});' in client
+assert 'if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Take)' in server
 assert "OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB))" in poll
 assert "OfferRescueStock(ledger,p,s,token,uuid,e.Cursor)" in poll
 
