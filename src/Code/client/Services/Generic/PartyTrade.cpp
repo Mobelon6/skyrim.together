@@ -1567,11 +1567,11 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
     // Skyrim may refill health when entering Alive. Establish and verify the
     // baseline afterwards, before staging or consuming the actual item.
     const bool alive=PlayerService::SetRescueLifeState(player,0)&&!player.IsDead();
+    if(alive)player.SetNoBleedoutRecovery(false);
     const auto afterTransition=health();
     const float minimumHealth=healthBefore>0.f?healthBefore:1.f;
     const bool ready=alive&&PlayerService::SetRescueHealth(player,minimumHealth)&&!player.actorState.IsBleedingOut();
     const auto baseline=health();
-    if(ready)player.SetNoBleedoutRecovery(false);
     bool consumed=false;
     // Stage exactly one clean item locally. Never publish this temporary
     // inventory delta. Verify it was consumed, or remove the staged copy

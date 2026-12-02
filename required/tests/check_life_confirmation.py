@@ -143,7 +143,7 @@ struct Actor {
  bool lock=true;
  float GetActorValue(int)const{return health;}
  bool IsDead()const{return false;}
- void SetNoBleedoutRecovery(bool b){lock=b;}
+ void SetNoBleedoutRecovery(bool b){lock=b;if(!b&& !actorState.IsBleedingOut())health=max;}
  int GetItemCountInInventory(TESForm*)const{return count;}
  void AddObjectToContainer(TESBoundObject*,void*,int n,void*){count+=n;}
  void RemoveItem(TESBoundObject*,int n,int,void*,void*){count-=n;}

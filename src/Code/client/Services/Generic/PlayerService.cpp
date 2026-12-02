@@ -671,11 +671,14 @@ bool PlayerService::RiseFromBleedout(PlayerCharacter& player,float health) noexc
     if (player.IsDead()||!std::isfinite(health)||health<=0.f) return false;
     const uint32_t previous=(player.actorState.flags1>>21)&0xFu;
     const auto before=player.GetActorValue(ActorValueInfo::kHealth);
-    if (SetRescueLifeState(player,0)&&SetRescueHealth(player,health)&&!player.actorState.IsBleedingOut())
+    if (SetRescueLifeState(player,0))
     {
         player.SetNoBleedoutRecovery(false);
-        FinishRescueGetUp(player);
-        return true;
+        if (SetRescueHealth(player,health)&&!player.actorState.IsBleedingOut())
+        {
+            FinishRescueGetUp(player);
+            return true;
+        }
     }
     SetRescueLifeState(player,previous);
     SetRescueHealth(player,before);
