@@ -8,6 +8,8 @@
 #include <Services/HomeInstance.h>
 #include <Services/Workbench.h>
 #include <Services/CampaignAccess.h>
+#include <Services/PapyrusService.h>
+#include <Structs/EstateDoor.h>
 #include <Events/ActivateEvent.h>
 #include <Events/LockChangeEvent.h>
 #include <Events/ScriptAnimationEvent.h>
@@ -23,6 +25,7 @@
 
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
+#include <ExtraData/ExtraDataList.h>
 #include <Forms/TESWorldSpace.h>
 #include <Forms/BGSEncounterZone.h>
 #include <Forms/TESFaction.h>
@@ -291,6 +294,31 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
     return entity;
 }
 
+static bool SharedEstateDoor(TESObjectREFR* door) noexcept
+{
+    if (!door || !door->baseForm || door->baseForm->formType!=FormType::Door ||
+        door->IsTemporary() || door->IsDeleted() || door->IsDisabled()) return false;
+    const auto* cell=door->GetParentCellEx();
+    auto* player=PlayerCharacter::Get();
+    auto* extra=door->GetExtraDataList();
+    const auto* lock=door->GetLock();
+    return cell && player && cell==player->GetParentCellEx() && !cell->worldspace &&
+        HomeInstance::SharedEstateInterior(cell->formID) && extra &&
+        !extra->Contains(ExtraDataType::Teleport) && !extra->HasQuestObjectAlias() && (!lock || !lock->IsLocked());
+}
+
+static uint8_t DoorResult(TESObjectREFR::OpenState state) noexcept
+{
+    switch (state)
+    {
+    case TESObjectREFR::kOpen:
+    case TESObjectREFR::kOpening: return EstateDoor::Open;
+    case TESObjectREFR::kClosed:
+    case TESObjectREFR::kClosing: return EstateDoor::Closed;
+    default: return 0;
+    }
+}
+
 void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 {
     if (acEvent.ActivateFlag)
@@ -298,10 +326,23 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
         acEvent.pObject->Activate(acEvent.pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
     }
 
+    if (!m_transport.IsConnected()) return;
+    if (SharedEstateDoor(acEvent.pObject) && acEvent.pActivator==PlayerCharacter::Get())
+    {
+        const auto after=DoorResult(acEvent.PostActivationOpenState);
+        if (!after || after==DoorResult(acEvent.PreActivationOpenState)) return;
+        ActivateRequest request{};
+        if (!m_world.GetModSystem().GetServerModId(acEvent.pObject->formID,request.Id) ||
+            !m_world.GetModSystem().GetServerModId(acEvent.pObject->GetParentCellEx()->formID,request.CellId)) return;
+        request.PreActivationOpenState=after;
+        m_transport.Send(request);
+        return;
+    }
+
     // Managed interiors use the journal; never publish an unscoped activation.
     if (auto* cell=acEvent.pObject->GetParentCellEx();cell && HomeInstance::ManagedCell(cell->formID)&&
         !Workbench::OrdinaryRoute(acEvent.pObject)) return;
-    if (!m_transport.IsConnected() || LocalPhysicalActivation(acEvent.pObject))
+    if (LocalPhysicalActivation(acEvent.pObject))
         return;
 
     // An unavailable Papyrus state is not evidence that two doors agree.
@@ -357,18 +398,27 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
 {
-    Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ActivatorId);
-    if (!pActor)
-    {
-        spdlog::error("{}: could not find actor server id {:X}", __FUNCTION__, acMessage.ActivatorId);
-        return;
-    }
-
     const uint32_t cObjectId = World::Get().GetModSystem().GetGameId(acMessage.Id);
     TESObjectREFR* pObject = Cast<TESObjectREFR>(TESForm::GetById(cObjectId));
     if (!pObject)
     {
         spdlog::error("Failed to retrieve object to activate.");
+        return;
+    }
+
+    if (EstateDoor::Result(acMessage.PreActivationOpenState))
+    {
+        if (!SharedEstateDoor(pObject) || DoorResult(pObject->GetOpenState())==acMessage.PreActivationOpenState) return;
+        const auto* setOpen=PapyrusService::Get("ObjectReference","SetOpen");
+        if (setOpen)
+            PapyrusFunction<void,TESObjectREFR,bool>{setOpen}(pObject,acMessage.PreActivationOpenState==EstateDoor::Open);
+        return;
+    }
+
+    Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ActivatorId);
+    if (!pActor)
+    {
+        spdlog::error("{}: could not find actor server id {:X}", __FUNCTION__, acMessage.ActivatorId);
         return;
     }
 

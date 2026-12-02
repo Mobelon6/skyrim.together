@@ -616,6 +616,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     bool knownSharedQuest = false, knownRepeatStart=false;
     if (pParty && (message.JournalObjective || message.CompletedRunOnce ||
         message.Status == RequestQuestUpdate::Stopped ||
+        (!message.BindInstance&&targets.empty()&&message.Status==RequestQuestUpdate::StageUpdate) ||
         (message.BindInstance&&message.Status==RequestQuestUpdate::Started)))
     {
         try
@@ -684,12 +685,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     }
     else if (notify.ClientQuestType == 0 || notify.ClientQuestType == 6)
     {
-        // An enabled objective in the plugin says nothing about what caused this event.
-        // During an interaction, only the quest of the witnessed topic has provenance.
-        if (inTalk || inFight) return;
-        if (!bEnableMiscQuestSync &&
-            !(message.JournalObjective && (message.Status == RequestQuestUpdate::StageUpdate ||
-                message.Status == RequestQuestUpdate::Started)) && !knownRepeatStart &&
+        // NPCs often speak through DialogueWhiterun and advance a different,
+        // run-once quest in the fragment. Its displayed player objective is
+        // evidence of acceptance. After that the same run may pass terminal
+        // stages even when the fragment has already removed its objective.
+        const bool progression=message.Status==RequestQuestUpdate::StageUpdate ||
+            message.Status==RequestQuestUpdate::Started;
+        const bool sharedOneShot=CampaignAccess::Authority().State()==CampaignReplication::Link::Mode::Ready &&
+            !message.BindInstance && targets.empty() && (knownSharedQuest ||
+                (notify.ClientQuestType==6 && progression && message.Stage && message.JournalObjective));
+        if ((inTalk || inFight) && !sharedOneShot) return;
+        if (!sharedOneShot && !bEnableMiscQuestSync &&
+            !(message.JournalObjective && progression) && !knownRepeatStart &&
             !(knownSharedQuest && message.Status == RequestQuestUpdate::Stopped)) return;
     }
 
@@ -812,6 +819,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             return;
         }
         run = std::move(next);
+        if (durable && notify.ClientQuestType==6)
+            spdlog::info("STM campaign quest {:X}: accepted status {}, stage {}, run {}, physical {}",
+                message.Id.LogFormat(),notify.Status,notify.Stage,run.Generation,message.PhysicalStage);
         // Do not force-stop a listener while its native completion fragments are pending.
         // Confirmed history is replayed through the existing quest consent handler.
         if (completed) return;

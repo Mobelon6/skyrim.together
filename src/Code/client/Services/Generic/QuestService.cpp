@@ -319,6 +319,9 @@ void FlushPhysicalQuestStages(World& world)
                 if(e.Evidence.Remaining)
                     spdlog::warn("STM physical stage observation timed out {:X}:{}",std::get<0>(e.Key),message.Stage);
                 message.PhysicalStage=e.Evidence.Individual();
+                // DisplayObjective runs inside the native stage fragment. The stage event
+                // can precede it, especially for the initial miscellaneous objective.
+                message.JournalObjective=message.JournalObjective||InPlayerJournal(std::get<0>(e.Key));
             }
             if(!world.GetTransport().Send(message)) break;
             if(message.Status==RequestQuestUpdate::StageUpdate)

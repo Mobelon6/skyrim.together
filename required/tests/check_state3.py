@@ -1307,6 +1307,8 @@ print('PASS native-first personal reward entry points', flush=True)
 # not a second implementation of locks, doors, or personal jail stashes.
 objects = 'client/Services/Generic/ObjectService.cpp'
 stash = extract(objects, 'Set<const TESObjectREFR*> GetPlayerStashContainers()', 'void ObjectService::OnDisconnected(')
+door_result=extract(objects,'static uint8_t DoorResult(', 'void ObjectService::OnActivate(')
+wire_door=(code/'encoding/Structs/EstateDoor.h').read_text().replace('#pragma once','')
 activate = extract(objects, 'void ObjectService::OnActivateNotify(', 'void ObjectService::OnLockChange(')
 lock = extract(objects, 'void ObjectService::OnLockChangeNotify(', 'void ObjectService::OnScriptAnimationEvent(')
 run('campaign physical doors, locks and activators stay local; legacy STR and confiscated inventory unchanged', headers+'''
@@ -1320,7 +1322,7 @@ struct Actor{};
 struct TESObjectREFR:TESForm{
  enum OpenState{kNone=0,kOpen,kOpening,kClosed,kClosing};
  TESForm base{};TESForm* baseForm=&base;TESObjectCELL cell;Lock lock;
- bool hasLock=false;int lockChanges=0,activations=0;OpenState state=kClosed;Actor* activator{};
+ bool hasLock=false;int lockChanges=0,activations=0,sets=0;OpenState state=kClosed;Actor* activator{};
  TESObjectCELL* GetParentCellEx(){return &cell;}
  Lock* GetLock(){return hasLock?&lock:nullptr;}
  Lock* CreateLock(){hasLock=true;return &lock;}
@@ -1339,10 +1341,15 @@ namespace Workbench{bool owned=false,ordinary=false;bool Owns(const TESObjectREF
 struct World{struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}} mods;static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
 Actor remote;namespace Utils{template<class T>T* GetByServerId(uint32_t id){return id==2?&remote:nullptr;}}
 namespace spdlog{template<class...T>void error(T&&...){}}
+bool SharedEstateDoor(TESObjectREFR* o){return o->cell.formID==11&&o->base.formType==FormType::Door;}
+struct PapyrusService{static const void* Get(const char*,const char*){return &door;}};
+template<class Ret,class Obj,class Arg>struct PapyrusFunction{
+ const void* fn;void operator()(Obj* o,Arg open){o->state=open?Obj::kOpen:Obj::kClosed;++o->sets;}
+};
 struct NotifyActivate{uint32_t Id,ActivatorId;int PreActivationOpenState;};
 struct NotifyLockChange{uint32_t Id;bool IsLocked;int LockLevel;};
 struct ObjectService{void OnActivateNotify(const NotifyActivate&) noexcept;void OnLockChangeNotify(const NotifyLockChange&) noexcept;};
-'''+stash+activate+lock+'''
+'''+wire_door+stash+door_result+activate+lock+'''
 int main(){
  TESFaction faction{{&stashA,&stashB}};
  ModManager::Get()->factions={nullptr,&faction};
@@ -1391,6 +1398,13 @@ int main(){
  for(auto t:{FormType::Book,FormType::Character,FormType::Furniture}){
     door.base.formType=t;assert(!LocalPhysicalActivation(&door));
  }
+ door.base.formType=FormType::Door;
+ svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.sets==0); // ordinary dungeon door
+ door.cell.formID=11;
+ svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.state==TESObjectREFR::kOpen&&door.sets==1);
+ svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.sets==1); // duplicated result
+ svc.OnActivateNotify({1,0,EstateDoor::Closed});assert(door.state==TESObjectREFR::kClosed&&door.sets==2&&door.activations==3);
+ door.cell.formID=10;
  CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
  door.base.formType=FormType::Door;
  assert(!LocalPhysicalActivation(&door));
@@ -1398,7 +1412,7 @@ int main(){
 }
 ''')
 physical_objects=(code/objects).read_text()
-assert 'if (!m_transport.IsConnected() || LocalPhysicalActivation(acEvent.pObject))' in physical_objects
+assert 'if (LocalPhysicalActivation(acEvent.pObject))' in physical_objects
 assert 'if (!m_transport.IsConnected() || LocalPhysicalWorld())' in physical_objects
 assert 'if (!LocalPhysicalWorld() && objectData.CurrentLockData != LockData{})' in physical_objects
 assert 'if (!LocalPhysicalWorld())\n            if (Lock* pLock = pObject->GetLock())' in physical_objects
@@ -1421,7 +1435,7 @@ struct ActivateRequest{GameId CellId,Id;uint32_t ActivatorId;int PreActivationOp
 struct NotifyActivate{GameId Id;uint32_t ActivatorId{};int PreActivationOpenState{};};
 struct RequestWeatherChange{GameId Id;};struct RequestCurrentWeather{};struct NotifyWeatherChange{GameId Id;};
 struct SyncExperienceRequest{float Experience;};struct NotifySyncExperience{float Experience;};
-struct Cell{GameId Cell;bool estate=false;bool HasExteriorEstate()const{return estate;}};
+struct Cell{GameId Cell;GameId WorldSpaceId{};bool estate=false;bool HasExteriorEstate()const{return estate;}};
 struct Player{
  Cell location;uint32_t character=1;int party=1;std::vector<NotifyActivate> acts;std::vector<NotifyWeatherChange> weather;
  Cell GetCellComponent()const{return location;}
@@ -1439,6 +1453,25 @@ struct World{
  Party* GetPlayerParty(Player* p){return p->party?&party:nullptr;}
  const auto& GetPlayerManager()const{return players;}
 };
+namespace CampaignJournal {enum class Result{Accepted};}
+namespace CampaignAccess {
+ uint64_t Character(const Player& p){return p.character;}
+ struct Link {
+    struct JournalMock {
+        struct Head{uint32_t Revision{};};
+        struct Op{std::string Id,Kind,Payload;};
+        unsigned writes{};std::string result;
+        Head Current(){return {writes};}
+        CampaignJournal::Result AppendDeferred(Head,Op op){++writes;result=op.Payload;return CampaignJournal::Result::Accepted;}
+    } Journal;
+ };
+ Link& Authority(){static Link link;return link;}
+}
+std::string EstateDoorRoom(World&,Player& p){return p.location.Cell.BaseId==10?"10 ":"";}
+std::string EstateDoorReference(World&,GameId id){return id.BaseId==5?"hearthfire-door":"";}
+void SendEstateDoor(Player& p,GameId id,int state){p.Send({id,0,state});}
+const std::string EstateDoorRecord="estate-door-v1";
+namespace spdlog{template<class...T>void info(T&&...){}template<class...T>void error(T&&...){}}
 struct GameServer{
  static GameServer* Get(){static GameServer s;return &s;}
  int weatherRelays=0,xpRelays=0;float xp=0;Player* sender{};int group=0;
@@ -1449,7 +1482,7 @@ bool bEnableXpSync=false;
 struct ObjectService{World& m_world;void OnActivate(const PacketEvent<ActivateRequest>&)const noexcept;};
 struct WeatherService{World& m_world;void OnWeatherChange(const PacketEvent<RequestWeatherChange>&)const noexcept;void OnRequestCurrentWeather(const PacketEvent<RequestCurrentWeather>&)const noexcept;};
 struct CharacterService{void OnSyncExperienceRequest(const PacketEvent<SyncExperienceRequest>&)const noexcept;};
-'''+serverObjects+weather+xp+'''
+'''+wire_door+serverObjects+weather+xp+'''
 int main(){
  Player a,b,c; a.location.Cell=b.location.Cell={0,10};c.location.Cell={0,11};
  World world{{&a,&b,&c}};ObjectService objects{world};
@@ -1457,6 +1490,14 @@ int main(){
  assert(a.acts.empty()&&c.acts.empty()&&b.acts.size()==1);
  assert(b.acts[0].Id==(GameId{0,5})&&b.acts[0].ActivatorId==1&&b.acts[0].PreActivationOpenState==2);
  b.location.estate=true;objects.OnActivate({&a,{{0,10},{0,5},1,2}});assert(b.acts.size()==1);
+ objects.OnActivate({&a,{{0,11},{0,5},1,EstateDoor::Open}});
+ assert(a.acts.empty()&&c.acts.empty()&&b.acts.size()==1);
+ b.location.estate=false;
+ objects.OnActivate({&a,{{0,10},{0,5},1,EstateDoor::Open}});
+ assert(a.acts.size()==1&&b.acts.size()==2&&c.acts.empty());
+ assert(CampaignAccess::Authority().Journal.result=="10 hearthfire-door 6");
+ objects.OnActivate({&b,{{0,10},{0,5},1,EstateDoor::Closed}});
+ assert(a.acts.back().PreActivationOpenState==EstateDoor::Closed&&b.acts.back().PreActivationOpenState==EstateDoor::Closed);
  auto* game=GameServer::Get();WeatherService svc{world};svc.OnWeatherChange({&a,{{0,42}}});
  assert(game->weatherRelays==1&&world.party.CachedWeather==(GameId{0,42}));
  svc.OnRequestCurrentWeather({&b,{}});assert(b.weather.size()==1&&b.weather[0].Id==(GameId{0,42}));

@@ -3710,6 +3710,17 @@ bool HomeInstance::ManagedCell(uint32_t local) noexcept
     }
     catch (...) {return false;}
 }
+bool HomeInstance::SharedEstateInterior(uint32_t local) noexcept
+{
+    try
+    {
+        if (CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready ||
+            !HomeEstateConstruction::SharedMode() || ManagedCell(local)) return false;
+        const auto room=NativeFormKey(local);
+        return room && HomeSharedStorage::NativeEstate(*room);
+    }
+    catch (...) {return false;}
+}
 void HomeInstance::ObserveLock(uint32_t reference) noexcept
 {
     try

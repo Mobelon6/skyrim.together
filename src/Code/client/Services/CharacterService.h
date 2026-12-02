@@ -1,6 +1,7 @@
 #pragma once
 #include "Structs/Inventory.h"
 #include "Structs/ActorData.h"
+#include <Messages/CharacterSpawnRequest.h>
 
 struct ActorAddedEvent;
 struct ActorRemovedEvent;
@@ -11,7 +12,6 @@ struct EquipmentChangeEvent;
 struct FormIdComponent;
 struct ActionEvent;
 struct AssignCharacterResponse;
-struct CharacterSpawnRequest;
 struct ServerReferencesMoveRequest;
 struct NotifyActionEvents;
 struct NotifyInventoryChanges;
@@ -60,6 +60,7 @@ struct CharacterService
     {
         m_weaponDrawUpdates.clear();
         m_pendingLeveledConforms.clear();
+        m_pendingCellSpawns.clear();
         m_cachedExperience=0.f;
     }
 
@@ -144,6 +145,12 @@ private:
     // Actor form ID -> pick form ID. The active stage lives in ActorExtension.
     // Written from const message handlers, drained by ProcessLeveledConforms.
     mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
+    struct PendingCellSpawn
+    {
+        CharacterSpawnRequest Request;
+        uint64_t Expires{};
+    };
+    mutable Map<uint32_t,PendingCellSpawn> m_pendingCellSpawns;
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;

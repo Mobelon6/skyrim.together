@@ -134,11 +134,15 @@ unsigned LeaderPlayerId=1;
 std::map<unsigned,Conversation> Talks,Brawls;
 } data;
 struct Player {unsigned id=1;unsigned GetId(){return id;}} owner;
-struct RequestQuestUpdate {enum {StageUpdate,Started,Stopped};unsigned Id{}, Status{};bool JournalObjective{},CompletedRunOnce{};};
+struct RequestQuestUpdate {enum {StageUpdate,Started,Stopped};unsigned Id{}, Status{};bool JournalObjective{},CompletedRunOnce{},BindInstance{true};unsigned Stage{};};
 struct Notice {unsigned ClientQuestType{},Subject{},Encounter{};};
 bool bEnableMiscQuestSync=false;
+namespace CampaignReplication {struct Link {enum class Mode{Ready};};}
+namespace CampaignAccess {struct Link {auto State(){return CampaignReplication::Link::Mode::Ready;}};Link Authority(){return {};}}
+
 void route(Party* pParty, Player* pPlayer, RequestQuestUpdate message, Notice& notify, int& sent,bool knownSharedQuest=false,bool knownRepeatStart=false){
  const Party::Conversation* participants=nullptr;
+ std::string targets;
 FILTER
  ++sent;
 }
@@ -161,6 +165,16 @@ int main(){
  Notice repeat{6};int repeated=0;route(&data,&owner,{200,1,false,false},repeat,repeated,false,true);
  assert(repeated==1);
  data.Brawls[2]=talk;assert(!guest(0,true,true));
+ data.Brawls.clear();data.Talks[2]=talk; // Speaker's generic dialogue quest is unrelated.
+ auto oneShot=[&](unsigned status,unsigned stage,bool objective,bool known,unsigned type=6){
+    Notice n{type};int sent=0;route(&data,&owner,{300,status,objective,false,false,stage},n,sent,known);
+    assert(!n.Encounter);return sent;
+ };
+ assert(!oneShot(1,0,false,false)&&!oneShot(0,10,false,false));
+ assert(oneShot(0,10,true,false)); // stage fragment displayed the objective
+ assert(oneShot(0,200,false,true)&&oneShot(2,255,false,true)); // turn-in removed the objective
+ assert(!oneShot(0,10,true,false,0)); // hidden framework quest
+
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

@@ -240,7 +240,7 @@ Result Journal::Append(Head expected, const Operation& op)
 Result Journal::AppendDeferred(Head expected,const Operation& op)
 {
     // No deferred inventory, reward, completion, binding or physical-barrier rows.
-    if(!m_ready||!Valid(op)||op.Kind!="quest-progress-v1") return Result::Invalid;
+    if(!m_ready||!Valid(op)||(op.Kind!="quest-progress-v1"&&op.Kind!="estate-door-v1")) return Result::Invalid;
     const auto it=m_ids.find(op.Id);
     if(it!=m_ids.end()) return m_operations[it->second-1]==op?Result::Duplicate:Result::Conflict;
     if(expected!=Current()||expected.Revision>=UINT32_MAX-1) return Result::Conflict;

@@ -154,10 +154,12 @@ void PlayerService::OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept
         m_entryY = player->position.y;
         m_entryZ = player->position.z;
     }
+    if (!player) return;
     if (acEvent.WorldSpaceId)
     {
         EnterExteriorCellRequest message;
         message.CellId = acEvent.CellId;
+        message.Position = player->position;
         message.WorldSpaceId = acEvent.WorldSpaceId;
         message.CurrentCoords = acEvent.CurrentCoords;
 
@@ -167,6 +169,7 @@ void PlayerService::OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept
     {
         EnterInteriorCellRequest message;
         message.CellId = acEvent.CellId;
+        message.Position = player->position;
 
         m_transport.Send(message);
     }

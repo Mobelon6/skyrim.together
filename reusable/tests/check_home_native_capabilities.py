@@ -34,7 +34,8 @@ assert "!NativeStanding(m_world,*p)" in source
 assert "ProjectionForm(local) || PrivateCell(local) || NativeGuestCell(local)" in source
 objects=(Path(sys.argv[1])/"Code/client/Services/Generic/ObjectService.cpp").read_text()
 activate=objects.split("void ObjectService::OnActivate(",1)[1].split("void ObjectService::OnActivateNotify(",1)[0]
-assert activate.index("HomeInstance::ManagedCell(cell->formID)")<activate.index("m_transport.Send(request)")
+assert activate.index("HomeInstance::ManagedCell(cell->formID)")<activate.rindex("m_transport.Send(request)")
+assert "SharedEstateDoor(acEvent.pObject)" in activate
 notify=objects.split("void ObjectService::OnActivateNotify(",1)[1].split("void ObjectService::OnLockChange(",1)[0]
 assert notify.index("HomeInstance::ManagedCell(cell->formID)")<notify.index("pObject->Activate(")
 print("PASS original door/seat classification, winning override, exclusion of scripts, teleport, workbench, beds and enable parents")

@@ -1,5 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
+#include <Services/HomeInstance.h>
+
 #include <Games/References.h>
 #include <QuestPickupInventoryScope.h>
 #include <Services/QuestRewardClient.h>
@@ -1116,9 +1118,25 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         if (apThis->baseForm->formType == FormType::Door)
             openState = apThis->GetOpenState();
 
-        World::Get().GetRunner().Trigger(
-            ActivateEvent(apThis, pActivator, apObjectToGet, aCount, aDefaultProcessing, aUnk1, openState)
-        );
+        ActivateEvent event(apThis, pActivator, apObjectToGet, aCount, aDefaultProcessing, aUnk1, openState);
+        if (openState!=TESObjectREFR::kNone && pActivator==PlayerCharacter::Get() &&
+            !ScopedActivateOverride::IsOverriden())
+        {
+            const auto* cell=apThis->GetParentCellEx();
+            auto* extra=apThis->GetExtraDataList();
+            if (cell && HomeInstance::SharedEstateInterior(cell->formID) &&
+                extra && !extra->GetByType(ExtraDataType::Teleport))
+            {
+                const auto result=TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
+                if (result)
+                {
+                    event.PostActivationOpenState=apThis->GetOpenState();
+                    World::Get().GetRunner().Trigger(event);
+                }
+                return result;
+            }
+        }
+        World::Get().GetRunner().Trigger(event);
     }
 
     return TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);

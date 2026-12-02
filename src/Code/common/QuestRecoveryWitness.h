@@ -64,12 +64,13 @@ inline std::optional<Receipt> Decode(std::string_view value)
 }
 // Checkpoint rows describe local saves, not gameplay decisions. They may be
 // appended on reconnect before the other participant returns a lost row.
-// Every other operation is included, in order; IDs/revisions are storage
+// Plain estate door poses cannot affect a quest branch and may still be pending on disk.
+// Other gameplay operations are included, in order; IDs/revisions are storage
 // coordinates and may change when a proven missing row is appended again.
 template<class Digest>
 std::string Advance(std::string prior,const CampaignJournal::Operation& op,Digest digest)
 {
-    if(op.Kind=="save-checkpoint-v1") return prior;
+    if(op.Kind=="save-checkpoint-v1"||op.Kind=="estate-door-v1") return prior;
     return digest(prior+std::to_string(op.Kind.size())+":"+op.Kind+
         std::to_string(op.Payload.size())+":"+op.Payload);
 }

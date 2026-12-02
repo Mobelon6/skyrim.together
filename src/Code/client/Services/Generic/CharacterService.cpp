@@ -2,6 +2,7 @@
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
 #include <Services/PartyService.h>
+#include <Services/PlayerService.h>
 
 #include <Services/CharacterService.h>
 #include <Services/DiscoveryService.h>
@@ -128,6 +129,20 @@ bool AcceptHomeSpawn(World& world,const GameId& incoming) noexcept
     if (!world.GetModSystem().GetServerModId(cell->formID,current))
         return !projection && !HomeInstance::PrivateCell(cell->formID) && !HomeScope::Private(incoming.ModId);
     return HomeScope::SpawnAllowed(current,incoming,projection);
+}
+TESObjectCELL* ReplicaCell(World& world,const GameId& id,const glm::vec3& position) noexcept
+{
+    auto* playerCell=CurrentActorCell();
+    if (!playerCell) return nullptr;
+    auto* cell=Cast<TESObjectCELL>(TESForm::GetById(world.GetModSystem().GetGameId(id)));
+    if (!playerCell->worldspace) return playerCell==cell && cell->IsAttached()?cell:nullptr;
+    if (cell) return cell->worldspace==playerCell->worldspace && cell->IsAttached()?cell:nullptr;
+
+    // Temporary exterior cells may have no canonical form. Resolve the
+    // authoritative coordinates within the client's current worldspace.
+    const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
+    cell=ModManager::Get()->GetCellFromCoordinates(coords.X,coords.Y,playerCell->worldspace,false);
+    return cell && cell->IsAttached()?cell:nullptr;
 }
 bool InHomeProjection() noexcept
 {
@@ -479,6 +494,7 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) const noexcept
 {
+    m_pendingCellSpawns.clear();
     HomeResidentProjection::Clear();
     Vector<uint32_t> projected;
     for (auto entity:m_world.view<HomeProjectedActor,RemoteComponent>())
@@ -678,6 +694,14 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
+    auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.Position);
+    if (!spawnCell)
+    {
+        m_pendingCellSpawns.insert_or_assign(acMessage.ServerId,PendingCellSpawn{acMessage,m_world.GetTick()+5000});
+        return;
+    }
+    m_pendingCellSpawns.erase(acMessage.ServerId);
+
     auto remoteView = m_world.view<RemoteComponent>();
     const auto remoteItor = std::find_if(std::begin(remoteView), std::end(remoteView), [remoteView, Id = acMessage.ServerId](auto entity) { return remoteView.get<RemoteComponent>(entity).Id == Id; });
 
@@ -832,12 +856,14 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    pActor->MoveTo(PlayerCharacter::Get()->parentCell, acMessage.Position);
+    pActor->MoveTo(spawnCell, acMessage.Position);
     pActor->SetActorValues(acMessage.InitialActorValues);
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     if (acMessage.IsPlayer)
     {
+        if (!acMessage.IsDead && !m_world.ctx().at<PlayerService>().IsFallenPeer(acMessage.PlayerId))
+            pActor->GetExtension()->Pose.Observe(ReplicaPose::Standing,m_world.GetTick());
         pActor->SetIgnoreFriendlyHit(true);
         pActor->SetPlayerRespawnMode();
         m_world.emplace_or_replace<PlayerComponent>(*entity, acMessage.PlayerId);
@@ -913,6 +939,10 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             if (movement.CombatMode != 3 || remote.CombatMode != 2)
                 remote.CombatMode = movement.CombatMode;
         }
+        if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
+            waiting && (interpolationComponent.TimePoints.empty() ||
+                acMessage.Tick>=interpolationComponent.TimePoints.back().Tick))
+            waiting->SpawnRequest.CellId=movement.CellId;
         point.Tick = acMessage.Tick;
         point.Position = movement.Position;
         point.Rotation = {movement.Rotation.x, 0.f, movement.Rotation.y};
@@ -1131,6 +1161,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    m_pendingCellSpawns.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
         return;
@@ -1603,7 +1634,9 @@ void CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
         return;
     }
 
-    apActor->MoveTo(pCell, acPosition);
+    if (apActor->GetParentCellEx()!=pCell ||
+        glm::distance(static_cast<const glm::vec3&>(apActor->position),static_cast<glm::vec3>(acPosition))>1.f)
+        apActor->MoveTo(pCell, acPosition);
 }
 
 void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
@@ -1909,6 +1942,8 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     auto& acMessage = pWaitingFor3D->SpawnRequest;
     const bool projected=m_world.all_of<HomeProjectedActor>(aEntity);
     if (projected && (!InHomeProjection() || !AcceptHomeSpawn(m_world,acMessage.CellId))) return nullptr;
+    auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,pInterpolationComponent->Position);
+    if (!spawnCell) return nullptr;
 
     Actor* pActor = nullptr;
 
@@ -1955,12 +1990,14 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     pActor->GetExtension()->SetRemote(true);
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    pActor->MoveTo(PlayerCharacter::Get()->parentCell, pInterpolationComponent->Position);
+    pActor->MoveTo(spawnCell, pInterpolationComponent->Position);
     pActor->SetActorValues(acMessage.InitialActorValues);
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     if (acMessage.IsPlayer)
     {
+        if (!acMessage.IsDead && !m_world.ctx().at<PlayerService>().IsFallenPeer(acMessage.PlayerId))
+            pActor->GetExtension()->Pose.Observe(ReplicaPose::Standing,m_world.GetTick());
         pActor->SetIgnoreFriendlyHit(true);
         pActor->SetPlayerRespawnMode();
         m_world.emplace_or_replace<PlayerComponent>(aEntity, acMessage.PlayerId);
@@ -2393,6 +2430,24 @@ void CharacterService::RunFactionsUpdates() const noexcept
 
 void CharacterService::RunSpawnUpdates() const noexcept
 {
+    for (auto it=m_pendingCellSpawns.begin();it!=m_pendingCellSpawns.end();)
+    {
+        const auto& pending=it->second;
+        if (m_world.GetTick()>=pending.Expires || !AcceptHomeSpawn(m_world,pending.Request.CellId))
+        {
+            it=m_pendingCellSpawns.erase(it);
+            continue;
+        }
+        if (!ReplicaCell(m_world,pending.Request.CellId,pending.Request.Position))
+        {
+            ++it;
+            continue;
+        }
+        const auto spawn=std::move(it->second.Request);
+        it=m_pendingCellSpawns.erase(it);
+        OnCharacterSpawn(spawn);
+    }
+
     auto invisibleView = m_world.view<RemoteComponent, InterpolationComponent, RemoteAnimationComponent, WaitingFor3D>(entt::exclude<FormIdComponent>);
     Vector<entt::entity> entities(invisibleView.begin(), invisibleView.end());
 
@@ -2422,7 +2477,10 @@ void CharacterService::RunSpawnUpdates() const noexcept
                     remoteComponent.CachedRefId = pActor->formID;
                 }
 
-                pActor->MoveTo(PlayerCharacter::Get()->parentCell, interpolationComponent.Position);
+                const auto& spawn=m_world.get<WaitingFor3D>(entity).SpawnRequest;
+                auto* cell=ReplicaCell(m_world,spawn.CellId,interpolationComponent.Position);
+                if (cell && cell->IsAttached() && pActor->GetParentCellEx()!=cell)
+                    pActor->MoveTo(cell,interpolationComponent.Position);
             }
         }
     }

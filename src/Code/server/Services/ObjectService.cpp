@@ -3,6 +3,12 @@
 #include <GameServer.h>
 #include <World.h>
 #include <Components.h>
+#include <Services/CampaignAccess.h>
+#include <HomeEstateConstruction.h>
+#include <HomeCityPurchase.h>
+#include <InventoryEvidence.h>
+#include <Structs/EstateDoor.h>
+#include <set>
 
 #include <Events/PlayerLeaveCellEvent.h>
 
@@ -14,6 +20,77 @@
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/ScriptAnimationRequest.h>
 #include <Messages/NotifyScriptAnimation.h>
+
+namespace
+{
+constexpr std::string_view EstateDoorRecord="estate-door-v1";
+
+std::string EstateDoorRoom(World& world,Player& player)
+{
+    const auto& location=player.GetCellComponent();
+    if (location.WorldSpaceId || HomeScope::Private(location.Cell.ModId) ||
+        !HomeEstateConstruction::SharedMode() || !HomeCityPurchase::PlotByInteriorCell(location.Cell.BaseId) ||
+        CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready ||
+        !CampaignAccess::Character(player)) return {};
+    for (const auto& [name,mod]:world.ctx().at<ModsComponent>().GetStandardMods())
+        if (mod.id==location.Cell.ModId &&
+            InventoryEvidence::CanonicalPlugin({name.data(),name.size()})=="hearthfires.esm")
+            return std::to_string(location.Cell.BaseId)+" ";
+    return {};
+}
+
+std::string EstateDoorReference(World& world,const GameId& id)
+{
+    if (!id || HomeScope::Private(id.ModId)) return {};
+    const auto& mods=world.ctx().at<ModsComponent>();
+    for (const auto* list:{&mods.GetStandardMods(),&mods.GetLiteMods()})
+        for (const auto& [name,mod]:*list)
+            if (mod.id==id.ModId)
+            {
+                TradeProperties::FormKey form{InventoryEvidence::CanonicalPlugin({name.data(),name.size()}),id.BaseId};
+                if (form.Valid() && (list!=&mods.GetLiteMods() || id.BaseId<=0xfff)) return form.Encode();
+            }
+    return {};
+}
+
+void SendEstateDoor(Player& player,const GameId& id,uint8_t state)
+{
+    NotifyActivate notice{};
+    notice.Id=id;
+    notice.PreActivationOpenState=state;
+    player.Send(notice);
+}
+}
+
+void ObjectService::SendEstateDoors(World& world,Player& player) noexcept
+{
+    try
+    {
+        const auto room=EstateDoorRoom(world,player);
+        if (room.empty()) return;
+        const auto& mods=world.ctx().at<ModsComponent>();
+        const auto& operations=CampaignAccess::Authority().Journal.Operations();
+        std::set<std::string_view> sent;
+        for (auto it=operations.rbegin();it!=operations.rend();++it)
+        {
+            if (it->Kind!=EstateDoorRecord || !it->Payload.starts_with(room)) continue;
+            const auto payload=std::string_view(it->Payload).substr(room.size());
+            const auto separator=payload.rfind(' ');
+            if (separator==std::string_view::npos || separator+2!=payload.size()) continue;
+            const auto raw=payload.substr(0,separator);
+            const auto state=static_cast<uint8_t>(payload.back()-'0');
+            if (!EstateDoor::Result(state) || !sent.insert(raw).second) continue;
+            const auto form=TradeProperties::DecodeForm(raw);
+            if (!form || !form->Valid()) continue;
+            for (const auto* list:{&mods.GetStandardMods(),&mods.GetLiteMods()})
+                for (const auto& [name,mod]:*list)
+                    if (InventoryEvidence::CanonicalPlugin({name.data(),name.size()})==form->Plugin &&
+                        (list!=&mods.GetLiteMods() || form->Local<=0xfff))
+                        SendEstateDoor(player,GameId{mod.id,form->Local},state);
+        }
+    }
+    catch (const std::exception& e) {spdlog::error("STM estate door restoration failed: {}",e.what());}
+}
 
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
@@ -124,6 +201,31 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
 {
+    const auto& request=acMessage.Packet;
+    if (EstateDoor::Result(request.PreActivationOpenState))
+    {
+        try
+        {
+            if (acMessage.pPlayer->GetCellComponent().Cell!=request.CellId) return;
+            const auto room=EstateDoorRoom(m_world,*acMessage.pPlayer);
+            const auto form=EstateDoorReference(m_world,request.Id);
+            if (room.empty() || form.empty()) return;
+            auto& journal=CampaignAccess::Authority().Journal;
+            const auto head=journal.Current();
+            const auto payload=room+form+" "+std::to_string(request.PreActivationOpenState);
+            if (journal.AppendDeferred(head,{"estate-door-"+std::to_string(head.Revision+1),
+                std::string(EstateDoorRecord),payload})!=CampaignJournal::Result::Accepted) return;
+            // Keep the last accepted absolute state even when both players use the door.
+            for (auto* player:m_world.GetPlayerManager())
+                if (player->GetCellComponent().Cell==request.CellId &&
+                    !player->GetCellComponent().WorldSpaceId && CampaignAccess::Character(*player))
+                    SendEstateDoor(*player,request.Id,request.PreActivationOpenState);
+            spdlog::info("STM estate door {}: state {}",form,request.PreActivationOpenState);
+        }
+        catch (const std::exception& e) {spdlog::error("STM estate door update failed: {}",e.what());}
+        return;
+    }
+
     // Legacy notify contains only a canonical reference ID; suppress it
     // for homes until scoped object application is implemented.
     if (HomeScope::Private(acMessage.Packet.CellId.ModId) ||

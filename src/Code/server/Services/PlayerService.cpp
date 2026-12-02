@@ -1,3 +1,5 @@
+#include <SpatialEpoch.h>
+#include <Services/ObjectService.h>
 #include "Events/CharacterInteriorCellChangeEvent.h"
 #include "Events/CharacterExteriorCellChangeEvent.h"
 #include "Events/PlayerLeaveCellEvent.h"
@@ -95,6 +97,7 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
     auto& message = acMessage.Packet;
     auto* pPlayer = acMessage.pPlayer;
     if (HomeScope::Private(message.CellId.ModId) || HomeScope::Private(message.WorldSpaceId.ModId)) return;
+    if (!SpatialEpoch::Finite(message.Position.x,message.Position.y,message.Position.z)) return;
     if (!pPlayer->AdvanceSpatialEpoch(message.SpatialEpoch)) return;
 
     if (pPlayer->GetCharacter())
@@ -106,6 +109,7 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
         const bool hadCell=bool(pPlayer->GetCellComponent());
         pPlayer->SetCellComponent(cell);
         if (auto* location=m_world.try_get<CellIdComponent>(entity)) *location=cell;
+        if (auto* movement=m_world.try_get<MovementComponent>(entity)) movement->Position=message.Position;
         if (hadCell)
         {
             m_world.GetDispatcher().trigger(CharacterExteriorCellChangeEvent{pPlayer, entity, message.WorldSpaceId, message.CurrentCoords});
@@ -132,6 +136,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
     }
     if (HomeRegistry::Pending(message.CellId.ModId) &&
         (pPlayer->GetId()>0xFFFFu || (message.CellId.ModId&0xFFFFu)!=pPlayer->GetId())) return;
+    if (!SpatialEpoch::Finite(message.Position.x,message.Position.y,message.Position.z)) return;
     if (!pPlayer->AdvanceSpatialEpoch(message.SpatialEpoch)) return;
     auto cell = CellIdComponent{message.CellId, {}, {}};
     if (HomeRegistry::Scoped(message.CellId.ModId))
@@ -149,6 +154,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
             // The spawn sent by the cell-change event must already contain
             // the new scope, not the last movement sample's old CELL.
             *pCellIdComponent=cell;
+            if (auto* movement=m_world.try_get<MovementComponent>(entity)) movement->Position=message.Position;
             m_world.GetDispatcher().trigger(CharacterInteriorCellChangeEvent{pPlayer, entity, message.CellId});
         }
     }
@@ -170,6 +176,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
         pPlayer->Send(spawnMessage);
     }
 
+    ObjectService::SendEstateDoors(m_world,*pPlayer);
     SendPlayerCellChanged(pPlayer);
 }
 

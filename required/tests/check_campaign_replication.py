@@ -103,6 +103,9 @@ int main(int argc,char** argv)
     const CampaignJournal::Operation checkpoint{"checkpoint","save-checkpoint-v1","save"};
     assert(recovered.Append(recovered.Current(),checkpoint)==Result::Committed);
     assert(W::Advance(initial,checkpoint,digest)==initial);
+    const CampaignJournal::Operation door{"estate-door-2","estate-door-v1","12268 68656172746866697265732e65736d.100 6"};
+    assert(recovered.AppendDeferred(recovered.Current(),door)==Result::Accepted);
+    assert(W::Advance(initial,door,digest)==initial);
     assert(W::Classify(recovered,*decoded,initial)==W::Decision::Append);
     assert(recovered.AppendDeferred(recovered.Current(),{"quest-progress-2","quest-progress-v1",decoded->Payload})==Result::Accepted);
     auto next=W::Advance(initial,recovered.Operations().back(),digest);
@@ -113,7 +116,7 @@ int main(int argc,char** argv)
     assert(recovered.FlushPending());
     CampaignJournal::Journal recoveredRestart;
     assert(recoveredRestart.Open(root/"recovered",123,"profile",false));
-    assert(W::Recorded(recoveredRestart,*decoded)&&recoveredRestart.Operations().size()==2);
+    assert(W::Recorded(recoveredRestart,*decoded)&&recoveredRestart.Operations().size()==3);
     // Separate automatic campaigns under the installation's Campaigns directory.
     Link a,b,c;
     const auto base=root/"Campaigns";

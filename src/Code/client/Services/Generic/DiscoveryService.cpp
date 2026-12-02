@@ -290,6 +290,15 @@ void DiscoveryService::VisitForms() noexcept
                 continue;
             }
 
+            // Skyrim moves actors between high and middle process during a
+            // handoff, even while their exterior cell stays attached. The
+            // server still owns the same reference. Keep its remote binding
+            // so movement and death packets can reach it during the switch.
+            const auto* player=PlayerCharacter::Get();
+            if (player && pActor->GetExtension()->IsRemote() && !pActor->IsTemporary() &&
+                !pActor->IsDisabled() && pCell && pCell->worldspace && pCell->IsAttached() &&
+                pCell->worldspace==player->GetWorldSpace()) continue;
+
             // A follower can drop out of the loaded actor list as vanilla moves it
             // through a door. Keep the assignment while the same reference reloads.
             if (!pActor->GetExtension()->IsRemote() && !pActor->IsDead())
