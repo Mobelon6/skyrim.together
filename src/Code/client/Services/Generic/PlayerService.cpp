@@ -345,7 +345,8 @@ void PlayerService::RunRespawnUpdates() noexcept
     }
     if (m_returnRecovering) return;
 
-    if (!m_respawnTimerStarted)
+    const bool firstFallFrame = !m_respawnTimerStarted;
+    if (firstFallFrame)
     {
         m_respawnTimerStarted = true;
         m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
@@ -363,6 +364,7 @@ void PlayerService::RunRespawnUpdates() noexcept
     if (!m_waitingRescue && !m_returnRequested && m_world.GetPartyService().GetPartyMembers().size()==2)
     {
         m_waitingRescue=true;
+        if (!firstFallFrame) FadeOutGame(false, true, 0.5f, true, 2.f);
         if (!++m_rescueToken) ++m_rescueToken;
         ReportRescueState(true);
         Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
@@ -449,11 +451,13 @@ void PlayerService::RunPostDeathUpdates() noexcept
     if (m_knockdownStart && cNow >= m_knockdownDeadline)
     {
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        if (!pPlayer) return;
 
         PlayerCharacter::SetGodMode(true);
         m_godmodeStart = true;
 
-        if (pPlayer->currentProcess) pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
+        if (pPlayer->GetWorldSpace() && pPlayer->currentProcess)
+            pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
 
         FadeOutGame(false, true, 0.5f, true, 2.f);
 
