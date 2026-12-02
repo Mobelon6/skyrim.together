@@ -159,6 +159,10 @@ void World::Update() noexcept
     HomeGuestSave::Pump(*this);
     std::unique_lock lock(m_saveLoadMutex,std::try_to_lock);
     if (!lock.owns_lock() || IsLoadingSave() || m_inWorldFrame) return;
+    // Load hooks can request cleanup from a worker. That request must
+    // survive frame callbacks on other workers until the native main thread.
+    if ((m_disconnectBeforeLoad.load(std::memory_order_acquire) || m_resetAfterLoad) &&
+        GetCurrentThreadId()!=m_gameThreadId) return;
     m_inWorldFrame=true;
     struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
     // STR's update callback may run on different engine job threads.

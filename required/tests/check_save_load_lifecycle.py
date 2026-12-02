@@ -25,6 +25,10 @@ assert source.count('m_gameThreadId=GetCurrentThreadId();') == 1
 assert source.index('m_gameThreadId=GetCurrentThreadId();') < source.index('void World::Update()')
 assert "if (!lock.owns_lock() || IsLoadingSave() || m_inWorldFrame) return;" in source
 assert source.index("if (!lock.owns_lock() || IsLoadingSave()")<source.index("m_dispatcher.trigger(PreUpdateEvent")
+deferred_guard_view=source[source.index("    // Load hooks can request cleanup"):source.index("    struct FrameGuard")]
+assert "m_disconnectBeforeLoad.load(std::memory_order_acquire) || m_resetAfterLoad" in deferred_guard_view
+assert "GetCurrentThreadId()!=m_gameThreadId) return;" in deferred_guard_view
+assert source.index("    // Load hooks can request cleanup") < source.index("m_disconnectBeforeLoad.exchange(false")
 assert source.index("m_transport.CloseWorld();\n        ResetWorldTracking();")<source.index('spdlog::info("STM save load begin')
 engine=(root/"Games/SaveLoad.cpp").read_text()
 assert "0x610480" in engine and "0x605F90" in engine and '1.6.1170.0' in engine
