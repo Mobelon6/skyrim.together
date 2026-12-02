@@ -213,3 +213,87 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror',str(path/'essential_recovery.cpp'),'-o',str(path/'essential_recovery')],check=True)
     subprocess.run([str(path/'essential_recovery')],check=True)
 print('PASS essential recovery: full-health state transition, native potion and food, delayed effect, post-combat 20%')
+
+# Run the production branches on a deterministic clock. Ordinary combat
+# clears the peace interval. A scripted loss remains native even when the
+# finishing fragment stops the quest before the player stands.
+brawl_guard=body(run,'    if (OverlayService::IsNativeBrawlActive())',
+                '    if (!pPlayer->actorState.IsBleedingOut())')
+peace_timer=body(run,'        if (InRescueCombat(*pPlayer))',
+                '        if (m_waitingRescue && !alone && cNow')
+timed_recovery=r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+using namespace std::chrono_literals;
+using Clock=std::chrono::steady_clock;
+struct ActorValueInfo {static constexpr int kHealth=0;};
+struct Player {
+ struct State {bool down{};bool IsBleedingOut()const{return down;}} actorState;
+ bool locked=true;
+ unsigned changes{};
+ float health{},max=150.f;
+ void SetNoBleedoutRecovery(bool b){locked=b;++changes;}
+ float GetActorValue(int)const{return health;}
+};
+struct OverlayService {
+ static inline bool native{};
+ static bool IsNativeBrawlActive(){return native;}
+ bool shown=true;
+ void ShowRescueReturn(bool b){shown=b;}
+};
+struct World {OverlayService overlay;OverlayService& GetOverlayService(){return overlay;}};
+struct Transport {unsigned GetLocalPlayerId()const{return 1;}};
+namespace spdlog{template<class...T>void info(const char*,T...){}}
+struct Service {
+ bool m_nativeBrawl{};
+ bool m_waitingRescue=true,m_returnRequested=true,m_returnOffered=true,m_healPending=true,m_fallObserved=true;
+ unsigned m_rescueToken=3,ends{},pass{};
+ bool combat=false;
+ World m_world;
+ Transport m_transport;
+ Clock::time_point m_peaceSince{};
+ void ReportRescueState(bool down){assert(!down);++ends;}
+ bool InRescueCombat(Player&){return combat;}
+ float RescueMaxHealth(Player& p){return p.max;}
+ bool RiseFromBleedout(Player& p,float h){p.health=h;p.actorState.down=false;return true;}
+ void guard(Player* pPlayer){
+"""+brawl_guard+r"""
+   ++pass;
+ }
+ void tick(Player* pPlayer,Clock::time_point cNow){
+"""+peace_timer+r"""
+ }
+};
+int main(){
+ Service s;Player actor;
+ OverlayService::native=true;
+ s.guard(&actor);
+ assert(!actor.locked&&actor.changes==1&&s.m_nativeBrawl&&s.ends==1&&!s.m_waitingRescue&&!s.m_healPending&&!s.pass&&!s.m_world.overlay.shown);
+ actor.actorState.down=true;
+ s.guard(&actor);
+ OverlayService::native=false;
+ s.guard(&actor);
+ assert(!s.pass&&s.m_nativeBrawl&&!actor.locked&&actor.health==0.f);
+ actor.actorState.down=false;
+ s.guard(&actor);
+ assert(s.pass==1&&!s.m_nativeBrawl&&actor.locked&&actor.changes==2);
+
+ actor.actorState.down=true;
+ auto start=Clock::time_point{}+1s;
+ s.tick(&actor,start);s.tick(&actor,start+9s);
+ assert(actor.actorState.down&&actor.health==0);
+ s.combat=true;s.tick(&actor,start+9500ms);
+ assert(s.m_peaceSince==Clock::time_point{});
+ s.combat=false;s.tick(&actor,start+10s);s.tick(&actor,start+19999ms);
+ assert(actor.actorState.down&&actor.health==0);
+ s.tick(&actor,start+20s);
+ assert(!actor.actorState.down&&actor.health==30.f);
+}
+"""
+with tempfile.TemporaryDirectory() as td:
+    path=Path(td)
+    (path/'timed_recovery.cpp').write_text(timed_recovery)
+    subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror',str(path/'timed_recovery.cpp'),'-o',str(path/'timed_recovery')],check=True)
+    subprocess.run([str(path/'timed_recovery')],check=True)
+print('PASS brawl recovery remains native through standing and normal recovery requires 10 continuous seconds out of combat')
