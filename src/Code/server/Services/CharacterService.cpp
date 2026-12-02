@@ -366,6 +366,20 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
     const auto& message = acMessage.Packet;
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
 
+    if (message.ExpectedOwnershipEpoch==RequestOwnershipClaim::ReplicaOnly)
+    {
+        const auto* owner=m_world.try_get<OwnerComponent>(cEntity);
+        const auto* character=m_world.try_get<CharacterComponent>(cEntity);
+        const auto* location=m_world.try_get<CellIdComponent>(cEntity);
+        if (!owner || !owner->GetOwner() || owner->GetOwner()==acMessage.pPlayer ||
+            !character || !location || !acMessage.pPlayer->GetCharacter() ||
+            !location->IsInRange(acMessage.pPlayer->GetCellComponent(),character->IsDragon())) return;
+        CharacterSpawnRequest spawn{};
+        Serialize(m_world,cEntity,&spawn);
+        acMessage.pPlayer->Send(spawn);
+        return;
+    }
+
     if (!CanClaimOwnership(acMessage.pPlayer, cEntity, message.ExpectedOwnershipEpoch, OwnershipTransferReason::LeaderClaim))
     {
         // A claim from an older epoch means the leader missed a transfer and would keep claiming with it.
@@ -921,6 +935,23 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
                 preferredOwner = challenger;
     if (preferredOwner)
         return *preferredOwner == apPlayer->GetId();
+
+    const auto dialogueOwner=[&](Player* speaker) {
+        if (characterComponent.IsDead()) return false;
+        const auto talk=pParty->Talks.find(speaker->GetId());
+        if (talk==pParty->Talks.end() || talk->second.Closed ||
+            talk->second.Expires<=std::chrono::steady_clock::now()) return false;
+        const auto& anchor=talk->second.Anchor;
+        if (anchor.TargetForm.LogFormat()!=key || (anchor.TargetEntity!=UINT32_MAX && anchor.TargetEntity!=serverId) ||
+            anchor.Cell!=cellIdComponent.Cell || anchor.WorldSpace!=cellIdComponent.WorldSpaceId ||
+            !speaker->GetCharacter() || !cellIdComponent.SamePresence(speaker->GetCellComponent())) return false;
+        const auto* actor=m_world.try_get<MovementComponent>(aEntity);
+        const auto* player=m_world.try_get<MovementComponent>(*speaker->GetCharacter());
+        return actor && player && glm::distance(actor->Position,player->Position)<=420.f &&
+            glm::distance(actor->Position,static_cast<const glm::vec3&>(anchor.Position))<=420.f;
+    };
+    if (dialogueOwner(pCurrentOwner)) return false;
+    if (dialogueOwner(apPlayer)) return true;
     return aReason != OwnershipTransferReason::PartyInteraction && partyService.IsPlayerLeader(apPlayer);
 }
 

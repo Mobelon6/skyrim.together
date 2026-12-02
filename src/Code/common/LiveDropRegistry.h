@@ -83,7 +83,7 @@ public:
             if (!same && recent && stack.Phase==Phase::Held) return false;
         }
         else if (!same || !recent) return false;
-        if (recent && now-stack.LastMotion<50ms && stack.Phase==phase) return false;
+        if (recent && now-stack.LastMotion<25ms && stack.Phase==phase) return false;
         stack.Mover=phase==Phase::Released?0:sender;
         stack.Phase=phase;
         stack.LastMotion=now;

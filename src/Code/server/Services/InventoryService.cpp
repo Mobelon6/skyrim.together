@@ -149,6 +149,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         NotifyInventoryChanges notify;
         notify.DropToken=message.DropToken;
         notify.Motion=message.Motion;
+        notify.Motion.Tick=GameServer::Get()->GetTick();
         GameServer::Get()->SendToPlayersInRange(notify,*it,acMessage.GetSender());
         if (message.Motion.State==LiveDropMotion::Phase::Released)
             spdlog::info("STM drop motion authority: token {}, release relayed",message.DropToken);

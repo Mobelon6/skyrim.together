@@ -105,6 +105,12 @@ int main(){
         assert(sample.Valid() && sample.Near(0,0,0,200) && !sample.Near(0,0,0,150));
         sample.Position[0]=std::numeric_limits<float>::quiet_NaN();
         assert(!sample.Valid());
+        const LiveDropMotion::Sample p{Phase::Held,{0,10,20},{0,0,3.10f},100};
+        const LiveDropMotion::Sample q{Phase::Released,{30,40,50},{0,0,-3.10f},130};
+        const auto half=LiveDropMotion::Blend(p,q,115);
+        assert(half.Position[0]==15 && half.Position[2]==35 && half.Rotation[2]>3.1f && half.State==Phase::Held);
+        assert(LiveDropMotion::Blend(p,q,150)==q);
+
     }
     BaseForm base;
     TESObjectREFR local,remote,unrelated;
@@ -214,6 +220,9 @@ assert 'LiveDropClient::InspectStack(handle,base,expected)' in inventory
 assert 'STM drop check:' in inventory and 'STM pickup authority:' in server
 print('PASS read-only native postcondition checks: exact base/count, mismatched and unavailable reference')
 assert "node->worldPosition" in inventory and "node->worldRotation" in inventory
-assert "ref->MoveTo(cell" in inventory and "GrabbedHandle(*player)==ref->GetHandle()" in inventory
+assert "ref->MoveTo(target" in inventory and "GrabbedHandle(*player)==ref->GetHandle()" in inventory
+assert "track.Clock.AddSample(receive, sample.Tick)" in inventory
+assert "LiveDropMotion::Blend" in inventory and "RenderDropMotion();" in inventory
+assert "notify.Motion.Tick=GameServer::Get()->GetTick();" in server
 assert server.index("liveDrops.Move(message.DropToken") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
 print("PASS live drop motion authority: proximity, holder, release/takeover, rate, exact scope and pickup tombstone")

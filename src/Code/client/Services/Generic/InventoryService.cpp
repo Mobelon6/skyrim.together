@@ -1,6 +1,7 @@
 #include <Services/InventoryService.h>
 #include <Services/NativeTrade.h>
 #include <Services/LiveDropClient.h>
+#include <Services/PapyrusService.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
 #include <Messages/NotifyObjectInventoryChanges.h>
@@ -76,6 +77,7 @@ void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
     UpdateDropMotion();
+    RenderDropMotion();
     if (m_evidenceEnabled) ObserveInventory();
 }
 
@@ -119,8 +121,7 @@ void InventoryService::UpdateDropMotion() noexcept
     auto* player=PlayerCharacter::Get();
     if (!player || !m_transport.IsOnline() || m_world.IsLoadingSave())
     {
-        m_movingDrop=0;
-        m_dropSettledAt={};
+        ResetDropMotion();
         return;
     }
     const auto now=std::chrono::steady_clock::now();
@@ -146,7 +147,7 @@ void InventoryService::UpdateDropMotion() noexcept
         m_motionAt=now;
     }
     if (now<m_motionAt) return;
-    m_motionAt=now+100ms;
+    m_motionAt=now+33ms;
     const auto phase=token?Phase::Held:now>=m_dropSettledAt?Phase::Released:Phase::Settling;
     const bool sent=SendDropMotion(m_movingDrop,*player,phase);
     if (phase==Phase::Released)
@@ -160,32 +161,89 @@ void InventoryService::UpdateDropMotion() noexcept
     }
 }
 
-void InventoryService::ApplyDropMotion(const NotifyInventoryChanges& message) noexcept
+void InventoryService::ResetDropMotion() noexcept
+{
+    m_movingDrop=0;
+    m_dropSettledAt={};
+    m_dropPlayback.clear();
+}
+
+void InventoryService::QueueDropMotion(const NotifyInventoryChanges& message) noexcept
 {
     const auto& sample=message.Motion;
-    if (!sample.Valid() || m_world.IsLoadingSave() ||
-        VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return;
-    auto* ref=LiveDropClient::Reference(message.DropToken);
+    if (!sample.Valid() || !sample.Tick || m_world.IsLoadingSave() ||
+        VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0" ||
+        !LiveDropClient::Reference(message.DropToken)) return;
+    if (!m_dropPlayback.contains(message.DropToken) && m_dropPlayback.size()>=256) return;
+
+    auto& track=m_dropPlayback[message.DropToken];
+    const auto receive=m_transport.GetMessageReceiveTime();
+    if (!track.Samples.empty() && sample.Tick<=track.Samples.back().Tick) return;
+    if (receive-track.LastArrival>300. || (!track.Samples.empty() &&
+        track.Samples.back().State==LiveDropMotion::Phase::Released))
+        track={};
+    if (!track.Clock.AddSample(receive, sample.Tick)) return;
+    if (track.Samples.size()==32) track.Samples.pop_front();
+    track.Samples.push_back(sample);
+    track.LastArrival=receive;
+}
+
+void InventoryService::RenderDropMotion() noexcept
+{
+    const auto now=m_transport.GetLastPollTime();
+    for (auto it=m_dropPlayback.begin();it!=m_dropPlayback.end();)
+    {
+        auto& track=it->second;
+        if (now-track.LastArrival>1500. || !LiveDropClient::Reference(it->first))
+        {
+            it=m_dropPlayback.erase(it);
+            continue;
+        }
+
+        track.Clock.Advance(now);
+        const auto tick=track.Clock.GetRenderTick();
+        while (track.Samples.size()>1 && tick>=static_cast<double>(track.Samples[1].Tick))
+            track.Samples.pop_front();
+        const auto pose=track.Samples.size()>1?LiveDropMotion::Blend(track.Samples[0],track.Samples[1],tick):
+            track.Samples.front();
+        const bool positioned=ApplyDropMotion(it->first,pose);
+        if (positioned && pose.State==LiveDropMotion::Phase::Released)
+        {
+            spdlog::info("STM drop motion received: token {}, release at {:.2f} {:.2f} {:.2f}",
+                it->first,pose.Position[0],pose.Position[1],pose.Position[2]);
+            it=m_dropPlayback.erase(it);
+        }
+        else ++it;
+    }
+}
+
+bool InventoryService::ApplyDropMotion(uint64_t token,const LiveDropMotion::Sample& sample) noexcept
+{
+    auto* ref=LiveDropClient::Reference(token);
     auto* player=PlayerCharacter::Get();
     auto* cell=ref?ref->GetParentCellEx():nullptr;
     if (!player || !cell || !cell->IsAttached() || ref->IsDisabled() ||
-        !ref->GetNiNode() || GrabbedHandle(*player)==ref->GetHandle().handle.iBits) return;
+        !ref->GetNiNode() || GrabbedHandle(*player)==ref->GetHandle().handle.iBits) return false;
+    auto* target=cell;
     const auto& p=sample.Position;
     const auto& r=sample.Rotation;
     if (auto* space=cell->worldspace)
     {
         auto* mods=ModManager::Get();
-        if (!mods || player->GetWorldSpace()!=space) return;
-        cell=mods->GetCellFromCoordinates(static_cast<int32_t>(std::floor(p[0]/4096.f)),
-            static_cast<int32_t>(std::floor(p[1]/4096.f)),space,false);
-        if (!cell || !cell->IsAttached() || cell->worldspace!=space) return;
+        if (!mods || player->GetWorldSpace()!=space) return false;
+        const auto coords=GridCellCoords::CalculateGridCellCoords(p[0],p[1]);
+        target=mods->GetCellFromCoordinates(coords.X,coords.Y,space,false);
+        if (!target || !target->IsAttached() || target->worldspace!=space) return false;
     }
-    else if (player->GetParentCellEx()!=cell) return;
+    else if (player->GetParentCellEx()!=cell) return false;
+
+    const auto* setPosition=PapyrusService::Get("ObjectReference","SetPosition");
+    if (target!=cell || !setPosition)
+        ref->MoveTo(target,NiPoint3(glm::vec3(p[0],p[1],p[2])));
+    else
+        PapyrusFunction<void,TESObjectREFR,float,float,float>{setPosition}(ref,p[0],p[1],p[2]);
     ref->SetRotation(r[0],r[1],r[2]);
-    ref->MoveTo(cell,NiPoint3(glm::vec3(p[0],p[1],p[2])));
-    if (sample.State==LiveDropMotion::Phase::Released)
-        spdlog::info("STM drop motion received: token {}, release at {:.2f} {:.2f} {:.2f}",
-            message.DropToken,p[0],p[1],p[2]);
+    return true;
 }
 
 namespace
@@ -522,7 +580,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 {
     if (acMessage.Motion.State!=LiveDropMotion::Phase::None)
     {
-        ApplyDropMotion(acMessage);
+        QueueDropMotion(acMessage);
         return;
     }
     // Ground references may remain visible after the picking actor leaves

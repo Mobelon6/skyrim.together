@@ -3,6 +3,9 @@
 #include <Games/Events.h>
 #include <InventoryEvidence.h>
 #include <LiveDropMotion.h>
+#include <Systems/PlaybackClock.h>
+#include <deque>
+#include <map>
 #include <chrono>
 #include <optional>
 
@@ -73,6 +76,8 @@ struct InventoryService : BSTEventSink<TESContainerChangedEvent>
      */
     static void ApplyEquipmentChange(Actor* apActor, const NotifyEquipmentChanges& acMessage) noexcept;
 
+    void ResetDropMotion() noexcept;
+
 private:
     BSTEventResult OnEvent(const TESContainerChangedEvent*, const EventDispatcher<TESContainerChangedEvent>*) override;
     void OnEvidenceDisconnected(const DisconnectedEvent&) noexcept;
@@ -80,7 +85,16 @@ private:
     void ResetEvidence() noexcept;
     void UpdateDropMotion() noexcept;
     bool SendDropMotion(uint64_t token,Actor& player,LiveDropMotion::Phase phase) noexcept;
-    void ApplyDropMotion(const NotifyInventoryChanges&) noexcept;
+    void QueueDropMotion(const NotifyInventoryChanges&) noexcept;
+    void RenderDropMotion() noexcept;
+    bool ApplyDropMotion(uint64_t token,const LiveDropMotion::Sample&) noexcept;
+    struct DropPlayback
+    {
+        PlaybackClock Clock;
+        std::deque<LiveDropMotion::Sample> Samples;
+        double LastArrival{};
+    };
+    std::map<uint64_t,DropPlayback> m_dropPlayback;
     uint64_t m_movingDrop{};
     std::chrono::steady_clock::time_point m_motionAt{},m_dropSettledAt{};
     bool m_evidenceEnabled{};

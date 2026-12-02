@@ -2,6 +2,7 @@
 #include "Structs/Inventory.h"
 #include "Structs/ActorData.h"
 #include <Messages/CharacterSpawnRequest.h>
+#include <map>
 
 struct ActorAddedEvent;
 struct ActorRemovedEvent;
@@ -61,6 +62,7 @@ struct CharacterService
         m_weaponDrawUpdates.clear();
         m_pendingLeveledConforms.clear();
         m_pendingCellSpawns.clear();
+        m_replicaRequests.clear();
         m_cachedExperience=0.f;
     }
 
@@ -151,6 +153,7 @@ private:
         uint64_t Expires{};
     };
     mutable Map<uint32_t,PendingCellSpawn> m_pendingCellSpawns;
+    mutable std::map<uint32_t,uint64_t> m_replicaRequests;
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;

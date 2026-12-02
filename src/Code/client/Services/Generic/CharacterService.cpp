@@ -495,6 +495,7 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) const noexcept
 {
     m_pendingCellSpawns.clear();
+    m_replicaRequests.clear();
     HomeResidentProjection::Clear();
     Vector<uint32_t> projected;
     for (auto entity:m_world.view<HomeProjectedActor,RemoteComponent>())
@@ -916,7 +917,23 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         auto itor = std::find_if(std::begin(view), std::end(view), [serverId = serverId, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == serverId; });
 
         if (itor == std::end(view))
+        {
+            // Dropping the native reference on a grid change is allowed.
+            // Movement for a missing replica must be able to recover it even
+            // when neither player crosses another cell boundary.
+            const auto actor=Utils::FindEntityByServerId(serverId);
+            if (movement.OwnershipEpoch && (!actor || !m_world.all_of<LocalComponent>(*actor)) &&
+                !m_pendingCellSpawns.contains(serverId) && !m_replicaRequests.contains(serverId) &&
+                m_replicaRequests.size()<256 && ReplicaCell(m_world,movement.CellId,movement.Position))
+            {
+                RequestOwnershipClaim request{};
+                request.ServerId=serverId;
+                request.ExpectedOwnershipEpoch=RequestOwnershipClaim::ReplicaOnly;
+                if (m_transport.Send(request))
+                    m_replicaRequests.emplace(serverId,m_world.GetTick()+1000);
+            }
             continue;
+        }
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
 
@@ -1162,6 +1179,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
     m_pendingCellSpawns.erase(acMessage.ServerId);
+    m_replicaRequests.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
         return;
@@ -2430,6 +2448,8 @@ void CharacterService::RunFactionsUpdates() const noexcept
 
 void CharacterService::RunSpawnUpdates() const noexcept
 {
+    const auto now=m_world.GetTick();
+    std::erase_if(m_replicaRequests,[now](const auto& entry){return now>=entry.second;});
     for (auto it=m_pendingCellSpawns.begin();it!=m_pendingCellSpawns.end();)
     {
         const auto& pending=it->second;
