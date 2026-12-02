@@ -33,8 +33,8 @@ struct PlayerService
         m_healPending = false;
         m_peerToken = 0;
         m_entryCell = 0;
-        m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
-        m_respawnDeadline=m_knockdownDeadline=m_godmodeDeadline={};
+        m_fallObserved=m_knockdownStart=m_godmodeStart=false;
+        m_nextFallReport=m_peaceSince=m_knockdownDeadline=m_godmodeDeadline={};
         m_cachedMainSpellId=m_cachedSecondarySpellId=m_cachedPowerId=0;
         m_dialogueInfo=m_dialogueQuest=m_closedSpeaker=m_dialogueHandle=0;
         m_dialogueSession=m_dialogueChoice=0;
@@ -51,6 +51,8 @@ struct PlayerService
     void ObserveRescueSpell() noexcept;
     void ObserveRescuePotion() noexcept;
     static bool SetRescueLifeState(PlayerCharacter&,uint32_t state) noexcept;
+    static bool SetRescueHealth(PlayerCharacter&,float desired) noexcept;
+    static float RescueMaxHealth(const PlayerCharacter&) noexcept;
     static void FinishRescueGetUp(PlayerCharacter&) noexcept;
     uint32_t LocalFallenToken() const noexcept {return m_waitingRescue&&!m_returnRequested?m_rescueToken:0;}
     uint32_t ActiveDialogueSession(uint32_t form) noexcept;
@@ -81,7 +83,7 @@ private:
     std::chrono::steady_clock::time_point m_dialogueTextUntil{};
 
     /**
-     * @brief Run the respawn timer, and if it hits 0, respawn the player.
+     * @brief Keep the player down in combat and recover in place once it ends.
      */
     void RunRespawnUpdates() noexcept;
     void RunPostDeathUpdates() noexcept;
@@ -98,8 +100,10 @@ private:
     entt::dispatcher& m_dispatcher;
     TransportService& m_transport;
 
-    std::chrono::steady_clock::time_point m_respawnDeadline;
-    bool m_respawnTimerStarted=false;
+    bool InRescueCombat(PlayerCharacter&) const noexcept;
+    bool RiseFromBleedout(PlayerCharacter&,float health) noexcept;
+    std::chrono::steady_clock::time_point m_nextFallReport{},m_peaceSince{};
+    bool m_fallObserved{};
     bool m_waitingRescue{}, m_returnOffered{}, m_returnRequested{}, m_healPending{};
     bool m_returnRecovering{};
     uint32_t m_rescueToken{}, m_entryCell{}, m_peerId{UINT32_MAX}, m_peerToken{};

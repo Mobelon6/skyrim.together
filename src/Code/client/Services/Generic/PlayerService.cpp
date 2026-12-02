@@ -3,6 +3,7 @@
 #include <World.h>
 #include <Utils.h>
 #include <VersionDb.h>
+#include <Components.h>
 
 #include <Events/UpdateEvent.h>
 #include <Events/ConnectedEvent.h>
@@ -38,6 +39,7 @@
 #include <Forms/TESRace.h>
 #include <Games/ActorExtension.h>
 #include <cmath>
+#include <glm/geometric.hpp>
 
 PlayerService::PlayerService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
@@ -342,16 +344,15 @@ void PlayerService::RunRespawnUpdates() noexcept
         m_cachedSecondarySpellId = pPlayer->magicItems[1] ? pPlayer->magicItems[1]->formID : 0;
         m_cachedPowerId = pPlayer->equippedShout ? pPlayer->equippedShout->formID : 0;
 
-        m_respawnTimerStarted = false;
+        m_fallObserved = false;
+        m_peaceSince={};
         return;
     }
     if (m_returnRecovering) return;
 
-    const bool firstFallFrame = !m_respawnTimerStarted;
-    if (firstFallFrame)
+    if (!m_fallObserved)
     {
-        m_respawnTimerStarted = true;
-        m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
+        m_fallObserved = true;
         const auto health=pPlayer->GetActorValue(ActorValueInfo::kHealth);
         const auto memberCount=m_world.GetPartyService().GetPartyMembers().size();
         spdlog::info("STM rescue local fall: health {}, bleedout true, dead {}, party members {}, waiting {}",health,pPlayer->IsDead(),memberCount,memberCount==2);
@@ -359,27 +360,28 @@ void PlayerService::RunRespawnUpdates() noexcept
         // Bleedout uses zero as the starting point for the original heal effect.
         if (std::isfinite(health) && health!=0.f)
             pPlayer->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, 0.f);
-        if (memberCount!=2) FadeOutGame(true, true, 3.0f, true, 2.0f);
+        pPlayer->SetNoBleedoutRecovery(true);
     }
 
     // Party state can arrive while a player is already in bleedout.
     if (!m_waitingRescue && !m_returnRequested && m_world.GetPartyService().GetPartyMembers().size()==2)
     {
         m_waitingRescue=true;
-        if (!firstFallFrame) FadeOutGame(false, true, 0.5f, true, 2.f);
         if (!++m_rescueToken) ++m_rescueToken;
         ReportRescueState(true);
+        m_nextFallReport=std::chrono::steady_clock::now()+2s;
         Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
     }
 
     const auto cNow = std::chrono::steady_clock::now();
-    if (m_waitingRescue && !m_returnRequested)
+    if (!m_returnRequested)
     {
         const bool alone = m_world.GetPartyService().GetPartyMembers().size() != 2;
-        if (alone != m_returnOffered)
+        const bool offerReturn=m_waitingRescue&&alone;
+        if (offerReturn != m_returnOffered)
         {
-            m_returnOffered = alone;
-            m_world.GetOverlayService().ShowRescueReturn(alone);
+            m_returnOffered = offerReturn;
+            m_world.GetOverlayService().ShowRescueReturn(offerReturn);
         }
         if (m_healPending)
         {
@@ -388,21 +390,35 @@ void PlayerService::RunRespawnUpdates() noexcept
                 spdlog::info("STM rescue bleedout wait expired: player {}, token {}",m_transport.GetLocalPlayerId(),m_rescueToken);
                 m_healPending = false;
             }
-            else if (pPlayer->GetActorValue(ActorValueInfo::kHealth) > 0.f)
+            else
             {
-                pPlayer->SetNoBleedoutRecovery(false);
-                if (!pPlayer->IsDead() && SetRescueLifeState(*pPlayer,0))
-                    FinishRescueGetUp(*pPlayer);
+                const auto healed=pPlayer->GetActorValue(ActorValueInfo::kHealth);
+                if (healed>0.f && RiseFromBleedout(*pPlayer,healed)) return;
             }
         }
-        if (!alone && cNow >= m_respawnDeadline)
+        if (InRescueCombat(*pPlayer)) m_peaceSince={};
+        else
+        {
+            if (m_peaceSince==decltype(m_peaceSince){}) m_peaceSince=cNow;
+            if (cNow-m_peaceSince>=750ms)
+            {
+                const auto target=RescueMaxHealth(*pPlayer)*0.20f;
+                if (target>0.f && RiseFromBleedout(*pPlayer,target))
+                {
+                    spdlog::info("STM rescue post combat recovery: player {}, token {}, health {}",
+                        m_transport.GetLocalPlayerId(),m_rescueToken,pPlayer->GetActorValue(ActorValueInfo::kHealth));
+                    return;
+                }
+            }
+        }
+        if (m_waitingRescue && !alone && cNow >= m_nextFallReport)
         {
             ReportRescueState(true);
-            m_respawnDeadline = cNow + 2s;
+            m_nextFallReport = cNow + 2s;
         }
         return;
     }
-    if (m_returnRequested || cNow >= m_respawnDeadline)
+    if (m_returnRequested)
     {
         if (m_waitingRescue)
         {
@@ -426,7 +442,7 @@ void PlayerService::RunRespawnUpdates() noexcept
 
         m_transport.Send(PlayerRespawnRequest());
 
-        m_respawnTimerStarted = false;
+        m_fallObserved = false;
 
         auto* pEquipManager = EquipManager::Get();
         TESForm* pSpell = TESForm::GetById(m_cachedMainSpellId);
@@ -596,8 +612,6 @@ void PlayerService::OnRescueState(const CoopInteraction& e) noexcept
             break;
         }
     }
-    if (e.Kind == Interaction::PartyWipe && m_waitingRescue && e.Session == m_rescueToken)
-        m_returnRequested = true;
 }
 
 void PlayerService::RequestReturn() noexcept
@@ -630,6 +644,69 @@ bool PlayerService::SetRescueLifeState(PlayerCharacter& player,uint32_t state) n
     if (!setLifeState) return false;
     setLifeState(&player,state);
     return ((player.actorState.flags1>>21)&0xFu)==state;
+}
+
+bool PlayerService::SetRescueHealth(PlayerCharacter& player,float desired) noexcept
+{
+    const auto before=player.GetActorValue(ActorValueInfo::kHealth);
+    if (!std::isfinite(before)||!std::isfinite(desired)) return false;
+    player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,desired);
+    return std::abs(player.GetActorValue(ActorValueInfo::kHealth)-desired)<0.01f;
+}
+
+float PlayerService::RescueMaxHealth(const PlayerCharacter& player) noexcept
+{
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return 0.f;
+    // Actor::GetActorValueModifier, AE 38469. Temporary health changes the maximum.
+    using Modifier=float(const Actor*,ActorValueOwner::ForceMode,uint32_t);
+    auto* modifier=reinterpret_cast<Modifier*>(VersionDb::Get().FindAddressById(38469));
+    if (!modifier) return 0.f;
+    const auto max=player.GetActorPermanentValue(ActorValueInfo::kHealth)+
+        modifier(&player,ActorValueOwner::ForceMode::TEMPORARY,ActorValueInfo::kHealth);
+    return std::isfinite(max)&&max>0.f?max:0.f;
+}
+
+bool PlayerService::RiseFromBleedout(PlayerCharacter& player,float health) noexcept
+{
+    if (player.IsDead()||!std::isfinite(health)||health<=0.f) return false;
+    const uint32_t previous=(player.actorState.flags1>>21)&0xFu;
+    const auto before=player.GetActorValue(ActorValueInfo::kHealth);
+    if (SetRescueLifeState(player,0)&&SetRescueHealth(player,health)&&!player.actorState.IsBleedingOut())
+    {
+        player.SetNoBleedoutRecovery(false);
+        FinishRescueGetUp(player);
+        return true;
+    }
+    SetRescueLifeState(player,previous);
+    SetRescueHealth(player,before);
+    player.SetNoBleedoutRecovery(true);
+    return false;
+}
+
+bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
+{
+    if (player.IsInCombat()) return true;
+    const auto& party=m_world.GetPartyService().GetPartyMembers();
+    if (party.size()!=2) return false;
+    const auto* cell=player.GetParentCellEx();
+    if (!cell) return false;
+    auto* space=player.GetWorldSpace();
+    const auto now=m_world.GetTick();
+    auto view=m_world.view<RemoteComponent,FormIdComponent>();
+    for (auto entity : view)
+    {
+        const auto& remote=view.get<RemoteComponent>(entity);
+        if (remote.CombatMode!=2 || (now>remote.LastCombatTick&&now-remote.LastCombatTick>3000)) continue;
+        const auto* peer=m_world.try_get<PlayerComponent>(entity);
+        if (peer && std::find(party.begin(),party.end(),peer->Id)==party.end()) continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+        if (!actor||actor->IsDead()||actor->IsDisabled()||!actor->GetNiNode()) continue;
+        if (actor->GetParentCellEx()==cell) return true;
+        if (!space || actor->GetWorldSpace()!=space) continue;
+        const auto delta=glm::vec3(actor->position)-glm::vec3(player.position);
+        if (glm::dot(delta,delta)<=4096.f*4096.f) return true;
+    }
+    return false;
 }
 
 void PlayerService::FinishRescueGetUp(PlayerCharacter& player) noexcept

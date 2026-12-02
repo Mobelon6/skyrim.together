@@ -551,10 +551,5 @@ void PartyService::OnRescueState(const PacketEvent<RequestCoopInteraction>& pack
         NotifyCoopInteraction notice;
         notice.Event = {e.Kind, id, e.Session};
         if (member != packet.pPlayer) member->Send(notice);
-        if (party->Downed.size() == 2)
-        {
-            notice.Event = {Interaction::PartyWipe, member->GetId(), party->Downed.at(member->GetId())};
-            member->Send(notice);
-        }
     }
 }

@@ -901,7 +901,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         {
             remote.LastCombatTick = acMessage.Tick;
             const auto* ref = m_world.try_get<FormIdComponent>(*itor);
-            if (ref && m_world.GetPartyService().IsInParty())
+            if (ref && !m_world.try_get<PlayerComponent>(*itor) && m_world.GetPartyService().IsInParty())
             {
                 if (movement.CombatMode == 2 && remote.CombatMode != 2) OverlayService::ObservePartyCombat(ref->Id);
                 if (movement.CombatMode == 1 && remote.CombatMode == 2)
@@ -2194,7 +2194,12 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto& movement = movementMessage.Updates[localComponent.Id];
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
         movement.OwnershipEpoch=localComponent.OwnershipEpoch;
-        if (pActor != pPlayer && pActor->GetExtension() && !pActor->GetExtension()->IsPlayer() && !pActor->IsDead())
+        if (pActor == pPlayer)
+        {
+            movement.CombatEpoch = localComponent.OwnershipEpoch;
+            movement.CombatMode = pPlayer->IsInCombat() ? 2 : 1;
+        }
+        else if (pActor->GetExtension() && !pActor->GetExtension()->IsPlayer() && !pActor->IsDead())
         {
             auto* target = pActor->GetCombatTarget();
             movement.CombatEpoch = localComponent.OwnershipEpoch;

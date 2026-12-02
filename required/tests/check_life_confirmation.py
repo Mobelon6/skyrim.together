@@ -102,3 +102,105 @@ with tempfile.TemporaryDirectory() as td:
         exe=Path(td,side);subprocess.run(['g++','-std=c++20','-I',str(Path(sys.argv[1],'Code/client')),'-Wall','-Werror','-x','c++','-','-o',str(exe)],input='#include "Games/ReplicaPose.h"\n'+pre+src,text=True,check=True)
         subprocess.run([str(exe)],check=True)
 print('PASS observed corpse debounce, ownership/range, authoritative living/dead reply, engine reset exclusion and unloaded actors')
+
+# A native life-state change can refill health. Measure after that change
+# and verify the actual item effect and in-place recovery on the client.
+party_trade=(root/'client/Services/Generic/PartyTrade.cpp').read_text()
+player_service=(root/'client/Services/Generic/PlayerService.cpp').read_text()
+native=body(party_trade,'bool ApplyRescueNative(', '\n}\n}\n')+'\n}\n'
+rise=body(player_service,'bool PlayerService::RiseFromBleedout(', 'bool PlayerService::InRescueCombat(')
+run=body(player_service,'void PlayerService::RunRespawnUpdates()', 'void PlayerService::RunPostDeathUpdates()')
+assert run.index('if (InRescueCombat(*pPlayer))') < run.index('RescueMaxHealth(*pPlayer)*0.20f')
+assert 'cNow-m_peaceSince>=750ms' in run
+assert 'if (m_returnRequested)' in run and 'cNow >= m_respawnDeadline' not in run
+assert 'Interaction::PartyWipe' not in (root/'server/Services/PartyService.cpp').read_text()
+
+recovery=r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <climits>
+#include <algorithm>
+#include <optional>
+#include <string_view>
+#include <utility>
+struct World {};
+struct TESForm {static TESForm* GetById(uint32_t){static TESForm form;return &form;}};
+struct AlchemyItem {};
+struct TESBoundObject {};
+struct ExtraDataList {};
+struct ActorValueInfo {static constexpr int kHealth=0;};
+struct ActorState {
+ uint32_t flags1=8u<<21;
+ bool IsBleedingOut()const{return flags1==(8u<<21);}
+};
+struct Actor {
+ explicit Actor(void** entries):table(entries){}
+ void** table;
+ ActorState actorState;
+ float health{},max=150.f,effect=25.f;
+ int uses{},rises{},count{};
+ bool lock=true;
+ float GetActorValue(int)const{return health;}
+ bool IsDead()const{return false;}
+ void SetNoBleedoutRecovery(bool b){lock=b;}
+ int GetItemCountInInventory(TESForm*)const{return count;}
+ void AddObjectToContainer(TESBoundObject*,void*,int n,void*){count+=n;}
+ void RemoveItem(TESBoundObject*,int n,int,void*,void*){count-=n;}
+};
+using PlayerCharacter=Actor;
+struct PlayerService {
+ static bool SetRescueLifeState(Actor& a,uint32_t state){
+   a.actorState.flags1=state<<21;
+   if(!state)a.health=a.max; // engine side effect from the game report
+   return true;
+ }
+ static bool SetRescueHealth(Actor& a,float target){a.health=target;return true;}
+ static float RescueMaxHealth(const Actor& a){return a.max;}
+ static void FinishRescueGetUp(Actor& a){++a.rises;}
+ bool RiseFromBleedout(Actor&,float) noexcept;
+};
+struct VersionDb {static VersionDb Get(){return {};} std::string_view GetLoadedVersionString(){return "1.6.1170.0";}};
+struct ITEM_REMOVE_REASON {static constexpr int kRemove=0;};
+struct ScopedInventoryOverride {~ScopedInventoryOverride(){}};
+struct ScopedSpellCastOverride {~ScopedSpellCastOverride(){}};
+namespace spdlog {template<class...T>void info(const char*,T...){}}
+std::optional<int64_t> ReceiptCount(World&,Actor& a,std::pair<uint32_t,int>,bool){return a.count;}
+template<class T>T* Cast(TESForm*){static T t;return &t;}
+bool RescueEligible(TESForm*){return true;}
+void* table[0x110];
+template<class T>T* Address(int){return reinterpret_cast<T*>(table);}
+bool Consume(Actor* a,AlchemyItem*,ExtraDataList*){
+ assert(a->health==1.f&&!a->actorState.IsBleedingOut()&&!a->lock);
+ --a->count;++a->uses;
+ a->health=std::min(a->max,a->health+a->effect);
+ return true;
+}
+"""+native+rise+r"""
+int main(){
+ table[0x10F]=reinterpret_cast<void*>(&Consume);
+ World w;
+ PlayerService service;
+ Actor potion(table);
+ assert(ApplyRescueNative(w,potion,1,1,0));
+ assert(potion.health==25.f&&potion.uses==1&&potion.rises==1&&!potion.count);
+ Actor food(table);food.effect=5.f;
+ assert(ApplyRescueNative(w,food,1,1,0));
+ assert(food.health==5.f&&food.rises==1&&!food.count);
+ Actor delayed(table);delayed.effect=0;
+ assert(ApplyRescueNative(w,delayed,1,1,0));
+ assert(delayed.health==0.f&&delayed.actorState.IsBleedingOut()&&delayed.lock&&!delayed.rises);
+ delayed.health=2.f;
+ assert(service.RiseFromBleedout(delayed,delayed.health));
+ assert(delayed.health==2.f&&delayed.rises==1&&!delayed.actorState.IsBleedingOut());
+ Actor peace(table);
+ assert(service.RiseFromBleedout(peace,PlayerService::RescueMaxHealth(peace)*.2f));
+ assert(peace.health==30.f&&peace.rises==1&&!peace.actorState.IsBleedingOut());
+}
+"""
+with tempfile.TemporaryDirectory() as td:
+    path=Path(td)
+    (path/'essential_recovery.cpp').write_text(recovery)
+    subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror',str(path/'essential_recovery.cpp'),'-o',str(path/'essential_recovery')],check=True)
+    subprocess.run([str(path/'essential_recovery')],check=True)
+print('PASS essential recovery: full-health state transition, native potion and food, delayed effect, post-combat 20%')

@@ -1564,12 +1564,13 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
     if(!std::isfinite(healthBefore))return false;
     ScopedInventoryOverride inventory;
     ScopedSpellCastOverride magic;
+    // Skyrim may refill health when entering Alive. Establish and verify the
+    // baseline afterwards, before staging or consuming the actual item.
+    const bool alive=PlayerService::SetRescueLifeState(player,0)&&!player.IsDead();
+    const auto afterTransition=health();
     const float minimumHealth=healthBefore>0.f?healthBefore:1.f;
-    player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,minimumHealth);
+    const bool ready=alive&&PlayerService::SetRescueHealth(player,minimumHealth)&&!player.actorState.IsBleedingOut();
     const auto baseline=health();
-    // Temporarily leave the native bleedout state before applying effects.
-    // Changing the life state in place keeps the player, cell and effects.
-    const bool ready=std::isfinite(baseline)&&baseline>0.f&&PlayerService::SetRescueLifeState(player,0)&&!player.IsDead();
     if(ready)player.SetNoBleedoutRecovery(false);
     bool consumed=false;
     // Stage exactly one clean item locally. Never publish this temporary
@@ -1591,10 +1592,10 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
     {
         // Remove the temporary 1 HP used to re-enter the native effect path.
         // Leave a capped full heal at the engine's maximum.
-        const auto maximum=player.GetActorPermanentValue(ActorValueInfo::kHealth);
+        const auto maximum=PlayerService::RescueMaxHealth(player);
         const float restored=afterDrink-baseline;
-        if(healthBefore<=0.f&&afterDrink<maximum&&restored>0.f)
-            player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,restored);
+        if(healthBefore<=0.f&&(maximum<=0.f||afterDrink<maximum)&&restored>0.f)
+            PlayerService::SetRescueHealth(player,restored);
         PlayerService::FinishRescueGetUp(player);
     }
     else
@@ -1602,11 +1603,11 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
         // A duration effect may still tick after DrinkPotion returns.
         // Restore the fall until real health recovery is observed.
         PlayerService::SetRescueLifeState(player,fallenState);
-        player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,healthBefore>0.f?healthBefore:0.f);
+        PlayerService::SetRescueHealth(player,healthBefore>0.f?healthBefore:0.f);
         player.SetNoBleedoutRecovery(true);
     }
-    spdlog::info("STM rescue native potion: item {:X}, ready {}, consumed {}, health before {}, baseline {}, after drink {}, final {}, bleedout {}",
-        id,ready,consumed,healthBefore,baseline,afterDrink,health(),player.actorState.IsBleedingOut());
+    spdlog::info("STM rescue native potion: item {:X}, ready {}, consumed {}, health before {}, after life state {}, baseline {}, after drink {}, final {}, bleedout {}",
+        id,ready,consumed,healthBefore,afterTransition,baseline,afterDrink,health(),player.actorState.IsBleedingOut());
     return consumed||increased;
 }
 }
