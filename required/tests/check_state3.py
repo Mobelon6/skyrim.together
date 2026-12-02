@@ -1430,7 +1430,7 @@ weather_source=(code/'server/Services/WeatherService.cpp').read_text()
 weather += weather_source[weather_source.index('void WeatherService::OnRequestCurrentWeather('):]
 xp=extract('server/Services/CharacterService.cpp','void CharacterService::OnSyncExperienceRequest(', 'void CharacterService::OnDialogueRequest(')
 run('ordinary object routing, weather cache and configurable native combat XP',headers+'''
-struct GameId{uint32_t ModId{},BaseId{};bool operator==(const GameId&)const=default;};
+struct GameId{uint32_t ModId{},BaseId{};explicit operator bool()const{return BaseId!=0;}bool operator==(const GameId&)const=default;};
 struct ActivateRequest{GameId CellId,Id;uint32_t ActivatorId;int PreActivationOpenState;};
 struct NotifyActivate{GameId Id;uint32_t ActivatorId{};int PreActivationOpenState{};};
 struct RequestWeatherChange{GameId Id;};struct RequestCurrentWeather{};struct NotifyWeatherChange{GameId Id;};
@@ -2317,7 +2317,7 @@ assert 'if(waive)cityWaive.store(house.Cell,std::memory_order_release);' in city
 # inventory snapshots. Preserve existing legacy/guest routes and individual
 # physical state, do not enable STR SyncPlayerHomes automatically.
 managed_home_cell=extract('client/Services/Generic/PartyHome.cpp',
-    'bool HomeInstance::ManagedCell(', 'void HomeInstance::ObserveLock(')
+    'bool HomeInstance::ManagedCell(', 'bool HomeInstance::SharedEstateInterior(')
 run('shared acquired city homes use original STR container assignment route',headers+'''
 #include <HomeCityPurchase.h>
 namespace City=HomeCityPurchase;
