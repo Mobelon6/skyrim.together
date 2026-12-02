@@ -1,5 +1,6 @@
 #include <Messages/NotifyInventoryChanges.h>
 #include <TiltedCore/Serialization.hpp>
+#include <Structs/LiveDropMotionWire.h>
 
 void NotifyInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -9,6 +10,7 @@ void NotifyInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     Serialization::WriteBool(aWriter, Drop);
     Serialization::WriteVarInt(aWriter, DropToken);
     Serialization::WriteVarInt(aWriter, DropRemaining);
+    if (DropToken) LiveDropMotion::Write(aWriter,Motion);
 }
 
 void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -21,4 +23,5 @@ void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     Drop = Serialization::ReadBool(aReader);
     DropToken = Serialization::ReadVarInt(aReader);
     DropRemaining = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    Motion = DropToken ? LiveDropMotion::Read(aReader) : LiveDropMotion::Sample{};
 }

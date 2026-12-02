@@ -3,6 +3,7 @@
 #include "Message.h"
 
 #include <Structs/Inventory.h>
+#include <LiveDropMotion.h>
 
 struct NotifyInventoryChanges final : ServerMessage
 {
@@ -18,7 +19,7 @@ struct NotifyInventoryChanges final : ServerMessage
 
     bool operator==(const NotifyInventoryChanges& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && DropToken == acRhs.DropToken && DropRemaining == acRhs.DropRemaining;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && DropToken == acRhs.DropToken && DropRemaining == acRhs.DropRemaining && Motion == acRhs.Motion;
     }
 
     uint32_t ServerId{};
@@ -27,4 +28,5 @@ struct NotifyInventoryChanges final : ServerMessage
     bool Drop = false;
     uint64_t DropToken{};
     uint32_t DropRemaining{};
+    LiveDropMotion::Sample Motion{};
 };

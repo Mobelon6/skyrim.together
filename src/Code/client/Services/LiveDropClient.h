@@ -26,6 +26,7 @@ struct StackCheck
 };
 StackCheck InspectStack(uint32_t handle,uint32_t expectedBase,uint32_t expectedCount) noexcept;
 uint64_t TokenFor(const TESObjectREFR*) noexcept;
+TESObjectREFR* Reference(uint64_t token) noexcept;
 void ObservedPickup(uint64_t token,uint32_t count) noexcept;
 void RecordRemote(uint64_t token,uint32_t handle,uint32_t count) noexcept;
 bool Seen(uint64_t token) noexcept;

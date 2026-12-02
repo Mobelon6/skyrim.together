@@ -116,6 +116,12 @@ uint64_t TokenFor(const TESObjectREFR* object) noexcept
         if (e.Remaining&&e.Handle==handle&&e.Form==object->formID&&e.Base==object->baseForm->formID) return token;
     return 0;
 }
+TESObjectREFR* Reference(uint64_t token) noexcept
+{
+    std::scoped_lock lock(guard);
+    const auto it=drops.find(token);
+    return it!=drops.end()&&it->second.Remaining?Resolve(it->second):nullptr;
+}
 void ObservedPickup(uint64_t token,uint32_t count) noexcept
 {
     if (!token||!count) return;

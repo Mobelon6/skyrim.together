@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory() as work:
 #include <cassert>
 #include <mutex>
 #include <climits>
+#include <limits>
 struct BaseForm {uint32_t formID=17;};
 enum class ExtraDataType {Count};
 struct ExtraCount{int16_t count=5;};
@@ -80,6 +81,31 @@ int main(){
     assert(statuses[1].Token==13&&statuses[1].Remaining==3);
     assert(State{}.Reconcile({11,13}).empty());
     assert(state.Reconcile(std::vector<uint64_t>(MaxRecoveryTokens+1,13)).empty());
+    {
+        using namespace std::chrono_literals;
+        using LiveDropMotion::Phase;
+        State motion;
+        const Scope room{{0,42},false}, nextRoom{{0,43},false};
+        const auto now=std::chrono::steady_clock::time_point{}+10s;
+        assert(motion.Drop(51,1,key,2,room));
+        assert(!motion.Move(51,1,nextRoom,Phase::Held,now));
+        assert(!motion.Move(51,1,room,Phase::Released,now));
+        assert(motion.Move(51,1,room,Phase::Held,now));
+        assert(!motion.Move(51,1,room,Phase::Held,now+10ms));
+        assert(!motion.Move(51,2,room,Phase::Held,now+150ms));
+        assert(motion.Move(51,1,room,Phase::Settling,now+200ms));
+        assert(motion.Move(51,2,room,Phase::Held,now+250ms));
+        assert(!motion.Move(51,1,room,Phase::Released,now+300ms));
+        assert(motion.Move(51,2,room,Phase::Released,now+350ms));
+        assert(motion.Move(51,1,room,Phase::Held,now+400ms));
+        assert(motion.Move(51,2,room,Phase::Held,now+2s));
+        assert(motion.ClaimPickup(51,key,2)->Remaining==0);
+        assert(!motion.Move(51,2,room,Phase::Held,now+3s));
+        LiveDropMotion::Sample sample{Phase::Held,{100,100,100},{0,0,0}};
+        assert(sample.Valid() && sample.Near(0,0,0,200) && !sample.Near(0,0,0,150));
+        sample.Position[0]=std::numeric_limits<float>::quiet_NaN();
+        assert(!sample.Valid());
+    }
     BaseForm base;
     TESObjectREFR local,remote,unrelated;
     local.baseForm=remote.baseForm=unrelated.baseForm=&base;
@@ -116,6 +142,7 @@ int main(){
     assert(remote.extra.data.count==3);
     LiveDropClient::ApplyPickup(71,0);
     assert(remote.deleted&&remote.disabled&&!local.deleted&&!unrelated.deleted);
+    assert(!LiveDropClient::Reference(71)&&LiveDropClient::Reference(t)==&local);
     assert(LiveDropClient::InspectStack(31,17,5).Result==StackState::Unavailable);
     assert(LiveDropClient::KnownTokens().size()==1);
     LiveDropClient::ObservedPickup(t,2);
@@ -186,3 +213,7 @@ print("PASS shared native drop observation: physical stack with deferred debit, 
 assert 'LiveDropClient::InspectStack(handle,base,expected)' in inventory
 assert 'STM drop check:' in inventory and 'STM pickup authority:' in server
 print('PASS read-only native postcondition checks: exact base/count, mismatched and unavailable reference')
+assert "node->worldPosition" in inventory and "node->worldRotation" in inventory
+assert "ref->MoveTo(cell" in inventory and "GrabbedHandle(*player)==ref->GetHandle()" in inventory
+assert server.index("liveDrops.Move(message.DropToken") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
+print("PASS live drop motion authority: proximity, holder, release/takeover, rate, exact scope and pickup tombstone")

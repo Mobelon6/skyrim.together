@@ -23,6 +23,13 @@ namespace
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "Sync ordinary dropped items by players", true};
 LiveDropRegistry::State liveDrops;
 
+LiveDropRegistry::Scope DropScope(const CellIdComponent& cell) noexcept
+{
+    const bool exterior=bool(cell.WorldSpaceId);
+    const auto& id=exterior?cell.WorldSpaceId:cell.Cell;
+    return {{id.ModId,id.BaseId},exterior};
+}
+
 // Match exactly the same entries as Inventory::AddOrRemoveEntry. Never
 // broadcast a debit larger than the authoritative ordinary object stock.
 int32_t BoundObjectInventoryDelta(const Inventory& current,const Inventory::Entry& item) noexcept
@@ -62,8 +69,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         if(message.Drop||message.DropToken)
             spdlog::info("STM drop authority blocked: token {}, reason {}, entity {}, epoch {}, drop {}, count {}",message.DropToken,reason,message.ServerId,message.OwnershipEpoch,message.Drop,message.Item.Count);
     };
+    const bool motion=message.Motion.State!=LiveDropMotion::Phase::None;
     // INT32_MIN cannot be negated by the native signed count API.
-    if(!message.Item.Count||message.Item.Count==INT32_MIN){dropBlocked("invalid count");return;}
+    if(!motion&&(!message.Item.Count||message.Item.Count==INT32_MIN)){dropBlocked("invalid count");return;}
 
     auto view = m_world.view<InventoryComponent>();
 
@@ -129,6 +137,23 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     const auto* character=m_world.try_get<CharacterComponent>(*it);
     const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
         pOwnerComponent->GetOwner()==acMessage.pPlayer;
+    if (motion)
+    {
+        const auto* movement=m_world.try_get<MovementComponent>(*it);
+        if (!automatic || !bEnableItemDrops || !ownPlayer || !movement || !message.DropToken ||
+            message.Drop || message.Item.Count || !message.Motion.Valid() ||
+            !message.Motion.Near(movement->Position.x,movement->Position.y,movement->Position.z,1536.f)) return;
+        const auto scope=DropScope(acMessage.pPlayer->GetCellComponent());
+        const auto sender=CampaignAccess::Character(*acMessage.pPlayer);
+        if (!liveDrops.Move(message.DropToken,sender,scope,message.Motion.State,std::chrono::steady_clock::now())) return;
+        NotifyInventoryChanges notify;
+        notify.DropToken=message.DropToken;
+        notify.Motion=message.Motion;
+        GameServer::Get()->SendToPlayersInRange(notify,*it,acMessage.GetSender());
+        if (message.Motion.State==LiveDropMotion::Phase::Released)
+            spdlog::info("STM drop motion authority: token {}, release relayed",message.DropToken);
+        return;
+    }
     // A replayed drop token, including a consumed tombstone, must not
     // debit the server's copy of the actor inventory a second time.
     if (automatic&&ownPlayer&&message.Drop&&message.Item.Count<0&&message.DropToken&&
@@ -202,7 +227,8 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     {
         const LiveDropRegistry::Base base{appliedItem.BaseId.ModId,appliedItem.BaseId.BaseId};
         if (bEnableItemDrops&&message.Drop&&appliedItem.Count<0&&
-            liveDrops.Drop(message.DropToken,CampaignAccess::Character(*acMessage.pPlayer),base,static_cast<uint32_t>(-appliedItem.Count)))
+            liveDrops.Drop(message.DropToken,CampaignAccess::Character(*acMessage.pPlayer),base,
+                static_cast<uint32_t>(-appliedItem.Count),DropScope(acMessage.pPlayer->GetCellComponent())))
         {
             notify.Drop=true;
             notify.DropToken=message.DropToken;

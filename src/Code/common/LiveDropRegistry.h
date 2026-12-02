@@ -1,8 +1,10 @@
 #pragma once
 #include <cstdint>
+#include <chrono>
 #include <map>
 #include <optional>
 #include <vector>
+#include <LiveDropMotion.h>
 
 // Live, ordinary dropped references: no disk IO, no wallet or journal gate.
 // Token refers to one native drop, not to an item type or a player's inventory.
@@ -21,11 +23,21 @@ struct Base
     uint32_t Mod{},Form{};
     bool operator==(const Base&) const = default;
 };
+struct Scope
+{
+    Base Location{};
+    bool Exterior{};
+    bool operator==(const Scope&) const = default;
+};
 struct Stack
 {
     uint64_t Creator{};
     Base Item{};
     uint32_t Remaining{};
+    Scope Origin{};
+    uint64_t Mover{};
+    LiveDropMotion::Phase Phase{};
+    std::chrono::steady_clock::time_point LastMotion{};
 };
 class State
 {
@@ -48,10 +60,34 @@ public:
         // Unknown does not mean consumed (e.g. after a server restart).
         return result;
     }
-    bool Drop(uint64_t token,uint64_t creator,Base item,uint32_t count)
+    bool Drop(uint64_t token,uint64_t creator,Base item,uint32_t count,Scope scope={})
     {
         if (!token||!creator||!item.Form||!count||m_stacks.size()>=65536) return false;
-        return m_stacks.emplace(token,Stack{creator,item,count}).second;
+        return m_stacks.emplace(token,Stack{creator,item,count,scope}).second;
+    }
+    // At most one holder per reference. After release, another player can
+    // take over immediately while the previous client's physics settles.
+    bool Move(uint64_t token,uint64_t sender,Scope scope,LiveDropMotion::Phase phase,
+              std::chrono::steady_clock::time_point now) noexcept
+    {
+        using namespace std::chrono_literals;
+        using LiveDropMotion::Phase;
+        const auto it=m_stacks.find(token);
+        if (!sender || !scope.Location.Form || it==m_stacks.end() || !it->second.Remaining ||
+            it->second.Origin!=scope || phase<Phase::Held || phase>Phase::Released) return false;
+        auto& stack=it->second;
+        const bool same=stack.Mover==sender;
+        const bool recent=now-stack.LastMotion<1500ms;
+        if (phase==Phase::Held)
+        {
+            if (!same && recent && stack.Phase==Phase::Held) return false;
+        }
+        else if (!same || !recent) return false;
+        if (recent && now-stack.LastMotion<50ms && stack.Phase==phase) return false;
+        stack.Mover=phase==Phase::Released?0:sender;
+        stack.Phase=phase;
+        stack.LastMotion=now;
+        return true;
     }
     struct Claim {uint32_t Accepted{},Remaining{};};
     // Ordinary pickup has already executed natively. Limit only the known

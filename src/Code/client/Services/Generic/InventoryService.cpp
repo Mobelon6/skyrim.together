@@ -24,6 +24,7 @@
 #include <ExtraData/ExtraContainerChanges.h>
 #include <cstdlib>
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <Events/InventoryChangeEvent.h>
 #include <Events/EquipmentChangeEvent.h>
@@ -40,6 +41,8 @@
 #include <Forms/TESWorldSpace.h>
 #include <Games/TES.h>
 #include <Games/Overrides.h>
+#include <Games/GrabbedReference.h>
+#include <NetImmerse/NiNode.h>
 #include <EquipManager.h>
 #include <Games/ActorExtension.h>
 #include <Forms/TESNPC.h>
@@ -72,7 +75,117 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
+    UpdateDropMotion();
     if (m_evidenceEnabled) ObserveInventory();
+}
+
+bool InventoryService::SendDropMotion(uint64_t token,Actor& player,LiveDropMotion::Phase phase) noexcept
+{
+    auto* ref=LiveDropClient::Reference(token);
+    auto* parent=ref?ref->GetParentCellEx():nullptr;
+    const auto* node=parent&&parent->IsAttached()&&!ref->IsDisabled()?ref->GetNiNode():nullptr;
+    if (!node || (parent!=player.GetParentCellEx() &&
+        (!parent->worldspace || parent->worldspace!=player.GetWorldSpace()))) return false;
+    RequestInventoryChanges request;
+    request.DropToken=token;
+    request.Motion.State=phase;
+    const auto& p=node->worldPosition;
+    const auto& r=node->worldRotation;
+    const float rz=r[0][2];
+    if (!std::isfinite(rz) || std::abs(rz)>1.01f) return false;
+    request.Motion.Position={p.x,p.y,p.z};
+    request.Motion.Rotation={std::atan2(r[1][2],r[2][2]),-std::asin(std::clamp(rz,-1.f,1.f)),
+        std::atan2(r[0][1],r[0][0])};
+    if (std::abs(rz)>=0.999999f)
+        request.Motion.Rotation={std::copysign(1.f,rz)*std::atan2(r[1][0],r[1][1]),
+            request.Motion.Rotation[1],0.f};
+    if (!request.Motion.Valid()) return false;
+    auto view=m_world.view<FormIdComponent,LocalComponent>();
+    for (auto entity : view)
+    {
+        if (view.get<FormIdComponent>(entity).Id!=player.formID) continue;
+        const auto ownership=OwnershipSystem::GetOutgoingOwnership(m_world,entity,false);
+        if (!ownership) return false;
+        request.ServerId=ownership->ServerId;
+        request.OwnershipEpoch=ownership->OwnershipEpoch;
+        return m_transport.Send(request);
+    }
+    return false;
+}
+
+void InventoryService::UpdateDropMotion() noexcept
+{
+    using LiveDropMotion::Phase;
+    auto* player=PlayerCharacter::Get();
+    if (!player || !m_transport.IsOnline() || m_world.IsLoadingSave())
+    {
+        m_movingDrop=0;
+        m_dropSettledAt={};
+        return;
+    }
+    const auto now=std::chrono::steady_clock::now();
+    const auto handle=GrabbedHandle(*player);
+    const auto token=handle?LiveDropClient::TokenFor(TESObjectREFR::GetByHandle(handle)):0;
+    if (token && token!=m_movingDrop)
+    {
+        if (m_movingDrop) SendDropMotion(m_movingDrop,*player,Phase::Released);
+        m_movingDrop=token;
+        m_dropSettledAt={};
+        m_motionAt=now;
+        spdlog::info("STM drop motion started: token {}",token);
+    }
+    if (!m_movingDrop) return;
+    if (token && m_dropSettledAt!=decltype(m_dropSettledAt){})
+    {
+        m_dropSettledAt={};
+        m_motionAt=now;
+    }
+    if (!token && m_dropSettledAt==decltype(m_dropSettledAt){})
+    {
+        m_dropSettledAt=now+1200ms;
+        m_motionAt=now;
+    }
+    if (now<m_motionAt) return;
+    m_motionAt=now+100ms;
+    const auto phase=token?Phase::Held:now>=m_dropSettledAt?Phase::Released:Phase::Settling;
+    const bool sent=SendDropMotion(m_movingDrop,*player,phase);
+    if (phase==Phase::Released)
+    {
+        if (sent || now>m_dropSettledAt+1500ms)
+        {
+            spdlog::info("STM drop motion released: token {}, sent {}",m_movingDrop,sent);
+            m_movingDrop=0;
+            m_dropSettledAt={};
+        }
+    }
+}
+
+void InventoryService::ApplyDropMotion(const NotifyInventoryChanges& message) noexcept
+{
+    const auto& sample=message.Motion;
+    if (!sample.Valid() || m_world.IsLoadingSave() ||
+        VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return;
+    auto* ref=LiveDropClient::Reference(message.DropToken);
+    auto* player=PlayerCharacter::Get();
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    if (!player || !cell || !cell->IsAttached() || ref->IsDisabled() ||
+        !ref->GetNiNode() || GrabbedHandle(*player)==ref->GetHandle().handle.iBits) return;
+    const auto& p=sample.Position;
+    const auto& r=sample.Rotation;
+    if (auto* space=cell->worldspace)
+    {
+        auto* mods=ModManager::Get();
+        if (!mods || player->GetWorldSpace()!=space) return;
+        cell=mods->GetCellFromCoordinates(static_cast<int32_t>(std::floor(p[0]/4096.f)),
+            static_cast<int32_t>(std::floor(p[1]/4096.f)),space,false);
+        if (!cell || !cell->IsAttached() || cell->worldspace!=space) return;
+    }
+    else if (player->GetParentCellEx()!=cell) return;
+    ref->SetRotation(r[0],r[1],r[2]);
+    ref->MoveTo(cell,NiPoint3(glm::vec3(p[0],p[1],p[2])));
+    if (sample.State==LiveDropMotion::Phase::Released)
+        spdlog::info("STM drop motion received: token {}, release at {:.2f} {:.2f} {:.2f}",
+            message.DropToken,p[0],p[1],p[2]);
 }
 
 namespace
@@ -407,6 +520,11 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
+    if (acMessage.Motion.State!=LiveDropMotion::Phase::None)
+    {
+        ApplyDropMotion(acMessage);
+        return;
+    }
     // Ground references may remain visible after the picking actor leaves
     // our interest range, so remove/update the exact stack independently.
     if (acMessage.DropToken&&acMessage.Drop&&LiveDropClient::Seen(acMessage.DropToken)) return;

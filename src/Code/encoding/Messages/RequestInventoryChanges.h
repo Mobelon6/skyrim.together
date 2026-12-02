@@ -2,6 +2,7 @@
 
 #include "Message.h"
 #include <Structs/Inventory.h>
+#include <LiveDropMotion.h>
 
 struct RequestInventoryChanges final : ClientMessage
 {
@@ -19,7 +20,7 @@ struct RequestInventoryChanges final : ClientMessage
 
     bool operator==(const RequestInventoryChanges& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && UpdateClients == acRhs.UpdateClients && QuestId == acRhs.QuestId && QuestRef == acRhs.QuestRef && QuestAlias == acRhs.QuestAlias && QuestInitialEvidence == acRhs.QuestInitialEvidence && DropToken == acRhs.DropToken;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && UpdateClients == acRhs.UpdateClients && QuestId == acRhs.QuestId && QuestRef == acRhs.QuestRef && QuestAlias == acRhs.QuestAlias && QuestInitialEvidence == acRhs.QuestInitialEvidence && DropToken == acRhs.DropToken && Motion == acRhs.Motion;
     }
 
     uint32_t ServerId{};
@@ -28,6 +29,7 @@ struct RequestInventoryChanges final : ClientMessage
     GameId QuestId{}, QuestRef{};
     uint32_t QuestAlias{};
     uint64_t DropToken{};
+    LiveDropMotion::Sample Motion{};
     bool QuestInitialEvidence{};
     bool Drop = false;
     bool UpdateClients = true;

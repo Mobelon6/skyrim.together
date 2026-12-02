@@ -2,6 +2,7 @@
 
 struct World;
 struct TransportService;
+struct PlayerCharacter;
 
 struct UpdateEvent;
 struct ConnectedEvent;
@@ -49,6 +50,8 @@ struct PlayerService
     void RequestReturn() noexcept;
     void ObserveRescueSpell() noexcept;
     void ObserveRescuePotion() noexcept;
+    static bool SetRescueLifeState(PlayerCharacter&,uint32_t state) noexcept;
+    static void FinishRescueGetUp(PlayerCharacter&) noexcept;
     uint32_t LocalFallenToken() const noexcept {return m_waitingRescue&&!m_returnRequested?m_rescueToken:0;}
     uint32_t ActiveDialogueSession(uint32_t form) noexcept;
 

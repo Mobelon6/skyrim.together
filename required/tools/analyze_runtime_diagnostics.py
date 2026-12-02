@@ -40,8 +40,8 @@ RESCUE_STAGES = {
     "rescue_open_sent": (False, rf"open sent: {FALL_KEY}, sent (?P<ok>true|false)"),
     "server_rescue_open": (True, rf"open (?P<result>accepted|blocked): {FALL_KEY}, helper \d+(?:, session (?P<session>\d+)|, reason (?P<reason>.+))"),
     "rescue_menu_opened": (False, rf"menu opened: {FALL_KEY}, session (?P<session>\d+)"),
-    "potion_effect_checked": (False, rf"effect checked: {FALL_KEY}, cursor \d+, authorized (?P<authorized>true|false), applied (?P<ok>true|false)"),
-    "local_bleedout_ended": (False, rf"bleedout (?P<result>ended|wait expired): {FALL_KEY}(?:, heal pending (?P<pending>true|false))?"),
+    "potion_effect_checked": (False, rf"(?:effect checked|potion dispatched): {FALL_KEY}, cursor \d+, authorized (?P<authorized>true|false), (?:applied|native accepted) (?P<ok>true|false)"),
+    "local_bleedout_ended": (False, rf"bleedout (?P<result>ended|wait expired): {FALL_KEY}(?:, heal pending (?P<pending>true|false))?(?:, health (?P<health>[^,]+))?"),
 }
 
 def interaction_events(evidence, prefix, stages, key_fields):

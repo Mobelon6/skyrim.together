@@ -2,6 +2,7 @@
 
 #include <World.h>
 #include <Utils.h>
+#include <VersionDb.h>
 
 #include <Events/UpdateEvent.h>
 #include <Events/ConnectedEvent.h>
@@ -330,7 +331,8 @@ void PlayerService::RunRespawnUpdates() noexcept
         }
         if (m_waitingRescue)
         {
-            spdlog::info("STM rescue bleedout ended: player {}, token {}, heal pending {}",m_transport.GetLocalPlayerId(),m_rescueToken,m_healPending);
+            spdlog::info("STM rescue bleedout ended: player {}, token {}, heal pending {}, health {}",
+                m_transport.GetLocalPlayerId(),m_rescueToken,m_healPending,pPlayer->GetActorValue(ActorValueInfo::kHealth));
             ReportRescueState(false);
             pPlayer->SetNoBleedoutRecovery(true);
             m_world.GetOverlayService().ShowRescueReturn(false);
@@ -387,7 +389,11 @@ void PlayerService::RunRespawnUpdates() noexcept
                 m_healPending = false;
             }
             else if (pPlayer->GetActorValue(ActorValueInfo::kHealth) > 0.f)
+            {
                 pPlayer->SetNoBleedoutRecovery(false);
+                if (!pPlayer->IsDead() && SetRescueLifeState(*pPlayer,0))
+                    FinishRescueGetUp(*pPlayer);
+            }
         }
         if (!alone && cNow >= m_respawnDeadline)
         {
@@ -613,6 +619,24 @@ void PlayerService::ObserveRescuePotion() noexcept
     m_healPending=true;
     // Native over-time effects may restore health later. Never set HP here.
     m_healUntil=std::chrono::steady_clock::time_point::max();
+}
+
+bool PlayerService::SetRescueLifeState(PlayerCharacter& player,uint32_t state) noexcept
+{
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return false;
+    // Actor::SetLifeState, CommonLibSSE-NG AE relocation 37612.
+    using SetLifeState=void(Actor*,uint32_t);
+    auto* setLifeState=reinterpret_cast<SetLifeState*>(VersionDb::Get().FindAddressById(37612));
+    if (!setLifeState) return false;
+    setLifeState(&player,state);
+    return ((player.actorState.flags1>>21)&0xFu)==state;
+}
+
+void PlayerService::FinishRescueGetUp(PlayerCharacter& player) noexcept
+{
+    static BSFixedString event("bleedOutStop");
+    player.SendAnimationEvent(&event);
+    player.InitiateGetUpPackage();
 }
 
 bool PlayerService::IsFallenPeer(uint32_t peer) const noexcept

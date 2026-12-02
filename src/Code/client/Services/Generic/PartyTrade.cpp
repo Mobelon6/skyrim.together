@@ -7,6 +7,7 @@
 #include <Services/NativeTrade.h>
 #include <Games/Overrides.h>
 #include <VersionDb.h>
+#include <Games/GrabbedReference.h>
 #include <atomic>
 #include <cstdlib>
 #include <cmath>
@@ -1556,24 +1557,57 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
     if(!table||table!=Address<void*>(208040)||!table[0x10F])return false;
     using Drink=bool(Actor*,AlchemyItem*,ExtraDataList*);
     auto* drink=reinterpret_cast<Drink*>(table[0x10F]);
+    if(player.IsDead()||!player.actorState.IsBleedingOut())return false;
+    const uint32_t fallenState=(player.actorState.flags1>>21)&0xFu;
+    const auto health=[&]{return player.GetActorValue(ActorValueInfo::kHealth);};
+    const auto healthBefore=health();
+    if(!std::isfinite(healthBefore))return false;
     ScopedInventoryOverride inventory;
     ScopedSpellCastOverride magic;
-    if (player.GetActorValue(ActorValueInfo::kHealth)<0.f)
-        player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,0.f);
-    player.SetNoBleedoutRecovery(false);
+    const float minimumHealth=healthBefore>0.f?healthBefore:1.f;
+    player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,minimumHealth);
+    const auto baseline=health();
+    // Temporarily leave the native bleedout state before applying effects.
+    // Changing the life state in place keeps the player, cell and effects.
+    const bool ready=std::isfinite(baseline)&&baseline>0.f&&PlayerService::SetRescueLifeState(player,0)&&!player.IsDead();
+    if(ready)player.SetNoBleedoutRecovery(false);
+    bool consumed=false;
     // Stage exactly one clean item locally. Never publish this temporary
     // inventory delta. Verify it was consumed, or remove the staged copy
     // if the native entry point applies effects without removing it.
-    for(uint32_t i=0;i<count;++i)
+    for(uint32_t i=0;ready&&i<count;++i)
     {
         player.AddObjectToContainer(base,nullptr,1,nullptr);
-        if(player.GetItemCountInInventory(form)!=before+1)return false;
+        if(player.GetItemCountInInventory(form)!=before+1)break;
         const bool ok=drink(&player,potion,nullptr);
         if(player.GetItemCountInInventory(form)==before+1)
             player.RemoveItem(base,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
-        if(!ok||player.GetItemCountInInventory(form)!=before)return false;
+        if(!ok||player.GetItemCountInInventory(form)!=before)break;
+        consumed=true;
     }
-    return true;
+    const float afterDrink=health();
+    const bool increased=ready&&std::isfinite(afterDrink)&&afterDrink>baseline;
+    if(increased)
+    {
+        // Remove the temporary 1 HP used to re-enter the native effect path.
+        // Leave a capped full heal at the engine's maximum.
+        const auto maximum=player.GetActorPermanentValue(ActorValueInfo::kHealth);
+        const float restored=afterDrink-baseline;
+        if(healthBefore<=0.f&&afterDrink<maximum&&restored>0.f)
+            player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,restored);
+        PlayerService::FinishRescueGetUp(player);
+    }
+    else
+    {
+        // A duration effect may still tick after DrinkPotion returns.
+        // Restore the fall until real health recovery is observed.
+        PlayerService::SetRescueLifeState(player,fallenState);
+        player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,healthBefore>0.f?healthBefore:0.f);
+        player.SetNoBleedoutRecovery(true);
+    }
+    spdlog::info("STM rescue native potion: item {:X}, ready {}, consumed {}, health before {}, baseline {}, after drink {}, final {}, bleedout {}",
+        id,ready,consumed,healthBefore,baseline,afterDrink,health(),player.actorState.IsBleedingOut());
+    return consumed||increased;
 }
 }
 
@@ -1888,14 +1922,6 @@ void ApplyPlacementPose(TESObjectREFR& ref,TESObjectCELL& cell,const HomePlaceme
     const auto r=PlacementPoint(pose,3);
     ref.SetRotation(r.x,r.y,r.z);
     ref.MoveTo(&cell,PlacementPoint(pose,0));
-}
-uint32_t GrabbedHandle(const PlayerCharacter& player) noexcept
-{
-    // CommonLibSSE-NG GetGrabbedRef: ObjectRefHandle at 0x8D0 for 1.6.629+.
-    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return 0;
-    uint32_t handle{};
-    std::memcpy(&handle,reinterpret_cast<const uint8_t*>(&player)+0x8D0,sizeof(handle));
-    return handle;
 }
 struct ManagedContainer {uint32_t Slot{};TradeProperties::FormKey Ref;bool Ready{};};
 std::optional<ManagedContainer> ManagedHome(const TESObjectREFR* object)
@@ -2763,7 +2789,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             const bool applied=mayApply&&ApplyRescueNative(m_world,*p,id,e.Count,checkpoint);
             if (mayApply && !applied && p->actorState.IsBleedingOut() && p->GetActorValue(ActorValueInfo::kHealth)<=0.f)
                 p->SetNoBleedoutRecovery(true);
-            spdlog::info("STM rescue effect checked: player {}, token {}, cursor {}, authorized {}, applied {}",m_transport.GetLocalPlayerId(),e.Session,e.Cursor,mayApply,applied);
+            spdlog::info("STM rescue potion dispatched: player {}, token {}, cursor {}, authorized {}, native accepted {}",m_transport.GetLocalPlayerId(),e.Session,e.Cursor,mayApply,applied);
             if(applied)life.ObserveRescuePotion();
             if(!w.Write(e.Stream,e.Cursor))
             {

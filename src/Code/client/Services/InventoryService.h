@@ -2,6 +2,7 @@
 
 #include <Games/Events.h>
 #include <InventoryEvidence.h>
+#include <LiveDropMotion.h>
 #include <chrono>
 #include <optional>
 
@@ -77,6 +78,11 @@ private:
     void OnEvidenceDisconnected(const DisconnectedEvent&) noexcept;
     void ObserveInventory() noexcept;
     void ResetEvidence() noexcept;
+    void UpdateDropMotion() noexcept;
+    bool SendDropMotion(uint64_t token,Actor& player,LiveDropMotion::Phase phase) noexcept;
+    void ApplyDropMotion(const NotifyInventoryChanges&) noexcept;
+    uint64_t m_movingDrop{};
+    std::chrono::steady_clock::time_point m_motionAt{},m_dropSettledAt{};
     bool m_evidenceEnabled{};
     bool m_evidenceOverflow{};
     std::optional<InventoryEvidence::Counts> m_evidenceBaseline;
