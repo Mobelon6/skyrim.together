@@ -1,10 +1,12 @@
 #pragma once
 
-#include <LiveDropMotion.h>
+#include <common/LiveDropMotion.h>
 #include <TiltedCore/Serialization.hpp>
 
 namespace LiveDropMotion
 {
+using TiltedPhoques::Serialization;
+
 inline void Write(TiltedPhoques::Buffer::Writer& writer,const Sample& sample) noexcept
 {
     Serialization::WriteVarInt(writer,static_cast<uint8_t>(sample.State));

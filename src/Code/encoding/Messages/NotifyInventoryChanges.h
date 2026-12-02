@@ -3,7 +3,7 @@
 #include "Message.h"
 
 #include <Structs/Inventory.h>
-#include <LiveDropMotion.h>
+#include <common/LiveDropMotion.h>
 
 struct NotifyInventoryChanges final : ServerMessage
 {
