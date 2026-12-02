@@ -35,6 +35,8 @@
 #include <AI/AIProcess.h>
 #include <EquipManager.h>
 #include <Forms/TESRace.h>
+#include <Games/ActorExtension.h>
+#include <cmath>
 
 PlayerService::PlayerService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
@@ -321,6 +323,11 @@ void PlayerService::RunRespawnUpdates() noexcept
     if (!pPlayer || m_world.IsLoadingSave()) return;
     if (!pPlayer->actorState.IsBleedingOut())
     {
+        if (m_returnRecovering)
+        {
+            pPlayer->SetNoBleedoutRecovery(true);
+            m_returnRecovering=false;
+        }
         if (m_waitingRescue)
         {
             spdlog::info("STM rescue bleedout ended: player {}, token {}, heal pending {}",m_transport.GetLocalPlayerId(),m_rescueToken,m_healPending);
@@ -336,26 +343,29 @@ void PlayerService::RunRespawnUpdates() noexcept
         m_respawnTimerStarted = false;
         return;
     }
+    if (m_returnRecovering) return;
 
     if (!m_respawnTimerStarted)
     {
         m_respawnTimerStarted = true;
         m_respawnDeadline = std::chrono::steady_clock::now() + 5s;
-        m_waitingRescue = m_world.GetPartyService().GetPartyMembers().size() == 2;
-        spdlog::info("STM rescue local fall: health {}, bleedout {}, dead {}, party members {}, waiting {}",pPlayer->GetActorValue(ActorValueInfo::kHealth),pPlayer->actorState.IsBleedingOut(),pPlayer->IsDead(),m_world.GetPartyService().GetPartyMembers().size(),m_waitingRescue);
-        if (m_waitingRescue)
-        {
-            if (!++m_rescueToken) ++m_rescueToken;
-            ReportRescueState(true);
-            Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
-        }
-        else FadeOutGame(true, true, 3.0f, true, 2.0f);
+        const auto health=pPlayer->GetActorValue(ActorValueInfo::kHealth);
+        const auto memberCount=m_world.GetPartyService().GetPartyMembers().size();
+        spdlog::info("STM rescue local fall: health {}, bleedout true, dead {}, party members {}, waiting {}",health,pPlayer->IsDead(),memberCount,memberCount==2);
+        // Overkill can leave an essential player alive at negative health.
+        // Bleedout uses zero as the starting point for the original heal effect.
+        if (std::isfinite(health) && health!=0.f)
+            pPlayer->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, 0.f);
+        if (memberCount!=2) FadeOutGame(true, true, 3.0f, true, 2.0f);
+    }
 
-        // If a player dies not by its health reaching 0, getting it up from its bleedout state isn't possible
-        // just by setting its health back to max. Therefore, put it to 0.
-        if (pPlayer->GetActorValue(ActorValueInfo::kHealth) > 0.f)
-            pPlayer->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, 0);
-
+    // Party state can arrive while a player is already in bleedout.
+    if (!m_waitingRescue && !m_returnRequested && m_world.GetPartyService().GetPartyMembers().size()==2)
+    {
+        m_waitingRescue=true;
+        if (!++m_rescueToken) ++m_rescueToken;
+        ReportRescueState(true);
+        Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
     }
 
     const auto cNow = std::chrono::steady_clock::now();
@@ -392,14 +402,16 @@ void PlayerService::RunRespawnUpdates() noexcept
             m_world.GetOverlayService().ShowRescueReturn(false);
         }
         auto* cell = pPlayer->GetParentCellEx();
-        if (m_waitingRescue && !pPlayer->GetWorldSpace() && cell)
+        if (!pPlayer->GetWorldSpace() && cell)
         {
-            // Stay inside the current scripted interior if its entry was not observed.
-            const auto entry = cell->formID == m_entryCell ? NiPoint3(glm::vec3(m_entryX,m_entryY,m_entryZ)) : pPlayer->position;
+            // A generated COC position isn't necessarily reachable in a
+            // scripted or modded interior. Use only a position we observed.
+            if (!m_waitingRescue) pPlayer->DispelAllSpells();
             pPlayer->SetNoBleedoutRecovery(false);
             pPlayer->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, 1000000);
-            pPlayer->MoveTo(cell,entry);
-            pPlayer->SetNoBleedoutRecovery(true);
+            if (cell->formID==m_entryCell)
+                pPlayer->MoveTo(cell,NiPoint3(glm::vec3(m_entryX,m_entryY,m_entryZ)));
+            m_returnRecovering=true;
         }
         else pPlayer->RespawnPlayer();
         m_waitingRescue = m_returnRequested = m_returnOffered = m_healPending = false;
@@ -541,19 +553,36 @@ void PlayerService::OnRescueState(const CoopInteraction& e) noexcept
         const auto& members = m_world.GetPartyService().GetPartyMembers();
         if (members.size()!=2 || e.Speaker==m_transport.GetLocalPlayerId() ||
             std::find(members.begin(),members.end(),e.Speaker)==members.end()) return;
-        if (down && m_peerId==e.Speaker && m_peerToken==e.Session) return;
-        if (down)
+        const bool repeat=down && m_peerId==e.Speaker && m_peerToken==e.Session;
+        if (down && !repeat)
             spdlog::info("STM rescue peer fall received: peer {}, token {}, party members {}",e.Speaker,e.Session,members.size());
         m_peerId = down ? e.Speaker : 0;
         m_peerToken = down ? e.Session : 0;
-        // Player replicas are spawned with recovery disabled. Release that
-        // gate on the authority-matched rise so Skyrim can play recovery.
+        // The fall token controls the replica graph, using the same native
+        // start/stop events as the nonlethal encounter. Repeated notices
+        // also cover a replica whose 3D was absent on the first notice.
         auto peers = m_world.view<PlayerComponent,FormIdComponent,RemoteComponent>();
         for (auto entity : peers)
         {
             if (peers.get<PlayerComponent>(entity).Id!=e.Speaker) continue;
-            if (auto* actor=Cast<Actor>(TESForm::GetById(peers.get<FormIdComponent>(entity).Id)))
-                actor->SetNoBleedoutRecovery(down);
+            auto* actor=Cast<Actor>(TESForm::GetById(peers.get<FormIdComponent>(entity).Id));
+            if (!actor || actor->IsDead() || actor->IsDisabled()) break;
+            auto* extension=actor->GetExtension();
+            if (!extension) break;
+            auto& pose=extension->Pose;
+            const auto tick=m_world.GetTick();
+            const bool alreadyKneeling=pose.At(tick)==ReplicaPose::Kneeling;
+            pose.Observe(down?ReplicaPose::Kneeling:ReplicaPose::Standing,tick);
+            actor->SetNoBleedoutRecovery(down);
+            if (!actor->GetNiNode() || !actor->animationGraphHolder.IsReady()) break;
+            static BSFixedString start("bleedOutStart"), stop("bleedOutStop"), bleedFlag("IsBleedingOut");
+            bool graphDown=false;
+            actor->animationGraphHolder.GetVariableBool(&bleedFlag,&graphDown);
+            const bool ragdoll=actor->IsInRagdollState();
+            if (down && alreadyKneeling && graphDown && !ragdoll) break;
+            ScopedReplicaTransition transition(actor);
+            if (ragdoll) actor->PotentiallyFixRagdollState();
+            actor->SendAnimationEvent(down?&start:&stop);
             break;
         }
     }

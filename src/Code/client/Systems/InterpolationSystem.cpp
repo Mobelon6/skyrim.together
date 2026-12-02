@@ -129,7 +129,9 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (!sittingInPlace)
         apActor->ForcePosition(aInterpolationComponent.Position);
     const auto* extension = apActor->GetExtension();
-    if (!extension || extension->IsPlayer() || extension->Pose.AllowsVariables(second.Tick, World::Get().GetTick()))
+    const auto now=World::Get().GetTick();
+    if (!extension || (extension->IsPlayer() && extension->Pose.At(now)==ReplicaPose::None) ||
+        extension->Pose.AllowsVariables(second.Tick,now))
         apActor->LoadAnimationVariables(second.Variables);
 
     if (apActor->currentProcess && apActor->currentProcess->middleProcess)

@@ -127,7 +127,13 @@ struct PlayerService {
 };
 struct World {PlayerService life;World& ctx(){return *this;}template<class T>T& at(){return life;}} m_world;
 struct ActorState {bool down=true;bool IsBleedingOut(){return down;}};
-struct Player {ActorState actorState;} player;
+struct ActorValueInfo {static constexpr int kHealth=0;};
+struct Player {
+    ActorState actorState;
+    bool recoveryBlocked=false;
+    float GetActorValue(int){return 0.f;}
+    void SetNoBleedoutRecovery(bool blocked){recoveryBlocked=blocked;}
+} player;
 struct ModManager {
  bool loaded=true;static ModManager* Get(){static ModManager m;return &m;}
  ModManager* GetByName(const char*){return loaded?this:nullptr;}
@@ -174,7 +180,7 @@ int main(){
  assert(w.Cursor()==3&&attempts==1&&warnings==2&&!receiptFailure);
  // Native failure is uncertain and must not be retried.
  e.Cursor=4;offer(4);m_world.life.fall=37;nativeOK=false;deliver(e,w);
- assert(w.Cursor()==4&&attempts==2&&warnings==3&&!receiptFailure);
+ assert(w.Cursor()==4&&attempts==2&&warnings==3&&!receiptFailure&&player.recoveryBlocked);
  // Missing local form does not prevent settlement of a confirmed U.
  e.Cursor=5;offer(5);ModManager::Get()->loaded=false;deliver(e,w);
  assert(w.Cursor()==5&&attempts==2&&warnings==4&&!receiptFailure);
@@ -308,8 +314,9 @@ bool ChangeVariant(TESObjectREFR& ref,const LocalStock::key_type& key,int n){
 struct ShadowWrite { ~ShadowWrite(){} };
 bool menuOpen=true;
 bool NativeMenuOpen(){return menuOpen;}
-std::vector<uint32_t> refreshed;
-void refresh(TESObjectREFR*,const TESBoundObject* form){refreshed.push_back(form->formID);}
+int rebuilt=0;
+bool QueueContainerStockRefresh(TESObjectREFR& ref){assert(&ref==&object);++rebuilt;return true;}
+void refresh(TESObjectREFR*,const TESBoundObject*){assert(false);}
 template<class Fn> Fn* Address(unsigned){return refresh;}
 ''' + project_stock + r'''
 int main(){
@@ -319,20 +326,20 @@ int main(){
     auto desired=object.rows;desired[normal]=3;
     bool requested=false;
     assert(SetShadow(world,desired,&requested) && requested);
-    assert(object.rows==desired && object.writes==std::vector<uint32_t>{2} && refreshed==std::vector<uint32_t>{2});
-    requested=false;object.writes.clear();refreshed.clear();
-    assert(SetShadow(world,desired,&requested) && !requested && object.writes.empty());
+    assert(object.rows==desired && object.writes==std::vector<uint32_t>{2} && rebuilt==1);
+    requested=false;object.writes.clear();
+    assert(SetShadow(world,desired,&requested) && !requested && object.writes.empty() && rebuilt==1);
     desired[enchanted]=1;
     assert(SetShadow(world,desired,&requested) && requested && object.rows==desired);
-    assert((object.writes==std::vector<uint32_t>{2,2,2}) && refreshed==std::vector<uint32_t>{2});
+    assert((object.writes==std::vector<uint32_t>{2,2,2}) && rebuilt==2);
     requested=false;menuOpen=false;desired.erase(normal);desired.erase(enchanted);
-    assert(SetShadow(world,desired,&requested) && !requested && object.rows==desired);
+    assert(SetShadow(world,desired,&requested) && !requested && object.rows==desired && rebuilt==2);
 }
 ''')
     exe = Path(folder, "project_stock")
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-print("PASS native trade projection preserves unaffected rows and refreshes each changed base once")
+print("PASS native trade projection preserves unaffected rows and rebuilds the open list once per change")
 
 # Automatic campaign receipts use durable server confirmation while the
 # local replica catches up. The old explicit/nonautomatic path stays strict.

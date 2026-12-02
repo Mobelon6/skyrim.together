@@ -2311,7 +2311,9 @@ void CharacterService::RunRemoteUpdates() noexcept
         {
             const auto& first = waitingFor3D.SpawnRequest.ActionsToReplay.Actions[0];
             auto* extension = pActor->GetExtension();
-            if (!extension || extension->IsPlayer() || extension->Pose.AllowsVariables(first.Tick, m_world.GetTick()))
+            const auto now=m_world.GetTick();
+            if (!extension || (extension->IsPlayer() && extension->Pose.At(now)==ReplicaPose::None) ||
+                extension->Pose.AllowsVariables(first.Tick,now))
                 pActor->LoadAnimationVariables(first.Variables);
         }
 

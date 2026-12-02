@@ -274,6 +274,30 @@ bool NativeMenuOpen()
     return target && object &&
         *target==object->GetHandle().handle.iBits && *target;
 }
+bool QueueContainerStockRefresh(TESObjectREFR& owner)
+{
+    // RE::InventoryUpdateData on AE, allocated and owned by UIMessageQueue.
+    // A null item requests a list rebuild. A per-form update can refer to
+    // an item that has no row yet (or no longer has one).
+    struct InventoryUpdate
+    {
+        uint64_t base[2];
+        uint32_t inventoryRef, padding;
+        const TESBoundObject* item;
+    };
+    static_assert(sizeof(InventoryUpdate)==0x20 && offsetof(InventoryUpdate,item)==0x18);
+    auto** queue=Address<void*>(400445);
+    auto* create=Address<InventoryUpdate*(void*,const BSFixedString&)>(82169);
+    auto* add=Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
+    const auto handle=owner.GetHandle().handle.iBits;
+    if (!queue || !*queue || !create || !add || !handle) return false;
+    auto* data=create(*queue,BSFixedString("InventoryUpdateData"));
+    if (!data) return false;
+    data->inventoryRef=handle;
+    data->item=nullptr;
+    add(*queue,BSFixedString("ContainerMenu"),UIMessage::kInventoryUpdate,data);
+    return true;
+}
 // The AE MenuCursor singleton and fields match CommonLibSSE-NG's
 // MenuCursor (403551; cursor 04/08, screen size 14/18).
 struct ChestMenuCursor
@@ -1146,9 +1170,6 @@ bool SetShadow(World&,const LocalStock& desired,bool* refreshRequested=nullptr)
         if (before==current->end() || before->second!=count) changed.insert(key.first);
         if (!key.second.empty()) variantBases.insert(key.first);
     }
-    using Refresh=void(TESObjectREFR*,const TESBoundObject*);
-    auto* refresh=Address<Refresh>(52849);
-    if (!refresh) return false;
     // Keep unaffected rows alive. The native menu may still hold their
     // inventory entries. Rebuild only a changed base that has variants.
     {
@@ -1188,12 +1209,16 @@ bool SetShadow(World&,const LocalStock& desired,bool* refreshRequested=nullptr)
     auto updated=ShadowVariants(*object);
     if (!updated || *updated!=desired) return false;
     if (NativeMenuOpen())
-        for (const auto id:changed)
-            if (auto* form=Cast<TESBoundObject>(TESForm::GetById(id)))
+    {
+        bool queued=QueueContainerStockRefresh(*object);
+        if (!queued)
+            if (auto* refresh=Address<void(TESObjectREFR*,const TESBoundObject*)>(52849))
             {
-                refresh(object,form);
-                if (refreshRequested) *refreshRequested=true;
+                refresh(object,nullptr);
+                queued=true;
             }
+        if (refreshRequested) *refreshRequested=queued;
+    }
     return true;
 }
 // The scratch copy is not authoritative. Clear it even without server mod IDs.
@@ -1533,6 +1558,9 @@ bool ApplyRescueNative(World& world,PlayerCharacter& player,uint32_t id,uint32_t
     auto* drink=reinterpret_cast<Drink*>(table[0x10F]);
     ScopedInventoryOverride inventory;
     ScopedSpellCastOverride magic;
+    if (player.GetActorValue(ActorValueInfo::kHealth)<0.f)
+        player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,0.f);
+    player.SetNoBleedoutRecovery(false);
     // Stage exactly one clean item locally. Never publish this temporary
     // inventory delta. Verify it was consumed, or remove the staged copy
     // if the native entry point applies effects without removing it.
@@ -2733,6 +2761,8 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             // effect after a disconnect, rollback, or uncertain native result.
             rescueReceipt={};
             const bool applied=mayApply&&ApplyRescueNative(m_world,*p,id,e.Count,checkpoint);
+            if (mayApply && !applied && p->actorState.IsBleedingOut() && p->GetActorValue(ActorValueInfo::kHealth)<=0.f)
+                p->SetNoBleedoutRecovery(true);
             spdlog::info("STM rescue effect checked: player {}, token {}, cursor {}, authorized {}, applied {}",m_transport.GetLocalPlayerId(),e.Session,e.Cursor,mayApply,applied);
             if(applied)life.ObserveRescuePotion();
             if(!w.Write(e.Stream,e.Cursor))
@@ -2790,7 +2820,10 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
         if (key.second.empty()) p->AddOrRemoveItem(item,true);
         else changed=ChangeVariant(*p,key,count);
         static const BSFixedString inventoryMenu("InventoryMenu");
-        if ((nativeRequested && NativeMenuOpen()) || (UI::Get() && UI::Get()->GetMenuOpen(inventoryMenu)))
+        const bool exchangeMenu = nativeRequested && NativeMenuOpen() && !sharedTarget.load();
+        if (exchangeMenu)
+            QueueContainerStockRefresh(*p);
+        else if ((nativeRequested && NativeMenuOpen()) || (UI::Get() && UI::Get()->GetMenuOpen(inventoryMenu)))
         {
             using Refresh=void(TESObjectREFR*,const TESBoundObject*);
             if (auto* refresh=Address<Refresh>(52849)) refresh(p,Cast<TESBoundObject>(form));

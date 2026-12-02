@@ -28,7 +28,7 @@ struct PlayerService
     TP_NOCOPYMOVE(PlayerService);
     void ResetWorldTracking() noexcept
     {
-        m_waitingRescue = m_returnOffered = m_returnRequested = false;
+        m_waitingRescue = m_returnOffered = m_returnRequested = m_returnRecovering = false;
         m_healPending = false;
         m_peerToken = 0;
         m_entryCell = 0;
@@ -98,6 +98,7 @@ private:
     std::chrono::steady_clock::time_point m_respawnDeadline;
     bool m_respawnTimerStarted=false;
     bool m_waitingRescue{}, m_returnOffered{}, m_returnRequested{}, m_healPending{};
+    bool m_returnRecovering{};
     uint32_t m_rescueToken{}, m_entryCell{}, m_peerId{UINT32_MAX}, m_peerToken{};
     float m_entryX{}, m_entryY{}, m_entryZ{};
     std::chrono::steady_clock::time_point m_healUntil{};

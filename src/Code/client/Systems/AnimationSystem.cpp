@@ -35,17 +35,17 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
             return;
         }
         auto* extension = apActor->GetExtension();
-        const bool npc = extension && !extension->IsPlayer();
         const auto now = aWorld.GetTick();
+        const bool guardedPose = extension && (!extension->IsPlayer() || extension->Pose.At(now)!=ReplicaPose::None);
         const auto& first = *it;
-        if (npc && !extension->Pose.AllowsAction(first.ActionId, first.Tick, now, apActor->IsDead()))
+        if (guardedPose && !extension->Pose.AllowsAction(first.ActionId, first.Tick, now, apActor->IsDead()))
         {
             if (aAnimationComponent.ReplayCount) --aAnimationComponent.ReplayCount;
             actions.pop_front();
             return;
         }
         if (aAnimationComponent.ReplayCount > 0 && aAnimationComponent.ResetAnimationGraphForReplay &&
-            (!npc || (!extension->Pose.Old(first.Tick) && extension->Pose.At(now) == ReplicaPose::None)))
+            (!guardedPose || (!extension->Pose.Old(first.Tick) && extension->Pose.At(now) == ReplicaPose::None)))
         {
             apActor->animationGraphHolder.RevertAnimationGraphManager();
             aAnimationComponent.ResetAnimationGraphForReplay = false;
@@ -57,9 +57,9 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         const auto pAction = Cast<BGSAction>(TESForm::GetById(actionId));
         const auto pTarget = Cast<TESObjectREFR>(TESForm::GetById(targetId));
 
-        if (!npc || extension->Pose.AllowsVariables(first.Tick, now))
+        if (!guardedPose || extension->Pose.AllowsVariables(first.Tick, now))
         {
-            apActor->actorState.flags1 = npc ? extension->Pose.MergeState(apActor->actorState.flags1, first.State1, now) : first.State1;
+            apActor->actorState.flags1 = guardedPose ? extension->Pose.MergeState(apActor->actorState.flags1, first.State1, now) : first.State1;
             apActor->actorState.flags2 = first.State2;
             apActor->LoadAnimationVariables(first.Variables);
         }
