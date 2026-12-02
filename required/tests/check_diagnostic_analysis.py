@@ -48,14 +48,61 @@ with tempfile.TemporaryDirectory() as tmp:
         rows += ["2\tnative\t"+e for e in data["events"]]
         rows+=["3\tEND\tlost=0;io_error=0"]
         path.write_text("\n".join(rows)+"\n",encoding="utf-8")
-    write(root/"host.tsv",a);write(root/"guest.tsv",b)
-    (root/"server.log").write_text("password=secret\n"+authority+"\n"+claim,encoding="utf-8")
+    key="session 7, player 10, cursor 3"
+    host_trade=[
+        f"STM native trade deposit submitted: {key}, base AB, count 2, submitted true, reason none",
+        f"STM native trade receipt applied: {key}, base AB, before 4, after 2",
+        f"STM native trade receipt ack: {key}, sent true",
+        f"STM native trade confirmed stock projected: {key}, receiver 10, applied true, refresh requested true",
+    ]
+    peer_received=f"STM native trade confirmed stock received: {key}, receiver 20, rows 1"
+    peer_projected=f"STM native trade confirmed stock projected: {key}, receiver 20, applied true, refresh requested true"
+    guest_fall=[
+        "STM rescue state sent: player 20, token 1, down true, sent true",
+        "STM rescue effect checked: player 20, token 1, cursor 4, authorized true, applied false",
+    ]
+    host_rescue=[
+        "STM rescue peer fall received: peer 20, token 1, party members 2",
+        "STM rescue peer activation: player 20, token 1, wallet ready true",
+        "STM rescue open sent: player 20, token 1, sent true",
+        "STM rescue menu opened: player 20, token 1, session 8",
+    ]
+    server_interactions=[
+        f"STM native trade deposit checked: {key}, committed true, reason none",
+        f"STM native trade stock acknowledged: {key}, peer 20, rows 1",
+        "STM rescue authority accepted: player 20, token 1",
+        "STM rescue open accepted: player 20, token 1, helper 10, session 8",
+        "STM rescue authority blocked: player 10, token 1, reason party size 1",
+    ]
+    write(root/"host.tsv",report(a["events"]+host_trade+host_rescue))
+    write(root/"guest.tsv",report(b["events"]+[peer_received,peer_projected]+guest_fall))
+    (root/"server.log").write_text("\n".join(["password=secret",authority,claim]+server_interactions),encoding="utf-8")
     out=root/"report.zip"
     subprocess.run([sys.executable,str(tool),str(root/"host.tsv"),str(root/"guest.tsv"),str(root/"server.log"),str(out)],check=True,capture_output=True)
     with zipfile.ZipFile(out) as z:
         assert set(z.namelist())=={"Results.json","Host.tsv","Guest.tsv","Server-events.log","MODEL-README.md"}
-        assert json.loads(z.read("Results.json"))["results"][0]["pickup"]=="PASS_OBSERVED"
+        result=json.loads(z.read("Results.json"))
+        assert result["results"][0]["pickup"]=="PASS_OBSERVED"
+        traces=result["interaction_traces"]
+        deposit,=traces["deposits"]
+        assert deposit["first_issue"] is None
+        projection,=deposit["stages"]["peer_native_stock_projected"]["evidence"]
+        assert projection["file"]=="Guest.tsv" and projection["fields"]["refresh"]=="true"
+        accepted,blocked=traces["rescue"]
+        assert accepted["first_issue"]=="potion_effect_checked"
+        assert accepted["stages"]["potion_effect_checked"]["status"]=="REFUSED_OR_FAILED"
+        assert accepted["stages"]["server_rescue_open"]["evidence"][0]["line"]==6
+        assert blocked["player"]=="10" and blocked["stages"]["server_fall_accepted"]["status"]=="REFUSED_OR_FAILED"
         assert b"secret" not in z.read("Server-events.log")
+    host=report(host_trade+host_rescue)
+    guest=report([peer_received]+guest_fall)
+    traces=diag.analyze(host,guest,server_interactions)["interaction_traces"]
+    assert traces["deposits"][0]["first_issue"]=="peer_native_stock_projected"
+    refused=server_interactions[0].replace("true, reason none","false, reason inventory ledger commit refused")
+    deposit=diag.analyze(host,guest,[refused])["interaction_traces"]["deposits"][0]
+    assert deposit["first_issue"]=="deposit_committed"
+    assert deposit["stages"]["deposit_committed"]["evidence"][0]["fields"]["reason"]=="inventory ledger commit refused"
+    assert diag.analyze(host,report(guest["events"],build="build=y"),server_interactions)["interaction_traces"]["status"]=="INCOMPATIBLE_CLIENT_BUILDS"
     truncated=root/"truncated.tsv"
     truncated.write_text("unix_ms\tstage\tevidence\n1\tBEGIN\tbuild=x\n2\tscenario_begin\tTRADE-01\n3\tnative\t"+refusal+"\n4\tnat",encoding="utf-8")
     parsed=diag.read_client(truncated)

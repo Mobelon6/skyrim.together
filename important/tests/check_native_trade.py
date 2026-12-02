@@ -149,7 +149,11 @@ int attempts{},warnings{},clears{};bool nativeOK=true;
 bool ApplyRescueNative(World&,Player&,uint32_t,uint32_t,int64_t){++attempts;assert(!rescueReceipt.Fall);return nativeOK;}
 void ClearTrade(){++clears;rescueReceipt={};}
 namespace Utils {void ShowHudMessage(const char*){}}
-namespace spdlog {template<class...T>void warn(const char*,T...){++warnings;}}
+struct Transport {uint32_t GetLocalPlayerId(){return 2;}} m_transport;
+namespace spdlog {
+template<class...T>void warn(const char*,T...){++warnings;}
+template<class...T>void info(const char*,T...){}
+}
 void deliver(const Event& e,Wallet& w){
  if(receiptFailure||e.Cursor!=w.Cursor()+1)return;
  auto* p=&player;const int count=int(e.Count);const int64_t checkpoint=int64_t(e.BeforePlusOne)-1;
@@ -261,8 +265,10 @@ assert "if (!identity || stream!=identity->Save.Campaign) return false;" in conf
 # A confirmed deposit must be relayed on the very ACK that exposes it.
 poll=server[server.index("        if (e.Op==TradeOp::Poll)"):server.index("        if (e.Op==TradeOp::Return)")]
 assert poll.index("const auto priorConfirmed=ledger.ConfirmedCursor(user)")<poll.index("if (!ledger.Ack(user,e.Cursor)) return;")<poll.index("if(e.Cursor>priorConfirmed")
-assert "row.count<0" in poll and "ShowStock(ledger,*other,p,token)" in poll
-assert "ShowStock(ledger,p,*other,token)" in poll
+assert "row.count<0" in poll and "ShowStock(ledger,*other,p,token,id,e.Cursor)" in poll
+assert "ShowStock(ledger,p,*other,token,id,e.Cursor)" in poll
+assert "reset.BeforePlusOne=depositor" in server and "reset.Cursor=receipt" in server
+assert "StockReceipt{e.BeforePlusOne,e.Cursor}" in client
 assert 'const bool acknowledged=Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});' in client
 assert 'if (e.Op==TradeOp::Poll || e.Op==TradeOp::Accept || e.Op==TradeOp::Take)' in server
 assert "OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB))" in poll

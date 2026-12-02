@@ -528,7 +528,8 @@ void PartyService::OnRescueState(const PacketEvent<RequestCoopInteraction>& pack
     auto* party = GetPlayerParty(packet.pPlayer);
     if (!party || party->Members.size() != 2)
     {
-        spdlog::info("STM rescue authority blocked: player {}, token {}, reason party size {}",packet.pPlayer->GetId(),e.Session,party?party->Members.size():0);
+        if(e.Kind == Interaction::PlayerDown)
+            spdlog::info("STM rescue authority blocked: player {}, token {}, reason party size {}",packet.pPlayer->GetId(),e.Session,party?party->Members.size():0);
         return;
     }
     const auto id = packet.pPlayer->GetId();

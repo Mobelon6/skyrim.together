@@ -112,6 +112,8 @@ Clock::time_point pollAt{};
 using LocalItem=std::pair<uint32_t,std::string>;
 using LocalStock=std::map<LocalItem,int>;
 LocalStock buffer,incomingStock;
+struct StockReceipt { uint32_t Player{}, Cursor{}; };
+StockReceipt stockReceipt;
 uint32_t stockRemaining{};
 bool stockComplete{}, nativeRequested{}, nativeOpened{};
 bool shadowCleanupPending=true;
@@ -1119,7 +1121,7 @@ bool SetOriginalStock(TESObjectREFR& object,const LocalStock& desired)
             if(auto* form=Cast<TESBoundObject>(TESForm::GetById(id)))refresh(&object,form);
     return true;
 }
-bool SetShadow(World&,const LocalStock& desired)
+bool SetShadow(World&,const LocalStock& desired,bool* refreshRequested=nullptr)
 {
     if(sharedTarget.load())
     {
@@ -1170,7 +1172,11 @@ bool SetShadow(World&,const LocalStock& desired)
     if (!updated || *updated!=desired) return false;
     if (NativeMenuOpen())
         for (const auto& [key,_]:keys)
-            if (auto* form=Cast<TESBoundObject>(TESForm::GetById(key.first))) refresh(object,form);
+            if (auto* form=Cast<TESBoundObject>(TESForm::GetById(key.first)))
+            {
+                refresh(object,form);
+                if (refreshRequested) *refreshRequested=true;
+            }
     return true;
 }
 // The scratch copy is not authoritative. Clear it even without server mod IDs.
@@ -1376,7 +1382,9 @@ bool SendPeerActivation(const Wallet& w,uint32_t id,uint32_t fall)
 {
     if(fall)
     {
-        if(!Send({TradeOp::RescueOpen,id,0,w.Cursor(),fall,w.Stream()})) return false;
+        const bool sent=Send({TradeOp::RescueOpen,id,0,w.Cursor(),fall,w.Stream()});
+        spdlog::info("STM rescue open sent: player {}, token {}, sent {}",id,fall,sent);
+        if(!sent) return false;
         rescueRequest={id,fall,Clock::now()+5s};
         return true;
     }
@@ -1462,34 +1470,34 @@ Workbench::MaterialRecovery RecoverCraftMaterials(const std::vector<HomeSnapshot
     return R::Applied;
 }
 
-bool SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint32_t count,bool take)
+const char* SubmitTransfer(World& world,const Wallet& wallet,const LocalItem& key,uint32_t count,bool take)
 {
     if ((innTarget&&!InnRentalClient::RentedRoom(Cast<TESObjectREFR>(TESForm::GetById(innTarget))))||
         sharedControlsBlocked.load() || !tradeOpen || !stockComplete || !count || count>9999 ||
-        (!nativeRequested && !key.second.empty())) return false;
+        (!nativeRequested && !key.second.empty())) return "transfer state or count invalid";
     auto* player=PlayerCharacter::Get();
     const auto properties=TradeProperties::Decode(key.second);
-    if (!player || !properties || player->actorState.IsBleedingOut()) return false;
-    if(rescueFall.load()&&(take||!key.second.empty()||!RescueEligible(TESForm::GetById(key.first))))return false;
+    if (!player || !properties || player->actorState.IsBleedingOut()) return "player or item properties unavailable";
+    if(rescueFall.load()&&(take||!key.second.empty()||!RescueEligible(TESForm::GetById(key.first))))return "item not eligible for rescue";
     if (properties->Created)
     {
         auto* base=TESForm::GetById(key.first);
         if (!base || (properties->Created->Weapon?base->formType!=FormType::Weapon:base->formType!=FormType::Armor) ||
-            !RecreateEnchant(*properties->Created)) return false;
+            !RecreateEnchant(*properties->Created)) return "enchantment could not be recreated";
     }
     auto before=ReceiptCount(world,*player,key,take);
     if (!before || (take ? (*before+count>INT32_MAX || !buffer.count(key) || buffer[key]<int(count))
-                         : (*before<count))) return false;
+                         : (*before<count))) return "native inventory or stock count invalid";
     PartyTrade e{take?TradeOp::Take:TradeOp::Deposit,sharedTarget.load()?sharedRevision:peer,session,wallet.Cursor(),count,wallet.Stream()};
-    if (!world.GetModSystem().GetServerModId(key.first,e.Item)) return false;
+    if (!world.GetModSystem().GetServerModId(key.first,e.Item)) return "item has no server form ID";
     e.Variant=key.second.c_str();e.BeforePlusOne=static_cast<uint32_t>(*before+1);
-    if (!Send(e)) return false;
+    if (!Send(e)) return "client transport refused request";
     walletReady=false;pollAt={};
     if (nativeRequested)
     {
         nativeAwaiting=true;nativeReceiptDeadline=Clock::now()+15s;
     }
-    return true;
+    return nullptr;
 }
 
 // Use the original potion, including duration, additional effects and perk logic.
@@ -2520,6 +2528,7 @@ bool OverlayService::TryTrade(uint32_t form) noexcept
     if(session||rescueRequest.Fall||m_active||sharedOpening) return true;
     const auto fallen=life.IsFallenPeer(id);
     const auto fall=fallen?life.FallenToken():0u;
+    spdlog::info("STM rescue peer activation: player {}, token {}, wallet ready {}",id,fall,Ready(w));
     if(fallen&&!fall) return true;
     if(Ready(w))
     {
@@ -2543,6 +2552,7 @@ void OverlayService::ClearTrade() noexcept
     ShowChestHud(*this,HomeChestHud::Hidden,0);
     ResetSharedHud();sharedTarget.store(0);CancelSharedOpen();
     nativeRequested=nativeOpened=stockComplete=false;
+    stockReceipt={};
     nativeDeadline={};stockRemaining=0;incomingStock.clear();
     if (session && m_pOverlay) m_pOverlay->ExecuteAsync("hideTrade");
     if (ownsUI && m_gameOverlayClient && GetActive()) m_gameOverlayClient->SetUIVisible(false);
@@ -2706,6 +2716,7 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             // effect after a disconnect, rollback, or uncertain native result.
             rescueReceipt={};
             const bool applied=mayApply&&ApplyRescueNative(m_world,*p,id,e.Count,checkpoint);
+            spdlog::info("STM rescue effect checked: player {}, token {}, cursor {}, authorized {}, applied {}",m_transport.GetLocalPlayerId(),e.Session,e.Cursor,mayApply,applied);
             if(applied)life.ObserveRescuePotion();
             if(!w.Write(e.Stream,e.Cursor))
             {
@@ -2778,14 +2789,14 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             Utils::ShowHudMessage("Обмен остановлен: ошибка квитанции. Не сохраняйте игру.");
             return;
         }
-        spdlog::info("STM native trade receipt applied: session {}, cursor {}, base {:X}, before {}, after {}",session,e.Cursor,id,*before,*after);
+        spdlog::info("STM native trade receipt applied: session {}, player {}, cursor {}, base {:X}, before {}, after {}",session,m_transport.GetLocalPlayerId(),e.Cursor,id,*before,*after);
         nativeAwaiting=false;nativeReceiptDeadline={};
         lastConflict=UINT32_MAX;
         // The native debit/credit and cursor have been verified. Acknowledge
         // now, rather than waiting for another UI action or frame poll.
         // Keep the existing poll as a retry if transport delivery fails.
         const bool acknowledged=Send({TradeOp::Poll,peer,session,w.Cursor(),0,w.Stream()});
-        spdlog::info("STM native trade receipt ack: session {}, cursor {}, sent {}",session,e.Cursor,acknowledged);
+        spdlog::info("STM native trade receipt ack: session {}, player {}, cursor {}, sent {}",session,m_transport.GetLocalPlayerId(),e.Cursor,acknowledged);
         pollAt=acknowledged?Clock::now()+250ms:Clock::time_point{}; return;
     }
     if (e.Op==TradeOp::Ready)
@@ -2910,6 +2921,9 @@ void OverlayService::OnTrade(const NotifyPartyTrade& msg) noexcept
             sharedRevision=e.Cursor;sharedMode=e.Peer;sharedEligible=e.BeforePlusOne;sharedStockVersion=version;
         }
         incomingStock.clear();stockRemaining=e.Count;stockComplete=stockRemaining==0;
+        stockReceipt=sharedTarget.load()?StockReceipt{}:StockReceipt{e.BeforePlusOne,e.Cursor};
+        if(stockReceipt.Cursor)
+            spdlog::info("STM native trade confirmed stock received: session {}, player {}, cursor {}, receiver {}, rows {}",session,stockReceipt.Player,stockReceipt.Cursor,m_transport.GetLocalPlayerId(),e.Count);
         spdlog::info("STM native trade stock reset: session {}, rows {}",session,e.Count);
         if (stockComplete) buffer.clear();
     }
@@ -3019,6 +3033,8 @@ void OverlayService::UpdateTrade() noexcept
                 {
                     nativeOpened=true;
                     spdlog::info("STM native trade opened: session {}",session);
+                    if(const auto fall=rescueFall.load())
+                        spdlog::info("STM rescue menu opened: player {}, token {}, session {}",peer,fall,session);
                 }
             }
             else if (nativeOpened || Clock::now()>=nativeDeadline)
@@ -3050,7 +3066,11 @@ void OverlayService::UpdateTrade() noexcept
         {Send({TradeOp::Close,peer,session});ClearTrade();return;}
         if (stockComplete && dirty && nativeOpened)
         {
-            if (!SetShadow(m_world,buffer))
+            bool refreshRequested=false;
+            const bool projected=SetShadow(m_world,buffer,&refreshRequested);
+            if(stockReceipt.Cursor)
+                spdlog::info("STM native trade confirmed stock projected: session {}, player {}, cursor {}, receiver {}, applied {}, refresh requested {}",session,stockReceipt.Player,stockReceipt.Cursor,m_transport.GetLocalPlayerId(),projected,refreshRequested);
+            if (!projected)
             {Utils::ShowHudMessage("Обмен закрыт: ошибка отображения буфера.");Send({TradeOp::Close,peer,session});ClearTrade();return;}
             spdlog::info("STM native trade stock projected: session {}, rows {}",session,buffer.size());
             dirty=false;
@@ -3080,7 +3100,9 @@ void OverlayService::UpdateTrade() noexcept
                 else
                 {
                     const auto chunk=std::min(intent.Count,9999u);
-                    SubmitTransfer(m_world,w,intent.Item,chunk,intent.Take);
+                    const auto* refusal=SubmitTransfer(m_world,w,intent.Item,chunk,intent.Take);
+                    if(!intent.Take&&!sharedTarget.load()&&!innTarget&&!rescueFall.load())
+                        spdlog::info("STM native trade deposit submitted: session {}, player {}, cursor {}, base {:X}, count {}, submitted {}, reason {}",session,m_transport.GetLocalPlayerId(),w.Cursor()+1,intent.Item.first,chunk,!refusal,refusal?refusal:"none");
                     if (!nativeAwaiting)
                     {
                         // A rejected local operation must not silently take a different item.

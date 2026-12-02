@@ -323,6 +323,7 @@ void PlayerService::RunRespawnUpdates() noexcept
     {
         if (m_waitingRescue)
         {
+            spdlog::info("STM rescue bleedout ended: player {}, token {}, heal pending {}",m_transport.GetLocalPlayerId(),m_rescueToken,m_healPending);
             ReportRescueState(false);
             pPlayer->SetNoBleedoutRecovery(true);
             m_world.GetOverlayService().ShowRescueReturn(false);
@@ -368,7 +369,11 @@ void PlayerService::RunRespawnUpdates() noexcept
         }
         if (m_healPending)
         {
-            if (cNow > m_healUntil) m_healPending = false;
+            if (cNow > m_healUntil)
+            {
+                spdlog::info("STM rescue bleedout wait expired: player {}, token {}",m_transport.GetLocalPlayerId(),m_rescueToken);
+                m_healPending = false;
+            }
             else if (pPlayer->GetActorValue(ActorValueInfo::kHealth) > 0.f)
                 pPlayer->SetNoBleedoutRecovery(false);
         }
@@ -524,7 +529,7 @@ void PlayerService::ReportRescueState(bool down) noexcept
     RequestCoopInteraction packet;
     packet.Event = {down ? Interaction::PlayerDown : Interaction::PlayerUp, 0, m_rescueToken};
     const bool sent=m_transport.Send(packet);
-    spdlog::info("STM rescue state sent: token {}, down {}, sent {}",m_rescueToken,down,sent);
+    spdlog::info("STM rescue state sent: player {}, token {}, down {}, sent {}",m_transport.GetLocalPlayerId(),m_rescueToken,down,sent);
 }
 
 void PlayerService::OnRescueState(const CoopInteraction& e) noexcept

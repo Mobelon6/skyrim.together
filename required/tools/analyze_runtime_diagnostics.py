@@ -4,12 +4,11 @@ Developer-side analyzer; never changes the game, profile, or reports.
 Usage: python analyze_runtime_diagnostics.py host.tsv guest.tsv STServerOut.log output.zip
 """
 import argparse
-import csv
 import json
 import re
 import zipfile
 from pathlib import Path
-from diagnostic_findings import model_findings, model_readme
+from diagnostic_findings import evidence_rows, model_findings, model_readme, server_rows
 
 PATTERNS = {
     "origin": r"STM drop observed: handle [0-9A-Fa-f]+, base [0-9A-Fa-f]+, count (\d+), debit (-?\d+), token (\d+)",
@@ -21,6 +20,103 @@ PATTERNS = {
     "retire": r"STM pickup retire: token (\d+), expected (\d+), status (\w+)",
 }
 PATTERNS = {k: re.compile(v) for k,v in PATTERNS.items()}
+
+TRADE_KEY = r"session (?P<session>\d+), player (?P<player>\d+), cursor (?P<cursor>\d+)"
+FALL_KEY = r"player (?P<player>\d+), token (?P<token>\d+)"
+TRADE_STAGES = {
+    "deposit_submitted": (False, rf"deposit submitted: {TRADE_KEY}, base (?P<base>[0-9A-Fa-f]+), count (?P<count>\d+), submitted (?P<ok>true|false), reason (?P<reason>.+)"),
+    "deposit_committed": (True, rf"deposit checked: {TRADE_KEY}, committed (?P<ok>true|false), reason (?P<reason>.+)"),
+    "sender_debit": (False, rf"receipt applied: {TRADE_KEY}, base (?P<base>[0-9A-Fa-f]+), before (?P<before>\d+), after (?P<after>\d+)"),
+    "sender_ack": (False, rf"receipt ack: {TRADE_KEY}, sent (?P<ok>true|false)"),
+    "server_stock_published": (True, rf"stock acknowledged: {TRADE_KEY}, peer (?P<peer>\d+), rows \d+"),
+    "peer_stock_received": (False, rf"confirmed stock received: {TRADE_KEY}, receiver (?P<receiver>\d+), rows \d+"),
+    "peer_native_stock_projected": (False, rf"confirmed stock projected: {TRADE_KEY}, receiver (?P<receiver>\d+), applied (?P<ok>true|false), refresh requested (?P<refresh>true|false)"),
+}
+RESCUE_STAGES = {
+    "fall_sent": (False, rf"state sent: {FALL_KEY}, down true, sent (?P<ok>true|false)"),
+    "server_fall_accepted": (True, rf"authority (?P<result>accepted|blocked): {FALL_KEY}(?:, reason (?P<reason>.+))?"),
+    "peer_received_fall": (False, r"peer fall received: peer (?P<player>\d+), token (?P<token>\d+), party members \d+"),
+    "peer_activated": (False, rf"peer activation: {FALL_KEY}, wallet ready (?P<ready>true|false)"),
+    "rescue_open_sent": (False, rf"open sent: {FALL_KEY}, sent (?P<ok>true|false)"),
+    "server_rescue_open": (True, rf"open (?P<result>accepted|blocked): {FALL_KEY}, helper \d+(?:, session (?P<session>\d+)|, reason (?P<reason>.+))"),
+    "rescue_menu_opened": (False, rf"menu opened: {FALL_KEY}, session (?P<session>\d+)"),
+    "potion_effect_checked": (False, rf"effect checked: {FALL_KEY}, cursor \d+, authorized (?P<authorized>true|false), applied (?P<ok>true|false)"),
+    "local_bleedout_ended": (False, rf"bleedout (?P<result>ended|wait expired): {FALL_KEY}(?:, heal pending (?P<pending>true|false))?"),
+}
+
+def interaction_events(evidence, prefix, stages, key_fields):
+    patterns = [(stage, server, re.compile(prefix + pattern + r"$"))
+                for stage, (server, pattern) in stages.items()]
+    groups = {}
+    for row in evidence:
+        for stage, server, pattern in patterns:
+            if server != (row["file"] == "Server-events.log"):
+                continue
+            match = pattern.search(row["message"])
+            if not match:
+                continue
+            fields = match.groupdict()
+            key = tuple(fields[name] for name in key_fields)
+            if key[-1] != "0":
+                groups.setdefault(key, {}).setdefault(stage, []).append(dict(row, fields=fields))
+            break
+    return groups
+
+def interaction_trace(stages, events):
+    # Keep refusals and successful retries visible. A gap alone cannot
+    # distinguish a skipped code path from a late or incomplete capture.
+    trace = {}
+    for stage in stages:
+        rows = events.get(stage, [])
+        failed = [r for r in rows if r["fields"].get("ok") == "false" or r["fields"].get("result") in ("blocked", "wait expired")]
+        status = "MISSING" if not rows else "REFUSED_OR_FAILED" if failed == rows else "OBSERVED"
+        trace[stage] = {"status":status, "evidence":rows}
+    first_issue = next((stage for stage, item in trace.items() if item["status"] != "OBSERVED"), None)
+    return {"first_issue":first_issue, "stages":trace}
+
+def analyze_interactions(host, guest, server, revision_mismatch):
+    evidence = evidence_rows(host, "Host.tsv") + evidence_rows(guest, "Guest.tsv") + server_rows(server)
+    if revision_mismatch or (host["build"] and guest["build"] and host["build"] != guest["build"]):
+        return {"status":"INCOMPATIBLE_CLIENT_BUILDS", "deposits":[], "rescue":[]}
+
+    deposits = []
+    for (session, player, cursor), events in interaction_events(
+            evidence, "STM native trade ", TRADE_STAGES, ("session", "player", "cursor")).items():
+        published = events.get("server_stock_published", [])
+        peers = {row["fields"]["peer"] for row in published}
+        if not published and "deposit_submitted" not in events and "deposit_committed" not in events:
+            continue  # An untagged receipt can also be a withdrawal or refund.
+        requests = events.get("deposit_submitted", [])
+        counts = {(r["fields"]["base"], int(r["fields"]["count"])) for r in requests if r["fields"]["ok"] == "true"}
+        debits = []
+        for row in events.get("sender_debit", []):
+            fields = row["fields"]
+            count = int(fields["before"]) - int(fields["after"])
+            if count > 0 and (not counts or (fields["base"], count) in counts):
+                debits.append(row)
+        events["sender_debit"] = debits
+        senders = {row["file"] for row in requests + debits}
+        for stage in ("peer_stock_received", "peer_native_stock_projected"):
+            events[stage] = [
+                row for row in events.get(stage, [])
+                if row["file"] not in senders
+                and row["fields"]["receiver"] != player
+                and (not peers or peers == {row["fields"]["receiver"]})
+            ]
+        deposits.append({"session":session, "player":player, "cursor":cursor,
+                         **interaction_trace(TRADE_STAGES, events)})
+
+    rescue = []
+    for (player, token), events in interaction_events(
+            evidence, "STM rescue ", RESCUE_STAGES, ("player", "token")).items():
+        sessions = {row["fields"]["session"] for row in events.get("server_rescue_open", [])
+                    if row["fields"]["session"]}
+        events["rescue_menu_opened"] = [
+            row for row in events.get("rescue_menu_opened", [])
+            if not sessions or row["fields"]["session"] in sessions
+        ]
+        rescue.append({"player":player, "token":token, **interaction_trace(RESCUE_STAGES, events)})
+    return {"status":"EVIDENCE_ONLY", "deposits":deposits, "rescue":rescue}
 
 def read_client(path):
     # Recover complete rows even after a crash truncates the final write.
@@ -165,10 +261,11 @@ def analyze(host,guest,server):
             "client_metadata":{role:{k:c.get(k) for k in ("build","complete","preflight","malformed_lines")} for role,c in zip(("host","guest"),clients)},
             "findings":findings,
             "source_revision_mismatch":revision_mismatch,
-            "scope":"observed native drop and single full pickup only; source-linked diagnostics for additional observed failures; not visual validation or full game acceptance",
+            "scope":"native drop and single full pickup verification; deposit and rescue traces show observed native stages, without validating visible UI, pose or full game acceptance",
             "complete_compatible_client_reports":complete,
             "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
             "results":results,
+            "interaction_traces":analyze_interactions(host,guest,server,revision_mismatch),
             "guided_scenarios":{role:{case:next((r.split(" ",1)[1] for r in c.get("scenario_results",[]) if r.startswith(case+" ")),"NOT_VERIFIED") for case in c.get("scenario_plan",[])}
                 for role,c in zip(("host","guest"),clients)},
             "unexercised":"All other scenarios remain NOT_VERIFIED; absence of evidence is not PASS."}
@@ -187,7 +284,9 @@ def main():
     allowed=("STM drop relay:","STM pickup authority:","STM drop authority blocked:","STM checkpoint authority:",
              "STM could not persist quest progress","STM unique quest reward choice could not be committed",
              "STM keyword reward could not be committed","STM scripted travel record could not be committed",
-             "STM steward arrival evidence:")
+             "STM steward arrival evidence:", "STM native trade deposit checked:",
+             "STM native trade stock acknowledged:", "STM rescue authority accepted:",
+             "STM rescue authority blocked:", "STM rescue open accepted:", "STM rescue open blocked:")
     server=[]
     for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines():
         for prefix in allowed:

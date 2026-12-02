@@ -103,10 +103,15 @@ std::string Plugin(World& w,uint32_t mod)
         for (const auto& [name,entry]:*list) if (entry.id==mod) return {name.begin(),name.end()};
     return {};
 }
-void ShowStock(TradeLedger& ledger,Player& p,Player& q,uint32_t session)
+void ShowStock(TradeLedger& ledger,Player& p,Player& q,uint32_t session,
+               uint32_t depositor=0,uint32_t receipt=0)
 {
     const auto& items=ledger.Stock(Name(p),Name(q));
     PartyTrade reset{TradeOp::Reset,q.GetId(),session};
+    // These fields are unused by ordinary trade Reset on older clients.
+    // Tag only the snapshot published for a newly confirmed deposit.
+    reset.BeforePlusOne=depositor;
+    reset.Cursor=receipt;
     for (const auto& [_,count]:items) if (count>0) ++reset.Count;
     Send(p,reset);
     for (const auto& [item,count]:items)
@@ -339,9 +344,9 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
                         if(!other) break;
                         if(!active.RescueFall)
                         {
-                            ShowStock(ledger,p,*other,token);
-                            ShowStock(ledger,*other,p,token);
-                            spdlog::info("STM native trade stock acknowledged: session {}, cursor {}, rows {}",token,e.Cursor,ledger.Stock(user,row.peer).size());
+                            ShowStock(ledger,p,*other,token,id,e.Cursor);
+                            ShowStock(ledger,*other,p,token,id,e.Cursor);
+                            spdlog::info("STM native trade stock acknowledged: session {}, player {}, cursor {}, peer {}, rows {}",token,id,e.Cursor,other->GetId(),ledger.Stock(user,row.peer).size());
                         }
                         else if(fromA) OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(active.accountB));
                         break;
@@ -689,13 +694,22 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         if(e.Op==TradeOp::RescueOpen)
         {
             auto* other=m_world.GetPlayerManager().GetById(e.Peer);
-            if(e.Session||!other||!RescuePair(m_world,p,*other,e.Count)||Name(*other)==user||
-                ActiveAccount(user)||ActiveAccount(Name(*other))||ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(*other)))
-            {Send(p,{TradeOp::Error,0,0});return;}
+            const char* reason=nullptr;
+            if(e.Session||!other) reason="invalid request or target unavailable";
+            else if(!RescuePair(m_world,p,*other,e.Count)||Name(*other)==user)
+                reason="live pair or fall token not eligible";
+            else if(ActiveAccount(user)||ActiveAccount(Name(*other))) reason="account already active";
+            else if(ledger.HasOutstanding(user)||ledger.HasOutstanding(Name(*other))) reason="inventory receipt outstanding";
+            if(reason)
+            {
+                spdlog::info("STM rescue open blocked: player {}, token {}, helper {}, reason {}",e.Peer,e.Count,id,reason);
+                Send(p,{TradeOp::Error,0,0});return;
+            }
             do {if(!++serial)++serial;}while(sessions.count(serial)||homeSessions.count(serial));
             sessions[serial]={id,e.Peer,true,now+20s,user,Name(*other),e.Count,
                 uint64_t(p.GetConnectionId()),uint64_t(other->GetConnectionId())};
             Send(p,{TradeOp::Open,e.Peer,serial,e.Cursor,e.Count,uuid,{},other->GetUsername()});
+            spdlog::info("STM rescue open accepted: player {}, token {}, helper {}, session {}",e.Peer,e.Count,id,serial);
             ShowStock(ledger,p,*other,serial);return;
         }
         if (e.Op==TradeOp::Invite)
@@ -774,8 +788,14 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             { Send(p,{TradeOp::Error,0,e.Session});return; }
             const int64_t before=static_cast<int64_t>(e.BeforePlusOne)-1;
             const std::string variant(e.Variant.data(),e.Variant.size());
-            bool ok=TradeProperties::Decode(variant).has_value() && ledger.Ack(user,e.Cursor) && ledger.Commit({user,Name(peer),plugin,e.Item.BaseId,(e.Op==TradeOp::Take?1:-1)*int(e.Count),before,false,variant},e.Cursor);
-            if (!ok) Send(p,{TradeOp::Error,0,e.Session});
+            const char* refusal=nullptr;
+            if(!TradeProperties::Decode(variant)) refusal="invalid item properties";
+            else if(!ledger.Ack(user,e.Cursor)) refusal="cursor acknowledgement refused";
+            else if(!ledger.Commit({user,Name(peer),plugin,e.Item.BaseId,(e.Op==TradeOp::Take?1:-1)*int(e.Count),before,false,variant},e.Cursor))
+                refusal="inventory ledger commit refused";
+            if(e.Op==TradeOp::Deposit&&!s.RescueFall)
+                spdlog::info("STM native trade deposit checked: session {}, player {}, cursor {}, committed {}, reason {}",e.Session,id,e.Cursor+1,!refusal,refusal?refusal:"none");
+            if (refusal) Send(p,{TradeOp::Error,0,e.Session});
             next();
         }
         // A pending deposit is not yet in escrow. Publishing its old

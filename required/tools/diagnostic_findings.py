@@ -215,6 +215,14 @@ Each finding includes a stable source symbol, expected/observed data, the
 local scenario (when known), and the actual evidence. Server line numbers
 refer to the filtered archive, not the original log.
 
+interaction_traces groups deposits by trade session, sending player and
+receipt cursor, and rescue by fallen player and fall token. Check
+first_issue and the evidence under stages for missing and refused steps.
+A projected buffer means the native container was verified against the
+snapshot. A refresh request does not prove that the menu displayed it.
+A checked potion effect does not establish the reported remote pose.
+Use client reports and the server log from the same play session.
+
 CONFIRMED_FAILURE means an observed postcondition/API result failed.
 CONFIRMED_GATE means the named branch refused an operation, possibly correctly.
 CONFIRMED_CONDITION is an observed state, not necessarily a failure.
