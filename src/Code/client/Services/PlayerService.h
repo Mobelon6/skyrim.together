@@ -33,7 +33,7 @@ struct PlayerService
         m_healPending = false;
         m_peerToken = 0;
         m_entryCell = 0;
-        m_fallObserved=m_knockdownStart=m_godmodeStart=false;
+        m_nativeBrawl=m_fallObserved=m_knockdownStart=m_godmodeStart=false;
         m_nextFallReport=m_peaceSince=m_knockdownDeadline=m_godmodeDeadline={};
         m_cachedMainSpellId=m_cachedSecondarySpellId=m_cachedPowerId=0;
         m_dialogueInfo=m_dialogueQuest=m_closedSpeaker=m_dialogueHandle=0;
@@ -104,6 +104,7 @@ private:
     bool RiseFromBleedout(PlayerCharacter&,float health) noexcept;
     std::chrono::steady_clock::time_point m_nextFallReport{},m_peaceSince{};
     bool m_fallObserved{};
+    bool m_nativeBrawl{};
     bool m_waitingRescue{}, m_returnOffered{}, m_returnRequested{}, m_healPending{};
     bool m_returnRecovering{};
     uint32_t m_rescueToken{}, m_entryCell{}, m_peerId{UINT32_MAX}, m_peerToken{};

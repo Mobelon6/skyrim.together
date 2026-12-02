@@ -111,7 +111,10 @@ native=body(party_trade,'bool ApplyRescueNative(', '\n}\n}\n')+'\n}\n'
 rise=body(player_service,'bool PlayerService::RiseFromBleedout(', 'bool PlayerService::InRescueCombat(')
 run=body(player_service,'void PlayerService::RunRespawnUpdates()', 'void PlayerService::RunPostDeathUpdates()')
 assert run.index('if (InRescueCombat(*pPlayer))') < run.index('RescueMaxHealth(*pPlayer)*0.20f')
-assert 'cNow-m_peaceSince>=750ms' in run
+assert 'cNow-m_peaceSince>=10s' in run
+assert run.index('if (OverlayService::IsNativeBrawlActive())') < run.index('if (!m_fallObserved)')
+assert run.index('if (pPlayer->actorState.IsBleedingOut()) return;') < run.index('if (!m_fallObserved)')
+assert run.index('pPlayer->SetNoBleedoutRecovery(false);') < run.index('if (!m_fallObserved)')
 assert 'if (m_returnRequested)' in run and 'cNow >= m_respawnDeadline' not in run
 assert 'Interaction::PartyWipe' not in (root/'server/Services/PartyService.cpp').read_text()
 
@@ -141,6 +144,9 @@ struct Actor {
  float health{},max=150.f,effect=25.f;
  int uses{},rises{},count{};
  bool lock=true;
+ bool currentProcess=true,loaded=true;
+ struct Graph { bool IsReady()const{return true;} } animationGraphHolder;
+ bool GetNiNode()const{return loaded;}
  float GetActorValue(int)const{return health;}
  bool IsDead()const{return false;}
  void SetNoBleedoutRecovery(bool b){lock=b;if(!b&& !actorState.IsBleedingOut())health=max;}
@@ -196,6 +202,9 @@ int main(){
  Actor peace(table);
  assert(service.RiseFromBleedout(peace,PlayerService::RescueMaxHealth(peace)*.2f));
  assert(peace.health==30.f&&peace.rises==1&&!peace.actorState.IsBleedingOut());
+ Actor unloaded(table);unloaded.loaded=false;
+ assert(!service.RiseFromBleedout(unloaded,30.f));
+ assert(unloaded.actorState.IsBleedingOut()&&unloaded.health==0.f&&!unloaded.rises);
 }
 """
 with tempfile.TemporaryDirectory() as td:

@@ -75,6 +75,21 @@ struct NativeQuestAlias
 static_assert(offsetof(NativeQuestAlias, Id)==0x18);
 static_assert(sizeof(NativeQuestAlias)==0x28);
 
+TESObjectREFR* QuestService::FindNamedReferenceAlias(TESQuest& quest,const char* name) noexcept
+{
+    const auto& aliases=quest.aliases;
+    if (quest.IsStopped()||!aliases.data||aliases.length>aliases.capacity||aliases.length>128) return nullptr;
+    for (auto* raw : aliases)
+    {
+        const auto* alias=static_cast<NativeQuestAlias*>(raw);
+        const auto* aliasName=alias&&alias->Owner==&quest?alias->Name.AsAscii():nullptr;
+        if (!aliasName||_stricmp(aliasName,name)!=0) continue;
+        const auto* type=alias->QType().AsAscii();
+        return type&&std::string_view(type)=="Ref"?quest.GetAliasedRef(alias->Id):nullptr;
+    }
+    return nullptr;
+}
+
 std::string QuestService::CaptureQuestTargets(TESQuest* quest)
 {
     if (!quest || (quest->flags&TESQuest::RunOnce)) return {};
@@ -617,7 +632,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                 if (formId == 0x47AE6)
                 {
                     auto* pBrawl = Cast<TESQuest>(TESForm::GetById(formId));
-                    auto* pOpponent = pBrawl ? Cast<Actor>(pBrawl->GetAliasedRef(0)) : nullptr;
+                    auto* pOpponent = pBrawl ? Cast<Actor>(FindNamedReferenceAlias(*pBrawl,"Opponent")) : nullptr;
                     if (pOpponent)
                     {
                         spdlog::info("Brawl stage {}, opponent {:X}, dead {}, bleedout {}, essential {}, combat {}",

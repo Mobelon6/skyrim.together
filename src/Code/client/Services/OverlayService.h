@@ -104,6 +104,7 @@ struct OverlayService
     static void CheckRevivedReplica(uint32_t form) noexcept;
     void BrawlBleedout(uint32_t form) noexcept;
     static bool NonlethalOpponent(uint32_t npc) noexcept;
+    static bool IsNativeBrawlActive() noexcept;
     bool TryJoinConversation(uint32_t form) noexcept;
     void ConfirmMarkerTravel() noexcept;
     void SetTravelPreferences(bool npc, bool markers) noexcept { m_shareNpc = npc; m_shareMap = markers; }

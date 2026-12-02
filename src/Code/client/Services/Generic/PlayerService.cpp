@@ -324,6 +324,33 @@ void PlayerService::RunRespawnUpdates() noexcept
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     if (!pPlayer || m_world.IsLoadingSave()) return;
+    if (OverlayService::IsNativeBrawlActive())
+    {
+        if (!m_nativeBrawl)
+        {
+            m_nativeBrawl=true;
+            // DGIntimidateQuest owns both participants' bleedout and the
+            // outcome fragments. Let its native recovery run to completion.
+            pPlayer->SetNoBleedoutRecovery(false);
+            if (m_waitingRescue)
+            {
+                ReportRescueState(false);
+                m_world.GetOverlayService().ShowRescueReturn(false);
+            }
+            m_waitingRescue=m_returnRequested=m_returnOffered=m_healPending=m_fallObserved=false;
+            m_peaceSince={};
+            spdlog::info("STM rescue suspended for native brawl");
+        }
+        return;
+    }
+    if (m_nativeBrawl)
+    {
+        // The end fragment can stop the quest before the actor has stood up.
+        if (pPlayer->actorState.IsBleedingOut()) return;
+        pPlayer->SetNoBleedoutRecovery(true);
+        m_nativeBrawl=false;
+        spdlog::info("STM rescue resumed after native brawl");
+    }
     if (!pPlayer->actorState.IsBleedingOut())
     {
         if (m_returnRecovering)
@@ -400,7 +427,7 @@ void PlayerService::RunRespawnUpdates() noexcept
         else
         {
             if (m_peaceSince==decltype(m_peaceSince){}) m_peaceSince=cNow;
-            if (cNow-m_peaceSince>=750ms)
+            if (cNow-m_peaceSince>=10s)
             {
                 const auto target=RescueMaxHealth(*pPlayer)*0.20f;
                 if (target>0.f && RiseFromBleedout(*pPlayer,target))
@@ -668,7 +695,8 @@ float PlayerService::RescueMaxHealth(const PlayerCharacter& player) noexcept
 
 bool PlayerService::RiseFromBleedout(PlayerCharacter& player,float health) noexcept
 {
-    if (player.IsDead()||!std::isfinite(health)||health<=0.f) return false;
+    if (player.IsDead()||!player.currentProcess||!player.GetNiNode()||
+        !player.animationGraphHolder.IsReady()||!std::isfinite(health)||health<=0.f) return false;
     const uint32_t previous=(player.actorState.flags1>>21)&0xFu;
     const auto before=player.GetActorValue(ActorValueInfo::kHealth);
     if (SetRescueLifeState(player,0))

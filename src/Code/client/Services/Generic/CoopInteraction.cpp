@@ -3,6 +3,7 @@
 #include <Games/ActorExtension.h>
 #include <Services/PapyrusService.h>
 #include <Services/PlayerService.h>
+#include <Services/QuestService.h>
 #include <Forms/TESQuest.h>
 #include <Forms/TESFaction.h>
 #include <Games/Misc/MenuTopicManager.h>
@@ -39,6 +40,18 @@ struct PeaceSnapshot
 };
 std::map<uint32_t, PeaceSnapshot> recoveries;
 
+TESQuest* RunningNativeBrawl()
+{
+    auto* quest=Cast<TESQuest>(TESForm::GetById(0x47AE6)); // DGIntimidateQuest
+    return quest&&!quest->IsStopped()?quest:nullptr;
+}
+
+TESObjectREFR* NativeBrawlOpponent()
+{
+    auto* quest=RunningNativeBrawl();
+    return quest?QuestService::FindNamedReferenceAlias(*quest,"Opponent"):nullptr;
+}
+
 bool IsPartyTarget(World& world, Actor* target, uint32_t speaker)
 {
     if (!target) return false;
@@ -74,6 +87,7 @@ bool VerifyStanding(World& world, Actor* npc, PeaceSnapshot& state, Clock::time_
         return true;
     }
     if (!npc || !npc->GetNiNode()) return false;
+    if (npc==NativeBrawlOpponent()) return true;
     if (npc->IsDisabled() || npc == PlayerCharacter::Get() || (npc->GetExtension() && npc->GetExtension()->IsPlayer()))
         return true;
     if (!state.encounter && (!npc->GetExtension() || !npc->GetExtension()->IsRemote())) return true;
@@ -171,7 +185,9 @@ void ReplicaDeath(Actor* npc, Actor* attacker, float damage, bool sendEvent, boo
 {
     auto* role = npc->GetExtension();
     const bool protectedBrawl = OverlayService::NonlethalOpponent(npc->formID);
-    if (role && !role->IsPlayer() && (protectedBrawl || (role->IsRemote() && applyingCoopDeath != npc)))
+    // The local engine must reach native bleedout and its alias event.
+    // Actor::Kill still blocks remote forced death for protected NPCs.
+    if (role && role->IsRemote() && !role->IsPlayer() && (protectedBrawl || applyingCoopDeath != npc))
         return;
     originalDeath(npc, attacker, damage, sendEvent, ragdoll);
 }
@@ -206,11 +222,6 @@ GameId NetworkForm(uint32_t id)
     if (id && (id >> 24) != 0xFF)
         World::Get().GetModSystem().GetServerModId(id, result);
     return result;
-}
-TESObjectREFR* Alias(uint32_t questId)
-{
-    auto* quest = Cast<TESQuest>(TESForm::GetById(questId));
-    return quest && !quest->IsStopped() ? quest->GetAliasedRef(0) : nullptr;
 }
 bool CanRepairForeignFollowerRank(TESQuest* quest, Actor* actor)
 {
@@ -275,6 +286,11 @@ bool OverlayService::FollowerBusy(uint32_t npc) noexcept
     const auto i = occupied.find(npc);
     return i != occupied.end() && i->second > Clock::now();
 }
+bool OverlayService::IsNativeBrawlActive() noexcept
+{
+    return RunningNativeBrawl()!=nullptr;
+}
+
 bool OverlayService::NonlethalOpponent(uint32_t npc) noexcept
 {
     const auto now = Clock::now().time_since_epoch().count();
@@ -380,6 +396,11 @@ void OverlayService::OnInteraction(const NotifyCoopInteraction& packet) noexcept
     }
     if (!form)
         return;
+    if (e.Kind == Interaction::OpponentState || e.Kind == Interaction::BrawlFactionEnded)
+    {
+        const auto* nativeOpponent=NativeBrawlOpponent();
+        if (nativeOpponent&&nativeOpponent->formID==form) return;
+    }
     if (e.Kind == Interaction::OpponentState && e.Value == 2)
     {
         // Repeated settlement messages must not restart recovery or override a later assault.
@@ -630,7 +651,7 @@ void OverlayService::BrawlBleedout(uint32_t form) noexcept
 {
     if (!form || m_watch.Npc != form || m_watch.Settlement || !m_world.GetPartyService().IsInParty()) return;
     auto* actor = Cast<Actor>(TESForm::GetById(form));
-    if (!actor || (Alias(0x47AE6) != actor && (!m_watch.Brawl || m_watch.State >= 2))) return;
+    if (!actor || (NativeBrawlOpponent() != actor && (!m_watch.Brawl || m_watch.State >= 2))) return;
     const auto npc = NetworkForm(form);
     if (!npc) return;
     // The engine can enter bleedout before the next 100 ms interaction update.
@@ -689,7 +710,7 @@ void OverlayService::UpdateInteraction() noexcept
     auto key = NetworkForm(m_watch.Npc);
     if (!key)
         return;
-    const bool fighting = Alias(0x47AE6) == actor; // DGIntimidateQuest's current opponent, irrespective of NPC
+    const bool fighting = NativeBrawlOpponent() == actor;
     PublishAlive(localOpponent, localUntil, fighting && !actor->IsDead() ? m_watch.Npc : 0);
     if (fighting && !m_watch.Brawl)
     {

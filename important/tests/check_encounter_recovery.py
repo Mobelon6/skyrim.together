@@ -8,6 +8,9 @@ root = Path(sys.argv[1], "Code")
 actor = (root / "client/Services/Generic/CoopInteraction.cpp").read_text()
 server = (root / "server/Services/QuestService.cpp").read_text()
 reconcile = actor[actor.index("struct PeaceSnapshot"):actor.index("void ApplyPeace")]
+quest_client=(root/"client/Services/Generic/QuestService.cpp").read_text()
+named_alias=quest_client[quest_client.index("TESObjectREFR* QuestService::FindNamedReferenceAlias"):
+                         quest_client.index("std::string QuestService::CaptureQuestTargets")]
 scope_start = server.index("    if (!pParty) return;")
 scope = server[scope_start:server.index("    if (message.Status == RequestQuestUpdate::Started", scope_start)]
 assert "SharesQuest" in scope and "knownRepeatStart" in scope
@@ -20,6 +23,8 @@ fixture = r"""
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <strings.h>
+#include <string_view>
 #include <map>
 #include <set>
 #include <vector>
@@ -32,7 +37,7 @@ vec3 operator-(vec3 a,vec3 b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
 float length(vec3 a){return std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z);}
 }
 namespace spdlog { template<class... A> void info(A...) {} }
-struct BSFixedString { const char* text; BSFixedString(const char* t):text(t){} };
+struct BSFixedString { const char* text; BSFixedString(const char* t):text(t){} const char* AsAscii()const{return text;} };
 struct Joint { glm::vec3 worldPosition; };
 struct Skeleton { Joint hips{{0,0,0}}, head{{0,0,45}}; bool present=true;
  Joint* GetByName(const BSFixedString& s){ return !present ? nullptr : (strstr(s.text,"Head") ? &head : &hips); } };
@@ -55,6 +60,28 @@ struct Actor {
  bool SendAnimationEvent(const BSFixedString*){++stand;animationGraphHolder.bleeding=false;return true;}
 };
 struct PlayerCharacter : Actor {static Actor* Get(){static PlayerCharacter player;return &player;}};
+Actor* nativeOpponent{};
+using TESObjectREFR=Actor;
+struct TESQuest {
+ struct Aliases {
+  void* entries[2]{};
+  void** data=entries;
+  unsigned length{},capacity=2;
+  auto begin()const{return data;}auto end()const{return data+length;}
+ } aliases;
+ bool IsStopped(){return !nativeOpponent;}
+ Actor* GetAliasedRef(unsigned id){return id==7?nativeOpponent:nullptr;}
+};
+struct TESForm { static TESQuest* GetById(unsigned){static TESQuest quest;return &quest;} };
+template<class T>T* Cast(TESQuest* quest){return quest;}
+struct NativeQuestAlias {
+ BSFixedString Name;
+ TESQuest* Owner;
+ unsigned Id;
+ BSFixedString QType()const{return "Ref";}
+};
+struct QuestService {static TESObjectREFR* FindNamedReferenceAlias(TESQuest&,const char*) noexcept;};
+#define _stricmp strcasecmp
 struct PlayerComponent{unsigned Id;};struct FormIdComponent{unsigned Id;};
 struct World{uint64_t GetTick(){return 10000;} struct View:std::vector<int>{template<class T>T get(int)const{return {99};}};
  template<class...T>View view(){return {};}};
@@ -63,6 +90,13 @@ checks = r"""
 int main(){
  World world;auto start=Clock::now();auto state=[&]{PeaceSnapshot s{};s.encounter=true;s.expires=start+15s;return s;};
  auto frame=[&](Actor& npc, PeaceSnapshot& s,int elapsed){return VerifyStanding(world,&npc,s,start+std::chrono::milliseconds(elapsed));};
+ Actor challenger;auto native=state();nativeOpponent=&challenger;challenger.animationGraphHolder.bleeding=true;
+ auto* quest=TESForm::GetById(0x47AE6);
+ NativeQuestAlias playerAlias{"Player",quest,0},opponentAlias{"opponent",quest,7};
+ quest->aliases.entries[0]=&playerAlias;quest->aliases.entries[1]=&opponentAlias;quest->aliases.length=2;
+ assert(frame(challenger,native,0)&&challenger.animationGraphHolder.bleeding);
+ assert(!challenger.revives&&!challenger.stand&&!challenger.getups&&!challenger.stops);
+ nativeOpponent=nullptr;
  // A living biped is lying flat even though the engine reports normal knock, life and ragdoll flags.
  Actor model;auto s=state();model.root.head.worldPosition={40,0,2};
  bool complete=false;for(int ms=0;ms<=6000;ms+=100)if(frame(model,s,ms)){complete=true;break;}
@@ -130,7 +164,7 @@ int main(){
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
-    for name, source in [('actor',fixture+reconcile+checks),
+    for name, source in [('actor',fixture+named_alias+reconcile+checks),
                          ('scope',fixture+quest_fixture.replace('CONVERSATION',conversation).replace('FILTER',scope))]:
         exe=Path(tmp,name)
         subprocess.run(['g++','-std=c++20','-I',str(root/'client'),'-x','c++','-','-o',str(exe)],input=source,text=True,check=True)

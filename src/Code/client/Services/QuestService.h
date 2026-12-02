@@ -15,6 +15,7 @@ struct PartyLeftEvent;
 struct UpdateEvent;
 
 struct TESQuest;
+struct TESObjectREFR;
 struct RequestQuestUpdate;
 
 /**
@@ -53,6 +54,7 @@ public:
     static bool IsNonSyncableQuest(TESQuest* apQuest);
     static void DebugDumpQuests();
     static bool StopQuest(uint32_t aformId);
+    static TESObjectREFR* FindNamedReferenceAlias(TESQuest& quest,const char* name) noexcept;
     static std::string CaptureQuestTargets(TESQuest* quest);
 
     struct HeldStages

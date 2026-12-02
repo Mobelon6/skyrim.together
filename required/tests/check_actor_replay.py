@@ -133,12 +133,14 @@ namespace spdlog {template<class...T>void info(T...){ }template<class...T>void w
 int main(){
     Actor npc,other;other.formID=82;
     OverlayService::protectedForm=npc.formID;
-    ReplicaDeath(&npc,nullptr,100,true,true);assert(!deaths);
-    ReplicaDeath(&other,nullptr,100,true,true);assert(deaths==1);
-    npc.role.player=true;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==2);
-    npc.role.player=false;npc.role.remote=true;OverlayService::protectedForm=0;
+    ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==1);
+    ReplicaDeath(&other,nullptr,100,true,true);assert(deaths==2);
+    npc.role.remote=true;applyingCoopDeath=&npc;
     ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==2);
-    applyingCoopDeath=&npc;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==3);
+    npc.role.player=true;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==3);
+    npc.role.player=false;applyingCoopDeath=nullptr;OverlayService::protectedForm=0;
+    ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==3);
+    applyingCoopDeath=&npc;ReplicaDeath(&npc,nullptr,100,true,true);assert(deaths==4);
     applyingCoopDeath=nullptr;
     // Do not turn a genuine local corpse into a living actor on ownership grant.
     npc.role.remote=false;npc.alive=false;

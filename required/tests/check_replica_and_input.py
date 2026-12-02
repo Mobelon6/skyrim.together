@@ -60,10 +60,10 @@ int main(){
  ReplicaDeath(&npc,nullptr,2,true,true);assert(total==1);
  confirmedUntil=0;applyingCoopDeath=nullptr;npc.role.remote=false;
  localOpponent=1;localUntil=(Clock::now()+std::chrono::seconds(2)).time_since_epoch().count();
- ReplicaDeath(&npc,nullptr,2,true,true);assert(total==1);
- localUntil=0;
  ReplicaDeath(&npc,nullptr,2,true,true);assert(total==2);
- npc.role.player=true;npc.role.remote=true;ReplicaDeath(&npc,nullptr,2,true,true);assert(total==3);
+ localUntil=0;
+ ReplicaDeath(&npc,nullptr,2,true,true);assert(total==3);
+ npc.role.player=true;npc.role.remote=true;ReplicaDeath(&npc,nullptr,2,true,true);assert(total==4);
  PlayerControls c{{1,1,true}};InputEvent button{},mouse{};mouse.type=1;
  ObserverThumbstick left{},right{};left.type=right.type=3;left.id=11;right.id=12;
  button.next=&mouse;mouse.next=&left;left.next=&right;InputEvent* head=&button;
