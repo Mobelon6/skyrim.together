@@ -2594,7 +2594,9 @@ assert 'ledger.SharedContainer(address,h.Character)' in shared_trade_server
 assert 'e.Peer!=h.AssignmentRevision' in shared_trade_server
 assert 'sharedPromptVersion!=sharedStockVersion' in shared_trade_client
 assert 'sharedSwitchPending&&sharedSwitchReply&&sharedRevision==sharedExpectedRevision' in shared_trade_client
-assert 'if(!SetShadow(m_world,buffer))' in shared_trade_client or 'if (!SetShadow(m_world,buffer))' in shared_trade_client
+projection=shared_trade_client.split('const bool projected=SetShadow(m_world,buffer,&refreshRequested);',1)[1].split('dirty=false;',1)[0]
+assert 'if (!projected)' in projection
+assert 'Send({TradeOp::Close,peer,session});ClearTrade();return;' in projection
 assert 'ContainerChestMessage' in shared_trade_client and 'table[4]' in shared_trade_client
 assert 'sharedControlsBlocked.load()' in shared_trade_client
 
