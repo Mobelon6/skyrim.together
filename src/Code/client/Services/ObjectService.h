@@ -3,8 +3,12 @@
 #include <Events/EventDispatcher.h>
 #include <Games/Events.h>
 
+#include <chrono>
+#include <map>
+
 struct ServerTimeSettings;
 struct DisconnectedEvent;
+struct UpdateEvent;
 struct World;
 struct ActivateEvent;
 struct TransportService;
@@ -26,6 +30,8 @@ public:
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;
+    void OnUpdate(const UpdateEvent&) noexcept;
+    void QueueEstateDoor(uint32_t form, uint8_t state) noexcept;
     void OnCellChange(const CellChangeEvent&) noexcept;
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     void OnActivate(const ActivateEvent&) noexcept;
@@ -43,7 +49,12 @@ private:
     World& m_world;
     TransportService& m_transport;
 
+    uint32_t m_estateDoorCell{};
+    std::map<uint32_t, uint8_t> m_pendingEstateDoors;
+    std::chrono::steady_clock::time_point m_estateDoorRetryAt{};
+
     entt::scoped_connection m_disconnectedConnection;
+    entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_cellChangeConnection;
     entt::scoped_connection m_onActivateConnection;
     entt::scoped_connection m_activateConnection;

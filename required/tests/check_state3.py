@@ -679,15 +679,15 @@ struct ModManager{
 };
 struct World{
  struct Party{bool joined=true;bool IsInParty(){return joined;}uint32_t GetLeaderPlayerId(){return 9;}} party;
- struct Overlay{bool personal=false;bool IsPersonalQuest(uint32_t){return personal;}} overlay;
  struct Mods{bool GetServerModId(uint32_t id,GameId& result){result=id;return true;}} mods;
  struct Transport{std::vector<RequestQuestUpdate> sent;void Send(const RequestQuestUpdate& update){sent.push_back(update);}} transport;
  Transport& GetTransport(){return transport;}
  bool loading=false;bool IsLoadingSave(){return loading;}
- Party& GetPartyService(){return party;}Overlay& GetOverlayService(){return overlay;}Mods& GetModSystem(){return mods;}
+ Party& GetPartyService(){return party;}Mods& GetModSystem(){return mods;}
 };
 bool ready=true;bool SaveWorldReady(){return ready;}
-struct QuestService{static bool IsNonSyncableQuest(TESQuest*){return false;}
+bool nonSyncable=false;
+struct QuestService{static bool IsNonSyncableQuest(TESQuest*){return nonSyncable;}
  static std::string CaptureQuestTargets(TESQuest* q){return q->targets;}};
 uint32_t LocalQuestForm(const std::string& value){const auto key=TradeProperties::DecodeForm(value);return key?key->Local:0;}
 struct RepeatJoin{uint64_t Campaign{},Character{};uint32_t Run{},Before{};
@@ -732,7 +732,7 @@ int main(){
     quest.flags=TESQuest::RunOnce|TESQuest::Failed;assert(plan().empty());
     quest.flags=TESQuest::RunOnce|TESQuest::AllowRepeatStages;assert(plan().empty());
     quest.flags=TESQuest::RunOnce;quest.reached.clear();
-    world.overlay.personal=true;assert(plan().empty());world.overlay.personal=false;
+    nonSyncable=true;assert(plan().empty());nonSyncable=false;
     world.loading=true;assert(plan().empty());world.loading=false;
     journal.rows.back().Payload=key+" 1 2 99 6 101";assert(plan().empty());
     journal.rows.pop_back();assert(plan().size()==1);
@@ -1195,12 +1195,20 @@ objects = 'client/Services/Generic/ObjectService.cpp'
 stash = extract(objects, 'Set<const TESObjectREFR*> GetPlayerStashContainers()', 'void ObjectService::OnDisconnected(')
 door_result=extract(objects,'static uint8_t DoorResult(', 'void ObjectService::OnActivate(')
 wire_door=(code/'encoding/Structs/EstateDoor.h').read_text().replace('#pragma once','')
-activate = extract(objects, 'void ObjectService::OnActivateNotify(', 'void ObjectService::OnLockChange(')
+activate = extract(objects, 'void ObjectService::QueueEstateDoor(', 'void ObjectService::OnLockChange(')
 lock = extract(objects, 'void ObjectService::OnLockChangeNotify(', 'void ObjectService::OnScriptAnimationEvent(')
 run('campaign physical doors, locks and activators stay local; legacy STR and confiscated inventory unchanged', headers+'''
 template<class T> using Set=std::set<T>;
 enum class FormType{Door=0x1D,Container=0x1C,Activator=0x18,TalkingActivator=0x19,Static=0x22,StaticCollection=0x23,MovableStatic=0x24,Furniture=0x28,Book=27,Character=62};
-struct TESObjectCELL{uint32_t formID=10;};
+struct TESObjectCELL{
+ uint32_t formID=10; void* worldspace{}; bool attached=true;
+ bool IsAttached() const { return attached; }
+};
+struct PlayerCharacter {
+ TESObjectCELL* cell{};
+ static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}
+ TESObjectCELL* GetParentCellEx(){return cell;}
+};
 struct TESForm{uint32_t formID{};FormType formType{};static TESForm* GetById(uint32_t);};
 template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
 struct Lock{bool locked=false;int lockLevel=0;bool IsLocked(){return locked;}void SetLock(bool b){locked=b;}};
@@ -1209,6 +1217,7 @@ struct TESObjectREFR:TESForm{
  enum OpenState{kNone=0,kOpen,kOpening,kClosed,kClosing};
  TESForm base{};TESForm* baseForm=&base;TESObjectCELL cell;Lock lock;
  bool hasLock=false;int lockChanges=0,activations=0,sets=0;OpenState state=kClosed;Actor* activator{};
+ bool loaded=true; void* GetNiNode(){return loaded?this:nullptr;}
  TESObjectCELL* GetParentCellEx(){return &cell;}
  Lock* GetLock(){return hasLock?&lock:nullptr;}
  Lock* CreateLock(){hasLock=true;return &lock;}
@@ -1216,17 +1225,23 @@ struct TESObjectREFR:TESForm{
  OpenState GetOpenState(){return state;}
  void Activate(Actor* a,int,void*,int,int){activator=a;++activations;if(base.formType==FormType::Door)state=state==kClosed?kOpen:kClosed;}
 } door,stashA,stashB,other,questChestA,questChestB,proxy;
-TESForm* TESForm::GetById(uint32_t id){return id==1?&door:nullptr;}
+bool doorPresent=true;
+TESForm* TESForm::GetById(uint32_t id){return id==1&&doorPresent?&door:nullptr;}
 struct TESFaction{struct{TESObjectREFR* playerInventoryContainer{};TESObjectREFR* stolenGoodsContainer{};}crimeData;};
 struct ModManager{std::vector<TESFaction*> factions;static ModManager* Get(){static ModManager m;return &m;}};
 namespace NativeTrade{bool IsProxy(const TESObjectREFR* p){return p==&proxy;}bool IsSharedContainer(const TESObjectREFR* p){return p==&stashA;}}
 namespace CampaignReplication{struct Link{enum class Mode{Ready,Disabled,Faulted};};}
 namespace CampaignAccess{auto mode=CampaignReplication::Link::Mode::Disabled;auto Mode(){return mode;}}
-namespace HomeInstance{bool ManagedCell(uint32_t id){return id==99;}}
+namespace HomeInstance{bool ManagedCell(uint32_t id){return id==99;}bool SharedEstateInterior(uint32_t id){return id==11;}}
 namespace Workbench{bool owned=false,ordinary=false;bool Owns(const TESObjectREFR*){return owned;}bool OrdinaryRoute(const TESObjectREFR*){return ordinary;}}
-struct World{struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}} mods;static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
+struct World{
+ struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}} mods;
+ static World& Get(){static World w;return w;}
+ ModSystem& GetModSystem(){return mods;}
+ bool loading=false; bool IsLoadingSave() const {return loading;}
+};
 Actor remote;namespace Utils{template<class T>T* GetByServerId(uint32_t id){return id==2?&remote:nullptr;}}
-namespace spdlog{template<class...T>void error(T&&...){}}
+namespace spdlog{template<class...T>void error(T&&...){} template<class...T>void info(T&&...){}}
 bool SharedEstateDoor(TESObjectREFR* o){return o->cell.formID==11&&o->base.formType==FormType::Door;}
 struct PapyrusService{static const void* Get(const char*,const char*){return &door;}};
 template<class Ret,class Obj,class Arg>struct PapyrusFunction{
@@ -1234,7 +1249,18 @@ template<class Ret,class Obj,class Arg>struct PapyrusFunction{
 };
 struct NotifyActivate{uint32_t Id,ActivatorId;int PreActivationOpenState;};
 struct NotifyLockChange{uint32_t Id;bool IsLocked;int LockLevel;};
-struct ObjectService{void OnActivateNotify(const NotifyActivate&) noexcept;void OnLockChangeNotify(const NotifyLockChange&) noexcept;};
+struct UpdateEvent{};
+struct ObjectService{
+ World& m_world=World::Get();
+ struct Transport{bool IsConnected() const {return true;}} m_transport;
+ uint32_t m_estateDoorCell{};
+ std::map<uint32_t,uint8_t> m_pendingEstateDoors;
+ std::chrono::steady_clock::time_point m_estateDoorRetryAt{};
+ void OnActivateNotify(const NotifyActivate&) noexcept;
+ void OnLockChangeNotify(const NotifyLockChange&) noexcept;
+ void QueueEstateDoor(uint32_t,uint8_t) noexcept;
+ void OnUpdate(const UpdateEvent&) noexcept;
+};
 '''+wire_door+stash+door_result+activate+lock+'''
 int main(){
  TESFaction faction{{&stashA,&stashB}};
@@ -1285,12 +1311,29 @@ int main(){
     door.base.formType=t;assert(!LocalPhysicalActivation(&door));
  }
  door.base.formType=FormType::Door;
- svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.sets==0); // ordinary dungeon door
+ PlayerCharacter::Get()->cell=&door.cell;
+ auto retry=[&]{svc.m_estateDoorRetryAt={};svc.OnUpdate({});};
+ svc.OnActivateNotify({1,0,EstateDoor::Open});retry();assert(door.sets==0); // ordinary dungeon door
  door.cell.formID=11;
- svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.state==TESObjectREFR::kOpen&&door.sets==1);
- svc.OnActivateNotify({1,0,EstateDoor::Open});assert(door.sets==1); // duplicated result
- svc.OnActivateNotify({1,0,EstateDoor::Closed});assert(door.state==TESObjectREFR::kClosed&&door.sets==2&&door.activations==3);
- door.cell.formID=10;
+ door.cell.attached=false;doorPresent=false;
+ svc.OnActivateNotify({1,0,EstateDoor::Open});retry();
+ assert(svc.m_pendingEstateDoors.at(1)==EstateDoor::Open&&door.sets==0);
+ door.cell.attached=true;retry();assert(door.sets==0); // reference not registered yet
+ doorPresent=true;door.loaded=false;retry();assert(door.sets==0);
+ door.loaded=true;door.state=TESObjectREFR::kNone;retry();assert(door.sets==0);
+ door.state=TESObjectREFR::kOpening;retry();assert(door.sets==0); // matching animation
+ door.state=TESObjectREFR::kClosed;retry();assert(door.state==TESObjectREFR::kOpen&&door.sets==1);
+ svc.OnActivateNotify({1,0,EstateDoor::Open});retry();assert(door.sets==1&&svc.m_pendingEstateDoors.empty());
+ svc.OnActivateNotify({1,0,EstateDoor::Closed});retry();assert(door.state==TESObjectREFR::kClosed&&door.sets==2&&door.activations==3);
+ svc.OnActivateNotify({1,0,EstateDoor::Open});
+ svc.OnActivateNotify({1,0,EstateDoor::Closed});
+ retry();assert(door.sets==2); // newest absolute state wins during loading
+ svc.OnActivateNotify({1,0,EstateDoor::Open});
+ door.cell.formID=10;retry();assert(door.sets==2&&svc.m_pendingEstateDoors.empty());
+ door.cell.formID=11;
+ svc.OnActivateNotify({1,0,EstateDoor::Open});World::Get().loading=true;retry();
+ assert(door.sets==2&&svc.m_pendingEstateDoors.empty());
+ World::Get().loading=false;door.cell.formID=10;
  CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
  door.base.formType=FormType::Door;
  assert(!LocalPhysicalActivation(&door));
@@ -1908,6 +1951,69 @@ assert physical_server.index('!RecordPhysicalStage(authority.Journal,key,next.Ge
 assert 'if(durable&&HasPhysicalStages(authority.Journal,key,run.Generation)) return;' in physical_server
 assert 'SubmitObservedQuestStage(m_world,' in (code/'client/Services/Generic/InventoryService.cpp').read_text()
 print('PASS Q-14 marker before stage, journal planner barrier, native source and alternate report wiring',flush=True)
+
+early_start = extract(qs, 'using StageKey=', '}\nbool QuestPhysicalStagePending(')
+run('native start is reannounced only for its observed miscellaneous quest instance',headers+'''
+#include <deque>
+#include <tuple>
+#include <QuestPhysicalStage.h>
+struct RequestQuestUpdate {
+ enum {StageUpdate,Started,Stopped};
+ uint8_t Status=Started,ClientQuestType=6;
+ uint16_t Stage{};
+ bool PhysicalStage{},JournalObjective{},BindInstance{};
+ std::string Targets;
+};
+struct TESForm{static TESForm* GetById(uint32_t);};
+struct TESQuest:TESForm{enum class Type:uint8_t{Miscellaneous=6};uint32_t currentInstanceID{17};} quest;
+TESForm* TESForm::GetById(uint32_t id){return id==2?&quest:nullptr;}
+template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
+struct World{
+ struct Party{bool IsInParty(){return true;}} party;
+ struct Transport{
+  std::vector<RequestQuestUpdate> messages;
+  bool block{};bool IsConnected(){return true;}
+  bool Send(const RequestQuestUpdate& m){if(block)return false;messages.push_back(m);return true;}
+ } transport;
+ bool IsLoadingSave(){return false;}
+ Party& GetPartyService(){return party;}
+ Transport& GetTransport(){return transport;}
+};
+namespace spdlog{template<class...T>void info(T&&...){}template<class...T>void warn(T&&...){}}
+namespace CampaignReplication{struct Link{enum class Mode{Ready};};}
+namespace CampaignAccess{auto Mode(){return CampaignReplication::Link::Mode::Ready;}}
+bool objective{};
+bool InPlayerJournal(uint32_t){return objective;}
+uint64_t epoch{1};
+uint64_t ScriptedTravelEpoch(){return epoch;}
+'''+early_start+'''
+int main(){
+ World world;
+ auto& sent=world.transport.messages;
+ RequestQuestUpdate start,stage;
+ stage.Status=RequestQuestUpdate::StageUpdate;stage.Stage=10;
+ QueuePhysicalQuestProgress(world,2,17,start,0);
+ assert(sent.size()==1&&!sent[0].JournalObjective);
+ QueuePhysicalQuestProgress(world,2,17,stage,1);
+ assert(sent.size()==1);
+ objective=true;world.transport.block=true;FinishPhysicalQuestStage(world,2,10);
+ assert(sent.size()==1);
+ world.transport.block=false;FlushPhysicalQuestStages(world);
+ assert(sent.size()==3&&sent[1].Status==RequestQuestUpdate::Started&&sent[1].JournalObjective&&sent[1].Stage==0);
+ assert(sent[2].Status==RequestQuestUpdate::StageUpdate&&sent[2].Stage==10&&sent[2].JournalObjective);
+ sent.clear();objective=false;
+ QueuePhysicalQuestProgress(world,2,17,start,0);
+ ++quest.currentInstanceID;objective=true;
+ QueuePhysicalQuestProgress(world,2,18,stage,0);
+ assert(sent.size()==2&&sent.back().Status==RequestQuestUpdate::StageUpdate);
+ sent.clear();objective=false;
+ QueuePhysicalQuestProgress(world,2,18,start,0);
+ ++epoch;objective=true;
+ QueuePhysicalQuestProgress(world,2,18,stage,0);
+ assert(sent.size()==2&&sent.back().Status==RequestQuestUpdate::StageUpdate);
+}
+''',['-I'+str(code/'common')])
+
 
 
 # HOME-01: do not replay HousePurchase's shared, repeatable location-

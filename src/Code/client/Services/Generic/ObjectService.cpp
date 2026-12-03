@@ -38,6 +38,7 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     , m_transport(aTransport)
 {
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&ObjectService::OnDisconnected>(this);
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&ObjectService::OnUpdate>(this);
     m_cellChangeConnection = aDispatcher.sink<CellChangeEvent>().connect<&ObjectService::OnCellChange>(this);
     m_onActivateConnection = aDispatcher.sink<ActivateEvent>().connect<&ObjectService::OnActivate>(this);
     m_activateConnection = aDispatcher.sink<NotifyActivate>().connect<&ObjectService::OnActivateNotify>(this);
@@ -143,6 +144,10 @@ static bool LocalPhysicalActivation(const TESObjectREFR* object)
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    m_pendingEstateDoors.clear();
+    m_estateDoorCell = 0;
+    m_estateDoorRetryAt = {};
+
     // Server object IDs are connection-scoped. Remove the entire entities
     // rather than leaving doors/containers in the actor discovery view.
     const auto view=m_world.view<ObjectComponent>();
@@ -157,6 +162,7 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     TESObjectCELL* pCell = pPlayer?pPlayer->parentCell:nullptr;
+    if (!pCell || pCell->formID != m_estateDoorCell) m_pendingEstateDoors.clear();
     if (!pCell) return;
 
     if (HomeInstance::ManagedCell(pCell->formID)) return;
@@ -396,22 +402,79 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     m_transport.Send(request);
 }
 
+void ObjectService::QueueEstateDoor(uint32_t form, uint8_t state) noexcept
+{
+    auto* player = PlayerCharacter::Get();
+    const auto* cell = player ? player->GetParentCellEx() : nullptr;
+    if (!form || !cell || cell->worldspace || !m_transport.IsConnected() || m_world.IsLoadingSave()) return;
+    if (m_estateDoorCell != cell->formID)
+    {
+        m_pendingEstateDoors.clear();
+        m_estateDoorCell = cell->formID;
+    }
+    m_pendingEstateDoors.insert_or_assign(form, state);
+    m_estateDoorRetryAt = {};
+}
+
+void ObjectService::OnUpdate(const UpdateEvent&) noexcept
+{
+    if (m_pendingEstateDoors.empty()) return;
+    auto* player = PlayerCharacter::Get();
+    const auto* cell = player ? player->GetParentCellEx() : nullptr;
+    if (!cell || cell->formID != m_estateDoorCell || m_world.IsLoadingSave() || !m_transport.IsConnected())
+    {
+        m_pendingEstateDoors.clear();
+        return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (now < m_estateDoorRetryAt) return;
+    m_estateDoorRetryAt = now + std::chrono::milliseconds(250);
+    if (!HomeInstance::SharedEstateInterior(cell->formID) || !cell->IsAttached()) return;
+
+    for (auto it = m_pendingEstateDoors.begin(); it != m_pendingEstateDoors.end();)
+    {
+        auto* door = Cast<TESObjectREFR>(TESForm::GetById(it->first));
+        if (!door || !door->GetNiNode())
+        {
+            ++it;
+            continue;
+        }
+        if (!SharedEstateDoor(door))
+        {
+            it = m_pendingEstateDoors.erase(it);
+            continue;
+        }
+
+        const auto actual = door->GetOpenState();
+        const auto desired = it->second;
+        if ((actual == TESObjectREFR::kOpen && desired == EstateDoor::Open) ||
+            (actual == TESObjectREFR::kClosed && desired == EstateDoor::Closed))
+        {
+            spdlog::info("STM estate door {:X}: observed state {} in cell {:X}",it->first,desired,m_estateDoorCell);
+            it = m_pendingEstateDoors.erase(it);
+            continue;
+        }
+        // A door already moving in the right direction only needs readback.
+        if (actual != TESObjectREFR::kNone && DoorResult(actual) != desired)
+            if (const auto* setOpen = PapyrusService::Get("ObjectReference", "SetOpen"))
+                PapyrusFunction<void, TESObjectREFR, bool>{setOpen}(door, desired == EstateDoor::Open);
+        ++it;
+    }
+}
+
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
 {
     const uint32_t cObjectId = World::Get().GetModSystem().GetGameId(acMessage.Id);
+    if (EstateDoor::Result(acMessage.PreActivationOpenState))
+    {
+        QueueEstateDoor(cObjectId, acMessage.PreActivationOpenState);
+        return;
+    }
     TESObjectREFR* pObject = Cast<TESObjectREFR>(TESForm::GetById(cObjectId));
     if (!pObject)
     {
         spdlog::error("Failed to retrieve object to activate.");
-        return;
-    }
-
-    if (EstateDoor::Result(acMessage.PreActivationOpenState))
-    {
-        if (!SharedEstateDoor(pObject) || DoorResult(pObject->GetOpenState())==acMessage.PreActivationOpenState) return;
-        const auto* setOpen=PapyrusService::Get("ObjectReference","SetOpen");
-        if (setOpen)
-            PapyrusFunction<void,TESObjectREFR,bool>{setOpen}(pObject,acMessage.PreActivationOpenState==EstateDoor::Open);
         return;
     }
 

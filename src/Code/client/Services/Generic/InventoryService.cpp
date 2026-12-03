@@ -437,8 +437,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         const auto form=m_world.GetModSystem().GetGameId(request.QuestId);
         auto* quest=Cast<TESQuest>(TESForm::GetById(form));
         if (!quest||QuestService::IsNonSyncableQuest(quest)||
-            !(quest->flags&TESQuest::RunOnce)||(quest->flags&TESQuest::AllowRepeatStages)||
-            m_world.GetOverlayService().IsPersonalQuest(form))
+            !(quest->flags&TESQuest::RunOnce)||(quest->flags&TESQuest::AllowRepeatStages))
         {
             request.QuestId={};request.QuestRef={};request.QuestAlias=0;
         }

@@ -239,8 +239,8 @@ void OverlayService::OnInteraction(const PacketEvent<RequestCoopInteraction>& pa
              (e.Kind == Interaction::FavorResult && source->Settlement && e.Value && !(e.Value & ~3u)))
     {
         for (auto* guest : party->Members)
-            if (guest != &player && PartyService::WithinSyncRange(m_world, player, *guest) &&
-                (source->Listeners.count(guest->GetId()) || (source->Settlement && party->LeaderPlayerId == id)))
+            if (guest != &player && source->Listeners.count(guest->GetId()) &&
+                PartyService::WithinSyncRange(m_world, player, *guest))
                 Send(*guest, e.Kind, id, source->Encounter, e.Npc, e.Value);
     }
 }

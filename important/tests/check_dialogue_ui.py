@@ -115,9 +115,11 @@ def check(ui, executable=None):
             emit("observerMode", False)
             expect(page.locator(".dialogue-exit")).to_have_count(0)
             page.set_viewport_size({"width":1280,"height":720})
-            for label, decision in (("Нет", 0), ("Да", 1)):
-                emit("offerProgress", 19, "Проверка")
-                offer = page.get_by_role("dialog", name="Синхронизировать прогресс с участником группы?")
+            emit("offerProgress", 18, "Прежний запрос прогресса")
+            expect(page.get_by_role("dialog", name="Синхронизировать прогресс с участником группы?")).to_have_count(0)
+            for label, decision in (("Гость", 0), ("Хост", 1)):
+                emit("offerProgress", 19, "Уникальный предмет", "Хост", "Гость")
+                offer = page.get_by_role("dialog", name="Кто получит награду?")
                 expect(offer).to_be_visible()
                 offer.get_by_role("button",name=label,exact=True).click()
                 assert page.evaluate("d=>window.sentCalls.some(c=>c[0]==='answerProgress'&&c[1]===19&&c[2]===d)",decision)

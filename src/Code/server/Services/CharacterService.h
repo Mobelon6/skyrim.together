@@ -26,6 +26,7 @@ struct SyncExperienceRequest;
 struct DialogueRequest;
 struct SubtitleRequest;
 struct Player;
+struct DialogueAnchor;
 
 /**
  * @brief Manages player and actor state.
@@ -38,6 +39,7 @@ struct CharacterService
     TP_NOCOPYMOVE(CharacterService);
 
     void AssignInteractionOwner(Player* player, const GameId& npc) const noexcept;
+    void AssignDialogueOwner(Player* speaker, const DialogueAnchor& anchor) const noexcept;
     static void Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept;
 
 protected:

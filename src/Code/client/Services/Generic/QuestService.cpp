@@ -284,17 +284,27 @@ struct OutgoingStage
     std::chrono::steady_clock::time_point Deadline;
 };
 std::map<uint32_t,std::deque<OutgoingStage>> outgoingStages;
+struct ObservedMiscStart
+{
+    uint32_t Instance{};
+    RequestQuestUpdate Message;
+};
+std::map<uint32_t,ObservedMiscStart> observedMiscStarts;
 std::map<StageKey,bool> classifiedStages;
 uint64_t physicalEpoch{};
+void ClearPhysicalQuestStages()
+{
+    outgoingStages.clear();
+    observedMiscStarts.clear();
+    classifiedStages.clear();
+}
 void RefreshPhysicalEpoch()
 {
     const auto epoch=ScriptedTravelEpoch();
-    if(physicalEpoch!=epoch){physicalEpoch=epoch;outgoingStages.clear();classifiedStages.clear();}
+    if(physicalEpoch!=epoch){physicalEpoch=epoch;ClearPhysicalQuestStages();}
 }
 bool UsesPhysicalStages()
 {return CampaignAccess::Mode()==CampaignReplication::Link::Mode::Ready;}
-void ClearPhysicalQuestStages()
-{outgoingStages.clear();classifiedStages.clear();}
 void FlushPhysicalQuestStages(World& world)
 {
     RefreshPhysicalEpoch();
@@ -319,8 +329,29 @@ void FlushPhysicalQuestStages(World& world)
                 // DisplayObjective runs inside the native stage fragment. The stage event
                 // can precede it, especially for the initial miscellaneous objective.
                 message.JournalObjective=message.JournalObjective||InPlayerJournal(std::get<0>(e.Key));
+                const auto started=observedMiscStarts.find(it->first);
+                if (message.JournalObjective && started!=observedMiscStarts.end() &&
+                    started->second.Instance==std::get<1>(e.Key))
+                {
+                    // The initial event can precede DisplayObjective. Resend
+                    // the observed native start before the accepted objective.
+                    auto start=started->second.Message;
+                    start.Stage=0;
+                    start.JournalObjective=true;
+                    if (!world.GetTransport().Send(start)) break;
+                    spdlog::info("STM quest {:X}: native start confirmed by displayed objective at stage {}",it->first,message.Stage);
+                    observedMiscStarts.erase(started);
+                }
             }
             if(!world.GetTransport().Send(message)) break;
+            if(message.Status==RequestQuestUpdate::Started || message.Status==RequestQuestUpdate::Stopped)
+            {
+                observedMiscStarts.erase(it->first);
+                if (message.Status==RequestQuestUpdate::Started &&
+                    message.ClientQuestType==static_cast<uint8_t>(TESQuest::Type::Miscellaneous) &&
+                    !message.BindInstance && message.Targets.empty() && !message.JournalObjective)
+                    observedMiscStarts.insert_or_assign(it->first,ObservedMiscStart{std::get<1>(e.Key),message});
+            }
             if(message.Status==RequestQuestUpdate::StageUpdate)
                 classifiedStages[e.Key]=message.PhysicalStage;
             queue.pop_front();
@@ -570,7 +601,6 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
                 {
-                    if (m_world.GetOverlayService().IsPersonalQuest(formId)) return;
                     RequestQuestUpdate update;
                     update.JournalObjective = InPlayerJournal(formId);
                     update.CompletedRunOnce = completedRunOnce;
@@ -644,7 +674,6 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
                 {
-                    if (m_world.GetOverlayService().IsPersonalQuest(formId)) return;
                     RequestQuestUpdate update;
                     update.JournalObjective = InPlayerJournal(formId);
                     update.Id = Id;
@@ -1087,7 +1116,11 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
-    if (!MatchesQuestTargets(pQuest,aUpdate)) return;
+    if (!MatchesQuestTargets(pQuest,aUpdate))
+    {
+        spdlog::info("STM quest trace {:X}: local stage {} ignored because the target or instance differs",aUpdate.Id.LogFormat(),aUpdate.Stage);
+        return;
+    }
     const auto conflict=m_branchConflicts.find(formId);
     if (conflict!=m_branchConflicts.end())
     {
@@ -1219,7 +1252,10 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     default: break;
     }
 
-    if (!bResult)
+    if (bResult)
+        spdlog::info("STM quest trace {:X}: native application status {}, stage {}, local instance {}, observed stage {}",
+            aUpdate.Id.LogFormat(),aUpdate.Status,aUpdate.Stage,pQuest->currentInstanceID,pQuest->currentStage);
+    else
     {
         spdlog::error("Failed to update the client quest state, quest: {:X}, stage: {}, status: {}", formId, aUpdate.Stage, aUpdate.Status);
         if (aUpdate.Status == NotifyQuestUpdate::Started || aUpdate.Status == NotifyQuestUpdate::StageUpdate)

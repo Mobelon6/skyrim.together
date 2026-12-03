@@ -521,34 +521,27 @@ void OverlayService::OnInteraction(const NotifyCoopInteraction& packet) noexcept
     }
     else if (e.Kind == Interaction::FavorResult && e.Value && !(e.Value & ~3u))
     {
-        QueueProgress(false, form, e.Speaker, e.Session, actor->baseForm ? actor->baseForm->GetName() : "", [this, form, stages = e.Value] {
-            auto& pending = m_favorSettlements[form];
-            pending.Npc = form;
-            pending.Stages |= stages;
-            pending.Expires = Clock::now() + 20s;
-        }, [form, stages = e.Value] {
-            auto* quest = Cast<TESQuest>(TESForm::GetById(0xCA210));
-            if (!quest || quest->IsStopped()) return false;
-            auto* subject = quest->GetAliasedRef(17);
-            return subject && subject->formID == form && (((stages & 1) && !quest->IsStageReached(20)) ||
-                ((stages & 2) && !quest->IsStageReached(200)));
-        });
+        if (m_world.IsLoadingSave()) return;
+        auto* quest = Cast<TESQuest>(TESForm::GetById(0xCA210));
+        if (!quest || quest->IsStopped() || quest->GetAliasedRef(17) != actor) return;
+        if (!((e.Value & 1) && !quest->IsStageReached(20)) &&
+            !((e.Value & 2) && !quest->IsStageReached(200))) return;
+        auto& pending = m_favorSettlements[form];
+        if (pending.Instance != quest->currentInstanceID)
+            pending = {};
+        pending.Npc = form;
+        pending.Instance = quest->currentInstanceID;
+        pending.Stages |= e.Value;
+        pending.Expires = now + 20s;
     }
     else if (e.Kind == Interaction::Outcome && e.Value >= 1 && e.Value <= 4)
     {
-        QueueProgress(false, form, e.Speaker, e.Session, actor->baseForm ? actor->baseForm->GetName() : "", [this, form, rank = e.Value] {
-            auto* npc = Cast<Actor>(TESForm::GetById(form));
-            const auto current = Relationship(npc);
-            auto* method = m_world.ctx().at<PapyrusService>().Get("Actor", "SetRelationshipRank");
-            if (current && *current < static_cast<int32_t>(rank) && method)
-            {
-                PapyrusFunction<void, Actor, Actor*, int32_t> set(method);
-                set(npc, PlayerCharacter::Get(), static_cast<int32_t>(rank));
-            }
-        }, [form, rank = e.Value] {
-            const auto current = Relationship(Cast<Actor>(TESForm::GetById(form)));
-            return current && *current < static_cast<int32_t>(rank);
-        });
+        if (m_world.IsLoadingSave()) return;
+        const auto current = Relationship(actor);
+        if (!current || *current >= static_cast<int32_t>(e.Value)) return;
+        const auto* method = m_world.ctx().at<PapyrusService>().Get("Actor", "SetRelationshipRank");
+        if (method)
+            PapyrusFunction<void, Actor, Actor*, int32_t>{method}(actor, PlayerCharacter::Get(), static_cast<int32_t>(e.Value));
     }
     else if (e.Kind == Interaction::OpponentState && e.Value <= 3)
     {
@@ -764,19 +757,21 @@ void OverlayService::UpdateInteraction() noexcept
 
 void OverlayService::ApplyFavorSettlements() noexcept
 {
+    if (m_world.IsLoadingSave()) return;
     auto* favor = Cast<TESQuest>(TESForm::GetById(0xCA210));
     if (!favor) return;
     for (auto it = m_favorSettlements.begin(); it != m_favorSettlements.end();)
     {
         auto& result = it->second;
         auto* subject = !favor->IsStopped() ? favor->GetAliasedRef(17) : nullptr;
-        if (Clock::now() >= result.Expires || (subject && subject->formID != result.Npc) ||
+        if (Clock::now() >= result.Expires || favor->currentInstanceID != result.Instance ||
+            (subject && subject->formID != result.Npc) ||
             (favor->IsStopped() && favor->IsStageReached(200)))
         {
             it = m_favorSettlements.erase(it);
             continue;
         }
-        if (subject)
+        if (auto* opponent = Cast<Actor>(subject); opponent && !opponent->IsInCombat())
         {
             ScopedQuestOverride scope;
             // Each fragment gets a game update before its successor. A receipt cannot replay a payment.

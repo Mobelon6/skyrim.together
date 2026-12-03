@@ -30,7 +30,7 @@ inline bool Relevant(std::string_view s)
         "Campaign replica refused server history",
         "Campaign replica import failed",
         "STM deferred guest save failed",
-        "STM physical stage observation timed out", "STM quest ",
+        "STM physical stage observation timed out", "STM quest ", "STM estate door ",
         "Quest start/stop event:", "Quest stage event:", "Remote quest ",
         "Held quest ", "Failed to update the client quest state",
         "Failed to find quest, base id:", "Brawl stage ", "Party dialogue topic ",

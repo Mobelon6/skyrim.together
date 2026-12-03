@@ -47,6 +47,7 @@ struct World; struct PartyService {static bool WithinSyncRange(World&,Player&,Pl
  Party* GetPlayerParty(Player* p){return p->GetParty().JoinedPartyId==1?&one:nullptr;}};
 struct World {std::map<unsigned,MovementComponent> pos;PartyService parties;std::map<unsigned,Player*> players;
  unsigned ownerCalls{};World& GetCharacterService(){return *this;}void AssignInteractionOwner(Player*, GameId){++ownerCalls;}
+ void AssignDialogueOwner(Player*, const DialogueAnchor&){++ownerCalls;}
  auto& GetPartyService(){return parties;}auto& GetPlayerManager(){return *this;}
  Player* GetById(unsigned id){return players.count(id)?players[id]:nullptr;}
  template<class F>void ForEach(F f){for(auto [id,p]:players)f(p);}
@@ -83,9 +84,13 @@ int main(){
  say(2,81,0,0,true,false);assert(p.Talks.at(0).Listeners.empty());
  say(3,82,0,0,true,true);assert(p.Talks.at(0).Listeners.empty());
  say(4,81,0,0,true,true);assert(p.Talks.at(0).Listeners.count(2)&&p.Brawls.empty());
- w.pos[2].Position.x=1190;p.Talks[0].Listeners.clear();
+ w.pos[2].Position.x=1190;
  act(host,Interaction::FavorResult,0,4,81,3);assert(guest.messages.back().Kind==Interaction::FavorResult);
- auto n=guest.messages.size();w.pos[2].Position.x=1201;act(host,Interaction::FavorResult,0,4,81,3);
+ act(host,Interaction::Outcome,0,4,81,2);assert(guest.messages.back().Kind==Interaction::Outcome);
+ auto n=guest.messages.size();p.Talks[0].Listeners.clear();
+ act(host,Interaction::FavorResult,0,4,81,3);act(host,Interaction::Outcome,0,4,81,2);
+ assert(guest.messages.size()==n);p.Talks[0].Listeners.insert(2);
+ w.pos[2].Position.x=1201;act(host,Interaction::FavorResult,0,4,81,3);
  assert(guest.messages.size()==n);w.pos[2].Position.x=0;
  p.Talks.clear();p.Brawls.clear();host.messages.clear();guest.messages.clear();
  for(unsigned npc:{88u,39003u}){

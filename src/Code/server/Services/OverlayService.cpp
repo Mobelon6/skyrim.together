@@ -140,9 +140,8 @@ void OverlayService::OnPlayerDialogue(const PacketEvent<PlayerDialogueRequest>& 
         fight->second.MayResume && fight->second.Expires > std::chrono::steady_clock::now() && fight->second.Anchor.Session != talk.Anchor.Session &&
         fight->second.Anchor.TargetForm == talk.Anchor.TargetForm;
     talk.Expires = std::chrono::steady_clock::now() + std::chrono::seconds(talk.Closed ? 6 : 4);
-    if (!talk.Closed && talk.Anchor.TargetForm &&
-        (opening || talk.Anchor.TargetEntity!=UINT32_MAX))
-        m_world.GetCharacterService().AssignInteractionOwner(pSpeaker,talk.Anchor.TargetForm);
+    if (!talk.Closed && (opening || talk.Anchor.TargetEntity!=UINT32_MAX))
+        m_world.GetCharacterService().AssignDialogueOwner(pSpeaker,talk.Anchor);
     message.Text = acMessage.Packet.Text;
     message.NpcLine = acMessage.Packet.NpcLine;
     message.SpeakerId = pSpeaker->GetId();

@@ -32,10 +32,10 @@
     @if (!(menuOpen$ | async)) {
       <div class="carriage-shade">
         <section class="carriage-offer" role="dialog" aria-modal="true" aria-labelledby="progress-question">
-          <p id="progress-question">{{ offer.selfName ? 'Кто получит награду?' : 'Синхронизировать прогресс с участником группы?' }}</p>
+          <p id="progress-question">Кто получит награду?</p>
           @if (offer.label) { <p>{{ offer.label }}</p> }
-          <button (click)="answerProgress(offer.token, true)">{{ offer.selfName || 'Да' }}</button>
-          <button (click)="answerProgress(offer.token, false)">{{ offer.peerName || 'Нет' }}</button>
+          <button (click)="answerProgress(offer.token, true)">{{ offer.selfName }}</button>
+          <button (click)="answerProgress(offer.token, false)">{{ offer.peerName }}</button>
         </section>
       </div>
     }

@@ -106,10 +106,7 @@ struct OverlayService
     bool TryJoinConversation(uint32_t form) noexcept;
     void ConfirmMarkerTravel() noexcept;
     void SetTravelPreferences(bool npc, bool markers) noexcept { m_shareNpc = npc; m_shareMap = markers; }
-    void QueueProgress(bool quest, uint32_t form, uint32_t speaker, uint32_t session, const char* label, std::function<void()> apply,
-                       std::function<bool()> needed = {}, uint32_t subject = 0, uint32_t encounter = 0) noexcept;
     void QueueRewardChoice(uint32_t,const char*,std::string,std::string,std::function<void(bool)>,std::function<bool()>) noexcept;
-    bool IsPersonalQuest(uint32_t form) const noexcept;
     void ResetSessionProgress() noexcept;
     void AnswerProgress(uint32_t token, bool accept) noexcept;
     void AnswerCarriage(uint32_t rider, uint32_t trip, bool yes) noexcept;
@@ -140,24 +137,18 @@ private:
     entt::scoped_connection m_tradeConnection;
     void OnInteraction(const struct NotifyCoopInteraction&) noexcept;
     void UpdateInteraction() noexcept;
-    using ProgressKey = std::tuple<bool,uint32_t,uint32_t,uint32_t>;
-    struct PendingProgress {
-        ProgressKey Key;
-        uint32_t Token;
-        std::string Label;
-        struct Change { std::function<void()> Apply; std::function<bool()> Needed; };
-        std::vector<Change> Changes;
-        std::chrono::steady_clock::time_point Ready{};
-        std::string SelfName,PeerName;
-        std::function<void(bool)> RewardChoice;
+    struct PendingRewardChoice
+    {
+        uint32_t Form{},Token{};
+        std::string Label,SelfName,PeerName;
+        std::function<void(bool)> Choose;
+        std::function<bool()> Needed;
     };
-    std::deque<PendingProgress> m_progress;
-    std::map<ProgressKey,bool> m_progressAnswers;
-    std::map<uint32_t,ProgressKey> m_currentQuest;
+    std::deque<PendingRewardChoice> m_progress;
     uint32_t m_progressToken{};
     bool m_showingProgress{};
     struct FavorSettlement {
-        uint32_t Npc{}, Stages{};
+        uint32_t Npc{}, Instance{}, Stages{};
         bool Sent20{}, Sent200{};
         std::chrono::steady_clock::time_point Expires{};
     };

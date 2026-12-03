@@ -38,6 +38,7 @@
 #include <Messages/NotifySyncExperience.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
+#include <Structs/DialogueAnchor.h>
 #include <Messages/SubtitleRequest.h>
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
@@ -875,15 +876,33 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
     return "unknown reason";
 }
 
+static bool MatchesDialogueTarget(const DialogueAnchor& anchor, uint32_t serverId, const FormIdComponent* form) noexcept
+{
+    if (anchor.TargetEntity != UINT32_MAX && anchor.TargetEntity != serverId) return false;
+    if (anchor.TargetForm && (!form || anchor.TargetForm != form->Id)) return false;
+    return anchor.TargetEntity != UINT32_MAX || bool(anchor.TargetForm);
+}
+
+static bool CanDriveDialogue(World& world, entt::entity entity, Player& speaker,
+    const DialogueAnchor& anchor, const CellIdComponent& cell) noexcept
+{
+    if (anchor.Cell != cell.Cell || anchor.WorldSpace != cell.WorldSpaceId ||
+        !speaker.GetCharacter() || !cell.SamePresence(speaker.GetCellComponent())) return false;
+    const auto* actor = world.try_get<MovementComponent>(entity);
+    const auto* player = world.try_get<MovementComponent>(*speaker.GetCharacter());
+    return actor && player && glm::distance(actor->Position,player->Position)<=420.f &&
+        glm::distance(actor->Position,static_cast<const glm::vec3&>(anchor.Position))<=420.f;
+}
+
 bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aEntity, const uint32_t aExpectedOwnershipEpoch, const OwnershipTransferReason aReason) const noexcept
 {
     const uint32_t serverId = World::ToInteger(aEntity);
     const char* pReasonName = GetOwnershipTransferReasonName(aReason);
-    const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent, FormIdComponent>();
+    const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
     const auto it = view.find(aEntity);
     if (it == view.end())
     {
-        spdlog::debug("Rejected {} from player {:X} because actor {:X} is unavailable or temporary", pReasonName, apPlayer->GetId(), serverId);
+        spdlog::debug("Rejected {} from player {:X} because actor {:X} is unavailable", pReasonName, apPlayer->GetId(), serverId);
         return false;
     }
 
@@ -914,10 +933,11 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
         return reject("the actor is out of range");
 
     auto& partyService = m_world.GetPartyService();
-    const auto key = view.get<FormIdComponent>(*it).Id.LogFormat();
+    const auto* form = m_world.try_get<FormIdComponent>(*it);
+    const auto key = form ? form->Id.LogFormat() : 0;
     if (!CampaignAccess::RestoreFollowers(m_world)) return false;
     const auto& followers = partyService.Followers();
-    const auto follower = followers.find(key);
+    const auto follower = form ? followers.find(key) : followers.end();
     if (follower != followers.end() &&
         (follower->second.Confirmed || follower->second.Expires > std::chrono::steady_clock::now()))
         return !follower->second.Detached && follower->second.Owner == apPlayer->GetId();
@@ -929,7 +949,7 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
         return reject("the current owner is not in the party");
 
     std::optional<uint32_t> preferredOwner;
-    if (!preferredOwner)
+    if (form)
         for (const auto& [challenger, fight] : pParty->Brawls)
             if (fight.Anchor.TargetForm.LogFormat() == key && fight.Expires > std::chrono::steady_clock::now())
                 preferredOwner = challenger;
@@ -942,17 +962,16 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
         if (talk==pParty->Talks.end() || talk->second.Closed ||
             talk->second.Expires<=std::chrono::steady_clock::now()) return false;
         const auto& anchor=talk->second.Anchor;
-        if (anchor.TargetForm.LogFormat()!=key || (anchor.TargetEntity!=UINT32_MAX && anchor.TargetEntity!=serverId) ||
-            anchor.Cell!=cellIdComponent.Cell || anchor.WorldSpace!=cellIdComponent.WorldSpaceId ||
-            !speaker->GetCharacter() || !cellIdComponent.SamePresence(speaker->GetCellComponent())) return false;
-        const auto* actor=m_world.try_get<MovementComponent>(aEntity);
-        const auto* player=m_world.try_get<MovementComponent>(*speaker->GetCharacter());
-        return actor && player && glm::distance(actor->Position,player->Position)<=420.f &&
-            glm::distance(actor->Position,static_cast<const glm::vec3&>(anchor.Position))<=420.f;
+        return MatchesDialogueTarget(anchor,serverId,form) &&
+            CanDriveDialogue(m_world,aEntity,*speaker,anchor,cellIdComponent);
     };
     if (dialogueOwner(pCurrentOwner)) return false;
     if (dialogueOwner(apPlayer)) return true;
-    return aReason != OwnershipTransferReason::PartyInteraction && partyService.IsPlayerLeader(apPlayer);
+    if (ownerComponent.RetainAfterDialogue && !characterComponent.IsDead() &&
+        pCurrentOwner->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
+        return reject("the last speaker can still simulate the actor");
+    return (form || ownerComponent.RetainAfterDialogue) &&
+        aReason != OwnershipTransferReason::PartyInteraction && partyService.IsPlayerLeader(apPlayer);
 }
 
 void CharacterService::AssignInteractionOwner(Player* player, const GameId& npc) const noexcept
@@ -973,6 +992,39 @@ void CharacterService::AssignInteractionOwner(Player* player, const GameId& npc)
             TransferOwnership(player, entity, OwnershipTransferReason::PartyInteraction);
         break;
     }
+}
+
+void CharacterService::AssignDialogueOwner(Player* speaker, const DialogueAnchor& anchor) const noexcept
+{
+    if (!speaker || !speaker->GetCharacter()) return;
+    auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
+    const auto assign = [&](entt::entity entity)
+    {
+        auto& owner = view.get<OwnerComponent>(entity);
+        const auto& character = view.get<CharacterComponent>(entity);
+        if (character.IsPlayer() || character.IsMount() || character.IsDead() ||
+            !MatchesDialogueTarget(anchor,World::ToInteger(entity),m_world.try_get<FormIdComponent>(entity)) ||
+            !CanDriveDialogue(m_world,entity,*speaker,anchor,view.get<CellIdComponent>(entity))) return;
+        if (owner.GetOwner()==speaker ||
+            (std::find(owner.InvalidOwners.begin(),owner.InvalidOwners.end(),speaker)==owner.InvalidOwners.end() &&
+                CanClaimOwnership(speaker,entity,owner.OwnershipEpoch,OwnershipTransferReason::PartyInteraction) &&
+                TransferOwnership(speaker,entity,OwnershipTransferReason::PartyInteraction)))
+            owner.RetainAfterDialogue = true;
+    };
+    if (anchor.TargetEntity != UINT32_MAX)
+    {
+        const auto target = static_cast<entt::entity>(anchor.TargetEntity);
+        if (view.contains(target)) assign(target);
+        return;
+    }
+    if (!anchor.TargetForm) return;
+    for (auto entity : m_world.view<FormIdComponent, OwnerComponent, CharacterComponent, CellIdComponent>())
+        if (MatchesDialogueTarget(anchor,World::ToInteger(entity),m_world.try_get<FormIdComponent>(entity)) &&
+            CanDriveDialogue(m_world,entity,*speaker,anchor,view.get<CellIdComponent>(entity)))
+        {
+            assign(entity);
+            break;
+        }
 }
 
 bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aEntity, const OwnershipTransferReason aReason, const bool aResetInvalidOwners) const noexcept

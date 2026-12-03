@@ -785,7 +785,7 @@ bool LiveReward(World& world,const KeywordObservation& r,const CampaignIdentity:
     // quest items and more complex script paths are not redistributed.
     return player&&q&&q->currentInstanceID==r.Instance&&q->IsStageReached(r.Key.Stage)&&
         (q->flags&TESQuest::Completed)&&!(q->flags&TESQuest::Failed)&&
-        !world.GetOverlayService().IsPersonalQuest(r.Quest)&&HasRewardKeyword(item)&&CleanReward(*player,item);
+        HasRewardKeyword(item)&&CleanReward(*player,item);
 }
 void RememberKeywordReward(uint32_t questId,uint16_t stage,uint32_t instance,uint32_t itemId,
                            uint64_t epoch,uint64_t version)
@@ -800,7 +800,7 @@ void RememberKeywordReward(uint32_t questId,uint16_t stage,uint32_t instance,uin
     if (!identity||!q||!item||!player||q->currentInstanceID!=instance||
         !(q->flags&TESQuest::RunOnce)||(q->flags&TESQuest::AllowRepeatStages)||
         q->GetStageItemCount(stage)!=1||QuestService::IsNonSyncableQuest(q)||
-        world.GetOverlayService().IsPersonalQuest(questId)||!HasRewardKeyword(item)||!CleanReward(*player,item)) return;
+        !HasRewardKeyword(item)||!CleanReward(*player,item)) return;
     KR::Key key{StablePickupKey(questId),StablePickupKey(itemId),stage};
     if (key.Quest.empty()||key.Item.empty()) return;
     const auto encoded=key.Encode();
@@ -942,7 +942,7 @@ std::optional<DeferredQuestPickup> DescribeQuestPickup(World& world,TESObjectREF
     auto* quest=Cast<TESQuest>(TESForm::GetById(questId));
     if (!quest||quest->IsStopped()||!(quest->flags&TESQuest::RunOnce)||
         (quest->flags&(TESQuest::Failed|TESQuest::Completed|TESQuest::AllowRepeatStages))||
-        QuestService::IsNonSyncableQuest(quest)||world.GetOverlayService().IsPersonalQuest(questId)) return {};
+        QuestService::IsNonSyncableQuest(quest)) return {};
     bool objective=false;
     for (const auto& entry:player->objectives)
         if (entry.instance&&entry.instance->quest==quest) {objective=true;break;}
@@ -1376,7 +1376,6 @@ void ResolveQuestTurnIn(World& world,uint64_t nonce,bool permitted,uint64_t char
     auto* quest=Cast<TESQuest>(TESForm::GetById(pending.QuestForm));
     const auto item=FindSharedTurnIn(pending.QuestForm,pending.BaseForm);
     if (!quest||quest->currentInstanceID!=pending.Instance||!item||item->Consumed||
-        world.GetOverlayService().IsPersonalQuest(pending.QuestForm)||
         QuestPickupPermit::Claim{item->Quest,item->Reference,item->Item,item->Alias}.Encode()!=pending.Claim.Encode()||
         !CanUseSharedTurnIn(world,*item,pending.QuestForm,pending.BaseForm,character)) return;
     auto* menu=MenuTopicManager::Get();
@@ -1422,8 +1421,7 @@ void RestoreOwnQuestPickups(World& world,const CampaignJournal::Journal& journal
         const auto questId=LocalQuestForm(item.Quest),referenceId=LocalQuestForm(item.Reference),baseId=LocalQuestForm(item.Item);
         if (!questId||!referenceId||!baseId) continue;
         auto* quest=Cast<TESQuest>(TESForm::GetById(questId));
-        if (!quest||QuestService::IsNonSyncableQuest(quest)||
-            world.GetOverlayService().IsPersonalQuest(questId)) continue;
+        if (!quest||QuestService::IsNonSyncableQuest(quest)) continue;
         if (reconcile)
         {
             // Consume the recorded exact stack as soon as the authoritative
@@ -1523,8 +1521,7 @@ void ReconcileRepeatStarts(World& world,const CampaignJournal::Journal& journal,
         const auto id=LocalQuestForm(key);
         auto* quest=id?Cast<TESQuest>(TESForm::GetById(id)):nullptr;
         if (!quest||QuestService::IsNonSyncableQuest(quest)||
-            (quest->flags&(TESQuest::RunOnce|TESQuest::Failed|TESQuest::AllowRepeatStages))||
-            world.GetOverlayService().IsPersonalQuest(id)) continue;
+            (quest->flags&(TESQuest::RunOnce|TESQuest::Failed|TESQuest::AllowRepeatStages))) continue;
         const auto instance=quest->currentInstanceID;
         auto pending=repeatJoins.find(id);
         if (pending!=repeatJoins.end()&&QuestRunMember::Bound(run.Members,character,pending->second.Run,instance))
@@ -1607,7 +1604,6 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
         const auto id=mod->GetFormId(form->Local);
         auto* quest=Cast<TESQuest>(TESForm::GetById(id));
         if (!quest||QuestService::IsNonSyncableQuest(quest)||
-            world.GetOverlayService().IsPersonalQuest(id)||
             (quest->flags&TESQuest::Failed)||!canDispatch(id,quest->currentInstanceID)) continue;
         const bool sharedStart=latest.CanRestoreStart(character)&&
             (quest->flags&TESQuest::RunOnce)&&
@@ -1792,7 +1788,7 @@ bool DeferSharedQuestTurnIn(uint32_t questId,uint32_t baseId,uint32_t npc,uint32
     {
         auto& world=World::Get();
         if (!questDialogueThread||!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
-            world.IsLoadingSave()||!SaveWorldReady()||world.GetOverlayService().IsPersonalQuest(questId)) return false;
+            world.IsLoadingSave()||!SaveWorldReady()) return false;
         const auto identity=CampaignAccess::Current(world);
         if (!identity) return false;
         auto* quest=Cast<TESQuest>(TESForm::GetById(questId));

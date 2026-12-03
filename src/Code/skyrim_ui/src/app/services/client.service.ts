@@ -40,7 +40,7 @@ export class ClientService implements OnDestroy {
   /** Opening/close menu change. */
   public readonly syncRange = new BehaviorSubject<Record<number, boolean>>({});
   public readonly observerMode = new BehaviorSubject(false);
-  public readonly progressOffer = new BehaviorSubject<{token: number; label: string; selfName?: string; peerName?: string} | null>(null);
+  public readonly progressOffer = new BehaviorSubject<{token: number; label: string; selfName: string; peerName: string} | null>(null);
   readonly homeChestHud = new BehaviorSubject<{phase:number;session:number;hover:number} | null>(null);
   readonly trade = new BehaviorSubject<{session: number; name: string; open: boolean;
     pocket: {id: number; name: string; count: number}[]; buffer: {id: number; name: string; count: number}[]} | null>(null);
@@ -157,7 +157,9 @@ export class ClientService implements OnDestroy {
     skyrimtogether.on('peerRange', (id, near) => this.zone.run(() =>
       this.syncRange.next({ ...this.syncRange.value, [id]: near })));
     skyrimtogether.on('observerMode', watch => this.zone.run(() => this.observerMode.next(watch)));
-    skyrimtogether.on('offerProgress', (token, label, selfName, peerName) => this.zone.run(() => this.progressOffer.next({token, label, selfName, peerName})));
+    skyrimtogether.on('offerProgress', (token, label, selfName, peerName) => {
+      if (selfName && peerName) this.zone.run(() => this.progressOffer.next({token, label, selfName, peerName}));
+    });
     skyrimtogether.on('hideProgress', () => this.zone.run(() => this.progressOffer.next(null)));
     skyrimtogether.on('rescueReturn', visible => this.zone.run(() => this.rescueReturn.next(visible)));
     skyrimtogether.on('partyTrade', (session,name,open,pocket,buffer) => this.zone.run(() => {

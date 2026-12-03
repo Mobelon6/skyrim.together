@@ -514,6 +514,11 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     }
 
     auto* pPlayer = acMessage.pPlayer;
+    const auto rejected = [&](const char* reason)
+    {
+        spdlog::info("STM quest trace {:X}: server rejected player {}, stage {}, status {}, objective {}, physical {}, reason {}",
+            message.Id.LogFormat(),pPlayer->GetId(),message.Stage,message.Status,message.JournalObjective,message.PhysicalStage,reason);
+    };
 
     auto& questComponent = pPlayer->GetQuestLogComponent();
     auto& entries = questComponent.QuestContent.Entries;
@@ -529,7 +534,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     PartyService::Party* pParty = m_world.GetPartyService().GetPlayerParty(pPlayer);
     const PartyService::Party::Conversation* participants = nullptr;
     const std::string targets(message.Targets.data(),message.Targets.size());
-    if (!ValidQuestTargets(targets)|| (message.PhysicalStage&&message.Status!=RequestQuestUpdate::StageUpdate)) return;
+    if (!ValidQuestTargets(targets)|| (message.PhysicalStage&&message.Status!=RequestQuestUpdate::StageUpdate))
+    {rejected("invalid target scope or physical status");return;}
     notify.Targets=message.Targets;
     // A replay-created native instance can attach only to the generation it
     // was started for. A stale attachment must never create a new run.
@@ -633,13 +639,16 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // stages even when the fragment has already removed its objective.
         const bool progression=message.Status==RequestQuestUpdate::StageUpdate ||
             message.Status==RequestQuestUpdate::Started;
+        const bool witnessedObjective=notify.ClientQuestType==6 && message.JournalObjective &&
+            (message.Status==RequestQuestUpdate::Started ||
+                (message.Status==RequestQuestUpdate::StageUpdate && message.Stage));
         const bool sharedOneShot=CampaignAccess::Authority().State()==CampaignReplication::Link::Mode::Ready &&
-            !message.BindInstance && targets.empty() && (knownSharedQuest ||
-                (notify.ClientQuestType==6 && progression && message.Stage && message.JournalObjective));
-        if ((inTalk || inFight) && !sharedOneShot) return;
+            !message.BindInstance && targets.empty() && (knownSharedQuest || witnessedObjective);
+        if ((inTalk || inFight) && !sharedOneShot) {rejected("unconfirmed miscellaneous quest during encounter");return;}
         if (!sharedOneShot && !bEnableMiscQuestSync &&
             !(message.JournalObjective && progression) && !knownRepeatStart &&
-            !(knownSharedQuest && message.Status == RequestQuestUpdate::Stopped)) return;
+            !(knownSharedQuest && message.Status == RequestQuestUpdate::Stopped))
+        {rejected("no evidence of a shared miscellaneous objective");return;}
     }
 
     if (message.Status == RequestQuestUpdate::Started || message.Status == RequestQuestUpdate::StageUpdate)
@@ -704,7 +713,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if (durable)
         {
             key = QuestKey(m_world, message.Id);
-            if (!character || !RestoreQuestRun(authority.Journal, key, run,targets)) return;
+            if (!character || !RestoreQuestRun(authority.Journal, key, run,targets))
+            {rejected("quest history or campaign participant unavailable");return;}
         }
         else if (authority.State() != Mode::Disabled)
             return;
@@ -716,7 +726,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if (message.ExpectedRun&&(!bind||run.Stopped||run.Generation!=message.ExpectedRun||
             !QuestRunMember::Bound(run.Members,character,run.Generation,message.Instance))) return;
         if (bind&&!QuestRunMember::Admit(run.Members,character,run.Generation,message.Instance,
-            run.Stopped,start,stage,!targets.empty()&&run.Targets!=targets,!targets.empty())) return;
+            run.Stopped,start,stage,!targets.empty()&&run.Targets!=targets,!targets.empty()))
+        {rejected("native instance not admitted for this run");return;}
         // Validate the next run before accepting its ordinary live row or
         // committing a protected row. The background writer preserves order.
         auto next = run;
@@ -764,6 +775,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if (durable && notify.ClientQuestType==6)
             spdlog::info("STM campaign quest {:X}: accepted status {}, stage {}, run {}, physical {}",
                 message.Id.LogFormat(),notify.Status,notify.Stage,run.Generation,message.PhysicalStage);
+        if (durable)
+            spdlog::info("STM quest trace {:X}: accepted player {}, status {}, stage {}, run {}, physical {}, journal revision {}",
+                message.Id.LogFormat(),pPlayer->GetId(),notify.Status,notify.Stage,run.Generation,
+                message.PhysicalStage,authority.Journal.Current().Revision);
         // Do not force-stop a listener while its native completion fragments are pending.
         // Confirmed history is replayed through the existing quest consent handler.
         if (completed) return;
