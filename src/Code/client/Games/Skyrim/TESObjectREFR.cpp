@@ -1073,10 +1073,27 @@ bool TP_MAKE_THISCALL(HookPlayAnimation, void, uint32_t auiStackID, TESObjectREF
     return TiltedPhoques::ThisCall(RealPlayAnimation, apThis, auiStackID, apSelf, apEventName);
 }
 
+static bool IsLegacyHomeExit(TESObjectREFR* door, TESObjectREFR* player) noexcept
+{
+    if (!door || !player || !door->baseForm || door->baseForm->formType!=FormType::Door ||
+        !HomeInstance::ProjectionForm(door->formID)) return false;
+    const auto* cell=player->GetParentCellEx();
+    if (!cell || !HomeInstance::ProjectionForm(cell->formID) || door->GetParentCellEx()!=cell) return false;
+
+    // The historical generator wrote XTEL only for exits to an original door.
+    // Let Skyrim resolve the exit, even when the destination cell is unloaded.
+    const auto* extra=door->GetExtraDataList();
+    return extra && extra->GetByType(ExtraDataType::Teleport);
+}
+
 bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, uint8_t aUnk1, TESBoundObject* apObjectToGet, int32_t aCount, char aDefaultProcessing)
 {
     if (NativeTrade::IsProxy(apThis)) return false;
     if (HomeActorProtection::Resident(apThis)) return false;
+    if (apActivator && apActivator==PlayerCharacter::Get() &&
+        !ScopedActivateOverride::IsOverriden() && !ScopedInventoryOverride::IsOverriden() &&
+        IsLegacyHomeExit(apThis,apActivator))
+        return TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
     if (HomePlacementClient::LegacyBlocked(apThis) && !HomePlacementClient::Tracked(apThis)) return false;
     if (HomePlacementClient::Tracked(apThis))
     {
