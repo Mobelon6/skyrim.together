@@ -129,10 +129,12 @@ bodies=bodies.replace('it.value()', 'it->second').replace('deferred.value()', 'd
 # Q-11: join the actual server transitions, disk journal, client history
 # parser and native stage adapter in the existing scene simulator.
 branch_server=(extract('server/Services/QuestService.cpp','bool ValidQuestTargets(', 'std::string QuestKey(')
-    +extract('server/Services/QuestService.cpp','bool RestoreQuestRun(', 'bool CanRecordQuestPickup('))
+    +extract('server/Services/QuestService.cpp','bool RestoreQuestRun(', 'bool CanRecordQuestPickup(')
+    +extract('server/Services/QuestService.cpp','bool RecordPhysicalStage(', 'void QuestService::OnQuestChanges('))
 branch_history=extract('client/Services/Generic/QuestJournal.cpp','struct QuestReplayState','struct QuestPickup')
 run('actual client quest handlers with simulated Skyrim scenes',headers+'''
 #include <CampaignJournal.h>
+#include <QuestPhysicalStage.h>
 #include <QuestRunMember.h>
 #include <TradeProperties.h>
 #include <filesystem>
@@ -214,7 +216,7 @@ BSTEventResult OnEvent(const TESQuestStageItemDoneEvent*,const EventDispatcher<T
 };
 void FlushPhysicalQuestStages(World&){}
 unsigned physicalDone{},physicalEpochRefreshes{};
-void FinishPhysicalQuestStage(World&,uint32_t,uint16_t){++physicalDone;}
+void FinishPhysicalQuestStage(World&,uint32_t,uint32_t,uint16_t){++physicalDone;}
 void ClearPhysicalQuestStages(){}
 void RefreshPhysicalEpoch(){++physicalEpochRefreshes;}
 using HeldStages=QuestService::HeldStages;
@@ -450,6 +452,24 @@ int main(int argc,char** argv){
             service.OnUpdate({});
         }
     };
+    const auto barrierPath=dir/"local-stage";
+    CampaignJournal::Journal first,reopenedBarrier;
+    assert(first.Open(barrierPath,71,"profile",true));
+    assert(publish(first,101,10,NotifyQuestUpdate::Started));
+    QuestRun local;
+    assert(RestoreQuestRun(first,key,local));
+    NotifyQuestUpdate localEvent{2,40,NotifyQuestUpdate::StageUpdate,6};
+    assert(AdvanceQuestRun(local,localEvent));
+    assert(StoreQuestRun(first,key,101,local,localEvent,std::nullopt,false,false,true));
+    assert(reopenedBarrier.Open(barrierPath,71,"profile",false));
+    assert(RestoreQuestRun(reopenedBarrier,key,local)&&local.Stages.contains(40));
+    assert(HasPhysicalStages(reopenedBarrier,key,1));
+    const auto beforeReceipt=reopenedBarrier.Current();
+    assert(RecordPhysicalStage(reopenedBarrier,key,1,40,101,true)&&reopenedBarrier.Current()==beforeReceipt);
+    assert(RecordPhysicalStage(reopenedBarrier,key,1,40,202));
+    const auto barrierRecords=QuestPhysicalStage::Read(reopenedBarrier.Operations());
+    assert(barrierRecords);
+    assert(!QuestPhysicalStage::Blocks(QuestPhysicalStage::Find(*barrierRecords,key,1,40),202,true,false));
     // Two author roles x two valid branches, same ordered journal format.
     unsigned scenario=0;
     for(uint64_t author:{101u,202u}) for(uint16_t chosen:{30u,40u}){
@@ -553,6 +573,7 @@ int main(){
 
 history=extract('client/Services/Generic/QuestJournal.cpp','struct QuestReplayState','struct QuestPickup')
 run('active quest catch-up from existing campaign history',headers+'''
+#include <QuestPhysicalStage.h>
 #include <QuestRunMember.h>
 #include <sstream>
 namespace CampaignJournal {struct Operation{std::string Id,Kind,Payload;};}
@@ -646,7 +667,7 @@ struct NotifyQuestUpdate{
  uint32_t SharedRun{},Speaker{},ExpectedInstance{};bool CheckInstance{};std::string Targets;
 };
 struct RequestQuestUpdate{
- enum {StageUpdate,Started,Stopped};GameId Id{};uint16_t Stage{};uint8_t ClientQuestType{},Status{};
+ enum {StageUpdate,Started,Stopped,LocalStageReached};GameId Id{};uint16_t Stage{};uint8_t ClientQuestType{},Status{};
  bool BindInstance{};uint32_t Instance{},ExpectedRun{};std::string Targets;
 };
 struct ScopedQuestOverride{};
@@ -661,6 +682,7 @@ struct TESQuest:TESForm{
  bool EnsureQuestStarted(bool& success,bool force){assert(!force);++starts;stopped=false;++currentInstanceID;success=true;reached={0};currentStage=0;return true;}
  bool IsStopped()const{return stopped;}
  bool IsStageReached(uint16_t s)const{return reached.contains(s);}
+ bool IsStageDone(uint16_t s)const{return reached.contains(s);}
 } quest;
 TESForm* TESForm::GetById(uint32_t id){return id==2?&quest:nullptr;}
 template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
@@ -720,6 +742,19 @@ int main(){
     journal.rows.push_back({"arrival","quest-physical-stage-v1",QuestPhysicalStage::Payload(key,1,40,202)});
     quest.reached.erase(40);assert(plan().empty()); // old ESS overrides historical receipt
     journal.rows.pop_back();journal.rows.pop_back();
+    journal.rows[1].Kind=std::string(QuestPhysicalStage::LocalProgressKind);
+    assert(plan().empty()&&world.transport.sent.empty()); // the partner has not passed it locally
+    quest.reached.insert(40);physicalPending=true;
+    assert(plan().empty()&&world.transport.sent.empty()); // do not certify a running local fragment
+    physicalPending=false;
+    assert(plan().empty()&&world.transport.sent.size()==1);
+    const auto& receipt=world.transport.sent.back();
+    assert(receipt.Status==RequestQuestUpdate::LocalStageReached&&receipt.Stage==40&&receipt.ExpectedRun==1&&!receipt.BindInstance);
+    journal.rows.push_back({"arrival",std::string(QuestPhysicalStage::LocalAttainmentKind),QuestPhysicalStage::Payload(key,1,40,202)});
+    stages=plan();assert(stages.size()==1&&stages[0].Stage==20);
+    quest.reached.erase(40);assert(plan().empty()); // both had passed it, but this ESS predates it
+    world.transport.sent.clear();
+    journal.rows.pop_back();journal.rows[1].Kind="quest-progress-v1";
     quest.reached.insert(40);stages=plan();assert(stages.size()==1&&stages[0].Stage==20);
     busy=true;assert(plan().empty());busy=false;
     quest.reached.insert(20);assert(plan().empty());
@@ -1924,18 +1959,26 @@ struct Row{std::string Kind,Payload;};
 int main(){
  using namespace QuestPhysicalStage;
  Observation o{2};o.Seen(Effect::Geometry);o.Done();
- assert(o.Remaining==1&&o.Individual());
- o.Seen(Effect::PlayerTravel);o.Done();assert(!o.Remaining&&!o.Individual());
- Observation n{1};n.Done();assert(!n.Individual());
+ assert(o.Remaining==1&&o.Classify()==Disposition::Unconfirmed);
+ o.Seen(Effect::PlayerTravel);o.Done();assert(o.Classify()==Disposition::Shared);
+ Observation n{1};n.Seen(Effect::Geometry);n.Done();assert(n.Classify()==Disposition::Physical);
  std::vector<Row> rows{{"quest-progress-v1","irrelevant"},{"quest-physical-stage-v1","quest 1 40 101"}};
  auto r=Read(rows);assert(r&&Any(*r,"quest",1)&&!Any(*r,"quest",2));
- assert(Has(*r,"quest",1,40)&&!Has(*r,"quest",1,20));
- assert(Reached(*r,"quest",1,40,101)&&!Reached(*r,"quest",1,40,202));
- assert(Blocks(*r,"quest",1,40,false,false)&&Blocks(*r,"quest",1,40,true,true));
- assert(!Blocks(*r,"quest",1,40,true,false)&&!Blocks(*r,"quest",2,40,false,false));
- rows.push_back({"quest-physical-stage-v1",Payload("quest",1,40,202)});
- r=Read(rows);assert(r&&Reached(*r,"quest",1,40,202));
- assert(Blocks(*r,"quest",1,40,false,false));
+ auto* physical=Find(*r,"quest",1,40);
+ assert(physical&&physical->Participants.contains(101)&&!physical->RequiresBoth&&!Find(*r,"quest",1,20));
+ assert(Blocks(physical,202,false,false)&&Blocks(physical,202,true,true));
+ assert(!Blocks(physical,202,true,false)&&!Blocks(nullptr,202,false,false));
+ const std::string scope=QuestRunMember::ScopeKey("quest","2:r:616263.1;");
+ rows.push_back({std::string(LocalProgressKind),"quest~ 1 0 42 6 101 2:r:616263.1; @1"});
+ rows.push_back({std::string(LocalAttainmentKind),Payload(scope,1,42,101)});
+ r=Read(rows);assert(r);
+ auto* local=Find(*r,scope,1,42);
+ assert(local&&local->RequiresBoth&&Blocks(local,101,true,false)); // duplicate cannot release it
+ assert(!Find(*r,"quest",1,42)&&!Find(*r,scope,2,42));
+ rows.push_back({std::string(LocalAttainmentKind),Payload(scope,1,42,202)});
+ r=Read(rows);assert(r);local=Find(*r,scope,1,42);
+ assert(local&&!Blocks(local,101,true,false)&&!Blocks(local,202,true,false));
+ assert(Blocks(local,202,false,false)&&Blocks(local,303,true,false));
  rows.push_back({"quest-physical-stage-v1","quest 1 99999 101"});
  assert(!Read(rows));
 }
@@ -1943,12 +1986,12 @@ int main(){
 physical_native=(code/'client/Games/Misc/BSScript.cpp').read_text()
 assert 'caller=caller->Previous' in physical_native and 'ObserveQuestPhysicalEffect(physical->Form' in physical_native
 physical_client=(code/'client/Services/Generic/QuestService.cpp').read_text()
-assert 'FinishPhysicalQuestStage(m_world,questFormId,stage)' in physical_client
+assert 'FinishPhysicalQuestStage(m_world,questFormId,*instance,stage)' in physical_client
 assert 'QueuePhysicalQuestProgress(m_world,formId,instance,std::move(update),itemCount)' in physical_client
 assert 'if(quest->GetStageItemCount(message.Stage)&&!classifiedStages.contains(key)) return;' in physical_client
 physical_server=(code/'server/Services/QuestService.cpp').read_text()
 assert physical_server.index('!RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)')<physical_server.index('if (durable && !StoreQuestRun(authority.Journal, key, character, next')
-assert 'if(durable&&HasPhysicalStages(authority.Journal,key,run.Generation)) return;' in physical_server
+assert 'if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;' in physical_server
 assert 'SubmitObservedQuestStage(m_world,' in (code/'client/Services/Generic/InventoryService.cpp').read_text()
 print('PASS Q-14 marker before stage, journal planner barrier, native source and alternate report wiring',flush=True)
 
@@ -1961,7 +2004,7 @@ struct RequestQuestUpdate {
  enum {StageUpdate,Started,Stopped};
  uint8_t Status=Started,ClientQuestType=6;
  uint16_t Stage{};
- bool PhysicalStage{},JournalObjective{},BindInstance{};
+ bool PhysicalStage{},UnconfirmedStage{},JournalObjective{},BindInstance{};
  std::string Targets;
 };
 struct TESForm{static TESForm* GetById(uint32_t);};
@@ -1996,7 +2039,7 @@ int main(){
  assert(sent.size()==1&&!sent[0].JournalObjective);
  QueuePhysicalQuestProgress(world,2,17,stage,1);
  assert(sent.size()==1);
- objective=true;world.transport.block=true;FinishPhysicalQuestStage(world,2,10);
+ objective=true;world.transport.block=true;FinishPhysicalQuestStage(world,2,17,10);
  assert(sent.size()==1);
  world.transport.block=false;FlushPhysicalQuestStages(world);
  assert(sent.size()==3&&sent[1].Status==RequestQuestUpdate::Started&&sent[1].JournalObjective&&sent[1].Stage==0);
@@ -2011,6 +2054,16 @@ int main(){
  ++epoch;objective=true;
  QueuePhysicalQuestProgress(world,2,18,stage,0);
  assert(sent.size()==2&&sent.back().Status==RequestQuestUpdate::StageUpdate);
+ sent.clear();stage.Stage=11;
+ QueuePhysicalQuestProgress(world,2,18,stage,2);
+ FinishPhysicalQuestStage(world,2,17,11);
+ assert(outgoingStages.at(2).front().Evidence.Remaining==2);
+ assert(sent.empty());
+ outgoingStages.at(2).front().Deadline={};
+ FlushPhysicalQuestStages(world);
+ assert(sent.size()==1&&sent[0].UnconfirmedStage&&!sent[0].PhysicalStage);
+ QueuePhysicalQuestProgress(world,2,18,stage,2);
+ assert(sent.size()==2&&sent[1].UnconfirmedStage); // a report can be retried without losing its disposition
 }
 ''',['-I'+str(code/'common')])
 

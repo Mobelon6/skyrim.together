@@ -1,5 +1,6 @@
 #pragma once
 #include <CampaignJournal.h>
+#include <QuestPhysicalStage.h>
 #include <TradeProperties.h>
 #include <set>
 #include <map>
@@ -43,14 +44,14 @@ inline uint64_t StageSource(const std::vector<CampaignJournal::Operation>& ops,c
     uint64_t source{};
     for (const auto& op:ops)
     {
-        if (op.Kind!="quest-progress-v1"&&op.Kind!="quest-completed-v1"&&op.Kind!="quest-binding-v1") continue;
+        if (!QuestPhysicalStage::IsProgress(op.Kind)&&op.Kind!="quest-completed-v1"&&op.Kind!="quest-binding-v1") continue;
         std::istringstream in(op.Payload);std::string form,extra;
         uint32_t run{},status{},stage{},type{};uint64_t who{};
         if (!(in>>form)) continue;
         if (form==k.Quest+"~") return 0;
         if (form!=k.Quest) continue;
         if (!(in>>run>>status>>stage>>type>>who)||run!=1||!who||in>>extra) return 0;
-        if (op.Kind=="quest-progress-v1"&&status==0&&stage==k.Stage)
+        if (QuestPhysicalStage::IsProgress(op.Kind)&&status==0&&stage==k.Stage)
         {
             if (source&&source!=who) return 0;
             source=who;

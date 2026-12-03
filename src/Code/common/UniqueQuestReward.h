@@ -1,5 +1,6 @@
 #pragma once
 #include <CampaignJournal.h>
+#include <QuestPhysicalStage.h>
 #include <TradeProperties.h>
 #include <cstdint>
 #include <optional>
@@ -38,7 +39,7 @@ inline uint64_t StageSource(const std::vector<CampaignJournal::Operation>& ops,c
     const auto key=TradeProperties::FormKey{"skyrim.esm",entry.Quest}.Encode();
     for (const auto& op:ops)
     {
-        if (op.Kind!="quest-progress-v1") continue;
+        if (!QuestPhysicalStage::IsProgress(op.Kind)) continue;
         std::istringstream row(op.Payload);
         std::string form;uint32_t run{},status{},stage{},type{};uint64_t source{};
         if (row>>form>>run>>status>>stage>>type>>source)
@@ -50,7 +51,7 @@ inline bool KnownQuest(const std::vector<CampaignJournal::Operation>& ops,uint32
 {
     const auto prefix=TradeProperties::FormKey{"skyrim.esm",quest}.Encode()+" 1 ";
     for (const auto& op:ops)
-        if (op.Kind=="quest-progress-v1"&&op.Payload.starts_with(prefix)) return true;
+        if (QuestPhysicalStage::IsProgress(op.Kind)&&op.Payload.starts_with(prefix)) return true;
     return false;
 }
 struct State {uint32_t Item{};uint64_t Source{},Recipient{};};

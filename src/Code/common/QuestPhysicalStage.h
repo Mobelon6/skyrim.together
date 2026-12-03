@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <optional>
+#include <QuestRunMember.h>
 
 namespace QuestPhysicalStage
 {
@@ -13,6 +14,7 @@ namespace QuestPhysicalStage
 // Player movement takes precedence over geometry in the same stage so a
 // mandatory shared travel scene is still executed natively by both.
 enum class Effect : uint8_t { None, Geometry, PlayerTravel };
+enum class Disposition : uint8_t { Shared, Physical, Unconfirmed };
 struct Observation
 {
     uint32_t Remaining{};
@@ -23,12 +25,23 @@ struct Observation
         Travel|=effect==Effect::PlayerTravel;
     }
     void Done(){if(Remaining) --Remaining;}
-    bool Individual() const {return Geometry&&!Travel;}
+    Disposition Classify() const
+    {
+        if (Remaining) return Disposition::Unconfirmed;
+        return Geometry&&!Travel ? Disposition::Physical : Disposition::Shared;
+    }
 };
-// Stable generation/stage and authenticated character. Separate marker rows
-// leave old quest-progress rows and the existing reward/readers unchanged.
-using Members=std::set<uint64_t>;
-using Stages=std::map<uint16_t,Members>;
+inline constexpr std::string_view LocalProgressKind = "quest-local-progress-v1";
+inline constexpr std::string_view LocalAttainmentKind = "quest-local-stage-v1";
+inline bool IsProgress(std::string_view kind)
+{return kind=="quest-progress-v1"||kind==LocalProgressKind;}
+
+struct Stage
+{
+    std::set<uint64_t> Participants;
+    bool RequiresBoth{};
+};
+using Stages=std::map<uint16_t,Stage>;
 using Records=std::map<std::pair<std::string,uint32_t>,Stages>;
 template<class Operations>
 std::optional<Records> Read(const Operations& ops)
@@ -36,32 +49,46 @@ std::optional<Records> Read(const Operations& ops)
     Records records;
     for(const auto& op:ops)
     {
-        if(op.Kind!="quest-physical-stage-v1") continue;
+        const bool localProgress=op.Kind==LocalProgressKind;
+        const bool localAttainment=op.Kind==LocalAttainmentKind;
+        if(!localProgress&&!localAttainment&&op.Kind!="quest-physical-stage-v1") continue;
         std::istringstream row(op.Payload);
-        std::string key,extra;uint32_t run{},stage{};uint64_t who{};
-        if(!(row>>key>>run>>stage>>who)||key.empty()||key.size()>256||
-            !run||stage>UINT16_MAX||!who||row>>extra) return {};
-        records[{key,run}][static_cast<uint16_t>(stage)].insert(who);
+        std::string key,extra;
+        uint32_t run{},stage{};
+        uint64_t who{};
+        if(!(row>>key>>run)||key.empty()||key.size()>3072||!run) return {};
+        if(localProgress)
+        {
+            uint32_t status{},type{};
+            std::string targets;
+            std::optional<uint32_t> instance;
+            if(!(row>>status>>stage>>type>>who)||status!=0||type>UINT8_MAX||
+                !QuestRunMember::ReadTail(row,targets,instance)||targets.size()>2048||
+                key.ends_with('~')!=!targets.empty()) return {};
+            if(!targets.empty()) key+=targets;
+        }
+        else if(!(row>>stage>>who)||row>>extra) return {};
+        if(stage>UINT16_MAX||!who) return {};
+        auto& barrier=records[{key,run}][static_cast<uint16_t>(stage)];
+        barrier.Participants.insert(who);
+        barrier.RequiresBoth|=localProgress||localAttainment;
     }
     return records;
 }
 inline bool Any(const Records& r,const std::string& key,uint32_t run)
 {return r.contains({key,run});}
-inline bool Has(const Records& r,const std::string& key,uint32_t run,uint16_t stage)
+inline const Stage* Find(const Records& r,const std::string& key,uint32_t run,uint16_t stage)
 {
     const auto it=r.find({key,run});
-    return it!=r.end()&&it->second.contains(stage);
-}
-inline bool Reached(const Records& r,const std::string& key,uint32_t run,uint16_t stage,uint64_t who)
-{
-    const auto it=r.find({key,run});
-    if(it==r.end()) return false;
+    if(it==r.end()) return nullptr;
     const auto s=it->second.find(stage);
-    return s!=it->second.end()&&s->second.contains(who);
+    return s==it->second.end()?nullptr:&s->second;
 }
 inline std::string Payload(const std::string& key,uint32_t run,uint16_t stage,uint64_t who)
 {return key+" "+std::to_string(run)+" "+std::to_string(stage)+" "+std::to_string(who);}
-inline bool Blocks(const Records& r,const std::string& key,uint32_t run,uint16_t stage,
-    bool reached,bool pending)
-{return Has(r,key,run,stage)&&(!reached||pending);}
+inline bool Blocks(const Stage* barrier,uint64_t character,bool reached,bool pending)
+{
+    return barrier&&(!reached||pending||(barrier->RequiresBoth&&
+        (barrier->Participants.size()<2||!barrier->Participants.contains(character))));
+}
 }

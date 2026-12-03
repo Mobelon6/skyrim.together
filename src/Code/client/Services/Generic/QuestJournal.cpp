@@ -1136,7 +1136,7 @@ std::optional<std::map<std::string,QuestCatchup>> ActiveQuestHistory(
     {
         const bool completed=op.Kind=="quest-completed-v1";
         const bool binding=op.Kind=="quest-binding-v1";
-        if (!completed && !binding && op.Kind!="quest-progress-v1") continue;
+        if (!completed && !binding && !QuestPhysicalStage::IsProgress(op.Kind)) continue;
         std::istringstream in(op.Payload);
         std::string key,extra;
         uint32_t run{},status{},stage{},type{};
@@ -1610,17 +1610,15 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
             !(quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages));
         GameId gameId{};
         if (!world.GetModSystem().GetServerModId(id,gameId)) continue;
-        if (quest->IsStopped())
+        const bool stopped=quest->IsStopped();
+        if (stopped&&sharedStart)
         {
-            if (sharedStart)
-            {
-                NotifyQuestUpdate start{};
-                start.Id=gameId;start.Stage=QuestPhysicalStage::Has(*physical,key,latest.Generation,latest.StartStage)?0:latest.StartStage;
-                start.ClientQuestType=latest.StartType;
-                start.Status=NotifyQuestUpdate::Started;start.SharedRun=latest.Generation;
-                start.Speaker=world.GetPartyService().GetLeaderPlayerId();
-                updates.push_back(start);
-            }
+            NotifyQuestUpdate start{};
+            start.Id=gameId;start.Stage=QuestPhysicalStage::Find(*physical,key,latest.Generation,latest.StartStage)?0:latest.StartStage;
+            start.ClientQuestType=latest.StartType;
+            start.Status=NotifyQuestUpdate::Started;start.SharedRun=latest.Generation;
+            start.Speaker=world.GetPartyService().GetLeaderPlayerId();
+            updates.push_back(start);
             continue; // wait for a real native start before replaying stages
         }
         const auto targets=QuestService::CaptureQuestTargets(quest);
@@ -1635,11 +1633,13 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
         const auto& state=*selected;
         if (targets!=state.Targets) continue;
         if (!(quest->flags&TESQuest::RunOnce)&&!bound) continue;
-        if (!bound&&!localQuests.contains(id)&&!sharedStart) continue;
+        const bool finishedLocally=stopped&&(quest->flags&TESQuest::Completed);
+        if (!bound&&!localQuests.contains(id)&&!sharedStart&&!finishedLocally) continue;
         if (!bound&&(state.Generation!=1||(state.Stopped&&!state.CompletedRunOnce)||
             latest.Members.contains(character))) continue;
         if (state.CompletedRunOnce && (!(quest->flags & TESQuest::RunOnce) ||
-            (quest->flags & (TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages)))) continue;
+            (quest->flags & (TESQuest::Failed|TESQuest::AllowRepeatStages)))) continue;
+        const bool readbackOnly=stopped||(state.CompletedRunOnce&&(quest->flags&TESQuest::Completed));
         // Replay only recorded native stages. Do not synthesize a stop, reward,
         // completed flag or inventory grant from a completion record.
         auto stages=state.Stages;
@@ -1648,11 +1648,23 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
         bool blocked=false;
         for (const auto& [stage,type]:stages)
         {
-            // An acknowledged historical arrival is not proof in an older
-            // loaded ESS. Only native local progress and fragment completion
-            // release this barrier; never synthesize its stage.
-            if(QuestPhysicalStage::Blocks(*physical,key,state.Generation,stage,quest->IsStageReached(stage),
-                QuestPhysicalStagePending(id,instance,stage))) {blocked=true;break;}
+            const auto* barrier=QuestPhysicalStage::Find(*physical,key,state.Generation,stage);
+            const bool pending=barrier&&QuestPhysicalStagePending(id,instance,stage);
+            if (barrier&&barrier->RequiresBoth&&!barrier->Participants.contains(character)&&
+                !pending&&quest->IsStageDone(stage))
+            {
+                // A fresh stage event may have been lost during a disconnect.
+                // Read back the native stage bit for this exact quest instance.
+                RequestQuestUpdate reached{};
+                reached.Id=gameId;reached.Status=RequestQuestUpdate::LocalStageReached;
+                reached.Stage=stage;reached.ClientQuestType=type;
+                reached.ExpectedRun=state.Generation;reached.BindInstance=bound;
+                reached.Instance=bound?instance:0;reached.Targets=state.Targets.c_str();
+                world.GetTransport().Send(reached);
+            }
+            if (readbackOnly) continue;
+            if(QuestPhysicalStage::Blocks(barrier,character,quest->IsStageReached(stage),pending))
+            {blocked=true;break;}
             if (quest->IsStageReached(stage)) continue;
             NotifyQuestUpdate update{};
             update.Id=gameId;update.Stage=stage;update.ClientQuestType=type;
@@ -1666,7 +1678,7 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
         }
         // Queue an observed stop after the bound run's stages. Existing
         // native scene and fragment barriers still govern actual execution.
-        if (!blocked&&bound&&state.Stopped&&!state.CompletedRunOnce)
+        if (!readbackOnly&&!blocked&&bound&&state.Stopped&&!state.CompletedRunOnce)
         {
             NotifyQuestUpdate stop{};
             stop.Id=gameId;stop.Stage=state.StopStage;stop.ClientQuestType=state.StopType;

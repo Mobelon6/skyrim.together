@@ -15,6 +15,7 @@ void RequestQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
     TiltedPhoques::Serialization::WriteVarInt(aWriter,Instance);
     TiltedPhoques::Serialization::WriteVarInt(aWriter,ExpectedRun);
     aWriter.WriteBits(PhysicalStage,1);
+    aWriter.WriteBits(UnconfirmedStage,1);
 }
 
 void RequestQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -41,4 +42,5 @@ void RequestQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
     Instance=static_cast<uint32_t>(TiltedPhoques::Serialization::ReadVarInt(aReader));
     ExpectedRun=static_cast<uint32_t>(TiltedPhoques::Serialization::ReadVarInt(aReader));
     aReader.ReadBits(tmp,1);PhysicalStage=tmp!=0;
+    aReader.ReadBits(tmp,1);UnconfirmedStage=tmp!=0;
 }

@@ -290,7 +290,7 @@ struct ObservedMiscStart
     RequestQuestUpdate Message;
 };
 std::map<uint32_t,ObservedMiscStart> observedMiscStarts;
-std::map<StageKey,bool> classifiedStages;
+std::map<StageKey,QuestPhysicalStage::Disposition> classifiedStages;
 uint64_t physicalEpoch{};
 void ClearPhysicalQuestStages()
 {
@@ -321,11 +321,11 @@ void FlushPhysicalQuestStages(World& world)
             {queue.pop_front();continue;}
             if(e.Evidence.Remaining&&now<e.Deadline) break;
             auto& message=e.Message;
+            const auto disposition=e.Evidence.Classify();
             if(message.Status==RequestQuestUpdate::StageUpdate)
             {
-                if(e.Evidence.Remaining)
-                    spdlog::warn("STM physical stage observation timed out {:X}:{}",std::get<0>(e.Key),message.Stage);
-                message.PhysicalStage=e.Evidence.Individual();
+                message.UnconfirmedStage|=disposition==QuestPhysicalStage::Disposition::Unconfirmed;
+                message.PhysicalStage=!message.UnconfirmedStage&&disposition==QuestPhysicalStage::Disposition::Physical;
                 // DisplayObjective runs inside the native stage fragment. The stage event
                 // can precede it, especially for the initial miscellaneous objective.
                 message.JournalObjective=message.JournalObjective||InPlayerJournal(std::get<0>(e.Key));
@@ -353,7 +353,12 @@ void FlushPhysicalQuestStages(World& world)
                     observedMiscStarts.insert_or_assign(it->first,ObservedMiscStart{std::get<1>(e.Key),message});
             }
             if(message.Status==RequestQuestUpdate::StageUpdate)
-                classifiedStages[e.Key]=message.PhysicalStage;
+            {
+                if(message.UnconfirmedStage)
+                    spdlog::warn("STM quest trace {:X}: stage {} remains local, fragment completion unconfirmed",
+                        std::get<0>(e.Key),message.Stage);
+                classifiedStages[e.Key]=message.UnconfirmedStage ? QuestPhysicalStage::Disposition::Unconfirmed : disposition;
+            }
             queue.pop_front();
         }
         if(queue.empty()) it=outgoingStages.erase(it);else ++it;
@@ -371,7 +376,12 @@ void QueuePhysicalQuestProgress(World& world,uint32_t form,uint32_t instance,
     auto& queue=outgoingStages[form];
     if(message.Status==RequestQuestUpdate::StageUpdate)
     {
-        if(classifiedStages.contains(key)) message.PhysicalStage=classifiedStages.at(key);
+        if(const auto known=classifiedStages.find(key);known!=classifiedStages.end())
+        {
+            message.PhysicalStage=known->second==QuestPhysicalStage::Disposition::Physical;
+            message.UnconfirmedStage=known->second==QuestPhysicalStage::Disposition::Unconfirmed;
+            itemCount=0;
+        }
         for(const auto& e:queue)
             if(e.Key==key&&e.Message.Status==RequestQuestUpdate::StageUpdate) return;
     }
@@ -381,15 +391,13 @@ void QueuePhysicalQuestProgress(World& world,uint32_t form,uint32_t instance,
     queue.push_back(std::move(e));
     FlushPhysicalQuestStages(world);
 }
-void FinishPhysicalQuestStage(World& world,uint32_t form,uint16_t stage)
+void FinishPhysicalQuestStage(World& world,uint32_t form,uint32_t instance,uint16_t stage)
 {
     RefreshPhysicalEpoch();
     auto it=outgoingStages.find(form);
     if(it==outgoingStages.end()) return;
-    auto* quest=Cast<TESQuest>(TESForm::GetById(form));
-    if(!quest) return;
     for(auto& e:it->second)
-        if(e.Key==StageKey{form,quest->currentInstanceID,stage}&&e.Message.Status==RequestQuestUpdate::StageUpdate&&e.Evidence.Remaining)
+        if(e.Key==StageKey{form,instance,stage}&&e.Message.Status==RequestQuestUpdate::StageUpdate&&e.Evidence.Remaining)
         {e.Evidence.Done();break;}
     FlushPhysicalQuestStages(world);
 }
@@ -694,12 +702,14 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
     if(m_world.IsLoadingSave()) return BSTEventResult::kOk;
+    const auto* quest=Cast<TESQuest>(TESForm::GetById(apEvent->formId));
+    const auto instance=quest?std::optional<uint32_t>{quest->currentInstanceID}:std::nullopt;
     m_world.GetRunner().Queue(
-        [this, questFormId = apEvent->formId, stage = apEvent->stageId, epoch=ScriptedTravelEpoch()]()
+        [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance, epoch=ScriptedTravelEpoch()]()
         {
             if(epoch!=ScriptedTravelEpoch()||!PrepareQuestEvent()) return;
             CityHomeClient::PlotStageDone(questFormId,stage,epoch);
-            FinishPhysicalQuestStage(m_world,questFormId,stage);
+            if(instance) FinishPhysicalQuestStage(m_world,questFormId,*instance,stage);
             QuestRewardStageDone(questFormId,stage);
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end())

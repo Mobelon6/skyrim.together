@@ -122,7 +122,7 @@ bool RestoreQuestRun(const CampaignJournal::Journal& journal, const std::string&
     {
         const bool completed=op.Kind=="quest-completed-v1";
         const bool binding=op.Kind=="quest-binding-v1";
-        if (!completed && !binding && op.Kind != "quest-progress-v1") continue;
+        if (!completed && !binding && !QuestPhysicalStage::IsProgress(op.Kind)) continue;
         std::istringstream row(op.Payload);
         std::string form, extra;
         if (!(row >> form)) return false;
@@ -158,7 +158,7 @@ bool RestoreQuestRun(const CampaignJournal::Journal& journal, const std::string&
 
 bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
                    uint64_t character, const QuestRun& run, const NotifyQuestUpdate& event,
-                   std::optional<uint32_t> instance,bool bindingOnly=false,bool deferred=false)
+                   std::optional<uint32_t> instance,bool bindingOnly=false,bool deferred=false,bool unconfirmed=false)
 {
     if (!character || key.empty()) return false;
     const auto head = journal.Current();
@@ -167,9 +167,10 @@ bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
         std::to_string(event.ClientQuestType) + " " + std::to_string(character);
     if (!run.Targets.empty()) payload+=" "+run.Targets;
     if (instance) payload+=" @"+std::to_string(*instance);
-    CampaignJournal::Operation op{"quest-progress-" + std::to_string(head.Revision + 1),
-        bindingOnly?"quest-binding-v1":run.CompletedRunOnce?"quest-completed-v1":"quest-progress-v1", payload};
-    if(deferred&&!bindingOnly&&!run.CompletedRunOnce)
+    const auto kind=bindingOnly?"quest-binding-v1":run.CompletedRunOnce?"quest-completed-v1":
+        unconfirmed?QuestPhysicalStage::LocalProgressKind:"quest-progress-v1";
+    CampaignJournal::Operation op{"quest-progress-" + std::to_string(head.Revision + 1),std::string(kind),payload};
+    if(deferred&&!bindingOnly&&!run.CompletedRunOnce&&!unconfirmed)
         return journal.AppendDeferred(head,op)==CampaignJournal::Result::Accepted;
     return journal.Append(head,op)==CampaignJournal::Result::Committed;
 }
@@ -467,18 +468,20 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     m_questUpdateConnection = aDispatcher.sink<PacketEvent<RequestQuestUpdate>>().connect<&QuestService::OnQuestChanges>(this);
 }
 
-// The marker is committed BEFORE the ordinary progress record. If the
-// second append fails, retry can finish it without ever publishing an
-// unclassified stage. A second member records their own native attainment.
+// For a new unconfirmed stage, its initial attainment is in the progress
+// record itself. Later attainments (and older physical rows) are separate.
 bool RecordPhysicalStage(CampaignJournal::Journal& journal,const std::string& key,uint32_t run,
-    uint16_t stage,uint64_t who)
+    uint16_t stage,uint64_t who,bool requireBoth=false)
 {
     const auto markers=QuestPhysicalStage::Read(journal.Operations());
     if(!markers||key.empty()||!run||!who) return false;
-    if(QuestPhysicalStage::Reached(*markers,key,run,stage,who)) return true;
+    const auto* barrier=QuestPhysicalStage::Find(*markers,key,run,stage);
+    if(barrier&&barrier->Participants.contains(who)&&(!requireBoth||barrier->RequiresBoth)) return true;
+    const auto kind=requireBoth||(barrier&&barrier->RequiresBoth) ?
+        QuestPhysicalStage::LocalAttainmentKind : "quest-physical-stage-v1";
     const auto head=journal.Current();
     return journal.Append(head,{"quest-physical-"+std::to_string(head.Revision+1),
-        "quest-physical-stage-v1",QuestPhysicalStage::Payload(key,run,stage,who)})==CampaignJournal::Result::Committed;
+        std::string(kind),QuestPhysicalStage::Payload(key,run,stage,who)})==CampaignJournal::Result::Committed;
 }
 bool HasPhysicalStages(const CampaignJournal::Journal& journal,const std::string& key,uint32_t run)
 {
@@ -516,8 +519,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     auto* pPlayer = acMessage.pPlayer;
     const auto rejected = [&](const char* reason)
     {
-        spdlog::info("STM quest trace {:X}: server rejected player {}, stage {}, status {}, objective {}, physical {}, reason {}",
-            message.Id.LogFormat(),pPlayer->GetId(),message.Stage,message.Status,message.JournalObjective,message.PhysicalStage,reason);
+        spdlog::info("STM quest trace {:X}: server rejected player {}, stage {}, status {}, objective {}, physical {}, unconfirmed {}, reason {}",
+            message.Id.LogFormat(),pPlayer->GetId(),message.Stage,message.Status,message.JournalObjective,
+            message.PhysicalStage,message.UnconfirmedStage,reason);
     };
 
     auto& questComponent = pPlayer->GetQuestLogComponent();
@@ -534,9 +538,43 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     PartyService::Party* pParty = m_world.GetPartyService().GetPlayerParty(pPlayer);
     const PartyService::Party::Conversation* participants = nullptr;
     const std::string targets(message.Targets.data(),message.Targets.size());
-    if (!ValidQuestTargets(targets)|| (message.PhysicalStage&&message.Status!=RequestQuestUpdate::StageUpdate))
+    if (!ValidQuestTargets(targets)||
+        ((message.PhysicalStage||message.UnconfirmedStage)&&message.Status!=RequestQuestUpdate::StageUpdate)||
+        (message.PhysicalStage&&message.UnconfirmedStage)||message.Status>RequestQuestUpdate::LocalStageReached)
     {rejected("invalid target scope or physical status");return;}
     notify.Targets=message.Targets;
+    if (message.Status==RequestQuestUpdate::LocalStageReached)
+    {
+        // A save readback can acknowledge an existing barrier. It cannot
+        // start, advance or stop a quest, including a completed older run.
+        try
+        {
+            auto& authority=CampaignAccess::Authority();
+            const auto character=CampaignAccess::Character(*pPlayer);
+            if(!pParty||!character||!message.ExpectedRun||
+                authority.State()!=CampaignReplication::Link::Mode::Ready) return;
+            const auto key=QuestKey(m_world,message.Id);
+            QuestRun run;
+            if(!RestoreQuestRun(authority.Journal,key,run,targets)||run.Targets!=targets||
+                message.ExpectedRun>run.Generation) return;
+            const bool matchingRun=message.BindInstance ?
+                QuestRunMember::Bound(run.Members,character,message.ExpectedRun,message.Instance) :
+                run.Generation==1&&message.ExpectedRun==1&&run.Members.empty();
+            if(!matchingRun) return;
+            const auto scopedKey=QuestRunMember::ScopeKey(key,targets);
+            const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
+            const auto* barrier=physical ? QuestPhysicalStage::Find(*physical,scopedKey,message.ExpectedRun,message.Stage) : nullptr;
+            if(barrier&&barrier->RequiresBoth&&!barrier->Participants.contains(character))
+            {
+                if(RecordPhysicalStage(authority.Journal,scopedKey,message.ExpectedRun,message.Stage,character,true))
+                    spdlog::info("STM quest trace {:X}: player {} passed local stage {} for run {}",
+                        message.Id.LogFormat(),pPlayer->GetId(),message.Stage,message.ExpectedRun);
+                else rejected("could not record local stage readback");
+            }
+        }
+        catch (...) {rejected("local stage readback failed");}
+        return;
+    }
     // A replay-created native instance can attach only to the generation it
     // was started for. A stale attachment must never create a new run.
     if (message.ExpectedRun&&message.Status==RequestQuestUpdate::Started)
@@ -596,11 +634,12 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                 // Late acceptance may happen while the rest of the party is
                 // elsewhere. Offer the recorded stages, never open a new run
                 // or force Stop on a client that has not finished the fragments.
-                const auto key=QuestKey(m_world,message.Id);
+                const auto key=QuestRunMember::ScopeKey(QuestKey(m_world,message.Id),targets);
                 const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
                 if(physical&&message.Status==RequestQuestUpdate::StageUpdate&&run.Stages.contains(message.Stage)&&
-                    QuestPhysicalStage::Has(*physical,key,run.Generation,message.Stage))
-                    RecordPhysicalStage(authority.Journal,key,run.Generation,message.Stage,CampaignAccess::Character(*pPlayer));
+                    (message.UnconfirmedStage||QuestPhysicalStage::Find(*physical,key,run.Generation,message.Stage)))
+                    RecordPhysicalStage(authority.Journal,key,run.Generation,message.Stage,
+                        CampaignAccess::Character(*pPlayer),message.UnconfirmedStage);
                 if(!HasPhysicalStages(authority.Journal,key,run.Generation)&&
                     (message.Status == RequestQuestUpdate::Started ||
                     (message.Status == RequestQuestUpdate::StageUpdate && run.Stages.contains(message.Stage))))
@@ -721,6 +760,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
         const bool start=message.Status==RequestQuestUpdate::Started;
         const bool stage=message.Status==RequestQuestUpdate::StageUpdate;
+        const auto scopedKey=QuestRunMember::ScopeKey(key,targets);
         const bool bind=durable&&message.BindInstance;
         if (durable&&!bind&&(!run.Members.empty()||run.Generation>1)) return;
         if (message.ExpectedRun&&(!bind||run.Stopped||run.Generation!=message.ExpectedRun||
@@ -750,11 +790,12 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                 {
                     const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
                     if(!physical) return;
-                    if(targets.empty()&&(message.PhysicalStage||QuestPhysicalStage::Has(*physical,key,run.Generation,message.Stage))&&
-                        !RecordPhysicalStage(authority.Journal,key,run.Generation,message.Stage,character)) return;
+                    if((message.UnconfirmedStage||(targets.empty()&&message.PhysicalStage)||
+                        QuestPhysicalStage::Find(*physical,scopedKey,run.Generation,message.Stage))&&
+                        !RecordPhysicalStage(authority.Journal,scopedKey,run.Generation,message.Stage,character,message.UnconfirmedStage)) return;
                 }
                 notify.CheckInstance=bind;notify.ExpectedInstance=bind?message.Instance:0;
-                if(!HasPhysicalStages(authority.Journal,key,run.Generation)) OfferKnownStages(*pPlayer,*pParty,run,notify);
+                if(!HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) OfferKnownStages(*pPlayer,*pParty,run,notify);
             }
             return;
         }
@@ -763,10 +804,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if(durable&&stage&&message.PhysicalStage&&targets.empty()&&
             !RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)) return;
         const bool eligible=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
-            !message.PhysicalStage&&!HasPhysicalStages(authority.Journal,key,next.Generation);
+            !message.PhysicalStage&&!message.UnconfirmedStage&&!HasPhysicalStages(authority.Journal,scopedKey,next.Generation);
         const auto recoveryPrior=eligible?CampaignAccess::RecoveryPrefix():std::string{};
         const bool deferred=!recoveryPrior.empty();
-        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred))
+        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred,message.UnconfirmedStage))
         {
             spdlog::error("STM could not persist quest progress {:X}", message.Id.LogFormat());
             return;
@@ -776,16 +817,16 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             spdlog::info("STM campaign quest {:X}: accepted status {}, stage {}, run {}, physical {}",
                 message.Id.LogFormat(),notify.Status,notify.Stage,run.Generation,message.PhysicalStage);
         if (durable)
-            spdlog::info("STM quest trace {:X}: accepted player {}, status {}, stage {}, run {}, physical {}, journal revision {}",
+            spdlog::info("STM quest trace {:X}: accepted player {}, status {}, stage {}, run {}, physical {}, unconfirmed {}, journal revision {}",
                 message.Id.LogFormat(),pPlayer->GetId(),notify.Status,notify.Stage,run.Generation,
-                message.PhysicalStage,authority.Journal.Current().Revision);
+                message.PhysicalStage,message.UnconfirmedStage,authority.Journal.Current().Revision);
         // Do not force-stop a listener while its native completion fragments are pending.
         // Confirmed history is replayed through the existing quest consent handler.
         if (completed) return;
         // A run containing a physical barrier is delivered via the existing
         // durable pull/catch-up path, which checks the local ESS before
         // applying any later stage or Stop. Never bypass it with live offers.
-        if(durable&&HasPhysicalStages(authority.Journal,key,run.Generation)) return;
+        if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;
         notify.Speaker = pPlayer->GetId();
         if(deferred)
         {
