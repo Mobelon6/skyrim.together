@@ -1,4 +1,4 @@
-"""Drive the two new menus from the compiled CEF bundle, including requests back into the client."""
+"""Exercise trade invitations and chest controls in the compiled CEF bundle."""
 import json
 from pathlib import Path
 import shutil,sys
@@ -19,7 +19,7 @@ with ThreadingHTTPServer(('127.0.0.1',0),partial(Files,directory=root)) as serve
    page.add_init_script(BRIDGE)
    url=f'http://127.0.0.1:{server.server_port}'
    page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(url+'/') else r.abort())
-   page.goto(url);page.wait_for_function("window.hasEvent('partyTrade') && window.hasEvent('offerHome')")
+   page.goto(url);page.wait_for_function("window.hasEvent('partyTrade') && window.hasEvent('homeChestHud')")
    def emit(*args):page.evaluate('a=>window.emitGame(...a)',list(args))
    def last():return page.evaluate('window.sentCalls.at(-1)')
    for event in ('init','enterGame','connect','activate'):emit(event)
@@ -56,18 +56,10 @@ with ThreadingHTTPServer(('127.0.0.1',0),partial(Files,directory=root)) as serve
    page.get_by_role('button',name='Сделать общим',exact=True).click();assert last()==['tradeAction',27,8,0,1]
    emit('homeChestHud',0,0,0);expect(toggle).to_have_count(0)
    emit('openingMenu',False);emit('activate')
-   # The client supplies complete labels, not bare names. Choices use
-   # one-based indexes including owner access actions, not a visitor ID.
+   assert page.evaluate("!window.hasEvent('offerHome') && !window.hasEvent('hideHome')")
    emit('offerHome',22,'В гости к персонажу 202')
-   page.get_by_role('button',name='В гости к персонажу 202',exact=True).click();assert last()==['chooseHome',22,1]
-   page.get_by_role('button',name='Войти как обычно',exact=True).click();assert last()==['chooseHome',22,0]
-   page.get_by_role('button',name='Отмена',exact=True).click();assert last()==['chooseHome',22,-1]
-   emit('offerHome',23,'Разрешить посещение\nВ гости к персонажу 303')
-   page.get_by_role('button',name='В гости к персонажу 303',exact=True).click();assert last()==['chooseHome',23,2]
-   page.get_by_role('button',name='Разрешить посещение',exact=True).click();assert last()==['chooseHome',23,1]
-   emit('offerHome',24,'В гости к Гость')
-   page.get_by_role('button',name='В гости к Гость',exact=True).click();assert last()==['chooseHome',24,1]
-   emit('hideHome');expect(box).to_have_count(0);assert not errors,errors
+   expect(box).to_have_count(0)
+   assert not errors,errors
    browser.close()
  finally:server.shutdown()
-print('PASS trade invitation, no ordinary CEF inventory, legacy rescue controls, chest HUD and home choices')
+print('PASS trade invitation, no ordinary CEF inventory, native rescue, chest HUD and retired visit events')
