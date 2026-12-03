@@ -952,7 +952,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         serverResponse.CampaignSave=*campaign;
         if (acRequest->CampaignSave.Campaign==campaign->Campaign &&
             acRequest->CampaignSave.Character==campaign->Character)
-            serverResponse.DropStatus=InventoryService::ReconcileLiveDrops(acRequest->DropTokens);
+            serverResponse.DropStatus=InventoryService::ReconcileLiveDrops(*m_pWorld,acRequest->DropTokens);
         serverResponse.PlayerId = pPlayer->GetId();
 
         auto modList = PrettyPrintModList(acRequest->UserMods.ModList);

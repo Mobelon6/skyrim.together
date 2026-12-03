@@ -60,10 +60,14 @@ public:
         // Unknown does not mean consumed (e.g. after a server restart).
         return result;
     }
+    bool Restore(uint64_t token,uint64_t creator,Base item,uint32_t count,Scope scope)
+    {
+        if (!token||!creator||!item.Form) return false;
+        return m_stacks.emplace(token,Stack{creator,item,count,scope}).second;
+    }
     bool Drop(uint64_t token,uint64_t creator,Base item,uint32_t count,Scope scope={})
     {
-        if (!token||!creator||!item.Form||!count||m_stacks.size()>=65536) return false;
-        return m_stacks.emplace(token,Stack{creator,item,count,scope}).second;
+        return count && m_stacks.size()<65536 && Restore(token,creator,item,count,scope);
     }
     // At most one holder per reference. After release, another player can
     // take over immediately while the previous client's physics settles.
@@ -105,8 +109,7 @@ public:
         const auto it=m_stacks.find(token);
         if (!token||it==m_stacks.end()||it->second.Item!=item||!count||count>it->second.Remaining) return {};
         it->second.Remaining-=count;
-        // Keep the zero-count tombstone until server restart: a retransmitted
-        // drop cannot recreate a consumed reference.
+        // A retransmitted drop cannot recreate a consumed reference.
         return it->second.Remaining;
     }
 };

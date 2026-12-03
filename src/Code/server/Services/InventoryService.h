@@ -19,7 +19,7 @@ class InventoryService
 {
 public:
     InventoryService(World& aWorld, entt::dispatcher& aDispatcher);
-    static std::vector<LiveDropRegistry::Status> ReconcileLiveDrops(const std::vector<uint64_t>& tokens);
+    static std::vector<LiveDropRegistry::Status> ReconcileLiveDrops(World& world, const std::vector<uint64_t>& tokens);
 
     /**
      * @brief Relays inventory changes to other clients and updates server side inventories.
@@ -39,10 +39,14 @@ public:
     void OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>& acMessage) noexcept;
 
 private:
+    void OnUpdate(const UpdateEvent&) noexcept;
+
     World& m_world;
+    std::chrono::steady_clock::time_point m_nextDropWrite{};
 
     entt::scoped_connection m_inventoryChangeConnection;
     entt::scoped_connection m_inventorySnapshotConnection;
     entt::scoped_connection m_equipmentChangeConnection;
     entt::scoped_connection m_drawWeaponConnection;
+    entt::scoped_connection m_updateConnection;
 };

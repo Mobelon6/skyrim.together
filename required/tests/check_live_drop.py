@@ -159,6 +159,21 @@ int main(){
     TESObjectREFR::refs[30]=&unrelated;
     LiveDropClient::ApplyPickup(t,0);
     assert(!unrelated.deleted);
+    TESObjectREFR returning;
+    returning.formID=104;returning.handle=34;returning.baseForm=&base;
+    TESObjectREFR::refs[34]=&returning;
+    LiveDropClient::RecordRemote(72,34,5);
+    TESObjectREFR::refs.erase(34);
+    LiveDropClient::ApplyPickup(72,3);
+    LiveDropClient::ApplyPickup(72,0);
+    assert(!returning.deleted);
+    TESObjectREFR::refs[34]=&returning;
+    World::Get().loading=true;
+    LiveDropClient::RetryPickups();
+    assert(!returning.deleted);
+    World::Get().loading=false;
+    LiveDropClient::RetryPickups();
+    assert(returning.deleted&&!unrelated.deleted);
     LiveDropClient::Forget();
     assert(!LiveDropClient::Seen(71)&&LiveDropClient::KnownTokens().empty());
     unrelated.extra.present=false;
@@ -196,7 +211,7 @@ assert "STM ordinary pickup correction incomplete" in inventory
 assert "SendToPlayers(notify,acMessage.GetSender())" in server
 print("PASS native live drop identity, partial/full pickup, exact ref, no ordinary journal gate (mock engine)")
 
-assert server.index("liveDrops.Remaining(message.DropToken)) return;") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
+assert server.index("liveDrops.Remaining(message.DropToken)||dropSnapshots.contains(message.DropToken)") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
 assert inventory.index("LiveDropClient::Seen(acMessage.DropToken)) return;") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
 assert 'BUILD_COMMIT "-stm-auto3"' in (root/"Code/server/GameServer.cpp").read_text()
 assert 'BUILD_COMMIT "-stm-auto3"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
@@ -206,7 +221,7 @@ auth=(root/"Code/client/Services/Generic/QuestJournal.cpp").read_text()
 assert "request.DropTokens=LiveDropClient::KnownTokens();" in auth
 assert "LiveDropClient::ApplyPickup(status.Token,status.Remaining);" in auth
 game=(root/"Code/server/GameServer.cpp").read_text()
-assert "InventoryService::ReconcileLiveDrops(acRequest->DropTokens)" in game
+assert "InventoryService::ReconcileLiveDrops(*m_pWorld,acRequest->DropTokens)" in game
 assert "if (acRequest->CampaignSave.Campaign==campaign->Campaign &&" in game
 print("PASS same-world reconnect known-token reconciliation (mock engine/static wiring)")
 
@@ -226,3 +241,78 @@ assert "LiveDropMotion::Blend" in inventory and "RenderDropMotion();" in invento
 assert "notify.Motion.Tick=GameServer::Get()->GetTick();" in server
 assert server.index("liveDrops.Move(message.DropToken") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
 print("PASS live drop motion authority: proximity, holder, release/takeover, rate, exact scope and pickup tombstone")
+
+history_test = r'''
+#include "CampaignJournal.h"
+#include "LiveDropHistory.h"
+#include "LiveDropRegistry.h"
+#include "QuestRecoveryWitness.h"
+#include <cassert>
+
+int main(int, char** argv) {
+    using CampaignJournal::Result;
+    using LiveDropHistory::Snapshot;
+    const Snapshot dropped{51,17,{"skyrim.esm",22},{"update.esm",42},5,true};
+    auto partial = dropped;
+    partial.Remaining = 2;
+    auto picked = dropped;
+    picked.Remaining = 0;
+    auto distinct = dropped;
+    distinct.Token = 76;
+    {
+        CampaignJournal::Journal journal;
+        assert(journal.Open(argv[1],1,"profile",true));
+        const auto append = [&](const char* id, const Snapshot& snapshot) {
+            CampaignJournal::Operation op{id,std::string(LiveDropHistory::Kind),snapshot.Encode()};
+            assert(journal.AppendDeferred(journal.Current(),op)==Result::Accepted);
+            assert(QuestRecoveryWitness::Advance("unchanged",op,[](auto){return std::string("changed");})=="unchanged");
+        };
+        append("drop-1",dropped);
+        append("drop-2",partial);
+        append("drop-3",distinct);
+        assert(journal.FlushPending());
+    }
+    const auto load = [&](CampaignJournal::Journal& journal) {
+        assert(journal.Open(argv[1],1,"profile",false));
+        std::map<uint64_t,Snapshot> stacks;
+        for (const auto& operation : journal.Operations()) {
+            assert(operation.Kind==LiveDropHistory::Kind);
+            const auto snapshot=LiveDropHistory::Decode(operation.Payload);
+            assert(snapshot&&LiveDropHistory::Apply(stacks,*snapshot));
+        }
+        return stacks;
+    };
+    {
+        CampaignJournal::Journal restart;
+        auto stacks=load(restart);
+        assert(stacks[51].Remaining==2&&stacks[76].Remaining==5);
+        assert(stacks[51].Item.Plugin=="skyrim.esm"&&stacks[51].Exterior);
+        assert(!LiveDropHistory::Apply(stacks,dropped)); // a stale snapshot cannot replenish a stack
+        auto conflict=partial;
+        conflict.Creator=33;
+        assert(!LiveDropHistory::Apply(stacks,conflict));
+        assert(restart.AppendDeferred(restart.Current(),{"drop-4",std::string(LiveDropHistory::Kind),picked.Encode()})==Result::Accepted);
+        assert(restart.FlushPending());
+    }
+    CampaignJournal::Journal restart;
+    auto stacks=load(restart);
+    assert(stacks[51].Remaining==0&&stacks[76].Remaining==5);
+    LiveDropRegistry::State state;
+    // The restarted server need not assign the old numeric plugin slots.
+    const LiveDropRegistry::Base key{8,22};
+    assert(state.Restore(51,stacks[51].Creator,key,stacks[51].Remaining,{{5,42},true}));
+    assert(state.Restore(76,stacks[76].Creator,key,stacks[76].Remaining,{{5,42},true}));
+    assert(state.Reconcile({51,76,88})==(std::vector<LiveDropRegistry::Status>{{51,0},{76,5}}));
+    assert(!state.Drop(51,17,key,5)&&state.ClaimPickup(51,key,5)->Accepted==0);
+    assert(state.ClaimPickup(76,key,3)->Remaining==2);
+    assert(!LiveDropHistory::Decode("1 2 - - 0 0")&&!LiveDropHistory::Decode(dropped.Encode()+" 1"));
+}
+'''
+with tempfile.TemporaryDirectory() as work:
+    exe=Path(work,"drop-history")
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I"+str(common),
+                    str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),
+                    "-x","c++","-","-o",str(exe)],input=history_test,text=True,check=True)
+    subprocess.run([str(exe),work],check=True)
+assert server.index("SendToPlayersInRange(notify, cOrigin") < server.index("RecordDrop(m_world, notify.DropToken")
+print("PASS real deferred journal: restart, partial and consumed stacks, stale records, remapped slots and quest witness isolation")

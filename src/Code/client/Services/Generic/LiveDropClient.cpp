@@ -1,4 +1,5 @@
 #include <Services/LiveDropClient.h>
+#include <Services/CampaignAccess.h>
 #include <CampaignIdentity.h>
 #include <LiveDropRegistry.h>
 #include <World.h>
@@ -7,6 +8,7 @@
 #include <Games/Skyrim/ExtraData/ExtraDataList.h>
 #include <Games/Skyrim/ExtraData/ExtraCount.h>
 #include <Games/Overrides.h>
+#include <chrono>
 #include <map>
 #include <mutex>
 
@@ -20,6 +22,8 @@ struct Entry
 };
 std::mutex guard;
 std::map<uint64_t,Entry> drops;
+std::map<uint64_t,uint32_t> pendingPickups;
+std::chrono::steady_clock::time_point nextPickupRetry{};
 TESObjectREFR* Resolve(const Entry& e)
 {
     auto* ref=e.Handle?TESObjectREFR::GetByHandle(e.Handle):nullptr;
@@ -153,20 +157,27 @@ void RecordRemote(uint64_t token,uint32_t handle,uint32_t count) noexcept
     }
     catch (...) {spdlog::error("STM: cannot track remote native drop");}
 }
-void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
+static void ApplyPendingPickup(uint64_t token, bool retry) noexcept
 {
-    if (!token||!World::Exists()||World::Get().IsLoadingSave()) return;
     Entry entry;
+    uint32_t remaining{};
     {
         std::scoped_lock lock(guard);
+        const auto pending=pendingPickups.find(token);
+        if (pending==pendingPickups.end()) return;
         const auto it=drops.find(token);
-        if (it==drops.end()||remaining>=it->second.Remaining) return;
+        remaining=pending->second;
+        if (it==drops.end()||remaining>=it->second.Remaining)
+        {
+            pendingPickups.erase(pending);
+            return;
+        }
         entry=it->second;
     }
     auto* ref=Resolve(entry);
     if (!ref)
     {
-        spdlog::info("STM pickup retire: token {}, expected {}, status UNAVAILABLE",token,remaining);
+        if (!retry) spdlog::info("STM pickup retire: token {}, expected {}, status UNAVAILABLE",token,remaining);
         return;
     }
     // Commit local tracking only after updating the exact physical copy.
@@ -180,8 +191,11 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
             static_cast<ExtraCount*>(count)->count=static_cast<int16_t>(remaining);
         else if (StackCount(extra)!=remaining)
         {
-            spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
-            spdlog::info("STM pickup retire: token {}, expected {}, status COUNT_MISMATCH",token,remaining);
+            if (!retry)
+            {
+                spdlog::warn("STM: native drop partial count cannot be applied, token {}",token);
+                spdlog::info("STM pickup retire: token {}, expected {}, status COUNT_MISMATCH",token,remaining);
+            }
             return;
         }
     }
@@ -198,7 +212,47 @@ void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
     std::scoped_lock lock(guard);
     if (auto it=drops.find(token);it!=drops.end()&&it->second.Handle==entry.Handle&&
         it->second.Form==entry.Form&&it->second.Base==entry.Base&&remaining<it->second.Remaining)
+    {
         it->second.Remaining=remaining;
+        if (const auto pending=pendingPickups.find(token);pending!=pendingPickups.end()&&pending->second>=remaining)
+            pendingPickups.erase(pending);
+    }
+}
+void ApplyPickup(uint64_t token,uint32_t remaining) noexcept
+{
+    if (!token||!World::Exists()||World::Get().IsLoadingSave()) return;
+    try
+    {
+        {
+            std::scoped_lock lock(guard);
+            const auto it=drops.find(token);
+            if (it==drops.end()||remaining>=it->second.Remaining) return;
+            const auto [pending,inserted]=pendingPickups.try_emplace(token,remaining);
+            if (!inserted&&remaining<pending->second) pending->second=remaining;
+        }
+        ApplyPendingPickup(token,false);
+    }
+    catch (...) {spdlog::error("STM pickup retire: could not queue token {}",token);}
+}
+void RetryPickups() noexcept
+{
+    if (!World::Exists()||World::Get().IsLoadingSave()||!World::Get().GetTransport().IsOnline()||
+        !CampaignAccess::Automatic()) return;
+    try
+    {
+        std::vector<uint64_t> tokens;
+        {
+            std::scoped_lock lock(guard);
+            if (pendingPickups.empty()) return;
+            const auto now=std::chrono::steady_clock::now();
+            if (now<nextPickupRetry) return;
+            nextPickupRetry=now+std::chrono::milliseconds(250);
+            tokens.reserve(pendingPickups.size());
+            for (const auto& pending:pendingPickups) tokens.push_back(pending.first);
+        }
+        for (const auto token:tokens) ApplyPendingPickup(token,true);
+    }
+    catch (...) {spdlog::error("STM pickup retire: could not retry pending references");}
 }
 std::vector<uint64_t> KnownTokens()
 {
@@ -217,5 +271,7 @@ void Forget() noexcept
     // An ESS load invalidates the old world's handles. Never delete them here.
     std::scoped_lock lock(guard);
     drops.clear();
+    pendingPickups.clear();
+    nextPickupRetry={};
 }
 }

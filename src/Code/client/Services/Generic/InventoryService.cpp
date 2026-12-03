@@ -76,6 +76,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
+    LiveDropClient::RetryPickups();
     UpdateDropMotion();
     RenderDropMotion();
     if (m_evidenceEnabled) ObserveInventory();
