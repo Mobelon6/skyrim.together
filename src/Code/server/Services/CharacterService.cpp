@@ -44,6 +44,7 @@
 #include <Messages/NotifyActorTeleport.h>
 
 #include <Setting.h>
+#include <optional>
 namespace
 {
 Console::Setting bEnableXpSync{"Gameplay:bEnableXpSync", "Syncs combat XP within the party", false};
@@ -475,6 +476,7 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         }
         const auto order=movementComponent.LastMovement.Observe(movement.OwnershipEpoch,message.SpatialEpoch,message.Tick);
         if (order==SpatialEpoch::Order::Duplicate) continue;
+        const auto previousLocation = cellIdComponent;
         // Keep historical interpolation points only in the same physical cell;
         // never let a delayed packet change the authoritative pose or routing.
         if (order==SpatialEpoch::Order::Historical)
@@ -494,10 +496,26 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
         }
 
+        const bool npcChangedArea = order == SpatialEpoch::Order::Newest && !characterComponent.IsPlayer() &&
+            (previousLocation.Cell != cellIdComponent.Cell || previousLocation.WorldSpaceId != cellIdComponent.WorldSpaceId ||
+                previousLocation.CenterCoords != cellIdComponent.CenterCoords);
+        std::optional<CharacterSpawnRequest> enteredSnapshot;
         for (auto pPlayer : m_world.GetPlayerManager())
         {
-            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()))
+            const auto& viewerLocation = pPlayer->GetCellComponent();
+            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(viewerLocation, characterComponent.IsDragon()))
                 continue;
+
+            // NPCs can enter a player's area without a player cell event. The
+            // first movement relay may reach a peer that has no replica yet.
+            if (npcChangedArea && !previousLocation.IsInRange(viewerLocation, characterComponent.IsDragon()))
+            {
+                if (!enteredSnapshot)
+                    Serialize(m_world, entity, &enteredSnapshot.emplace());
+                pPlayer->Send(*enteredSnapshot);
+                spdlog::debug("STM npc trace: actor {:X} entered player {} area in cell {:X} at ownership epoch {}",
+                    id, pPlayer->GetId(), cellIdComponent.Cell.LogFormat(), owner.OwnershipEpoch);
+            }
 
             auto& relay = messages[pPlayer];
             relay.SpatialEpoch=pPlayer->LocationEpoch();

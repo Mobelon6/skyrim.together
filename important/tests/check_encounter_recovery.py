@@ -188,3 +188,76 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([str(exe)],check=True)
 print('PASS prone living replica, native get-up, unloaded model, true subsequent death, seating, combat and rebuild limit')
 print('PASS witnessed topic, unrelated stages, fight gap, background start/stop and independent journal progress')
+
+movement = (root / "server/Services/CharacterService.cpp").read_text()
+entered = movement[movement.index("        const bool npcChangedArea ="):movement.index("            auto& relay = messages[pPlayer];")]
+entry_fixture = r"""
+#include <SpatialEpoch.h>
+#include <cassert>
+#include <cstdlib>
+#include <optional>
+namespace spdlog { template<class... A> void debug(A...) {} }
+struct Form {
+ int Value{};
+ bool operator==(const Form&) const = default;
+ int LogFormat() const { return Value; }
+};
+struct Location {
+ Form Cell{}, WorldSpaceId{};
+ int CenterCoords{};
+ bool IsInRange(const Location& other, bool dragon) const {
+  return WorldSpaceId == other.WorldSpaceId &&
+   (WorldSpaceId.Value ? std::abs(CenterCoords - other.CenterCoords) <= (dragon ? 8 : 2) : Cell == other.Cell);
+ }
+};
+struct Character {
+ bool Player{}, Dragon{};
+ bool IsPlayer() const { return Player; }
+ bool IsDragon() const { return Dragon; }
+};
+struct CharacterSpawnRequest { int Id{}; };
+struct Player {
+ Location Cell;
+ int Received{};
+ const Location& GetCellComponent() const { return Cell; }
+ int GetId() const { return 1; }
+ void Send(const CharacterSpawnRequest& snapshot) { assert(snapshot.Id == 42); ++Received; }
+};
+struct World {
+ Player* Players[5];
+ int Serialized{};
+ const auto& GetPlayerManager() const { return Players; }
+};
+void Serialize(World& world, int id, CharacterSpawnRequest* snapshot) { ++world.Serialized; snapshot->Id = id; }
+void route(World& m_world, Player& sender, Location previousLocation, Location cellIdComponent,
+           SpatialEpoch::Order order, Character characterComponent = {}) {
+ const struct { Player* pPlayer; } acMessage{&sender};
+ [[maybe_unused]] const struct { int OwnershipEpoch; } owner{3};
+ [[maybe_unused]] const int id = 42;
+ const int entity = id;
+ROUTING
+ }
+}
+int main() {
+ using SpatialEpoch::Order;
+ Player sender{{{10},{1},6}}, entering{{{10},{1},6}}, otherEntering{{{11},{1},7}},
+        alreadyVisible{{{9},{1},5}}, wrongWorld{{{10},{2},6}};
+ World world{{&sender, &entering, &otherEntering, &alreadyVisible, &wrongWorld}};
+ const Location before{{9},{1},3}, after{{10},{1},6};
+ route(world, sender, before, after, Order::Historical);
+ route(world, sender, before, after, Order::Newest, {true,false});
+ route(world, sender, after, after, Order::Newest);
+ assert(world.Serialized == 0);
+ route(world, sender, before, after, Order::Newest);
+ assert(world.Serialized == 1 && entering.Received == 1 && otherEntering.Received == 1);
+ assert(sender.Received == 0 && alreadyVisible.Received == 0 && wrongWorld.Received == 0);
+ route(world, sender, before, after, Order::Newest, {false,true});
+ assert(world.Serialized == 1);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp, "movement-entry")
+    subprocess.run(["g++", "-std=c++20", "-I", str(root / "common"), "-x", "c++", "-", "-o", str(exe)],
+                   input=entry_fixture.replace("ROUTING", entered), text=True, check=True)
+    subprocess.run([str(exe)], check=True)
+print("PASS full snapshot for newly visible NPC, stable peers, player movements and stale samples")
