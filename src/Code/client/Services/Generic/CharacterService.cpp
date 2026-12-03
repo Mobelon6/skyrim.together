@@ -1909,11 +1909,12 @@ void CharacterService::RememberPlacedSimulation(const Actor& aActor, const GameI
 
 void CharacterService::ObserveNativeReset(uint32_t aFormId) noexcept
 {
-    const auto prior = m_placedSimulations.find(aFormId);
+    auto prior = m_placedSimulations.find(aFormId);
     if (prior == m_placedSimulations.end()) return;
-    prior->second.NativeReset = true;
+    auto& simulation = prior.value();
+    simulation.NativeReset = true;
     spdlog::info("STM npc trace: native reset for reference {:X}, actor {:X}, epoch {}", aFormId,
-        prior->second.ServerId, prior->second.OwnershipEpoch);
+        simulation.ServerId, simulation.OwnershipEpoch);
 }
 
 void CharacterService::ApplyLeveledNpcPick(entt::entity aEntity, Actor* apActor, const GameId& acPickId) const noexcept

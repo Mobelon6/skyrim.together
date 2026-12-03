@@ -265,8 +265,8 @@ print("PASS full snapshot for newly visible NPC, stable peers, player movements 
 character = (root / "client/Services/Generic/CharacterService.cpp").read_text()
 header = (root / "client/Services/CharacterService.h").read_text()
 cancel_disable = character[character.index("void ReleaseLeveledDisable("):character.index("\n}\n\nCharacterService::CharacterService")]
-conform = character[character.index("void CharacterService::ApplyLeveledNpcPick("):character.index("void CharacterService::RunLocalUpdates(")]
-pending = header[header.index("    struct PendingLeveledConform"):header.index("    struct PendingCellSpawn")]
+conform = character[character.index("void CharacterService::RememberPlacedSimulation("):character.index("void CharacterService::RunLocalUpdates(")]
+pending = header[header.index("    struct PendingLeveledConform"):header.index("    struct PlacedSimulation")]
 conform_fixture = r"""
 #include <cassert>
 #include <cstdint>
@@ -341,12 +341,28 @@ struct World {
 };
 namespace Utils { std::optional<unsigned> GetServerId(entt::entity) { return World::Get().serverId; } }
 namespace OwnershipSystem { unsigned GetOwnershipEpoch(World& world, entt::entity) { return world.epoch; } }
+template<class Value> struct SimulationMap {
+    std::map<unsigned, Value> data;
+    struct Iterator {
+        typename std::map<unsigned, Value>::iterator current;
+        const auto* operator->() const { return &*current; }
+        Value& value() { return current->second; }
+        bool operator==(const Iterator&) const = default;
+    };
+    Iterator find(unsigned id) { return {data.find(id)}; }
+    Iterator end() { return {data.end()}; }
+    Value& operator[](unsigned id) { return data[id]; }
+};
 struct CharacterService {
     World& m_world = World::Get();
     unsigned claims{};
     void ApplyLeveledNpcPick(entt::entity, Actor*, const GameId&) const noexcept;
     void CancelLeveledConform(uint32_t) const noexcept;
     void ProcessLeveledConforms() noexcept;
+    void RememberPlacedSimulation(const Actor&, const GameId&, uint32_t, uint32_t) noexcept;
+    void ObserveNativeReset(uint32_t) noexcept;
+    struct PlacedSimulation { uint32_t ServerId{}, OwnershipEpoch{}; bool NativeReset{}; };
+    SimulationMap<PlacedSimulation> m_placedSimulations;
     void ProcessNewEntity(entt::entity) { ++claims; }
 PENDING
 };
@@ -354,6 +370,13 @@ PENDING
 conform_cases = r"""
 int main() {
     CharacterService service;
+    service.ObserveNativeReset(9);
+    assert(service.m_placedSimulations.data.empty());
+    service.RememberPlacedSimulation(actor, {0,101}, 42, 3);
+    service.ObserveNativeReset(9);
+    assert(service.m_placedSimulations[9].NativeReset);
+    service.RememberPlacedSimulation(actor, {0,101}, 42, 4);
+    assert(!service.m_placedSimulations[9].NativeReset && service.m_placedSimulations[9].OwnershipEpoch == 4);
     auto& world = World::Get();
     auto queue = [&](unsigned pick = 101) { service.ApplyLeveledNpcPick(7, reference, {0,pick}); };
     auto frame = [&] { service.ProcessLeveledConforms(); };
@@ -390,3 +413,4 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=conform_fixture + cancel_disable + conform + conform_cases, text=True, check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS leveled actor rebuild across handoff, detach, stale server binding and native disable")
+print("PASS native reset flags only the known placed actor and uses the writable iterator value")
