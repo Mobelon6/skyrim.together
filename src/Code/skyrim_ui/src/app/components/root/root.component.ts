@@ -130,7 +130,6 @@ export class RootComponent implements OnInit {
                 !this.client.carriageOffer.value &&
                 !this.client.progressOffer.value &&
                 !this.client.trade.value &&
-                !this.client.home.value &&
                 this.client.homeChestHud.value?.phase !== 3) {
               this.chatComp?.focus();
             }
