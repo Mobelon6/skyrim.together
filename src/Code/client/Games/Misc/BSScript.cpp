@@ -21,6 +21,7 @@
 #include <array>
 #include <Services/ScriptedTravelClient.h>
 #include <Services/QuestPhysicalStageClient.h>
+#include <Services/DiagnosticSession.h>
 #include <AI/Movement/PlayerControls.h>
 #include <Games/Memory.h>
 #include <HomeRoomChoice.h>
@@ -51,6 +52,7 @@ TP_THIS_FUNCTION(TDragonNativeCall, BSScript::CallResult, BSScript::NativeFuncti
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TDragonNativeCall* realDragonNativeCall{};
 std::atomic<const void*> addItemNative{},removeItemNative{};
+std::atomic<const void*> sendStoryEventNative{};
 std::atomic<const void*> cityFactionOwner{};
 std::atomic_bool cityFactionOwnerLong{};
 std::atomic<const void*> trophyLinkedRef{};
@@ -675,6 +677,38 @@ void* ExteriorObject(BSScript::IObjectHandlePolicy* policy,const BSScript::Varia
     return policy&&handle&&policy->HandleIsType(type,handle)&&policy->IsHandleObjectAvailable(handle)?
         policy->GetObjectForHandle(type,handle):nullptr;
 }
+
+struct EncounterStoryRequest
+{
+    uint32_t Trigger{}, Keyword{}, Controller{};
+    uint64_t Epoch{};
+};
+
+EncounterStoryRequest ReadEncounterStoryRequest(void* argument, BSScript::IVirtualMachine* vm)
+{
+    if (!argument || !vm) return {};
+    auto* stack = *static_cast<DragonStackView**>(argument);
+    auto* native = stack ? stack->Top : nullptr;
+    if (!ExteriorFrame(native, "Keyword", "SendStoryEvent", 5)) return {};
+
+    const auto* caller = native->Previous;
+    if (!caller || caller->Parent != native->Parent || !caller->Function) return {};
+    const auto* script = caller->Function->GetObjectTypeName().AsAscii();
+    if (!script || _stricmp(script, "WETriggerScript")) return {};
+
+    constexpr uint32_t referenceType = 61;
+    constexpr uint32_t keywordType = 4;
+    auto* policy = vm->GetObjectHandlePolicy();
+    const auto* trigger = static_cast<TESObjectREFR*>(ExteriorObject(policy, ExteriorArg(native, 1), referenceType));
+    if (!trigger || !trigger->formID || trigger->IsTemporary() ||
+        trigger != ExteriorObject(policy, &caller->Self, referenceType)) return {};
+
+    const auto* keyword = static_cast<TESForm*>(ExteriorObject(policy, &native->Self, keywordType));
+    if (!keyword || !keyword->formID) return {};
+    const auto* controller = static_cast<TESObjectREFR*>(ExteriorObject(policy, ExteriorArg(native, 2), referenceType));
+    return {trigger->formID, keyword->formID, controller ? controller->formID : 0, ScriptedTravelEpoch()};
+}
+
 // Only a real dialogue fragment calling the installed adoption helper may
 // publish. A direct replay has no TopicInfo parent.
 const HomeRoomChoice::Room* PurchasedRoom(const void* function,void* argument,bool& child)
@@ -2140,7 +2174,15 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
                 stewardInventory.emplace();
         }
     }
+    EncounterStoryRequest encounter;
+    if (apThis == sendStoryEventNative.load(std::memory_order_acquire) && RuntimeDiagnostics::Recorder().Running() &&
+        World::Exists() && !World::Get().IsLoadingSave())
+        encounter = ReadEncounterStoryRequest(stackArgument, vm);
+
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
+    if (encounter.Trigger && encounter.Epoch == ScriptedTravelEpoch())
+        spdlog::info("STM npc trace: story request epoch {} trigger {:X} keyword {:X} controller {:X} VM result {}",
+                     encounter.Epoch, encounter.Trigger, encounter.Keyword, encounter.Controller, static_cast<int>(result));
     if(room&&World::Exists()&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         World::Get().GetRunner().Queue([cell=room->Cell,childRoom,roomEpoch]{CityHomeClient::ObservedRoom(cell,childRoom,roomEpoch);});
     stewardInventory.reset();
@@ -2295,6 +2337,9 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"RemoveItem"))
         removeItemNative.store(apFunction,std::memory_order_release);
+    if (apFunction && apFunction->typeName.AsAscii() && apFunction->functionName.AsAscii() &&
+        !_stricmp(apFunction->typeName.AsAscii(), "Keyword") && !_stricmp(apFunction->functionName.AsAscii(), "SendStoryEvent"))
+        sendStoryEventNative.store(apFunction, std::memory_order_release);
     if(apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference"))
         for(size_t i=0;i<std::size(physicalMethods);++i)

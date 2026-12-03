@@ -11,6 +11,8 @@ reconcile = actor[actor.index("struct PeaceSnapshot"):actor.index("void ApplyPea
 quest_client=(root/"client/Services/Generic/QuestService.cpp").read_text()
 named_alias=quest_client[quest_client.index("TESObjectREFR* QuestService::FindNamedReferenceAlias"):
                          quest_client.index("std::string QuestService::CaptureQuestTargets")]
+story_trace = quest_client[quest_client.index("static void TraceScriptEventQuest"):
+                           quest_client.index("#endif\n\nTESObjectREFR* QuestService::FindNamedReferenceAlias")]
 scope_start = server.index("    if (!pParty) return;")
 scope = server[scope_start:server.index("    if (message.Status == RequestQuestUpdate::Started", scope_start)]
 assert "SharesQuest" in scope and "knownRepeatStart" in scope
@@ -37,7 +39,12 @@ struct vec3 { float x,y,z; };
 vec3 operator-(vec3 a,vec3 b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
 float length(vec3 a){return std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z);}
 }
-namespace spdlog { template<class... A> void info(A...) {} }
+std::vector<std::string_view> storyRows;
+namespace spdlog {
+template<class... A> void info(std::string_view format, A...) {
+    if (format.starts_with("STM npc trace: story")) storyRows.push_back(format);
+}
+}
 struct BSFixedString { const char* text; BSFixedString(const char* t):text(t){} const char* AsAscii()const{return text;} };
 struct Joint { glm::vec3 worldPosition; };
 struct Skeleton { Joint hips{{0,0,0}}, head{{0,0,45}}; bool present=true;
@@ -47,6 +54,7 @@ struct Actor {
  struct Graph { bool ready=true,bleeding=false;bool IsReady(){return ready;}
  bool GetVariableBool(BSFixedString*,bool* result){*result=bleeding;return true;} } animationGraphHolder;
  unsigned formID=123;Skeleton root;Role role;
+ Actor* baseForm{}; bool isActor=true;
  struct {unsigned flags1{};bool bleed=false;bool IsBleedingOut(){return bleed;}} actorState;
  bool loaded=true,disabled=false,dead=false,fighting=false,rag=false,rebuildWorks=true;
  int rebuilds{},getups{},stand{},stops{},revives{},ragFixes{};
@@ -64,22 +72,27 @@ struct PlayerCharacter : Actor {static Actor* Get(){static PlayerCharacter playe
 Actor* nativeOpponent{};
 using TESObjectREFR=Actor;
 struct TESQuest {
+ unsigned formID=12, currentInstanceID=2;
  struct Aliases {
-  void* entries[2]{};
+  void* entries[4]{};
   void** data=entries;
-  unsigned length{},capacity=2;
+  unsigned length{},capacity=4;
   auto begin()const{return data;}auto end()const{return data+length;}
  } aliases;
+ std::map<unsigned,Actor*> references;
  bool IsStopped(){return !nativeOpponent;}
- Actor* GetAliasedRef(unsigned id){return id==7?nativeOpponent:nullptr;}
+ Actor* GetAliasedRef(unsigned id){auto it=references.find(id);return it!=references.end()?it->second:id==7?nativeOpponent:nullptr;}
 };
 struct TESForm { static TESQuest* GetById(unsigned){static TESQuest quest;return &quest;} };
 template<class T>T* Cast(TESQuest* quest){return quest;}
+template<class T>T* Cast(Actor* ref){return ref&&ref->isActor?ref:nullptr;}
 struct NativeQuestAlias {
  BSFixedString Name;
  TESQuest* Owner;
  unsigned Id;
- BSFixedString QType()const{return "Ref";}
+ uint16_t FillType{};
+ const char* Type="Ref";
+ BSFixedString QType()const{return Type;}
 };
 struct QuestService {static TESObjectREFR* FindNamedReferenceAlias(TESQuest&,const char*) noexcept;};
 #define _stricmp strcasecmp
@@ -89,6 +102,24 @@ struct World{uint64_t GetTick(){return 10000;} struct View:std::vector<int>{temp
 """
 checks = r"""
 int main(){
+ TESQuest story;
+ Actor trigger, spawned;trigger.formID=0x1000;trigger.isActor=false;spawned.formID=0xFF001002;
+ struct EventAlias { NativeQuestAlias Definition; uint32_t Event, Slot; };
+ EventAlias event{{"Trigger",&story,10,3},3,7}, otherEvent{{"Other",&story,11,3},4,7};
+ NativeQuestAlias created{"Spawn",&story,12,4};
+ story.references={{10,&trigger},{11,&trigger},{12,&spawned}};
+ story.aliases.entries[0]=&event.Definition;story.aliases.entries[1]=&otherEvent.Definition;
+ story.aliases.entries[2]=&created;story.aliases.length=3;
+ TraceScriptEventQuest(story,5);
+ assert(storyRows.size()==2 && storyRows[0].starts_with("STM npc trace: story quest") &&
+        storyRows[1].starts_with("STM npc trace: story actor"));
+ storyRows.clear();event.Definition.Type="Loc";
+ TraceScriptEventQuest(story,5);assert(storyRows.empty());
+ event.Definition.Type="Ref";story.references.erase(10);
+ TraceScriptEventQuest(story,5);assert(storyRows.empty());
+ story.references[10]=&trigger;story.aliases.length=5;
+ TraceScriptEventQuest(story,5);assert(storyRows.empty());
+
  World world;auto start=Clock::now();auto state=[&]{PeaceSnapshot s{};s.encounter=true;s.expires=start+15s;return s;};
  auto frame=[&](Actor& npc, PeaceSnapshot& s,int elapsed){return VerifyStanding(world,&npc,s,start+std::chrono::milliseconds(elapsed));};
  Actor challenger;auto native=state();nativeOpponent=&challenger;challenger.animationGraphHolder.bleeding=true;
@@ -181,7 +212,7 @@ int main(){
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
-    for name, source in [('actor',fixture+named_alias+reconcile+checks),
+    for name, source in [('actor',fixture+story_trace+named_alias+reconcile+checks),
                          ('scope',fixture+quest_fixture.replace('CONVERSATION',conversation).replace('FILTER',scope))]:
         exe=Path(tmp,name)
         subprocess.run(['g++','-std=c++20','-I',str(root/'client'),'-x','c++','-','-o',str(exe)],input=source,text=True,check=True)

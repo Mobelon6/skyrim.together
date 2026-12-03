@@ -11,6 +11,8 @@
 #include <Services/ScriptedTravelClient.h>
 #include <Services/CampaignAccess.h>
 #include <Services/CityHomeClient.h>
+#include <Services/DiagnosticSession.h>
+#include <cstring>
 #include <deque>
 #include <tuple>
 #include <Services/ImguiService.h>
@@ -73,6 +75,52 @@ struct NativeQuestAlias
 };
 static_assert(offsetof(NativeQuestAlias, Id)==0x18);
 static_assert(sizeof(NativeQuestAlias)==0x28);
+
+#ifdef TP_SKYRIM_1_6_1170
+static void TraceScriptEventQuest(TESQuest& quest, uint64_t epoch)
+{
+    const auto& aliases = quest.aliases;
+    if (!aliases.data || aliases.length > aliases.capacity || aliases.length > 128) return;
+
+    // BGSRefAlias::FromEventFillData starts after BGSBaseAlias on this runtime.
+    // Keep the event's data slot as reported by the engine for comparison with the native request.
+    constexpr uint16_t fillFromEvent = 3;
+    constexpr uint32_t scriptEvent = 3;
+    bool hasEventReference = false;
+    for (const auto* raw : aliases)
+    {
+        const auto* alias = static_cast<const NativeQuestAlias*>(raw);
+        if (!alias || alias->Owner != &quest || alias->FillType != fillFromEvent) continue;
+        const auto* type = alias->QType().AsAscii();
+        if (!type || std::string_view(type) != "Ref") continue;
+
+        struct EventFill { uint32_t Event, DataSlot; } fill{};
+        std::memcpy(&fill, static_cast<const char*>(raw) + sizeof(NativeQuestAlias), sizeof(fill));
+        if (fill.Event != scriptEvent) continue;
+        const auto* ref = quest.GetAliasedRef(alias->Id);
+        if (!ref) continue;
+
+        hasEventReference = true;
+        spdlog::info("STM npc trace: story quest epoch {} quest {:X} instance {} alias {} slot {:X} event ref {:X}",
+                     epoch, quest.formID, quest.currentInstanceID, alias->Id, fill.DataSlot, ref->formID);
+    }
+    if (!hasEventReference) return;
+
+    for (const auto* raw : aliases)
+    {
+        const auto* alias = static_cast<const NativeQuestAlias*>(raw);
+        if (!alias || alias->Owner != &quest) continue;
+        const auto* type = alias->QType().AsAscii();
+        if (!type || std::string_view(type) != "Ref") continue;
+        const auto* actor = Cast<Actor>(quest.GetAliasedRef(alias->Id));
+        if (!actor || actor == PlayerCharacter::Get()) continue;
+
+        spdlog::info("STM npc trace: story actor epoch {} quest {:X} instance {} alias {} fill {} actor {:X} base {:X}",
+                     epoch, quest.formID, quest.currentInstanceID, alias->Id, alias->FillType, actor->formID,
+                     actor->baseForm ? actor->baseForm->formID : 0);
+    }
+}
+#endif
 
 TESObjectREFR* QuestService::FindNamedReferenceAlias(TESQuest& quest,const char* name) noexcept
 {
@@ -569,6 +617,18 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
     // The quest only failed to start here (e.g. a required alias didn't fill), others may be running it
     if (apEvent->started && apEvent->failed)
         return BSTEventResult::kOk;
+
+#ifdef TP_SKYRIM_1_6_1170
+    if (apEvent->started && RuntimeDiagnostics::Recorder().Running())
+        if (auto* quest = Cast<TESQuest>(TESForm::GetById(apEvent->formId)))
+            m_world.GetRunner().Queue([this, id = quest->formID, instance = quest->currentInstanceID, epoch = ScriptedTravelEpoch()]
+            {
+                if (!RuntimeDiagnostics::Recorder().Running() || m_world.IsLoadingSave() || epoch != ScriptedTravelEpoch()) return;
+                auto* runningQuest = Cast<TESQuest>(TESForm::GetById(id));
+                if (runningQuest && !runningQuest->IsStopped() && runningQuest->currentInstanceID == instance)
+                    TraceScriptEventQuest(*runningQuest, epoch);
+            });
+#endif
 
     if (!m_world.Get().GetPartyService().IsInParty())
     {
