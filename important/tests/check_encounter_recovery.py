@@ -27,6 +27,7 @@ fixture = r"""
 #include <string_view>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 #include <type_traits>
 using Clock = std::chrono::steady_clock;
@@ -143,6 +144,7 @@ namespace CampaignAccess {struct Link {auto State(){return CampaignReplication::
 void route(Party* pParty, Player* pPlayer, RequestQuestUpdate message, Notice& notify, int& sent,bool knownSharedQuest=false,bool knownRepeatStart=false){
  const Party::Conversation* participants=nullptr;
  std::string targets;
+ const auto rejected=[](const char*) {};
 FILTER
  ++sent;
 }
@@ -171,6 +173,7 @@ int main(){
     assert(!n.Encounter);return sent;
  };
  assert(!oneShot(1,0,false,false)&&!oneShot(0,10,false,false));
+ assert(oneShot(1,0,true,false)); // observed native start, reissued after the first objective
  assert(oneShot(0,10,true,false)); // stage fragment displayed the objective
  assert(oneShot(0,200,false,true)&&oneShot(2,255,false,true)); // turn-in removed the objective
  assert(!oneShot(0,10,true,false,0)); // hidden framework quest
