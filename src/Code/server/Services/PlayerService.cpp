@@ -72,7 +72,7 @@ void PlayerService::HandleGridCellShift(const PacketEvent<ShiftGridCellRequest>&
         const auto& ownedComponent = characterView.get<OwnerComponent>(character);
         const auto& characterCellComponent = characterView.get<CellIdComponent>(character);
 
-        if (ownedComponent.GetOwner() == pPlayer)
+        if (!ownedComponent.GetOwner() || ownedComponent.GetOwner() == pPlayer)
             continue;
 
         const auto& characterComponent = characterView.get<CharacterComponent>(character);
@@ -162,7 +162,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
     {
         const auto& ownedComponent = characterView.get<OwnerComponent>(character);
 
-        if (ownedComponent.GetOwner() == pPlayer)
+        if (!ownedComponent.GetOwner() || ownedComponent.GetOwner() == pPlayer)
             continue;
 
         if (message.CellId != characterView.get<CellIdComponent>(character).Cell)

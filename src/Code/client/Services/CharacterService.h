@@ -61,12 +61,14 @@ struct CharacterService
     {
         m_weaponDrawUpdates.clear();
         m_pendingLeveledConforms.clear();
+        m_placedSimulations.clear();
         m_pendingCellSpawns.clear();
         m_replicaRequests.clear();
         m_cachedExperience=0.f;
     }
 
     static void DeleteTempActor(const uint32_t aFormId) noexcept;
+    void ObserveNativeReset(uint32_t aFormId) noexcept;
 
     bool RequestOwnership(uint32_t aFormId, uint32_t aServerId, entt::entity aEntity) const noexcept;
 
@@ -114,6 +116,7 @@ private:
     ActorData BuildActorData(Actor* apActor) const noexcept;
     void ApplyLeveledNpcPick(entt::entity aEntity, Actor* apActor, const GameId& acPickId) const noexcept;
     void CancelLeveledConform(uint32_t aFormId) const noexcept;
+    void RememberPlacedSimulation(const Actor& aActor, const GameId& aPick, uint32_t aServerId, uint32_t aEpoch) noexcept;
     void ProcessLeveledConforms() noexcept;
 
     void RunLocalUpdates() const noexcept;
@@ -154,6 +157,13 @@ private:
         uint32_t PickFormId;
     };
     mutable Map<uint32_t, PendingLeveledConform> m_pendingLeveledConforms{};
+    struct PlacedSimulation
+    {
+        uint32_t ServerId{};
+        uint32_t OwnershipEpoch{};
+        bool NativeReset{};
+    };
+    mutable Map<uint32_t, PlacedSimulation> m_placedSimulations{};
     struct PendingCellSpawn
     {
         CharacterSpawnRequest Request;

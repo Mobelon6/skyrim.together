@@ -37,6 +37,10 @@ assert "WithSaveLoadBoundary(false,realLoadRequest" in engine and "WithSaveLoadB
 assert source.index("GetOverlayService().RecheckTradeAfterLoad();")<source.index("m_dispatcher.trigger(PreUpdateEvent")
 discovery=function("Services/Generic/DiscoveryService.cpp","BSTEventResult DiscoveryService::OnEvent(")
 assert "m_loadEventPending.store(true" in discovery and "VisitCell(" not in discovery and "ResetSessionProgress" not in discovery
+reset_event=function("Services/Generic/DiscoveryService.cpp","BSTEventResult DiscoveryService::OnEvent(const TESResetEvent*")
+discover=function("Services/Generic/DiscoveryService.cpp","void DiscoveryService::OnUpdate(")
+assert "epoch != ScriptedTravelEpoch()" in reset_event and "m_nativeResets.emplace_back" in reset_event
+assert discover.index("ObserveNativeReset(form)") < discover.index("VisitForms()")
 # Assert the same real handlers are used for ordinary disconnect and save change.
 weather="Services/Generic/WeatherService.cpp"
 for name in ("OnWaitingFor3DRemoved","OnPlayerComponentRemoved"):

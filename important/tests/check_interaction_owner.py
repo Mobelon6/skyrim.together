@@ -6,7 +6,7 @@ source=(root/"Services/CharacterService.cpp").read_text()
 start=source.index("static bool MatchesDialogueTarget")
 end=source.index("void CharacterService::AssignInteractionOwner",start)
 rule=source[start:end]
-handoff=source[source.index("void CharacterService::TransferToNextOwner("):source.index("ActorData CharacterService::BuildActorData(")]
+handoff=source[source.index("void CharacterService::RememberLeveledSimulator("):source.index("ActorData CharacterService::BuildActorData(")]
 mocks=r"""
 #include <algorithm>
 #include <cassert>
@@ -17,19 +17,34 @@ mocks=r"""
 #include <optional>
 #include <vector>
 #include <type_traits>
+#include <utility>
 namespace entt{using entity=unsigned;}
-namespace spdlog {template<class...T>void debug(T&&...){}template<class...T>void warn(T&&...){}}
+namespace spdlog {template<class...T>void debug(T&&...){}template<class...T>void warn(T&&...){}template<class...T>void info(T&&...){}}
 namespace glm {struct vec3 {float X{};};float distance(vec3 a,vec3 b){return std::abs(a.X-b.X);}}
-struct GameId{unsigned n{};auto LogFormat()const{return uint64_t(n);}bool operator==(const GameId&)const=default;explicit operator bool() const{return n!=0;}};
+struct GameId{unsigned n{},ModId{};auto LogFormat()const{return uint64_t(n);}bool operator==(const GameId&)const=default;explicit operator bool() const{return n!=0;}};
+namespace HomeScope {bool Private(unsigned id){return id!=0;}}
 struct DialogueAnchor{GameId TargetForm{81};unsigned TargetEntity{42};GameId Cell{3},WorldSpace{};glm::vec3 Position;};
 struct MovementComponent {glm::vec3 Position;};
 struct FormIdComponent{GameId Id{81};};
 struct CellIdComponent{bool near=true;GameId Cell{3},WorldSpaceId{};
+ bool HasExteriorEstate()const{return false;}
  bool IsInRange(const CellIdComponent&,bool)const{return near;}
  bool SamePresence(const CellIdComponent& c)const{return near&&c.near;}};
-struct Player{unsigned id{};CellIdComponent cell;auto& GetCellComponent(){return cell;}auto GetId(){return id;}auto GetCharacter(){return std::optional<unsigned>{id};}};
-struct OwnerComponent{Player* old{};unsigned OwnershipEpoch{6};std::vector<Player*>InvalidOwners;bool RetainAfterDialogue{};auto* GetOwner()const{return old;}};
-struct CharacterComponent{bool mount{},player{},dead{};bool IsDead()const{return dead;}bool IsMount()const{return mount;}bool IsPlayer()const{return player;}bool IsDragon()const{return false;}};
+struct AssignCharacterRequest{unsigned Cookie{},ResetServerId{},ResetOwnershipEpoch{};GameId LeveledNpcPickId;
+ struct {bool IsDead{};} CurrentActorData;};
+struct AssignCharacterResponse{unsigned Cookie{},ServerId{},Epoch{};bool Dead{};GameId Pick;};
+struct CharacterSpawnRequest{unsigned ServerId{};};
+struct NotifyRemoveCharacter{unsigned ServerId{};};
+struct Player{unsigned id{};CellIdComponent cell;AssignCharacterResponse response;
+ auto& GetCellComponent(){return cell;}auto GetId(){return id;}auto GetCharacter(){return std::optional<unsigned>{id};}
+ void Send(const AssignCharacterResponse& r){response=r;}};
+struct OwnerComponent{Player* old{};unsigned OwnershipEpoch{6};std::vector<Player*>InvalidOwners;bool RetainAfterDialogue{};
+ uint64_t SimulationCampaign{},LastSimulator{};uint32_t LastSimulationEpoch{};
+ auto* GetOwner()const{return old;}
+ void SetOwner(Player* p){old=p;RetainAfterDialogue=false;}};
+struct CharacterComponent{bool mount{},player{},dead{};GameId LeveledNpcPickId;
+ bool IsDead()const{return dead;}bool IsMount()const{return mount;}bool IsPlayer()const{return player;}
+ bool IsDragon()const{return false;}bool IsPlayerSummon()const{return false;}};
 struct PartyService{struct Party {struct Lease{unsigned Owner;bool Confirmed;std::chrono::steady_clock::time_point Expires;bool Detached{};};
  struct Fight{struct {GameId TargetForm;}Anchor;std::chrono::steady_clock::time_point Expires;};
  struct Talk{DialogueAnchor Anchor;
@@ -47,15 +62,32 @@ struct World{bool hasForm=true;OwnerComponent o;CharacterComponent c;CellIdCompo
  if constexpr(std::is_same_v<T,MovementComponent>)return moves.contains(n)?&moves.at(n):nullptr;
  else if constexpr(std::is_same_v<T,FormIdComponent>)return hasForm?&f:nullptr;
  else return &get<T>(n);}
- template<class...Ts> auto& view(){return *this;}const unsigned*find(unsigned)const{return &token;}const unsigned*end()const{return nullptr;}unsigned token{};
+ struct View{World* world;unsigned token{};
+  const unsigned* find(unsigned)const{return &token;}const unsigned* end()const{return nullptr;}
+  template<class T>T& get(unsigned n)const{return world->get<T>(n);}};
+ template<class...Ts> View view(){return {this};}
  template<class T>const T& get(unsigned)const{if constexpr(std::is_same_v<T,OwnerComponent>)return o;else if constexpr(std::is_same_v<T,CellIdComponent>)return loc;else if constexpr(std::is_same_v<T,FormIdComponent>)return f;else return c;}
+ template<class T>T& get(unsigned n){return const_cast<T&>(std::as_const(*this).get<T>(n));}
  PartyService& GetPartyService(){return ps;}static unsigned ToInteger(unsigned n){return n;}};
-namespace CampaignAccess{bool RestoreFollowers(World&){return true;}}
-struct CharacterService{World&m_world;enum class OwnershipTransferReason{LeaderAssignment,LeaderClaim,PartyInteraction};
+namespace CampaignReplication{struct Link{enum class Mode{Ready,Disabled};uint64_t Campaign{8};Mode mode{Mode::Ready};Mode State()const{return mode;}};}
+namespace CampaignAccess{bool RestoreFollowers(World&){return true;}
+ CampaignReplication::Link& Authority(){static CampaignReplication::Link link;return link;}
+ uint64_t Character(const Player& p){return p.id+1;}}
+struct GameServer{unsigned retired{},published{};static GameServer* Get(){static GameServer server;return &server;}
+ void SendToPlayers(const NotifyRemoveCharacter& msg){retired=msg.ServerId;}
+ void SendToPlayersInRange(const CharacterSpawnRequest& msg,entt::entity e,Player*){assert(msg.ServerId==e);published=e;}};
+struct CharacterService{World&m_world;enum class OwnershipTransferReason{LeaderAssignment,LeaderClaim,PartyInteraction,ResumeSimulation};
  static const char*GetOwnershipTransferReasonName(OwnershipTransferReason){return "";}
  bool CanClaimOwnership(Player*,entt::entity,uint32_t,OwnershipTransferReason)const noexcept;
  void TransferToNextOwner(entt::entity,OwnershipTransferReason)const noexcept;
- bool TransferOwnership(Player* p,entt::entity,OwnershipTransferReason,bool reset)const noexcept{assert(!reset);m_world.o.old=p;return true;}};
+ void RememberLeveledSimulator(OwnerComponent&,const CharacterComponent&)const noexcept;
+ bool SuspendLeveledActor(entt::entity,OwnerComponent&,const CharacterComponent&,const CellIdComponent&)const noexcept;
+ bool ResumeLeveledActor(entt::entity,Player&,const AssignCharacterRequest&)const noexcept;
+ void PopulateAssignmentResponse(entt::entity id, AssignCharacterResponse& r) const {r.ServerId=id;r.Epoch=m_world.o.OwnershipEpoch;r.Dead=m_world.c.dead;r.Pick=m_world.c.LeveledNpcPickId;}
+ static void Serialize(World&,entt::entity id,CharacterSpawnRequest* r){r->ServerId=id;}
+ bool TransferOwnership(Player* p,entt::entity,OwnershipTransferReason reason,bool reset=true)const noexcept{
+  assert(reset==(reason==OwnershipTransferReason::ResumeSimulation));m_world.o.old=p;
+  if(reset) ++m_world.o.OwnershipEpoch;return true;}};
 """
 checks=r"""
 int main(){World registry;Player leader{0},guest{2},stranger{3};registry.ps.party.Members={&leader,&guest};
@@ -102,6 +134,31 @@ int main(){World registry;Player leader{0},guest{2},stranger{3};registry.ps.part
  s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&stranger);
  registry.o.old=&leader;party.Followers[81].Detached=false;guest.cell.near=false;
  s.TransferToNextOwner(42,Why::PartyInteraction);assert(registry.o.old==&stranger);
+
+ // The last real simulator survives a rejected grant. Waking keeps the same actor, state and reference.
+ registry.manager.players={&guest};guest.cell.near=true;
+ party.Followers.clear();registry.c.LeveledNpcPickId={102};registry.c.dead=true;
+ registry.o.old=&leader;s.RememberLeveledSimulator(registry.o,registry.c);
+ const auto originalEpoch=registry.o.OwnershipEpoch;
+ registry.o.old=&guest;++registry.o.OwnershipEpoch;
+ s.TransferToNextOwner(42,Why::PartyInteraction);
+ assert(!registry.o.old&&!registry.dispatcher.removed&&GameServer::Get()->retired==42);
+ assert(registry.o.LastSimulator==1&&registry.o.LastSimulationEpoch==originalEpoch);
+ registry.loc.near=false;
+ assert(s.ResumeLeveledActor(42,guest,{7})&&!registry.o.old&&guest.response.Cookie==7&&!guest.response.Epoch);
+ registry.loc.near=true;
+ assert(s.ResumeLeveledActor(42,guest,{8,42,originalEpoch,{115}})); // wrong simulator cannot reset the saved life
+ assert(!registry.dispatcher.removed&&registry.o.old==&guest&&guest.response.ServerId==42);
+ assert(guest.response.Dead&&guest.response.Pick.n==102&&registry.o.OwnershipEpoch==originalEpoch+2);
+ assert(GameServer::Get()->published==42);
+ s.TransferToNextOwner(42,Why::PartyInteraction);
+ assert(!registry.o.old);
+ assert(s.ResumeLeveledActor(42,leader,{9,42,originalEpoch+1,{115}})&&!registry.dispatcher.removed);
+ registry.manager.players.clear();
+ s.TransferToNextOwner(42,Why::PartyInteraction);
+ assert(s.ResumeLeveledActor(42,leader,{9,42,originalEpoch,{115},{true}})&&!registry.dispatcher.removed);
+ s.TransferToNextOwner(42,Why::PartyInteraction);
+ assert(!s.ResumeLeveledActor(42,leader,{9,42,originalEpoch,{115}})&&registry.dispatcher.removed);
 }
 """
 with tempfile.TemporaryDirectory() as temp:
@@ -109,6 +166,7 @@ with tempfile.TemporaryDirectory() as temp:
     subprocess.run(["g++","-std=c++20","-x","c++","-","-o",binary],input=mocks+rule+handoff+checks,text=True,check=True)
     subprocess.run([binary],check=True)
 print("PASS production ownership: leader default, follower owner, challenger, expiry, scope, player exclusion and stale epochs")
+print("PASS placed leveled actor keeps its server ID and corpse state while unowned; reset requires the last simulator and epoch")
 client=(root.parent/"client/Services/Generic/CharacterService.cpp").read_text()
 teleport=client[client.index("void CharacterService::OnNotifyActorTeleport("):client.index("void CharacterService::OnPartyJoinedEvent(")]
 assert teleport.index("quest && quest->GetAliasedRef(0)==pActor")<teleport.index("MoveActor(pActor,")

@@ -27,6 +27,9 @@ struct DialogueRequest;
 struct SubtitleRequest;
 struct Player;
 struct DialogueAnchor;
+struct CharacterComponent;
+struct OwnerComponent;
+struct CellIdComponent;
 
 /**
  * @brief Manages player and actor state.
@@ -50,7 +53,8 @@ protected:
         LeaderClaim,
         Mount,
         Relinquish,
-        OwnerUnavailable
+        OwnerUnavailable,
+        ResumeSimulation
     };
 
     void OnUpdate(const UpdateEvent& acEvent) const noexcept;
@@ -78,6 +82,10 @@ protected:
     bool CanClaimOwnership(Player* apPlayer, entt::entity aEntity, uint32_t aExpectedOwnershipEpoch, OwnershipTransferReason aReason) const noexcept;
     bool TransferOwnership(Player* apPlayer, entt::entity aEntity, OwnershipTransferReason aReason, bool aResetInvalidOwners = true) const noexcept;
     void TransferToNextOwner(entt::entity aEntity, OwnershipTransferReason aReason) const noexcept;
+    void RememberLeveledSimulator(OwnerComponent& aOwner, const CharacterComponent& aCharacter) const noexcept;
+    bool ResumeLeveledActor(entt::entity aEntity, Player& aPlayer, const AssignCharacterRequest& aRequest) const noexcept;
+    bool SuspendLeveledActor(entt::entity aEntity, OwnerComponent& aOwner, const CharacterComponent& aCharacter,
+                            const CellIdComponent& aLocation) const noexcept;
     ActorData BuildActorData(const entt::entity acEntity) const noexcept;
 
     void ProcessFactionsChanges() const noexcept;

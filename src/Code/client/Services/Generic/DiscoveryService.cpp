@@ -2,7 +2,9 @@
 #include <Services/OverlayService.h>
 
 #include <Services/DiscoveryService.h>
+#include <Services/CharacterService.h>
 #include <Services/HomeInstance.h>
+#include <Services/ScriptedTravelClient.h>
 #include <Games/TES.h>
 
 #include <Games/References.h>
@@ -74,6 +76,9 @@ DiscoveryService::DiscoveryService(World& aWorld, entt::dispatcher& aDispatcher)
     m_connectedConnection = m_dispatcher.sink<ConnectedEvent>().connect<&DiscoveryService::OnConnected>(this);
 
     EventDispatcherManager::Get()->loadGameEvent.RegisterSink(this);
+#ifdef TP_SKYRIM_1_6_1170
+    EventDispatcherManager::Get()->resetEvent.RegisterSink(this);
+#endif
 }
 
 void DiscoveryService::VisitCell(bool aForceTrigger) noexcept
@@ -351,6 +356,18 @@ void DiscoveryService::OnUpdate(const PreUpdateEvent& acUpdateEvent) noexcept
         m_world.GetRunner().Trigger(errorEvent);
     }
 #endif
+    if (m_resetPending.exchange(false, std::memory_order_acq_rel))
+    {
+        std::vector<std::pair<uint32_t, uint64_t>> resets;
+        {
+            std::lock_guard lock(m_resetMutex);
+            resets.swap(m_nativeResets);
+        }
+        const auto epoch = ScriptedTravelEpoch();
+        for (const auto& [form, sourceEpoch] : resets)
+            if (sourceEpoch == epoch)
+                m_world.ctx().at<CharacterService>().ObserveNativeReset(form);
+    }
     VisitCell(loaded);
     VisitForms();
 }
@@ -380,8 +397,26 @@ BSTEventResult DiscoveryService::OnEvent(const TESLoadGameEvent*, const EventDis
     return BSTEventResult::kOk;
 }
 
+BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* apEvent, const EventDispatcher<TESResetEvent>*)
+{
+    const auto epoch = ScriptedTravelEpoch();
+    const auto* ref = apEvent ? apEvent->Object : nullptr;
+    if (!ref || ref->formType != FormType::Character || m_world.IsLoadingSave()) return BSTEventResult::kOk;
+    // PreUpdate drains this before VisitForms can send a new assignment.
+    std::lock_guard lock(m_resetMutex);
+    if (m_world.IsLoadingSave() || epoch != ScriptedTravelEpoch()) return BSTEventResult::kOk;
+    m_nativeResets.emplace_back(ref->formID, epoch);
+    m_resetPending.store(true, std::memory_order_release);
+    return BSTEventResult::kOk;
+}
+
 void DiscoveryService::ResetWorldTracking() noexcept
 {
+    {
+        std::lock_guard lock(m_resetMutex);
+        m_nativeResets.clear();
+        m_resetPending.store(false, std::memory_order_release);
+    }
     m_forms.clear();
     m_followerRemovalDeadlines.clear();
     ResetCachedCellData();

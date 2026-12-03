@@ -30,4 +30,7 @@ struct OwnerComponent
     uint32_t OwnershipEpoch;
     Vector<const Player*> InvalidOwners{};
     bool RetainAfterDialogue{};
+    uint64_t SimulationCampaign{};
+    uint64_t LastSimulator{};
+    uint32_t LastSimulationEpoch{};
 };

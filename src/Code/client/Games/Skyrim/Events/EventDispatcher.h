@@ -195,7 +195,9 @@ struct TESQuestStageItemDoneEvent
 
 struct TESResetEvent
 {
+    TESObjectREFR* Object; // engine event owns the reference until dispatch returns
 };
+static_assert(sizeof(TESResetEvent) == 8);
 
 struct TESResolveNPCTemplatesEvent
 {

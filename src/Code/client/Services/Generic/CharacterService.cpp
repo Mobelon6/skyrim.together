@@ -390,6 +390,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
 {
     m_pendingCellSpawns.clear();
     m_replicaRequests.clear();
+    m_placedSimulations.clear();
     auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
     for (auto entity : remoteView)
     {
@@ -517,6 +518,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         localComponent.IsDead = acMessage.IsDead;
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
         pActor->GetExtension()->SetRemote(false);
+        RememberPlacedSimulation(*pActor, acMessage.LeveledNpcPickId, acMessage.ServerId, acMessage.OwnershipEpoch);
         // A newly assigned actor can still be an existing server incarnation.
         // Use its selected template while keeping local changes to the actor's state.
         ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
@@ -996,6 +998,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
         // LocalComponent is installed only after canonical reconciliation is complete.
         pActor->GetExtension()->SetRemote(false);
+        RememberPlacedSimulation(*pActor, acMessage.LeveledNpcPickId, acMessage.ServerId, acMessage.OwnershipEpoch);
         spdlog::info("Gained ownership of actor {:X} at epoch {}", acMessage.ServerId, acMessage.OwnershipEpoch);
         return;
     }
@@ -1574,6 +1577,12 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     AssignCharacterRequest message{};
 
     message.Cookie = sCookieSeed;
+    if (const auto prior = m_placedSimulations.find(formIdComponent.Id);
+        prior != m_placedSimulations.end() && prior->second.NativeReset)
+    {
+        message.ResetServerId = prior->second.ServerId;
+        message.ResetOwnershipEpoch = prior->second.OwnershipEpoch;
+    }
 
     if (!m_world.GetModSystem().GetServerModId(formIdComponent.Id, message.ReferenceId))
     {
@@ -1888,6 +1897,23 @@ ActorData CharacterService::BuildActorData(Actor* apActor) const noexcept
     actorData.IsWeaponDrawn = apActor->actorState.IsWeaponFullyDrawn();
 
     return actorData;
+}
+
+void CharacterService::RememberPlacedSimulation(const Actor& aActor, const GameId& aPick, uint32_t aServerId, uint32_t aEpoch) noexcept
+{
+    if (aActor.IsTemporary() || aActor.formID == 0x14 || aPick == GameId{} || !aEpoch) return;
+    auto& prior = m_placedSimulations[aActor.formID];
+    if (prior.ServerId != aServerId || prior.OwnershipEpoch != aEpoch)
+        prior = {aServerId, aEpoch, false};
+}
+
+void CharacterService::ObserveNativeReset(uint32_t aFormId) noexcept
+{
+    const auto prior = m_placedSimulations.find(aFormId);
+    if (prior == m_placedSimulations.end()) return;
+    prior->second.NativeReset = true;
+    spdlog::info("STM npc trace: native reset for reference {:X}, actor {:X}, epoch {}", aFormId,
+        prior->second.ServerId, prior->second.OwnershipEpoch);
 }
 
 void CharacterService::ApplyLeveledNpcPick(entt::entity aEntity, Actor* apActor, const GameId& acPickId) const noexcept

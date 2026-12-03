@@ -7,6 +7,9 @@
 #include <Structs/GameId.h>
 
 #include <chrono>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 struct World;
 
@@ -22,7 +25,7 @@ struct TESWorldSpace;
  * Responsible for discovering loaded actors, dispatching cell changes,
  * and notifying the rest of the client about newly discovered actors.
  */
-struct DiscoveryService final : BSTEventSink<TESLoadGameEvent>
+struct DiscoveryService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<TESResetEvent>
 {
     DiscoveryService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;
     ~DiscoveryService() noexcept = default;
@@ -71,8 +74,13 @@ protected:
      * TODO(cosideci): this system is incomplete.
      */
     BSTEventResult OnEvent(const TESLoadGameEvent*, const EventDispatcher<TESLoadGameEvent>*) override;
+    BSTEventResult OnEvent(const TESResetEvent*, const EventDispatcher<TESResetEvent>*) override;
 
 private:
+    std::mutex m_resetMutex;
+    std::atomic_bool m_resetPending{};
+    std::vector<std::pair<uint32_t, uint64_t>> m_nativeResets;
+
     /**
      * Resets cached exterior cell data.
      * TODO(cosideci): confirm the usage of this function
