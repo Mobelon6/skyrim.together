@@ -23,14 +23,6 @@ rows += [rec(b"CELL",20,{b"DATA":b"\x00"}),
          rec(b"ACHR",22,{b"NAME":u(2),b"DATA":bytes(24),b"VMAD":b"x"},context=outside)]
 assert {(t,r[1]) for t,c,r,b in classify(lambda kinds:(x for x in rows if x[0] in kinds),unpack)}=={("A",5),("M",21)}
 up=Path(sys.argv[1]).resolve()
-home=(up/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-overlay=(up/"Code/client/Services/Generic/HomeOriginalOverlay.cpp").read_text()
-actors=(up/"Code/client/Services/Generic/CharacterService.cpp").read_text()
-assert "ApplyNativeResidents(m_world,*current,visit.Campaign,visit.Slot,visit.Root)" in home
-assert "d.Guest.Disabled=true" in overlay
-assert "if (row.Type==43) return f;" in overlay
-assert "HomeNativeCapabilities::Covers" in overlay
-assert "NativeGuestResident(m_world.GetModSystem().GetGameId(acMessage.FormId)" in actors
 with tempfile.TemporaryDirectory() as d:
     src=Path(d)/"native.cpp"
     src.write_text(r'''
@@ -70,8 +62,6 @@ int main()
     exe=Path(d)/"native"
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(up/"Code/common"),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-assert "catalog.Movable=HomeNativeCapabilities::Movable()" in home
-assert "HomeInstance::NativeResidentBinding(actor->formID,base)" in overlay
 server=(up/"Code/server/Services/CharacterService.cpp").read_text()
 assert "A guest's ephemeral actor is not an authoritative incarnation" in server
 assert "no eligible owner remains" in server

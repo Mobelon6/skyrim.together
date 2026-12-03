@@ -82,8 +82,6 @@ struct OverlayService
     void ShowRescueReturn(bool visible) noexcept;
     bool TryTrade(uint32_t form) noexcept;
     void TradeAction(uint32_t session, int action, uint32_t row, uint32_t count) noexcept;
-    bool TryHouseDoor(uint32_t form) noexcept;
-    void ChooseHome(uint32_t token, int choice) noexcept;
     void UpdateHomes() noexcept;
     void ClearHomes() noexcept;
     void UpdateTrade() noexcept;

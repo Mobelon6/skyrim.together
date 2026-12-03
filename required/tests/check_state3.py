@@ -1031,91 +1031,6 @@ send(9,2,-10.f);assert(svc.m_world.v.CurrentActorValues.ActorValuesList.at(24)<=
 }
 ''')
 
-run('word acquisition and durable per-character learning',headers+'''
-#include <QuestWordReward.h>
-int main(){
-    using namespace QuestWordReward;
-    Sample a{11,100,2,{10,20}},b=a;
-    assert(NewWords(a,b).empty());b.Known.insert(30);assert((NewWords(a,b)==std::vector<uint32_t>{30}));
-    b.Cell=101;assert(NewWords(a,b).empty());b.Cell=100;b.Peer=3;assert(NewWords(a,b).empty());
-    b.Peer=2;b.Character=12;assert(NewWords(a,b).empty());b.Character=11;
-    b.Known.erase(10);assert(NewWords(a,b).empty());b.Known.insert(10);
-    b.Known.insert(40);assert((NewWords(a,b)==std::vector<uint32_t>{30,40}));
-    b.Known.insert(0);assert(NewWords(a,b).empty());b.Known.erase(0);
-    const auto first=TradeProperties::FormKey{"skyrim.esm",123}.Encode();
-    const auto second=TradeProperties::FormKey{"skyrim.esm",124}.Encode();
-    std::set<std::string> batch{first,second};
-    assert(DecodeBatch(EncodeBatch(batch))==batch&&DecodeBatch(first)==std::set<std::string>{first});
-    assert(!DecodeBatch(first+" "+first)&&!DecodeBatch(second+" "+first));
-    assert(!DecodeBatch(first+" ")&&!DecodeBatch(" "+first)&&!DecodeBatch("bad")&&!DecodeBatch(""));
-    std::set<std::string> many;
-    for (uint32_t n=1;n<=40;++n) many.insert(TradeProperties::FormKey{"skyrim.esm",n}.Encode());
-    auto encoded=EncodeBatch(many);
-    auto decoded=DecodeBatch(encoded);
-    assert(decoded&&decoded->size()==MaxBatch&&encoded.size()<=MaxPayload);
-    for (const auto& word:*decoded) assert(many.erase(word)==1);
-    assert(!many.empty()&&DecodeBatch(EncodeBatch(many))->size()==MaxBatch);
-    many.clear();
-    for (uint32_t n=1;n<=16;++n) many.insert(TradeProperties::FormKey{std::string(99,'a')+".esp",n}.Encode());
-    encoded=EncodeBatch(many);decoded=DecodeBatch(encoded);
-    assert(decoded&&!decoded->empty()&&decoded->size()<MaxBatch&&encoded.size()<=MaxPayload);
-    Grant g{"736b7972696d2e65736d.123",11,22};
-    assert(g.Valid()&&Decode(g.Encode())&&g.Entitles(11)&&g.Entitles(22)&&!g.Entitles(33));
-    assert(!Decode(g.Encode()+" ")&&!Decode("bad 11 22")&&!Decode(g.Word+" 11 11"));
-    std::vector<CampaignJournal::Operation> ops={{"1","quest-word-v1",g.Encode()}};
-    auto grants=Read(ops);assert(grants&&Entitled(*grants,g.Word,11)&&Entitled(*grants,g.Word,22));
-    assert(!Entitled(*grants,g.Word,33));
-    ops.push_back({"2","quest-word-v1",g.Word+" 22 33"});assert(!Read(ops));
-    ops.pop_back();ops.push_back({"2","quest-word-v1",g.Word+" 11 33"});assert(!Read(ops));
-    ops.pop_back();ops.push_back({"2","quest-word-v1",g.Word+" 33 22"});assert(Read(ops));
-}
-''', ['-I'+str(code/'common')])
-
-run('native dragon absorption receipt identity and duplicates',headers+'''
-#include <DragonAbsorption.h>
-int main(){
-    using namespace DragonAbsorption;
-    Receipt a{"736b7972696d2e65736d.123",11},b{a.Dragon,22};
-    assert(a.Valid()&&b.Valid()&&Decode(a.Encode())&&Decode(b.Encode()));
-    assert(!Decode(a.Encode()+" ")&&!Decode("bad 11")&&!Decode(a.Dragon+" 0"));
-    std::vector<CampaignJournal::Operation> ops={{"1","dragon-absorbed-v1",a.Encode()}};
-    auto receipts=Read(ops);assert(receipts&&receipts->contains(a.Encode())&&!receipts->contains(b.Encode()));
-    ops.push_back({"2","dragon-absorbed-v1",b.Encode()});
-    receipts=Read(ops);assert(receipts&&receipts->size()==2);
-    ops.push_back({"3","dragon-absorbed-v1",a.Encode()});assert(!Read(ops));
-    ops.pop_back();ops[1].Payload="bad 22";assert(!Read(ops));
-}
-''', ['-I'+str(code/'common')])
-
-run('shared dragon death cohort and one immutable grant',headers+'''
-#include <DragonAbsorption.h>
-int main(){
-    using namespace DragonAbsorption;
-    const std::string key="736b7972696d2e65736d.123";
-    Kill kill{key,11,22};assert(kill.Valid()&&DecodeKill(kill.Encode()));
-    assert(kill.Other(11)==22&&kill.Other(22)==11&&!kill.Other(33));
-    assert(!DecodeKill(key+" 22 11")&&!DecodeKill(key+" 11 11"));
-    std::vector<CampaignJournal::Operation> ops={{"1","dragon-death-v1",kill.Encode()}};
-    auto h=ReadShared(ops);assert(h&&h->Kills.at(key).Revision==1);
-    assert(!h->Plan({key,33}));const auto grant=h->Plan({key,11});
-    assert(h->Eligible({key,11})&&h->Eligible({key,22})&&!h->Eligible({key,33}));
-    assert(grant&&grant->Recipient==22);
-    ops.push_back({"2","dragon-shared-v1",grant->Encode()});assert(!ReadShared(ops));
-    ops.pop_back();ops.push_back({"2","dragon-absorbed-v1",Receipt{key,11}.Encode()});
-    h=ReadShared(ops);assert(h&&MissingGrants(*h,ops).size()==1);
-    assert(MissingGrants(*h,ops)[0].Encode()==grant->Encode());
-    ops.push_back({"3","dragon-shared-v1",grant->Encode()});
-    h=ReadShared(ops);assert(h&&h->Grants.size()==1&&!h->Plan({key,22}));
-    assert(MissingGrants(*h,ops).empty());
-    ops.push_back({"4","dragon-retired-v1",key});h=ReadShared(ops);
-    assert(h&&h->Retired.contains(key)&&h->Grants.size()==1&&!h->Plan({key,11}));
-    ops.push_back({"5","dragon-death-v1",kill.Encode()});assert(!ReadShared(ops));
-    assert(Mask(0.f)==0&&Mask(16777215.f)==16777215u);
-    assert(!Mask(-1.f)&&!Mask(16777216.f)&&!Mask(1.5f));
-    assert(ReceiptBase==0x813&&MaxGrants==768);
-}
-''', ['-I'+str(code/'common')])
-
 run('exclusive native quest pickup permits',headers+'''
 #include <QuestPickupPermit.h>
 int main(){
@@ -1273,35 +1188,6 @@ int main(){
     assert(!Read(ops,azura.Quest));
 }
 ''', ['-I'+str(code/'common')])
-
-# Native-first acceptance: the previous supplements remain readable but must
-# not observe, issue, replay or suppress personal rewards in this build.
-run('native-first personal reward policy', '''
-#include <CampaignRewardPolicy.h>
-static_assert(!CampaignRewardPolicy::SupplementWords);
-static_assert(!CampaignRewardPolicy::SupplementDragonSouls);
-int main() {}
-''', ['-I'+str(code/'common')])
-for file, marker, guard in [
-    ('client/Services/Generic/QuestJournal.cpp', 'void ObserveLearnedWord(', 'if (!CampaignRewardPolicy::SupplementWords) return;'),
-    ('client/Services/Generic/QuestJournal.cpp', 'void RestoreLearnedWords(', 'if (!CampaignRewardPolicy::SupplementWords) return;'),
-    ('client/Services/Generic/QuestJournal.cpp', 'void SendDragonAbsorption(', 'if (!CampaignRewardPolicy::SupplementDragonSouls) return;'),
-    ('client/Services/Generic/QuestJournal.cpp', 'void ApplySharedDragonGrants(', 'if (!CampaignRewardPolicy::SupplementDragonSouls) return;'),
-    ('client/Services/Generic/QuestJournal.cpp', 'void RecordNativeDragonAbsorption(', 'if (!CampaignRewardPolicy::SupplementDragonSouls) return;'),
-    ('server/Services/QuestJournal.cpp', 'void RecordCampaignDragonLife(', 'if (!CampaignRewardPolicy::SupplementDragonSouls) return;'),
-    ('client/Games/Misc/BSScript.cpp', 'bool TeachCampaignWord(', 'if (!CampaignRewardPolicy::SupplementWords) return false;'),
-]:
-    source = (code / file).read_text()
-    start = source.index('{', source.index(marker))
-    assert source[start+1:].lstrip().startswith(guard), (file, marker)
-server = (code / 'server/Services/QuestJournal.cpp').read_text()
-assert 'if (CampaignRewardPolicy::SupplementWords&&!p.LearnedWord.empty()' in server
-assert 'if (CampaignRewardPolicy::SupplementDragonSouls&&!p.AbsorbedDragon.empty()' in server
-assert 'if (CampaignRewardPolicy::SupplementDragonSouls)\n            if (const auto history=DragonAbsorption::ReadShared' in server
-native = (code / 'client/Games/Misc/BSScript.cpp').read_text()
-assert 'if (CampaignRewardPolicy::SupplementDragonSouls&&\n        apThis==modActorValueNative.load' in native
-assert 'return CampaignRewardPolicy::SupplementDragonSouls&&realDragonNativeCall' in native
-print('PASS native-first personal reward entry points', flush=True)
 
 # Native-first acceptance: execute the real ordinary STR object handlers,
 # not a second implementation of locks, doors, or personal jail stashes.
@@ -1979,63 +1865,12 @@ assert event.index('QueueQuestItemReceipt(m_world,request);')<event.index('if (!
 print('PASS Q-04/09/10 receipt before transport lookup, native transfer evidence, no remote base-only quest copy',flush=True)
 
 
-# TRAVEL-01: actual native sleep event record, first run and active stage,
-# per-recipient acknowledgement, no stale/duplicate dispatch.
-run('scripted travel native sleep trigger policy and durable arrival',headers+'''
-#include <ScriptedTravel.h>
-#include <filesystem>
-int main(){
- namespace T=ScriptedTravel;using namespace CampaignJournal;
- T::Move m{TradeProperties::FormKey{"example.esm",0x123}.Encode(),
-   TradeProperties::FormKey{"example.esm",0x456}.Encode(),"ExampleQuestScript",30,
-   std::bit_cast<uint32_t>(12.f),std::bit_cast<uint32_t>(12.25f)};
- assert(m.Valid()&&T::Decode(m.Encode()));
- auto bad=m;bad.Script="Other Method";assert(!bad.Valid());
- bad=m;bad.EndBits=std::bit_cast<uint32_t>(-1.f);assert(!bad.Valid());
- assert(!T::Decode(m.Encode()+" extra"));
- auto root=std::filesystem::temp_directory_path()/("stm-sleep-travel-"+std::to_string(
-   std::chrono::steady_clock::now().time_since_epoch().count()));
- assert(!std::filesystem::exists(root));
- Journal journal;assert(journal.Open(root,42,"test",true));
- assert(!T::CurrentStage(journal.Operations(),m));
- assert(journal.Append(journal.Current(),{"stage","quest-progress-v1",m.Quest+" 1 0 30 4 101"})==Result::Committed);
- assert(T::CurrentStage(journal.Operations(),m));
- assert(T::MayPublish(true,101,202,nullptr,true));
- assert(T::MayPublish(true,202,101,nullptr,true)); // Either actual initiating member.
- assert(!T::MayPublish(false,202,101,nullptr,true));
- assert(!T::MayPublish(true,101,101,nullptr,true));
- assert(journal.Append(journal.Current(),{"move","quest-sleep-move-v1",T::Payload(m,101,202)})==Result::Committed);
- auto records=T::Read(journal.Operations());assert(records&&records->size()==1);
- auto r=records->at(0);assert(r.Revision==2&&!r.Arrived);
- assert(!T::MayPublish(true,101,202,&r,true));
- assert(T::MayDispatch(r,202,true,false,false,false));
- assert(!T::MayDispatch(r,101,true,false,false,false));
- assert(!T::MayDispatch(r,202,true,true,false,false));
- assert(!T::MayDispatch(r,202,true,false,true,false));
- assert(!T::MayDispatch(r,202,true,false,false,true));
- assert(!T::MayDispatch(r,202,false,false,false,false));
- assert(!T::MayAck(&r,101,m)&&T::MayAck(&r,202,m));
- assert(journal.Append(journal.Current(),{"ack","quest-sleep-arrived-v1",T::Payload(m,101,202)})==Result::Committed);
- records=T::Read(journal.Operations());assert(records&&records->at(0).Arrived);
- assert(!T::MayDispatch(records->at(0),202,true,false,false,false));
- assert(!T::MayAck(&records->at(0),202,m));
- auto old=journal.Current();Journal reopened;
- assert(reopened.Open(root,42,"test",false)&&reopened.Current()==old);
- assert(T::Read(reopened.Operations())->at(0).Arrived);
- auto ops=journal.Operations();ops.push_back({"later","quest-progress-v1",m.Quest+" 1 0 40 4 101"});
- assert(!T::CurrentStage(ops,m));
- ops=journal.Operations();ops.push_back({"repeat","quest-progress-v1",m.Quest+" 2 0 30 4 101"});
- assert(!T::CurrentStage(ops,m));
- ops=journal.Operations();ops.push_back({"duplicate","quest-sleep-move-v1",T::Payload(m,101,202)});
- assert(!T::Read(ops));
- std::filesystem::remove_all(root);
-}
-''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 travel_native=(code/'client/Games/Misc/BSScript.cpp').read_text()
 travel_client=(code/'client/Services/Generic/QuestJournal.cpp').read_text()
 assert 'method("OnSleepStart")' not in travel_native
 assert 'DispatchScriptedSleep' not in travel_client
 assert 'script-sleep-move' not in travel_client
+assert 'ApplyScriptedTravelCommand' not in (code/'server/Services/QuestService.cpp').read_text()
 assert 'ReceiveQuestProgress(update)' in travel_client
 print('PASS TRAVEL-01 personal sleep stays local and shared quest stages still replay',flush=True)
 
@@ -2314,8 +2149,8 @@ assert 'if(waive)cityWaive.store(house.Cell,std::memory_order_release);' in city
 
 
 # HOME-02: the same classification governs outgoing assignment and incoming
-# inventory snapshots. Preserve existing legacy/guest routes and individual
-# physical state, do not enable STR SyncPlayerHomes automatically.
+# inventory snapshots. Keep historical copied cells isolated and usable
+# shared interiors on the ordinary route.
 managed_home_cell=extract('client/Services/Generic/PartyHome.cpp',
     'bool HomeInstance::ManagedCell(', 'bool HomeInstance::SharedEstateInterior(')
 run('shared acquired city homes use original STR container assignment route',headers+'''
@@ -2331,8 +2166,6 @@ namespace CampaignAccess{
 namespace HomeEstateConstruction{bool shared=true;bool SharedMode(){return shared;}}
 namespace HomeInstance{
  bool ProjectionForm(uint32_t id){return id==91;}
- bool PrivateCell(uint32_t id){return id==92;}
- bool NativeGuestCell(uint32_t id){return id==93;}
  bool ManagedCell(uint32_t)noexcept;
 }
 const int catalog=1;
@@ -2345,7 +2178,7 @@ int main(){
  assert(HomeInstance::ManagedCell(a)&&HomeInstance::ManagedCell(b));
  CampaignAccess::purchased=true;
  assert(!HomeInstance::ManagedCell(a)&&!HomeInstance::ManagedCell(b));
- assert(HomeInstance::ManagedCell(91)&&HomeInstance::ManagedCell(92)&&HomeInstance::ManagedCell(93));
+ assert(HomeInstance::ManagedCell(91)&&!HomeInstance::ManagedCell(92)&&!HomeInstance::ManagedCell(93));
  assert(HomeInstance::ManagedCell(94)&&!HomeInstance::ManagedCell(95));
  assert(HomeInstance::ManagedCell(96));
  CampaignAccess::estatePurchased=true;assert(!HomeInstance::ManagedCell(96));
@@ -2356,7 +2189,7 @@ int main(){
  HomeEstateConstruction::shared=false;
  assert(HomeInstance::ManagedCell(a)&&!HomeInstance::ManagedCell(b));
  CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
- assert(!HomeInstance::ManagedCell(a)&&HomeInstance::ManagedCell(92));
+ assert(!HomeInstance::ManagedCell(a)&&HomeInstance::ManagedCell(91));
 }
 ''',['-I'+str(code/'common')])
 shared_object_assign=extract('client/Services/Generic/ObjectService.cpp',
@@ -2486,7 +2319,7 @@ int main(){
 
 witness_capture=extract('client/Services/Generic/QuestJournal.cpp',
     'void CampaignAccess::RememberRecoveryWitness(', 'uint32_t CampaignAccess::HomeScope(')
-assert 'ReadSave(world,*credential,false)' in witness_capture and '*stamp!=authRequested' in witness_capture
+assert 'ReadSave(*credential)' in witness_capture and '*stamp!=authRequested' in witness_capture
 assert 'LocalIdentity(world)' not in witness_capture
 
 

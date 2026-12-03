@@ -14,7 +14,6 @@
 #include <Messages/NotifyActorMaxValueChanges.h>
 #include <Messages/NotifyHealthChangeBroadcast.h>
 #include <Messages/NotifyDeathStateChange.h>
-void RecordCampaignDragonLife(World&,Player&,entt::entity,bool) noexcept;
 
 
 ActorValueService::ActorValueService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
@@ -122,10 +121,7 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
         return;
 
     auto& characterComponent = characterView.get<CharacterComponent>(*it);
-    const bool lifeChanged=characterComponent.IsDead()!=message.IsDead;
     characterComponent.SetDead(message.IsDead);
-    if (lifeChanged&&characterComponent.IsDragon())
-        RecordCampaignDragonLife(m_world,*acMessage.pPlayer,*it,message.IsDead);
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 
     NotifyDeathStateChange notify;

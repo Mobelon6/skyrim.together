@@ -23,16 +23,4 @@ assert not run(rows+[door(11,2,10,VMAD=b"x")])
 assert not run(rows+[door(11,2,10,XTEL=u(10)+bytes(24))])
 assert not run(rows+[door(11,2,10,XTEL=u(10)+bytes(24)+u(1))])
 assert not run(rows+[rec(b"LCTN",100,{},32)])
-src=(Path(sys.argv[1])/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-assert "candidate!=owner||slot==visit.Slot" in src
-assert "HomeOriginalOverlay::Release()" in src
-assert src.index("if (!HomeOriginalOverlay::Release())")<src.index("SendAccess(m_world,*identity,3,next.Slot")
-assert "previousGuestCell.store(visit.Copy);originalGuestCell.store(moved.Copy)" in src
-assert "record->EntrySlot=visit.EntrySlot" in src
-assert "next.EntrySlot=visit.EntrySlot" in src
-assert "HomeLinkedAccess::Connected(*graph,root->Encode()).count(v.Root)" in src
-assert "HomeSnapshot::Digest(*shape)!=v.ResumeShape" in src
-assert "record->Entrance=*entrance" in src
-assert "NativeFormKey(visit.EntryDoor)" in src
-assert "!PrepareNativeEntry(*p,next)||!SendAccess" in src
-print("PASS reciprocal linked-room metadata, location boundary, winning overrides and source transition guards")
+print("PASS catalog classification rejects ambiguous or scripted linked doors")

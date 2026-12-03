@@ -15,7 +15,7 @@ inline bool Resident(const TESObjectREFR* object) noexcept
     auto* ext=actor->GetExtension();
     const auto* cell=actor->GetParentCellEx();
     return ext && !ext->IsPlayer() && cell &&
-        (HomeInstance::ProjectionForm(cell->formID)||HomeInstance::NativeGuestCell(cell->formID));
+        HomeInstance::ProjectionForm(cell->formID);
 }
 inline bool PickupBlocked(const TESObjectREFR* object) noexcept
 {

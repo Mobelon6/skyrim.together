@@ -30,27 +30,17 @@ struct SharedSeedUpload
 };
 std::map<uint32_t,SharedSeedUpload> sharedSeeds;
 uint32_t serial{};
-TradeLedger legacy("config/CoopTrade");
 std::unique_ptr<TradeLedger> persistent;
 TradeLedger& Ledger()
 {
     auto& link=CampaignAccess::Authority();
     using Mode=CampaignReplication::Link::Mode;
-    if (link.State()==Mode::Disabled) return legacy;
     if (link.State()!=Mode::Ready) throw std::runtime_error("campaign storage unavailable");
-    const auto* flag=std::getenv("STM_CAMPAIGN_TRADE");
-    if (!link.Automatic()&&(!flag || std::string_view(flag)!="1")) throw std::runtime_error("experimental campaign trade disabled");
-    // Until an explicit migration is implemented, do not switch an existing
-    // legacy account to a fresh stream. Keep its files untouched.
-    if (!link.Automatic()&&std::filesystem::exists("config/CoopTrade") && !std::filesystem::is_empty("config/CoopTrade"))
-        throw std::runtime_error("legacy trade history requires migration");
     if (!persistent) persistent=std::make_unique<TradeLedger>(link.Journal,link.Campaign);
     return *persistent;
 }
 std::string Name(Player& player)
 {
-    if (CampaignAccess::Authority().State()==CampaignReplication::Link::Mode::Disabled)
-        return {player.GetUsername().begin(),player.GetUsername().end()};
     const auto id=CampaignAccess::Character(player);
     return id?std::to_string(id):std::string{};
 }
@@ -81,11 +71,8 @@ bool Downed(World& world,Player& player)
 void Send(Player& to, PartyTrade event)
 {
     auto& link=CampaignAccess::Authority();
-    if (link.State()!=CampaignReplication::Link::Mode::Disabled)
-    {
-        event.Campaign=link.Campaign;
-        event.Character=CampaignAccess::Character(to);
-    }
+    event.Campaign=link.Campaign;
+    event.Character=CampaignAccess::Character(to);
     NotifyPartyTrade n; n.Event=std::move(event); to.Send(n);
 }
 bool ActiveAccount(const std::string& user)
@@ -263,18 +250,10 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         auto& p=*packet.pPlayer; const auto& e=packet.Packet.Event; const auto id=p.GetId();
         if (!p.GetCharacter()) return;
         auto& link=CampaignAccess::Authority();
-        const bool campaign=link.State()!=CampaignReplication::Link::Mode::Disabled;
-        if (campaign)
-        {
-            const CampaignIdentity::Stamp stamp{e.Campaign,e.Character,{e.SaveRevision,e.SaveTag}};
-            if (!CampaignAccess::Admit(m_world,p,stamp,{e.Profile.data(),e.Profile.size()},{e.Credential.data(),e.Credential.size()})) return;
-        }
-        else if (e.Campaign || e.Character || !e.Credential.empty()) return;
+        const CampaignIdentity::Stamp stamp{e.Campaign,e.Character,{e.SaveRevision,e.SaveTag}};
+        if (!CampaignAccess::Admit(m_world,p,stamp,{e.Profile.data(),e.Profile.size()},{e.Credential.data(),e.Credential.size()})) return;
         const auto user=Name(p);
         if (user.empty()) return;
-        if (!campaign)
-            for (auto* other:m_world.GetPlayerManager())
-                if (other!=&p && other->GetUsername()==p.GetUsername()) return;
         auto& ledger=Ledger();
         const auto uuid=ledger.Stream();
         auto next=[&] {
@@ -404,7 +383,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         // client-provided cell or an FF runtime reference as identity.
         if (!e.Peer&&(e.Op==TradeOp::HomePlace||e.Op==TradeOp::HomeTake||e.Op==TradeOp::HomeMove))
         {
-            if (!campaign||e.Session||e.Text.size()>480||ActiveAccount(user)||ledger.HasOutstanding(user))
+            if (e.Session||e.Text.size()>480||ActiveAccount(user)||ledger.HasOutstanding(user))
             {Send(p,{TradeOp::Error,0,0});return;}
             const auto cell=OrdinaryPlacementCell(m_world,p);
             const auto character=CampaignAccess::Character(p);
@@ -451,7 +430,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         {
             // All placed stacks are scoped to the admitted home instance.
             // Use the existing authenticated wallet cursor, not native drop replication.
-            if (!campaign || e.Session || !e.Peer || e.Peer>HomeRegistry::MaxSlot ||
+            if (e.Session || !e.Peer || e.Peer>HomeRegistry::MaxSlot ||
                 e.Text.size()>320 || ActiveAccount(user) || ledger.HasOutstanding(user))
             {Send(p,{TradeOp::Error,0,0});return;}
             const auto character=CampaignAccess::Character(p);
@@ -494,7 +473,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         }
         if (e.Op==TradeOp::Take && !e.Session)
         {
-            if (!campaign || !e.Peer || e.Peer>HomeRegistry::MaxSlot ||
+            if (!e.Peer || e.Peer>HomeRegistry::MaxSlot ||
                 ActiveAccount(user) || ledger.HasOutstanding(user) ||
                 e.Text.size()>220 || !e.Count || e.Count>9999 ||
                 !e.BeforePlusOne || e.BeforePlusOne>0x80000000u) return;
@@ -519,7 +498,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
             // ownership. The server independently checks canonical point,
             // connection/location, distance and character; never accepts an
             // account supplied by the requester or imports original NPC stock.
-            if(!campaign||!HomeEstateConstruction::SharedMode()||e.Session||e.Peer||e.Count||
+            if(!HomeEstateConstruction::SharedMode()||e.Session||e.Peer||e.Count||
                 e.BeforePlusOne||e.Text.empty()||e.Text.size()>1400||!e.Variant.empty()||!e.Item.BaseId||
                 ActiveAccount(user)||ledger.HasOutstanding(user))return;
             const auto& cell=p.GetCellComponent();
@@ -542,7 +521,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         if((e.Op==TradeOp::HomeOpen&&e.Peer==0)||e.Op==TradeOp::HomeStockPart)
         {
             const bool part=e.Op==TradeOp::HomeStockPart;
-            if(!campaign||!HomeEstateConstruction::SharedMode()||e.Session||
+            if(!HomeEstateConstruction::SharedMode()||e.Session||
                 !e.Item.BaseId||ActiveAccount(user)||ledger.HasOutstanding(user)||
                 e.Text.size()>HomeSnapshot::PartBytes||!m_world.GetPartyService().GetPlayerParty(&p)||
                 (!part&&(e.Count||!e.Variant.empty()))||
@@ -623,7 +602,7 @@ void OverlayService::OnTrade(const PacketEvent<RequestPartyTrade>& packet) noexc
         }
         if (e.Op==TradeOp::HomeOpen)
         {
-            if (!campaign || e.Session || e.Count || !e.Peer || e.Peer>HomeRegistry::MaxSlot ||
+            if (e.Session || e.Count || !e.Peer || e.Peer>HomeRegistry::MaxSlot ||
                 ActiveAccount(user) || ledger.HasOutstanding(user) || e.Text.size()>220) return;
             auto key=TradeProperties::DecodeForm({e.Text.data(),e.Text.size()});
             if (!key || !key->Valid()) return;

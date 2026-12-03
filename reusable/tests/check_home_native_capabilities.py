@@ -28,10 +28,7 @@ records=[
 rows=classify(lambda kinds:(r for r in records if r[0] in kinds),unpack)
 assert {(r[0],r[2][1]) for r in rows}=={("D",10),("S",11),("S",16)},rows
 source=(Path(sys.argv[1])/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-assert "NativeSeat(m_world,*object,*player,visit.Root)" in source
-assert "!NativeStanding(world,*p)" in source
-assert "!NativeStanding(m_world,*p)" in source
-assert "ProjectionForm(local) || PrivateCell(local) || NativeGuestCell(local)" in source
+assert "!NativeStanding(world,player)" in source
 objects=(Path(sys.argv[1])/"Code/client/Services/Generic/ObjectService.cpp").read_text()
 activate=objects.split("void ObjectService::OnActivate(",1)[1].split("void ObjectService::OnActivateNotify(",1)[0]
 assert activate.index("HomeInstance::ManagedCell(cell->formID)")<activate.rindex("m_transport.Send(request)")

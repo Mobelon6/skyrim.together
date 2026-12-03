@@ -159,7 +159,7 @@ assert "if (r!=expected) r=Cast<TESObjectREFR>(TESForm::GetById(d.Ref));" in cli
 assert "const bool observing=modify && (holding || now<d.ObserveUntil);" in client
 assert "!HomePlacementClient::Scoped(pActor)" in remote
 
-assert "HomePlacementClient::CaptureLegacy(*ref)" in (root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
+assert "const auto actual=CaptureLegacy(*native);" in client
 assert "legacyScanned=authority->Operations().size()" in (common/"TradeLedger.h").read_text()
 assert "legacySources.insert(source.Source)" in client
 

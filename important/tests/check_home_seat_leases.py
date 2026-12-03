@@ -85,9 +85,6 @@ int main()
     subprocess.run([str(exe)],check=True)
 client=(up/"Code/client/Services/Generic/PartyHome.cpp").read_text()
 server=(up/"Code/server/Services/PartyHome.cpp").read_text()
-assert "SeatReply(m_world,e)" in client and "UpdateSeat(m_world)" in client
-assert "if (!object->Activate(player,0,nullptr,1,0)) ReleaseSeat(world);" in client
-assert "HomeVisit::CanEnter(*p,cell.ModId,cell.BaseId)" in server
 print("PASS seat contention, distinct scopes, stale release, lease renewal, expiry, disconnect pruning")
 # Existing native seat marker is protected only in a registered original home.
 interp=(up/"Code/client/Systems/InterpolationSystem.cpp").read_text()
@@ -107,7 +104,7 @@ public=server[server.index("void PublicWorkbench("):server.index("bool HomeVisit
 assert "seats.Prune" in public and "p->LocationEpoch()!=c.Location" in public
 assert "loc.Cell!=*cell" in public and "seats.Change" in public and "Journal.Append" not in public
 assert "Workbench::Defer(apThis,aUnk1,aDefaultProcessing)" in (up/"Code/client/Games/Skyrim/TESObjectREFR.cpp").read_text()
-req=client[client.index("bool RequestWorkbench("):client.index("std::string lastResumeDigest;")]
+req=client[client.index("bool RequestWorkbench("):client.index("bool Tagged(uint32_t mod)")]
 assert "IsFurnitureInUse" not in req
 assert "object->Activate(player,workbench.Unk,nullptr,1,workbench.DefaultProcessing)" in req
 assert "world.GetRunner().Trigger(ActivateEvent" in req

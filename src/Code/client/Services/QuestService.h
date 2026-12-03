@@ -1,6 +1,5 @@
 #pragma once
 #include <chrono>
-struct NotifyQuestJournal;
 struct NotifyCampaignRecord;
 
 #include <World.h>
@@ -77,12 +76,6 @@ private:
     void PollCampaign(const UpdateEvent&) noexcept;
     void OnCampaignRecord(const NotifyCampaignRecord&) noexcept;
     entt::scoped_connection m_campaignClock, m_campaignRecords;
-    void PollJournal(const UpdateEvent&) noexcept;
-    void OnJournalRecord(const NotifyQuestJournal&) noexcept;
-    uint64_t m_journalStream{};
-    uint32_t m_journalConfirmed{};
-    std::chrono::steady_clock::time_point m_nextJournalPoll{};
-    entt::scoped_connection m_journalClock, m_journalRecords;
     void OnConnected(const ConnectedEvent&) noexcept;
     bool PrepareQuestEvent() noexcept;
     uint64_t m_questEventEpoch{};

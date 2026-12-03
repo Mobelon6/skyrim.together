@@ -41,7 +41,6 @@ export class ClientService implements OnDestroy {
   public readonly syncRange = new BehaviorSubject<Record<number, boolean>>({});
   public readonly observerMode = new BehaviorSubject(false);
   public readonly progressOffer = new BehaviorSubject<{token: number; label: string; selfName?: string; peerName?: string} | null>(null);
-  readonly home = new BehaviorSubject<{token: number;names: string[]} | null>(null);
   readonly homeChestHud = new BehaviorSubject<{phase:number;session:number;hover:number} | null>(null);
   readonly trade = new BehaviorSubject<{session: number; name: string; open: boolean;
     pocket: {id: number; name: string; count: number}[]; buffer: {id: number; name: string; count: number}[]} | null>(null);
@@ -160,8 +159,6 @@ export class ClientService implements OnDestroy {
     skyrimtogether.on('observerMode', watch => this.zone.run(() => this.observerMode.next(watch)));
     skyrimtogether.on('offerProgress', (token, label, selfName, peerName) => this.zone.run(() => this.progressOffer.next({token, label, selfName, peerName})));
     skyrimtogether.on('hideProgress', () => this.zone.run(() => this.progressOffer.next(null)));
-    skyrimtogether.on('offerHome', (token,names) => this.zone.run(() => this.home.next({token,names:names.split('\n')})));
-    skyrimtogether.on('hideHome', () => this.zone.run(() => this.home.next(null)));
     skyrimtogether.on('rescueReturn', visible => this.zone.run(() => this.rescueReturn.next(visible)));
     skyrimtogether.on('partyTrade', (session,name,open,pocket,buffer) => this.zone.run(() => {
       this.trade.next({session,name,open,pocket:JSON.parse(pocket),buffer:JSON.parse(buffer)});
@@ -226,8 +223,6 @@ export class ClientService implements OnDestroy {
     skyrimtogether.off('observerMode');
     skyrimtogether.off('offerProgress');
     skyrimtogether.off('hideProgress');
-    skyrimtogether.off('offerHome');
-    skyrimtogether.off('hideHome');
     this.rescueReturn.next(false);
     skyrimtogether.off('rescueReturn');
     skyrimtogether.off('partyTrade');

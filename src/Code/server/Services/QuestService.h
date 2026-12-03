@@ -6,7 +6,6 @@
 struct World;
 struct UpdateEvent;
 struct RequestQuestUpdate;
-struct RequestQuestJournal;
 struct RequestCampaignPull;
 struct NotifyQuestUpdate;
 struct Player;
@@ -22,11 +21,8 @@ public:
     QuestService(World& aWorld, entt::dispatcher& aDispatcher);
 
 private:
-    void RecordQuest(Player*, const NotifyQuestUpdate&) noexcept;
     void OnCampaignPull(const PacketEvent<RequestCampaignPull>&) noexcept;
     entt::scoped_connection m_campaignRequests;
-    void OnJournalRequest(const PacketEvent<RequestQuestJournal>&) noexcept;
-    entt::scoped_connection m_journalRequests;
     void OnQuestChanges(const PacketEvent<RequestQuestUpdate>& aChanges) noexcept;
 
     World& m_world;

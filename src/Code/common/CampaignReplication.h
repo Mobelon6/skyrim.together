@@ -26,13 +26,11 @@ struct Reply
 Reply Serve(const CampaignJournal::Journal&, uint64_t campaign, std::string_view profile, const Pull&);
 CampaignJournal::Result Receive(CampaignJournal::Journal&, const Pull&, const Reply&);
 
-// Explicit physical path, outside the replaceable mod. Disabled unless configured.
-// On the host the authority and local replica use separate directories.
+// Automatic campaign storage. Authority and local replica use separate directories.
 class Link
 {
 public:
     enum class Mode { Disabled, Failed, Ready };
-    Mode Start(bool authority);
     bool OpenAutomatic(const std::filesystem::path& root,bool authority,uint64_t campaign,bool create);
     bool Automatic() const { return m_automatic; }
     static constexpr std::string_view AutomaticProfile="stm-v1";
@@ -44,6 +42,6 @@ public:
     CampaignJournal::Journal Journal;
 private:
     Mode m_mode{Mode::Disabled};
-    bool m_started{},m_automatic{};
+    bool m_automatic{};
 };
 }

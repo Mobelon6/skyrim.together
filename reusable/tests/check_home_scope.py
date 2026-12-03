@@ -97,16 +97,11 @@ assert inventory.count("!HomeScope::Compatible(acMessage.pPlayer->GetCellCompone
 assert "if (HomeScope::Private(message.PlayerCell.ModId) || HomeScope::Private(message.WorldSpaceId.ModId)) return;" in player
 client=(root/"Code/client/Services/Generic/CharacterService.cpp").read_text()
 assert "if (!AcceptHomeSpawn(m_world,acMessage.CellId)) return;" in client
-assert "if (projectedNpc && acMessage.FormId!=GameId{})" in client
-assert "pActor=CreateProjectedActor(m_world,acMessage);" in client
-assert "if (!projectedNpc) pNpc->Deserialize" in client
-assert "m_world.emplace_or_replace<HomeProjectedActor>" in client
-assert "if (isLocalOwner && m_world.all_of<HomeProjectedActor>" in client
+assert "if (HomeInstance::ProjectionForm(cell->formID)) return false;" in client
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*acMessage.pPlayer)" in actor
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*apPlayer)" in actor
 assert "location->IsInRange(pPlayer->GetCellComponent(),false)" in actor
 assert "senderLocation.HasExteriorEstate()||cellIdComponent.HasExteriorEstate()" in actor
-assert "cell.Estate=HomeVisit::EstateFor" in player
 assert "cellIdComponent.Estate=acMessage.pPlayer->GetCellComponent().Estate" in actor
 assert "location.Estate=acMessage.pPlayer->GetCellComponent().Estate" in objects
 assert "sender->GetCellComponent().SamePresence" in objects

@@ -448,7 +448,7 @@ void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
 {
     if (auto* object=Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId)))
         if (auto* cell=object->GetParentCellEx();cell && HomeInstance::ManagedCell(cell->formID))
-        {HomeInstance::ObserveLock(acEvent.FormId);return;}
+        return;
     if (!m_transport.IsConnected() || LocalPhysicalWorld())
         return;
 

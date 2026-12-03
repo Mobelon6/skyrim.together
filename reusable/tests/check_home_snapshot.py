@@ -73,12 +73,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I",str(common),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),
                     str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe),tmp],check=True)
-client=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-server=(root/"Code/server/Services/PartyHome.cpp").read_text()
 trade=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
-assert "UploadBaseline(world,*cell,*identity,slot,encoded,slots)" in client
-assert "HomeInventory::Capture(*ref)" in client
-assert "HomeRegistry::OwnsCell(link.Journal,character" in server
-assert "HomeSnapshot::Publish(link.Journal,e.House,p.Data.Bytes)" in server
 assert "auto extra=ReadExtra(list)" in trade
 print("PASS static home baseline, exact supported variant rows, bounded chunks, interrupted publication, replay and no replacement")

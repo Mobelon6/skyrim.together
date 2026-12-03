@@ -54,16 +54,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I",str(common),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),
                     str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe),tmp],check=True)
-client=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
 server=(root/"Code/server/Services/PartyHome.cpp").read_text()
 discovery=(root/"Code/client/Services/Generic/DiscoveryService.cpp").read_text()
 player=(root/"Code/server/Services/PlayerService.cpp").read_text()
 assert "CampaignAccess::Admit(m_world,*owner,stamp" in server
-assert "HomeRegistry::Register(link.Journal,CampaignAccess::Character(*owner),*root)" in server
-assert "owner->Send(accepted)" in server and "accepted.Event.Credential" not in server
-assert "acknowledgedHome.slot==slot && acknowledgedHome.root==encoded" in client
-assert "CampaignAccess::HomeScope(identity->Save.Campaign,identity->Save.Character,encoded)" in client
-assert "HomeRegistry::PendingPrefix|id" in client
 assert "HomeVisit::CanEnter(*pPlayer,message.CellId.ModId,message.CellId.BaseId)" in player
 assert discovery.index("HomeInstance::Prepare(m_world,cell)") < discovery.index("m_interiorNetworkCell!=cellChangeEvent.CellId")
 assert "*pCellIdComponent=cell;" in player

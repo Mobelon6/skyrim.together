@@ -85,7 +85,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(p),"-o",str(exe)],check=True)
     subprocess.run([str(exe),str(Path(tmp,"journal"))],check=True)
 client=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
-home=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
 server=(root/"Code/server/Services/PartyTrade.cpp").read_text()
 player=(root/"Code/client/Games/Skyrim/PlayerCharacter.cpp").read_text()
 assert "PartyTrade request{TradeOp::Take,home->Slot,0,w.Cursor(),item.Count,w.Stream()}" in client
@@ -93,7 +92,5 @@ assert "extra->HasQuestObjectAlias()" in client
 assert "if (e.Op==TradeOp::Take && !e.Session)" in server
 assert "row->Items.front().Count!=e.Count" in server
 assert "if (!container || container->Inventory!=1)" in server
-assert "ApplyLoose(*current,*state,copy)" in home
-assert "ApplyLoose(*cell,*state,nullptr)" in home
 assert "World::Get().GetOverlayService().TryTrade(apObject->formID);" in player
 print("PASS placed stack receipt, exact variant, rights, concurrency, restart, legacy refusal and hook integration")

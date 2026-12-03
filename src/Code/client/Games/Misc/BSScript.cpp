@@ -18,7 +18,6 @@
 #include <Forms/ActorValueInfo.h>
 #include <Forms/TESQuest.h>
 #include <UniqueQuestReward.h>
-#include <CampaignRewardPolicy.h>
 #include <array>
 #include <Services/ScriptedTravelClient.h>
 #include <Services/QuestPhysicalStageClient.h>
@@ -46,44 +45,12 @@ TBindEverythingToScript* RealBindEverythingToScript = nullptr;
 TSignaturesMatch* RealSignaturesMatch = nullptr;
 TCompareVariables* RealCompareVariables = nullptr;
 
-namespace
-{
-std::mutex wordNativeMutex;
-void* teachWordAddress{};
-bool teachWordLong{};
-}
-bool TeachCampaignWord(TESForm* word) noexcept
-{
-    if (!CampaignRewardPolicy::SupplementWords) return false;
-    if (!word||static_cast<uint8_t>(word->formType)!=0x76) return false;
-    if (word->flags&0x40u) return true;
-    void* address{};
-    bool longSignature{};
-    {
-        std::lock_guard lock(wordNativeMutex);
-        address=teachWordAddress;longSignature=teachWordLong;
-    }
-    auto* vm=GameVM::Get();
-    if (!address||!vm||!vm->virtualMachine||vm->inactive) return false;
-    // Static native methods take a null StaticFunctionTag. The long form
-    // additionally takes VM and stack id.
-    if (longSignature)
-        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*,TESForm*)>(address)
-            (vm->virtualMachine,0,nullptr,word);
-    else
-        reinterpret_cast<void(__fastcall*)(void*,TESForm*)>(address)(nullptr,word);
-    return (word->flags&0x40u)!=0;
-}
-
-// Skyrim 1.6.1170: CommonLibSSE-NG Stack::top/StackFrame fields and
-// STR's existing NativeFunctionBase::Call (AE ID 104651).
-// Inspect only the exact Actor.ModActorValue registration and its immediate
-// MQKillDragonScript.DeathSequence caller; never alter the VM frame.
+// Observe supported native calls using the Skyrim 1.6.1170 Papyrus stack layout.
 #ifdef TP_SKYRIM_1_6_1170
 TP_THIS_FUNCTION(TDragonNativeCall, BSScript::CallResult, BSScript::NativeFunctionBase,
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TDragonNativeCall* realDragonNativeCall{};
-std::atomic<const void*> modActorValueNative{},addItemNative{},removeItemNative{};
+std::atomic<const void*> addItemNative{},removeItemNative{};
 std::atomic<const void*> cityFactionOwner{};
 std::atomic_bool cityFactionOwnerLong{};
 std::atomic<const void*> trophyLinkedRef{};
@@ -104,85 +71,6 @@ thread_local uint32_t nativeUniqueRewardInstance{};
 uint32_t NativeUniqueRewardQuest() noexcept {return nativeUniqueRewardQuest;}
 uint16_t NativeUniqueRewardStage() noexcept {return nativeUniqueRewardStage;}
 uint32_t NativeUniqueRewardInstance() noexcept {return nativeUniqueRewardInstance;}
-namespace
-{
-enum class DragonAwardState { NativePending, NativePaid, SupplementPending, SupplementPaid, Retired };
-std::mutex dragonAwardMutex;
-std::map<uint32_t,DragonAwardState> dragonAwards;
-}
-bool DragonAwardHookReady() noexcept {return CampaignRewardPolicy::SupplementDragonSouls&&realDragonNativeCall&&modActorValueNative.load(std::memory_order_acquire);}
-void ResetCampaignDragonAwards() noexcept
-{
-    std::lock_guard lock(dragonAwardMutex);dragonAwards.clear();
-}
-void RefreshCampaignDragonAwards() noexcept
-{
-    std::lock_guard lock(dragonAwardMutex);
-    for (auto& [form,state]:dragonAwards)
-        if (auto* actor=Cast<Actor>(TESForm::GetById(form));actor&&!actor->IsDead())
-            state=DragonAwardState::Retired;
-}
-void RememberCampaignDragonAward(uint32_t form) noexcept
-{
-    try {std::lock_guard lock(dragonAwardMutex);dragonAwards.try_emplace(form,DragonAwardState::SupplementPaid);}
-    catch (...) {}
-}
-int ApplyCampaignDragonAward(uint32_t form) noexcept
-{
-    try
-    {
-        auto* player=PlayerCharacter::Get();
-        if (!player||!DragonAwardHookReady()) return 0;
-        const float before=player->GetActorValue(ActorValueInfo::kDragonSouls);
-        if (!std::isfinite(before)||before<0.f||before+1.f==before) return 0;
-        {
-            std::lock_guard lock(dragonAwardMutex);
-            const auto it=dragonAwards.find(form);
-            if (it!=dragonAwards.end())
-            {
-                if (it->second==DragonAwardState::NativePaid) return 1;
-                if (it->second==DragonAwardState::SupplementPaid) return 2;
-                return 0;
-            }
-            dragonAwards[form]=DragonAwardState::SupplementPending;
-        }
-        player->actorValueOwner.ModValue(ActorValueInfo::kDragonSouls,1.f);
-        const bool applied=player->GetActorValue(ActorValueInfo::kDragonSouls)==before+1.f;
-        {
-            std::lock_guard lock(dragonAwardMutex);
-            if (applied) dragonAwards[form]=DragonAwardState::SupplementPaid;
-            else dragonAwards.erase(form);
-        }
-        return applied?2:0;
-    }
-    catch (...) {return 0;}
-}
-static bool BeginNativeDragonAward(uint32_t form,bool& suppress) noexcept
-{
-    try
-    {
-        std::lock_guard lock(dragonAwardMutex);
-        const auto it=dragonAwards.find(form);
-        if (it!=dragonAwards.end())
-        {
-            suppress=it->second==DragonAwardState::SupplementPaid||it->second==DragonAwardState::SupplementPending;
-            return false;
-        }
-        dragonAwards.emplace(form,DragonAwardState::NativePending);
-        return true;
-    }
-    catch (...) {return false;}
-}
-static void FinishNativeDragonAward(uint32_t form,bool paid) noexcept
-{
-    std::lock_guard lock(dragonAwardMutex);
-    const auto it=dragonAwards.find(form);
-    if (it!=dragonAwards.end()&&it->second==DragonAwardState::NativePending)
-    {
-        if (paid) it->second=DragonAwardState::NativePaid;
-        else dragonAwards.erase(it);
-    }
-}
 struct DragonFrameView
 {
     BSScript::Stack* Parent;
@@ -552,32 +440,6 @@ bool CityHomeClient::DispatchNative(uint32_t id) noexcept
     }
     catch (...) {return false;}
 }
-static uint32_t NativeDragonSource(void* stackArgument,BSScript::Variable*& reward)
-{
-    if (!stackArgument) return 0;
-    auto* stack=*static_cast<DragonStackView**>(stackArgument);
-    auto* frame=stack?stack->Top:nullptr;
-    auto* caller=frame?frame->Previous:nullptr;
-    if (!frame||!frame->Parent||frame->Size<2||!caller||!caller->Parent||
-        !caller->Function||caller->Size<1) return 0;
-    const auto* scope=caller->Function->GetObjectTypeName().AsAscii();
-    const auto* name=caller->Function->GetName().AsAscii();
-    if (!scope||!name||_stricmp(scope,"MQKillDragonScript")||
-        _stricmp(name,"DeathSequence")||caller->Function->GetParamCount()<1) return 0;
-    auto* nativeFrame=reinterpret_cast<BSScript::StackFrame*>(frame);
-    auto* callerFrame=reinterpret_cast<BSScript::StackFrame*>(caller);
-    const auto page=nativeFrame->GetPageForFrame();
-    auto* av=nativeFrame->GetStackFrameVariable(0,page);
-    auto* amount=nativeFrame->GetStackFrameVariable(1,page);
-    if (!av||av->type!=BSScript::Variable::kString||!av->data.s||
-        _stricmp(av->data.s,"DragonSouls")||!amount||
-        amount->type!=BSScript::Variable::kFloat||amount->data.f!=1.f) return 0;
-    auto* player=PlayerCharacter::Get();
-    if (!player||DragonFrameActor(&frame->Self)!=player) return 0;
-    auto* dragon=DragonFrameActor(callerFrame->GetStackFrameVariable(0,callerFrame->GetPageForFrame()));
-    if (!dragon||!dragon->IsDragon()||!dragon->IsDead()||dragon->IsTemporary()) return 0;
-    reward=amount;return dragon->formID;
-}
 namespace
 {
 // Exact native registrations, not script or quest names. ObjectReference.psc
@@ -789,7 +651,6 @@ bool DispatchPersonalSleepBonus(PersonalSleepEffect effect) noexcept
     catch (...) {return false;}
 }
 
-void RecordNativeDragonAbsorption(uint32_t form) noexcept;
 namespace
 {
 // Exact original exterior construction stack. No manual list of recipes.
@@ -2196,23 +2057,6 @@ bool Workbench::RestoreExteriorToken(const HomeLumber::Exterior& e) noexcept
 BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunctionBase,
     void* stackArgument, void* logger, BSScript::IVirtualMachine* vm, bool flag)
 {
-    uint32_t dragon{};
-    float before{};
-    BSScript::Variable* reward{};
-    bool tracked=false,suppress=false;
-    if (CampaignRewardPolicy::SupplementDragonSouls&&
-        apThis==modActorValueNative.load(std::memory_order_acquire)&&World::Exists()&&
-        !World::Get().IsLoadingSave())
-    {
-        dragon=NativeDragonSource(stackArgument,reward);
-        if (dragon)
-        {
-            tracked=BeginNativeDragonAward(dragon,suppress);
-            before=PlayerCharacter::Get()->GetActorValue(ActorValueInfo::kDragonSouls);
-            // Only the copied float argument of the exact native award.
-            if (suppress&&reward) reward->data.f=0.f;
-        }
-    }
     // Bind AddItem to the actual quest handle and completion fragment,
     // not merely a QF script name or the quest's maximum stage.
     struct RestoreScope
@@ -2318,14 +2162,6 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
         World::Get().GetRunner().Queue([e=*trophy]{
             Workbench::ObserveTrophy(e.Plot,e.Token,e.Part,e.Base,e.Build,e.Idle,e.Epoch);
         });
-    bool paid=false;
-    if (dragon&&!suppress&&result==BSScript::CallResult::kCompleted&&World::Exists()&&!World::Get().IsLoadingSave())
-    {
-        auto* player=PlayerCharacter::Get();
-        paid=player&&std::isfinite(before)&&player->GetActorValue(ActorValueInfo::kDragonSouls)==before+1.f;
-        if (paid) World::Get().GetRunner().Queue([dragon]{RecordNativeDragonAbsorption(dragon);});
-    }
-    if (tracked) FinishNativeDragonAward(dragon,paid);
     return result;
 }
 bool Workbench::RefreshLumberCount() noexcept
@@ -2409,11 +2245,6 @@ uint32_t NativeUniqueRewardInstance() noexcept {return 0;}
 uint32_t NativeQuestRemovalQuest() noexcept {return 0;}
 PersonalSleepEffect PreparePersonalSleepBonus(uint8_t) noexcept {return {};}
 bool DispatchPersonalSleepBonus(PersonalSleepEffect) noexcept {return false;}
-bool DragonAwardHookReady() noexcept {return false;}
-void ResetCampaignDragonAwards() noexcept {}
-void RefreshCampaignDragonAwards() noexcept {}
-void RememberCampaignDragonAward(uint32_t) noexcept {}
-int ApplyCampaignDragonAward(uint32_t) noexcept {return 0;}
 #endif
 
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
@@ -2456,10 +2287,6 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         trophyLinkedRefLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
         trophyLinkedRef.store(apFunction->functionAddress,std::memory_order_release);
     }
-    if (CampaignRewardPolicy::SupplementDragonSouls&&apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"Actor")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"ModActorValue"))
-        modActorValueNative.store(apFunction,std::memory_order_release);
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"AddItem"))
@@ -2474,14 +2301,6 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
             if(!_stricmp(apFunction->functionName.AsAscii(),physicalMethods[i]))
                 physicalNatives[i].store(apFunction,std::memory_order_release);
 #endif
-    if (CampaignRewardPolicy::SupplementWords&&apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !std::strcmp(apFunction->typeName.AsAscii(),"Game")&&
-        !std::strcmp(apFunction->functionName.AsAscii(),"TeachWord"))
-    {
-        std::lock_guard lock(wordNativeMutex);
-        teachWordAddress=apFunction->usesLongSignature<=1?apFunction->functionAddress:nullptr;
-        teachWordLong=apFunction->usesLongSignature==1;
-    }
     // Registration is an engine event, not a gameplay event. AI/job threads can
     // invoke a callback before the main-thread runner drains its queue.
     if (apFunction && apFunction->functionName.AsAscii() && apFunction->typeName.AsAscii())

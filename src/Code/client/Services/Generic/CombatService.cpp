@@ -3,7 +3,6 @@
 #include <PlayerCharacter.h>
 #include <Services/TransportService.h>
 
-#include <Events/UpdateEvent.h>
 #include <Events/ProjectileLaunchedEvent.h>
 #include <Events/HitEvent.h>
 
@@ -22,21 +21,9 @@ CombatService::CombatService(World& aWorld, TransportService& aTransport, entt::
     : m_world(aWorld)
     , m_transport(aTransport)
 {
-    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&CombatService::OnUpdate>(this);
     m_hitConnection = aDispatcher.sink<HitEvent>().connect<&CombatService::OnHitEvent>(this);
-    m_localComponentRemoved = m_world.on_destroy<LocalComponent>().connect<&CombatService::OnLocalComponentRemoved>(this);
     m_projectileLaunchedConnection = aDispatcher.sink<ProjectileLaunchedEvent>().connect<&CombatService::OnProjectileLaunchedEvent>(this);
     m_projectileLaunchConnection = aDispatcher.sink<NotifyProjectileLaunch>().connect<&CombatService::OnNotifyProjectileLaunch>(this);
-}
-
-void CombatService::OnUpdate(const UpdateEvent& acEvent) const noexcept
-{
-    RunTargetUpdates(static_cast<float>(acEvent.Delta));
-}
-
-void CombatService::OnLocalComponentRemoved(entt::registry& aRegistry, entt::entity aEntity) const noexcept
-{
-    m_world.remove<CombatComponent>(aEntity);
 }
 
 void CombatService::OnProjectileLaunchedEvent(const ProjectileLaunchedEvent& acEvent) const noexcept
@@ -166,89 +153,4 @@ void CombatService::OnHitEvent(const HitEvent& acEvent) const noexcept
 {
     if (auto* local = PlayerCharacter::Get(); local && local->formID == acEvent.HitterId)
         OverlayService::CancelCombatSettlement(acEvent.HitteeId);
-#if 0
-    if (!m_transport.IsConnected())
-        return;
-
-    // The targeting system does not apply to players, and only local actors should be considered.
-    auto* pHittee = Cast<Actor>(TESForm::GetById(acEvent.HitteeId));
-    if (!pHittee || pHittee->GetExtension()->IsPlayer() || pHittee->GetExtension()->IsRemote())
-        return;
-
-    // NPCs should not affect targeting.
-    auto* pHitter = Cast<Actor>(TESForm::GetById(acEvent.HitterId));
-    if (!pHitter || !pHitter->GetExtension()->IsPlayer())
-        return;
-
-    // If the target is not in combat, don't start combat, let the game take care of that first.
-    if (!pHittee->IsInCombat())
-        return;
-
-    auto view = m_world.view<FormIdComponent, LocalComponent>(entt::exclude<ObjectComponent>);
-
-    const auto hitteeIt = std::find_if(std::begin(view), std::end(view), [id = acEvent.HitteeId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == id; });
-
-    if (hitteeIt == std::end(view))
-    {
-        spdlog::warn(__FUNCTION__ ": hittee form id component not found, form id: {:X}", acEvent.HitterId);
-        return;
-    }
-
-    if (m_world.any_of<CombatComponent>(*hitteeIt))
-        return;
-
-    m_world.emplace_or_replace<CombatComponent>(*hitteeIt, acEvent.HitterId);
-
-    pHittee->SetCombatTargetEx(pHitter);
-#endif
-}
-
-void CombatService::RunTargetUpdates(const float acDelta) const noexcept
-{
-#if 0
-    static std::chrono::steady_clock::time_point lastSendTimePoint;
-    constexpr auto cDelayBetweenUpdates = 200ms;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastSendTimePoint < cDelayBetweenUpdates)
-        return;
-
-    lastSendTimePoint = now;
-
-    const auto view = m_world.view<FormIdComponent, CombatComponent>();
-
-    Vector<entt::entity> toRemove{};
-
-    for (const auto entity : view)
-    {
-        auto& combatComponent = view.get<CombatComponent>(entity);
-        combatComponent.Timer = combatComponent.Timer - acDelta;
-
-        if (combatComponent.Timer <= 0.f)
-        {
-            toRemove.push_back(entity);
-            continue;
-        }
-
-        auto* pTarget = Cast<Actor>(TESForm::GetById(combatComponent.TargetFormId));
-        if (!pTarget)
-        {
-            spdlog::warn(__FUNCTION__ ": combat target not found, form id {:X}", combatComponent.TargetFormId);
-            toRemove.push_back(entity);
-            continue;
-        }
-
-        const auto& formIdComponent = view.get<FormIdComponent>(entity);
-        auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
-        {
-            spdlog::error(__FUNCTION__ ": actor not found, form id {:X}", formIdComponent.Id);
-            toRemove.push_back(entity);
-            continue;
-        }
-    }
-
-    for (const auto entity : toRemove)
-        m_world.remove<CombatComponent>(entity);
-#endif
 }

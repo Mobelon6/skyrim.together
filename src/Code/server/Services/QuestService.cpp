@@ -8,7 +8,6 @@
 #include <QuestPickupPermit.h>
 #include <UniqueQuestReward.h>
 #include <KeywordQuestReward.h>
-#include <ScriptedTravel.h>
 #include <QuestPhysicalStage.h>
 #include <QuestRunMember.h>
 #include <HomeCityPurchase.h>
@@ -17,7 +16,6 @@
 #include <Messages/RequestInventoryChanges.h>
 
 #include <Messages/RequestQuestUpdate.h>
-#include <Messages/RequestQuestJournal.h>
 #include <Messages/RequestCampaignPull.h>
 #include <Messages/NotifyQuestUpdate.h>
 
@@ -337,59 +335,6 @@ void ApplyUniqueRewardCommand(World& world,Player& player,std::string_view value
         spdlog::error("STM unique quest reward choice could not be committed");
 }
 
-void ApplyScriptedTravelCommand(World& world,Player& player,std::string_view value)
-{
-    const bool arrival=value.starts_with("script-sleep-arrived ");
-    if (!arrival&&!value.starts_with("script-sleep-move ")) return;
-    auto move=ScriptedTravel::Decode(value.substr(arrival?21:18));
-    if (!move) return;
-    auto& authority=CampaignAccess::Authority();
-    const auto who=CampaignAccess::Character(player);
-    auto* party=world.GetPartyService().GetPlayerParty(&player);
-    if (!who||!party||authority.State()!=CampaignReplication::Link::Mode::Ready) return;
-    // Validate the stable keys against the negotiated mod profile.
-    const auto& mods=world.ctx().at<ModsComponent>();
-    for (const auto* encoded:{&move->Quest,&move->Target})
-    {
-        const auto key=TradeProperties::DecodeForm(*encoded);
-        bool found=false;
-        for (const auto* list:{&mods.GetStandardMods(),&mods.GetLiteMods()})
-            for (const auto& [name,entry]:*list)
-            {
-                std::string plugin(name.begin(),name.end());
-                for (auto& c:plugin) if (c>='A'&&c<='Z') c=static_cast<char>(c-'A'+'a');
-                if (plugin==key->Plugin&&(list!=&mods.GetLiteMods()||key->Local<=0xFFF)) found=true;
-            }
-        if (!found) return;
-    }
-    const auto records=ScriptedTravel::Read(authority.Journal.Operations());
-    if (!records) return;
-    const auto* existing=ScriptedTravel::Find(*records,*move);
-    uint64_t source=who,recipient{};
-    if (arrival)
-    {
-        if (!ScriptedTravel::MayAck(existing,who,*move)) return;
-        source=existing->Source;recipient=who;
-    }
-    else
-    {
-        for (auto* member:party->Members)
-            if (member&&member!=&player)
-            {
-                const auto other=CampaignAccess::Character(*member);
-                if (!other||recipient) return;
-                recipient=other;
-            }
-        if (!ScriptedTravel::MayPublish(std::find(party->Members.begin(),party->Members.end(),&player)!=party->Members.end(),who,recipient,existing,
-            ScriptedTravel::CurrentStage(authority.Journal.Operations(),*move))) return;
-    }
-    const auto head=authority.Journal.Current();
-    if (authority.Journal.Append(head,{"script-sleep-"+std::to_string(head.Revision+1),
-        arrival?"quest-sleep-arrived-v1":"quest-sleep-move-v1",
-        ScriptedTravel::Payload(*move,source,recipient)})!=CampaignJournal::Result::Committed)
-        spdlog::error("STM scripted travel record could not be committed");
-}
-
 void ApplyKeywordRewardCommand(World& world,Player& player,std::string_view value)
 {
     namespace KR=KeywordQuestReward;
@@ -428,8 +373,6 @@ void CampaignAccess::ReplayQuestReceipt(World& world,Player& player,std::string_
 {
     try
     {
-        if (value.starts_with("script-sleep-"))
-        {ApplyScriptedTravelCommand(world,player,value);return;}
         if (value.starts_with("reward-keyword-"))
         {ApplyKeywordRewardCommand(world,player,value);return;}
         if (value.starts_with("reward-offer ")||value.starts_with("reward-choice "))
@@ -521,7 +464,6 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
     m_campaignRequests = aDispatcher.sink<PacketEvent<RequestCampaignPull>>().connect<&QuestService::OnCampaignPull>(this);
-    m_journalRequests = aDispatcher.sink<PacketEvent<RequestQuestJournal>>().connect<&QuestService::OnJournalRequest>(this);
     m_questUpdateConnection = aDispatcher.sink<PacketEvent<RequestQuestUpdate>>().connect<&QuestService::OnQuestChanges>(this);
 }
 
@@ -829,8 +771,6 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // durable pull/catch-up path, which checks the local ESS before
         // applying any later stage or Stop. Never bypass it with live offers.
         if(durable&&HasPhysicalStages(authority.Journal,key,run.Generation)) return;
-        if (!durable)
-            RecordQuest(pPlayer, notify);
         notify.Speaker = pPlayer->GetId();
         if(deferred)
         {

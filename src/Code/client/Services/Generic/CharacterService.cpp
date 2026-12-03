@@ -51,7 +51,6 @@
 #include <Messages/CharacterSpawnRequest.h>
 #include <Services/HomeInstance.h>
 #include <HomeScope.h>
-#include <Services/HomeResidentProjection.h>
 #include <Messages/RequestFactionsChanges.h>
 #include <Messages/NotifyFactionsChanges.h>
 #include <Messages/NotifyRemoveCharacter.h>
@@ -78,43 +77,6 @@
 
 namespace
 {
-struct HomeProjectedActor
-{
-    GameId Cell,Reference;
-};
-struct ResidentDisplay
-{
-    uint32_t Ref{},Base{},Cell{},Revision{},Handle{};
-};
-std::map<uint32_t,ResidentDisplay> residentDisplays;
-uint32_t residentSlot{};
-uint32_t residentCell{};
-Actor* DisplayActor(const ResidentDisplay& display) noexcept
-{
-    auto* actor=Cast<Actor>(TESForm::GetById(display.Ref));
-    if (!actor || !actor->IsTemporary() || !actor->baseForm || actor->baseForm->formID!=display.Base ||
-        !display.Handle || actor->GetHandle().handle.iBits!=display.Handle ||
-        !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
-        actor->GetExtension()->IsPlayer()) return nullptr;
-    return actor;
-}
-void DropResidentDisplay(uint32_t source) noexcept
-{
-    auto it=residentDisplays.find(source);
-    if (it==residentDisplays.end()) return;
-    auto* actor=DisplayActor(it->second);
-    residentDisplays.erase(it);
-    if (actor) {actor->Disable();actor->Delete();}
-}
-bool LiveResident(World& world,uint32_t slot,const GameId& reference) noexcept
-{
-    for (auto entity:world.view<HomeProjectedActor,RemoteComponent>())
-    {
-        const auto& projected=world.get<HomeProjectedActor>(entity);
-        if (projected.Cell.ModId==(HomeRegistry::ScopePrefix|slot) && projected.Reference==reference) return true;
-    }
-    return false;
-}
 TESObjectCELL* CurrentActorCell() noexcept
 {
     auto* player=PlayerCharacter::Get();
@@ -124,11 +86,11 @@ bool AcceptHomeSpawn(World& world,const GameId& incoming) noexcept
 {
     const auto* cell=CurrentActorCell();
     if (!cell) return false;
-    const bool projection=HomeInstance::ProjectionForm(cell->formID)||HomeInstance::NativeGuestCell(cell->formID);
+    if (HomeInstance::ProjectionForm(cell->formID)) return false;
     GameId current{};
     if (!world.GetModSystem().GetServerModId(cell->formID,current))
-        return !projection && !HomeInstance::PrivateCell(cell->formID) && !HomeScope::Private(incoming.ModId);
-    return HomeScope::SpawnAllowed(current,incoming,projection);
+        return !HomeInstance::PrivateCell(cell->formID) && !HomeScope::Private(incoming.ModId);
+    return HomeScope::Compatible(current,incoming);
 }
 TESObjectCELL* ReplicaCell(World& world,const GameId& id,const glm::vec3& position) noexcept
 {
@@ -144,87 +106,6 @@ TESObjectCELL* ReplicaCell(World& world,const GameId& id,const glm::vec3& positi
     cell=ModManager::Get()->GetCellFromCoordinates(coords.X,coords.Y,playerCell->worldspace,false);
     return cell && cell->IsAttached()?cell:nullptr;
 }
-bool InHomeProjection() noexcept
-{
-    const auto* cell=CurrentActorCell();
-    return cell && (HomeInstance::ProjectionForm(cell->formID)||HomeInstance::NativeGuestCell(cell->formID));
-}
-// Use a static base supplied by the owner, never the visitor's placed actor.
-// Actor::Create marks the new reference remote and sets its skip-save flag.
-Actor* CreateProjectedActor(World& world,const CharacterSpawnRequest& spawn) noexcept
-{
-    const auto& base=spawn.LeveledNpcPickId!=GameId{}?spawn.LeveledNpcPickId:spawn.BaseId;
-    if (!base || HomeInstance::Tagged(base.ModId)) return nullptr;
-    auto* npc=Cast<TESNPC>(TESForm::GetById(world.GetModSystem().GetGameId(base)));
-    if (!npc || npc->IsTemporary()) return nullptr;
-    // Do not delete the frozen representation until creation succeeds.
-    Actor* actor=Actor::Create(npc);
-    if (actor) DropResidentDisplay(world.GetModSystem().GetGameId(spawn.FormId));
-    return actor;
-}
-}
-void HomeResidentProjection::Clear() noexcept
-{
-    while (!residentDisplays.empty()) DropResidentDisplay(residentDisplays.begin()->first);
-    residentSlot=0;residentCell=0;
-}
-bool HomeResidentProjection::Sync(World& world,TESObjectCELL& cell,uint32_t slot,const std::vector<Entry>& entries)
-{
-    if (!slot || (!HomeInstance::ProjectionForm(cell.formID)&&!HomeInstance::NativeGuestCell(cell.formID)) || !cell.IsAttached()) return false;
-    if (residentSlot!=slot || residentCell!=cell.formID)
-    {Clear();residentSlot=slot;residentCell=cell.formID;}
-    std::set<uint32_t> seen;
-    for (const auto& e:entries)
-    {
-        GameId reference{};
-        if (!e.Source || !e.Base || !seen.insert(e.Source).second ||
-            !world.GetModSystem().GetServerModId(e.Source,reference) ||
-            !e.Record.Value.Valid()) return false;
-        auto* npc=Cast<TESNPC>(TESForm::GetById(e.Base));
-        if (!npc || npc->IsTemporary()) return false;
-        const auto& s=e.Record.Value;
-        // Live network state wins while it exists. Otherwise show the last
-        // committed observation, never the visitor's original reference.
-        if (LiveResident(world,slot,reference) || s.Hidden())
-        {DropResidentDisplay(e.Source);continue;}
-        auto it=residentDisplays.find(e.Source);
-        auto* actor=it==residentDisplays.end()?nullptr:DisplayActor(it->second);
-        if (actor && actor->GetParentCellEx()==&cell && it->second.Revision==e.Record.Revision) continue;
-        if (actor && actor->GetParentCellEx()!=&cell)
-        {DropResidentDisplay(e.Source);actor=nullptr;}
-        if (!actor)
-        {
-            DropResidentDisplay(e.Source);
-            actor=Actor::Create(npc);
-            if (!actor) return false;
-            if (!actor->IsTemporary() || !actor->GetExtension() ||
-                !actor->GetExtension()->IsRemote() || actor->GetExtension()->IsPlayer()) return false;
-            const auto handle=actor->GetHandle().handle.iBits;
-            if (!handle || actor->baseForm!=npc || actor->scale!=s.Scale)
-            {actor->Disable();actor->Delete();return false;}
-            residentDisplays.emplace(e.Source,ResidentDisplay{actor->formID,e.Base,cell.formID,0,handle});
-        }
-        if (actor->baseForm!=npc || actor->scale!=s.Scale)
-        {DropResidentDisplay(e.Source);return false;}
-        const auto v=[&](size_t n){return std::bit_cast<float>(s.Transform[n]);};
-        actor->SetRotation(v(3),v(4),v(5));
-        actor->MoveTo(&cell,glm::vec3{v(0),v(1),v(2)});
-        if (actor->GetParentCellEx()!=&cell) {DropResidentDisplay(e.Source);return false;}
-        const bool dead=(s.Flags&2u)!=0;
-        if (actor->IsDead()!=dead)
-        {
-            if (dead) actor->Kill();
-            else actor->RestoreRemoteLife();
-        }
-        if (actor->IsDead()!=dead) {DropResidentDisplay(e.Source);return false;}
-        residentDisplays.at(e.Source).Revision=e.Record.Revision;
-    }
-    for (auto it=residentDisplays.begin();it!=residentDisplays.end();)
-    {
-        const auto source=it++->first;
-        if (!seen.count(source)) DropResidentDisplay(source);
-    }
-    return true;
 }
 
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
@@ -274,7 +155,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
 
 void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept
 {
-    m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D, PlayerComponent, HomeProjectedActor>(aEntity);
+    m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D, PlayerComponent>(aEntity);
 }
 
 void CharacterService::DeclineOwnership(const uint32_t aServerId, const uint32_t aOwnershipEpoch) const noexcept
@@ -496,14 +377,6 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
 {
     m_pendingCellSpawns.clear();
     m_replicaRequests.clear();
-    HomeResidentProjection::Clear();
-    Vector<uint32_t> projected;
-    for (auto entity:m_world.view<HomeProjectedActor,RemoteComponent>())
-        projected.push_back(m_world.get<RemoteComponent>(entity).Id);
-    for (auto id:projected)
-    {
-        NotifyRemoveCharacter remove{};remove.ServerId=id;OnRemoveCharacter(remove);
-    }
     auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
     for (auto entity : remoteView)
     {
@@ -682,13 +555,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
 void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) const noexcept
 {
-    // Legacy home routing remains intact; campaign scopes also match the root.
+    // Reject private legacy rooms before resolving a reference.
     if (!acMessage.IsPlayer && HomeInstance::Foreign(acMessage.CellId.ModId)) return;
     if (!AcceptHomeSpawn(m_world,acMessage.CellId)) return;
-    const bool projectedNpc=!acMessage.IsPlayer && InHomeProjection();
-    if (projectedNpc&&HomeInstance::NativeGuestActive()&&
-        !HomeInstance::NativeGuestResident(m_world.GetModSystem().GetGameId(acMessage.FormId),
-            m_world.GetModSystem().GetGameId(acMessage.LeveledNpcPickId!=GameId{}?acMessage.LeveledNpcPickId:acMessage.BaseId))) return;
     if (acMessage.OwnershipEpoch == 0)
     {
         spdlog::warn("Ignored spawn for actor {:X} because the ownership epoch is invalid", acMessage.ServerId);
@@ -708,8 +577,6 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     if (remoteItor != std::end(remoteView))
     {
-        const auto* projected=m_world.try_get<HomeProjectedActor>(*remoteItor);
-        if (projectedNpc != (projected!=nullptr) || (projected && projected->Cell!=acMessage.CellId)) return;
         auto& remoteComponent = remoteView.get<RemoteComponent>(*remoteItor);
         if (acMessage.OwnershipEpoch <= remoteComponent.OwnershipEpoch)
         {
@@ -750,15 +617,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     std::optional<entt::entity> entity;
 
-    // A placed resident in another player's home must be a separate reference.
-    if (projectedNpc && acMessage.FormId!=GameId{})
-    {
-        if (LiveResident(m_world,acMessage.CellId.ModId&0xFFFFu,acMessage.FormId)) return;
-        pActor=CreateProjectedActor(m_world,acMessage);
-        if (!pActor) return;
-        entity=m_world.create();
-    }
-    else if (acMessage.FormId == GameId{})
+    if (acMessage.FormId == GameId{})
     {
         TESNPC* pNpc = nullptr;
 
@@ -779,7 +638,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 return;
             }
 
-            if (!projectedNpc) pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
+            pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
         }
         else
         {
@@ -814,7 +673,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         }
 
         const auto* actorCell=pActor->GetParentCellEx();
-        if ((actorCell && (HomeInstance::ProjectionForm(actorCell->formID)||HomeInstance::NativeGuestCell(actorCell->formID))) ||
+        if ((actorCell && HomeInstance::ProjectionForm(actorCell->formID)) ||
             (HomeScope::Private(acMessage.CellId.ModId) && actorCell!=CurrentActorCell()) ||
             (actorCell && HomeInstance::PrivateCell(actorCell->formID) && !HomeInstance::Tagged(acMessage.CellId.ModId))) return;
         // Moving an uninitialized reference crashes (e.g. null race); discovery will request its assignment once it loads
@@ -838,12 +697,6 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         spdlog::error("Actor object {:X} could not be created.", acMessage.ServerId);
         return;
     }
-    if (projectedNpc)
-    {
-        if (!pActor->IsTemporary()) return;
-        m_world.emplace_or_replace<HomeProjectedActor>(*entity,HomeProjectedActor{acMessage.CellId,acMessage.FormId});
-    }
-
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
 
     // Pending reconciliation re-enables the actor after applying the owner's pick.
@@ -882,7 +735,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     }
 
     // Static references arrive with their own locally rolled leveled pick; conform to the owner's.
-    if (!projectedNpc && acMessage.FormId != GameId{})
+    if (acMessage.FormId != GameId{})
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
 
     m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
@@ -1081,11 +934,6 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     }
 
     const entt::entity cEntity = *entity;
-    if (isLocalOwner && m_world.all_of<HomeProjectedActor>(cEntity))
-    {
-        DeclineOwnership(acMessage.ServerId,acMessage.OwnershipEpoch);
-        return;
-    }
     const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
 
@@ -1165,7 +1013,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     ApplyFactionSnapshot(cEntity, pActor, acMessage.FactionsContent);
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
-    if (pActor && !m_world.all_of<HomeProjectedActor>(cEntity))
+    if (pActor)
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
 
     spdlog::info("Actor {:X} is now owned by player {:X} at epoch {}", acMessage.ServerId, acMessage.OwnerPlayerId, acMessage.OwnershipEpoch);
@@ -1185,16 +1033,6 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
         return;
 
     const entt::entity cEntity = *entity;
-    if (m_world.all_of<HomeProjectedActor>(cEntity))
-    {
-        const auto* remote=m_world.try_get<RemoteComponent>(cEntity);
-        const auto clone=remote?remote->CachedRefId:0;
-        // Clear network identity before deletion can deliver ActorRemoved.
-        DeleteRemoteEntityComponents(cEntity);
-        if (clone) CharacterService::DeleteTempActor(clone);
-        if (m_world.valid(cEntity) && m_world.orphan(cEntity)) m_world.destroy(cEntity);
-        return;
-    }
     const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
 
@@ -1709,8 +1547,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
     if (!pActor || !pActor->parentCell)
         return;
-    if (formIdComponent.Id!=0x14 && (HomeInstance::ProjectionForm(pActor->parentCell->formID) ||
-        HomeInstance::NativeGuestCell(pActor->parentCell->formID)))
+    if (formIdComponent.Id!=0x14 && HomeInstance::ProjectionForm(pActor->parentCell->formID))
         return;
 
     TESNPC* pNpc = Cast<TESNPC>(pActor->baseForm);
@@ -1958,16 +1795,12 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     }
 
     auto& acMessage = pWaitingFor3D->SpawnRequest;
-    const bool projected=m_world.all_of<HomeProjectedActor>(aEntity);
-    if (projected && (!InHomeProjection() || !AcceptHomeSpawn(m_world,acMessage.CellId))) return nullptr;
     auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,pInterpolationComponent->Position);
     if (!spawnCell) return nullptr;
 
     Actor* pActor = nullptr;
 
-    if (projected && acMessage.FormId!=GameId{})
-        pActor=CreateProjectedActor(m_world,acMessage);
-    else if (acMessage.FormId == GameId{})
+    if (acMessage.FormId == GameId{})
     {
         TESNPC* pNpc = nullptr;
 
@@ -1986,7 +1819,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
                 return nullptr;
             }
 
-            if (!projected) pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
+            pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
         }
         else
         {
@@ -2273,17 +2106,6 @@ void CharacterService::RunLocalUpdates() const noexcept
 
 void CharacterService::RunRemoteUpdates() noexcept
 {
-    if (!InHomeProjection()) HomeResidentProjection::Clear();
-    // Lost remove packets and revoked visits cannot leave a network clone
-    // in another instance of the same root CELL.
-    Vector<uint32_t> staleProjected;
-    for (auto entity:m_world.view<HomeProjectedActor,RemoteComponent>())
-        if (!InHomeProjection() || !AcceptHomeSpawn(m_world,m_world.get<HomeProjectedActor>(entity).Cell))
-            staleProjected.push_back(m_world.get<RemoteComponent>(entity).Id);
-    for (auto id:staleProjected)
-    {
-        NotifyRemoveCharacter remove{};remove.ServerId=id;OnRemoveCharacter(remove);
-    }
     // Each remote actor is played back on its owner's timeline, only as far behind as its snapshots need, see PlaybackClock.
     // Playback can only rely on snapshots that have been handled, so it runs on the time they were last picked up at.
     const double cNow = m_transport.GetLastPollTime();

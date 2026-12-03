@@ -73,7 +73,8 @@ assert 'QueryFullProcessImageNameW(GetCurrentProcess(),0,name.data(),&length)' i
 assert 'GetModuleFileNameW(' not in runtime and 'current_path(' not in runtime
 assert 'RuntimeDirectory::PhysicalExecutableDirectory()/kConfigPathName/kSettingsFileName' in source
 assert 'RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns"' in journal
-assert 'campaignRoot.parent_path()/"config"/"CoopJournal"' in journal
+assert 'LegacyJournalRoot' not in journal
+assert 'CampaignAccess::Authenticate(*m_pWorld,*pPlayer' in server
 assert 'CampaignAccess::SetRuntimeRoot(RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns")' in launcher
 assert launcher.index('CampaignAccess::SetRuntimeRoot(')<launcher.index('loader::InstallPathRouting(')
 print('Windows path routing: physical executable path wired to client, server and configuration (static checks; no USVFS runtime)')

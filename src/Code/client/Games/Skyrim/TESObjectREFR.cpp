@@ -1098,7 +1098,6 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
             return true;
         if (aCount==1&&!apObjectToGet&&!ScopedActivateOverride::IsOverriden()&&
             !ScopedInventoryOverride::IsOverriden()&&Workbench::Defer(apThis,aUnk1,aDefaultProcessing)) return true;
-        if (service.TryHouseDoor(apThis->formID)) return true;
         if (service.TryTrade(apThis->formID)) return true;
         service.NoteActivation(apThis->formID);
     }

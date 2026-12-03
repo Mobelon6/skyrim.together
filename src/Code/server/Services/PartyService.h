@@ -74,9 +74,6 @@ struct PartyService
         std::map<uint32_t, Conversation> Talks;
         std::map<uint32_t, Conversation> Brawls;
         Map<GameId, QuestRun> QuestRuns{};
-        uint64_t JournalStream{};
-        uint32_t JournalCommitted{};
-        Vector<String> JournalRows;
     };
 
     auto& Followers() noexcept { return m_followers; }

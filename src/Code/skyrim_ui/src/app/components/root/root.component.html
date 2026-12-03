@@ -40,16 +40,6 @@
       </div>
     }
   }
-  @if (home$ | async; as h) {
-    <div class="carriage-shade"><section class="carriage-offer" role="dialog" aria-modal="true" aria-labelledby="home-title">
-      <p id="home-title">Дом</p>
-      <button (click)="chooseHome(h.token,0)">Войти как обычно</button>
-      @for (name of h.names; track $index) {
-        <button (click)="chooseHome(h.token,$index+1)">{{name}}</button>
-      }
-      <button (click)="chooseHome(h.token,-1)">Отмена</button>
-    </section></div>
-  }
   @if (rescueReturn$ | async) {
     <div class="carriage-shade"><section class="carriage-offer" role="dialog" aria-label="Помощь недоступна">
       <p>Напарник отключился. Можно дождаться его возвращения.</p>

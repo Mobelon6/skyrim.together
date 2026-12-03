@@ -98,19 +98,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-unused-parameter",
         "-I",str(common),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(p),"-o",str(exe)],check=True)
     subprocess.run([str(exe),tmp],check=True)
-client=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-server=(root/"Code/server/Services/PartyHome.cpp").read_text()
-assert "SyncResidents(world,*cell,*identity,slot,encoded,slots)" in client
-assert "e.AccessOp=5;e.AccessRevision=t.Revision" in client
-assert "RestoreResident(cell,old->Value,*state,slots)" in client
-assert "HomeResidents::RecoveryPlan(committed,observed)" in client
-assert "ctx.SaveRevision<old->SaveRevision" in client
-assert "ctx.Tracks.insert_or_assign(key,ResidentTrack{revision,{},{}})" in client
-assert "HomeResidents::CanObservePresence(*old,ctx.SaveRevision,*state)" in client
-assert "actor->parentCell" in client and "if (!state) continue;" in client
-restore=client.split("HomeResidents::Recovery RestoreResident(",1)[1].split("void SyncResidents(",1)[0]
-assert "actor->MoveTo(&cell" in restore and "actor->Enable()" in restore and "actor->Disable()" in restore
-assert all(x not in restore for x in ("->Kill(", "->Respawn(", "->RestoreRemoteLife(", "->Reset(", "->Delete("))
-assert "if (e.AccessOp==5)" in server
-assert "HomeResidents::Set(link.Journal,character,e.House,e.AccessRevision,e.SaveRevision,*resident)" in server
-print("PASS resident state, scoped authority, revisions, restart, replica, catalog candidates and fail-closed visits")
+print("PASS historical resident state, revisions, restart, replica and catalog candidates")

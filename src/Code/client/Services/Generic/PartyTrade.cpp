@@ -37,7 +37,6 @@
 #include <Services/HomeInstance.h>
 #include <Services/HomeActorProtection.h>
 #include <Services/HomePlacementClient.h>
-#include <Services/HomeGuestSave.h>
 #include <mutex>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESFaction.h>
@@ -1847,7 +1846,7 @@ std::optional<TradeProperties::FormKey> OrdinaryPlacementCell(const TESObjectREF
 {
     const auto* cell=r?r->GetParentCellEx():nullptr;
     if (!cell||cell->IsTemporary()||HomeInstance::PrivateCell(cell->formID)||
-        HomeInstance::ProjectionForm(cell->formID)||HomeInstance::NativeGuestCell(cell->formID)||
+        HomeInstance::ProjectionForm(cell->formID)||
         HomeInstance::ManagedCell(cell->formID)) return {};
     auto key=PropertyKey(cell->formID);
     return key&&key->Valid()?key:std::nullopt;
@@ -1932,16 +1931,8 @@ std::optional<ManagedContainer> ManagedHome(const TESObjectREFR* object)
     if (!loose && object->baseForm->formType!=FormType::Container) return {};
     auto* cell=const_cast<TESObjectREFR*>(object)->GetParentCellEx();
     if (!cell || cell->worldspace) return {};
-    auto& world=World::Get();
-    if (HomeInstance::ProjectionForm(object->formID) || HomeInstance::NativeGuestCell(cell->formID))
-    {
-        uint32_t source{};
-        const auto slot=HomeInstance::GuestReference(object->formID,source);
-        auto ref=PropertyKey(source);
-        if (!slot || !ref) return {};
-        return ManagedContainer{slot,*ref,true};
-    }
-    auto id=CampaignAccess::LocalIdentity(world);
+    if (HomeInstance::ProjectionForm(cell->formID)) return {};
+    auto id=CampaignAccess::LocalIdentity(World::Get());
     if (!id) return {};
     auto root=PropertyKey(cell->formID),ref=PropertyKey(object->formID);
     if (!root || !ref) return {};
@@ -1955,10 +1946,6 @@ std::optional<ManagedContainer> ManagedHome(const TESObjectREFR* object)
 }
 bool ProtectHome(const TESObjectREFR* object) noexcept
 {
-    // Protect originals during pending/active/exit; don't block player receipts.
-    if (object && object->formID!=0x14 && !Cast<Actor>(const_cast<TESObjectREFR*>(object)))
-        if (const auto* cell=object->GetParentCellEx();cell && HomeInstance::NativeGuestCell(cell->formID))
-            return true;
     if (object && (HomeInstance::ProjectionForm(object->formID) || HomePlacementClient::Tracked(object) ||
         HomePlacementClient::LegacyBlocked(object))) return true;
     try {return ManagedHome(object).has_value();}
@@ -2009,7 +1996,7 @@ bool HomePlacementClient::Scoped(const TESObjectREFR* object) noexcept
 {
     const auto* cell=object?object->GetParentCellEx():nullptr;
     uint32_t mod{},base{};
-    return cell && (HomeInstance::ProjectionForm(cell->formID) || HomeInstance::NativeGuestCell(cell->formID) ||
+    return cell && (HomeInstance::ProjectionForm(cell->formID) ||
         (HomeInstance::Encode(cell->formID,mod,base) && (HomeRegistry::Scoped(mod)||HomeRegistry::Pending(mod))));
 }
 void HomePlacementClient::Forget() noexcept
@@ -2112,7 +2099,7 @@ void HomePlacementClient::Update(World& world) noexcept
         const auto stacks=slot?CampaignAccess::HomePlacements(displayCampaign,slot):CampaignAccess::WorldPlacements(displayCampaign,*ordinary);
         if ((slot&&!baseline)||!stacks) return;
         std::set<uint32_t> conflicts;
-        if (baseline&&!HomeInstance::ProjectionForm(cell->formID) && !HomeInstance::NativeGuestCell(cell->formID))
+        if (baseline&&!HomeInstance::ProjectionForm(cell->formID))
         {
             // Reserve the original even after its ledger balance is zero.
             for (const auto& source:baseline->Legacy)
@@ -2276,7 +2263,7 @@ const HomeInn::Room* InnRentalClient::RentedRoom(const TESObjectREFR* object) no
         auto* player=PlayerCharacter::Get();
         auto* cell=object->GetParentCellEx();
         if(!player||!player->baseForm||!cell||cell->worldspace||player->GetParentCellEx()!=cell||
-            HomeInstance::PrivateCell(cell->formID)||HomeInstance::NativeGuestCell(cell->formID))return nullptr;
+            HomeInstance::PrivateCell(cell->formID))return nullptr;
         const auto ck=PropertyKey(cell->formID),rk=PropertyKey(object->formID),bk=PropertyKey(object->baseForm->formID);
         if(!ck||!rk||!bk||
             (ck->Plugin=="skyrim.esm"&&HomeCityPurchase::Find(ck->Local))||
@@ -2361,7 +2348,7 @@ bool NativeTrade::IsSharedContainer(const TESObjectREFR* object) noexcept
         const auto mode=CampaignAccess::Mode();
         if(mode==CampaignReplication::Link::Mode::Disabled)return false;
         const auto* cell=const_cast<TESObjectREFR*>(object)->GetParentCellEx();
-        if(!cell||cell->worldspace||HomeInstance::PrivateCell(cell->formID)||HomeInstance::NativeGuestCell(cell->formID))return false;
+        if(!cell||cell->worldspace||HomeInstance::PrivateCell(cell->formID))return false;
         const auto* house=HomeCityPurchase::Find(cell->formID);
         if(house&&!house->Parent&&!house->EstateQuest)
             return mode!=CampaignReplication::Link::Mode::Ready||CampaignAccess::NativeSharedCityHome(cell->formID);
@@ -2452,20 +2439,8 @@ uint32_t OverlayService::TradePeer(uint32_t form) const noexcept
         }
     return UINT32_MAX;
 }
-bool HomeGuestSave::InventoryReady(World& world) noexcept
-{
-    try
-    {
-        if (session||nativeRequested||nativeToken.load()||nativeAwaiting||!nativeIntents.empty()||
-            shadowCleanupPending||receiptFailure) return false;
-        if (!CampaignAccess::TradeEnabled()) return true;
-        Wallet w;return w.Load(world)&&Ready(w);
-    }
-    catch (...) {return false;}
-}
 bool OverlayService::TryTrade(uint32_t form) noexcept
 {
-    if (HomeGuestSave::Busy()) return true;
     auto* object=Cast<TESObjectREFR>(TESForm::GetById(form));
     if (object && !HomePlacementClient::Tracked(object) && HomePlacementClient::LegacyBlocked(object)) return true;
     if (object && HomePlacementClient::Tracked(object))
@@ -3049,7 +3024,7 @@ void OverlayService::UpdateTrade() noexcept
         auto* target=Cast<TESObjectREFR>(TESForm::GetById(a.Form));
         auto& life=m_world.ctx().at<PlayerService>();
         const bool sameFall=a.Fall?(life.IsFallenPeer(a.Peer)&&life.FallenToken()==a.Fall):!life.IsFallenPeer(a.Peer);
-        if(session||rescueRequest.Fall||m_active||sharedOpening||HomeGuestSave::Busy()||
+        if(session||rescueRequest.Fall||m_active||sharedOpening||
             !CampaignAccess::TradeEnabled()||!player||player->actorState.IsBleedingOut()||!target||
             TradePeer(a.Form)!=a.Peer||!sameFall||target->GetParentCellEx()!=player->GetParentCellEx()||
             glm::distance(glm::vec3(player->position),glm::vec3(target->position))>(a.Fall?250.f:420.f))

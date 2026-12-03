@@ -95,12 +95,6 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
             const bool accept = eventArgs->GetInt(1) == 1;
             World::Get().GetRunner().Queue([token, accept]() { World::Get().GetOverlayService().AnswerProgress(token, accept); });
         }
-        else if (eventName=="chooseHome")
-        {
-            const uint32_t token=eventArgs->GetInt(0);
-            const int choice=eventArgs->GetInt(1);
-            World::Get().GetRunner().Queue([=] {World::Get().GetOverlayService().ChooseHome(token,choice);});
-        }
         else if (eventName == "returnEntrance")
             World::Get().GetRunner().Queue([] { World::Get().ctx().at<PlayerService>().RequestReturn(); });
         else if (eventName == "tradeAction")

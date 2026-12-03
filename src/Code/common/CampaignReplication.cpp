@@ -1,8 +1,4 @@
 #include "CampaignReplication.h"
-#include <cstdlib>
-#include <fstream>
-#include <charconv>
-#include <system_error>
 
 namespace CampaignReplication
 {
@@ -59,47 +55,9 @@ bool Link::OpenAutomatic(const std::filesystem::path& root,bool authority,uint64
         if (!journal.Open(directory/(authority?"authority":"replica"),campaign,AutomaticProfile,create)) return false;
         Root=directory; Campaign=campaign; Profile=AutomaticProfile;
         Journal=std::move(journal);
-        m_started=m_automatic=true; m_mode=Mode::Ready;
+        m_automatic=true; m_mode=Mode::Ready;
         return true;
     }
     catch (...) { return false; }
-}
-Link::Mode Link::Start(bool authority)
-{
-    if (m_started) return m_mode;
-    m_started=true;
-#ifdef _WIN32
-    const auto* path=_wgetenv(L"STM_CAMPAIGN_ROOT");
-#else
-    const auto* path=std::getenv("STM_CAMPAIGN_ROOT");
-#endif
-    if (!path || !*path) return m_mode;
-    m_mode=Mode::Failed;
-    try
-    {
-        const std::filesystem::path root(path);
-        if (!root.is_absolute()) return m_mode;
-        Root=root;
-        const auto config=root/"CampaignLink.txt";
-        if (!std::filesystem::is_regular_file(config) || std::filesystem::file_size(config)>512) return m_mode;
-        std::ifstream input(config);
-        std::string id, extra;
-        if (!(input>>id>>Profile) || input>>extra || input.bad()) return m_mode;
-        const auto parsed=std::from_chars(id.data(),id.data()+id.size(),Campaign);
-        if (parsed.ec!=std::errc{} || parsed.ptr!=id.data()+id.size() || !Campaign) return m_mode;
-        const auto directory=root/(authority?"authority":"replica");
-        if (!Journal.Open(directory,Campaign,Profile,false))
-        {
-            // Never recreate an existing, damaged history. Authority creation is explicit.
-            const auto* create=std::getenv("STM_CAMPAIGN_CREATE");
-            if (std::filesystem::exists(directory/std::to_string(Campaign)) ||
-                (authority && (!create || std::string_view(create)!="1")) ||
-                !Journal.Open(directory,Campaign,Profile,true))
-                return m_mode;
-        }
-        m_mode=Mode::Ready;
-    }
-    catch (...) { m_mode=Mode::Failed; }
-    return m_mode;
 }
 }

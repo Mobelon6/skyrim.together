@@ -8,15 +8,10 @@
 #include <World.h>
 #include <VersionDb.h>
 #include <Services/CampaignCheckpointClient.h>
-#include <Services/HomeOriginalOverlay.h>
-#include <Services/HomeInstance.h>
-#include <Services/HomeGuestSave.h>
 #include <Services/CityHomeClient.h>
 #include <Services/Workbench.h>
 #include <Services/CampaignAccess.h>
 #include <Utils.h>
-#include <atomic>
-#include <chrono>
 #include <Games/CampaignCheckpointFile.h>
 
 #include <TiltedCore/Serialization.hpp>
@@ -167,22 +162,6 @@ struct CheckpointWrite
     bool Entered{},Returned{},Invalid{};
 };
 thread_local CheckpointWrite* currentWrite{};
-struct PendingGuestSave
-{
-    HomeGuestSave::Context Visit;
-    int32_t Device{};
-    uint32_t Stats{};
-    std::optional<std::string> Name;
-    std::chrono::steady_clock::time_point Until;
-};
-std::optional<PendingGuestSave> pendingGuestSave;
-std::atomic_bool guestSaveBusy{},guestHooksReady{};
-BGSSaveLoadManager* SaveManager()
-{
-    // CommonLibSSE-NG BGSSaveLoadManager::Singleton, AE 403340.
-    auto* address=VersionDb::Get().FindAddressById(403340);
-    return address?*reinterpret_cast<BGSSaveLoadManager**>(address):nullptr;
-}
 void HookSaveWorld(BGSSaveLoadManager* manager,uint64_t* data)
 {
     auto* write=currentWrite;
@@ -226,35 +205,12 @@ bool WriteWithCheckpoint(BGSSaveLoadManager* manager,int32_t device,uint32_t sta
 bool HookSaveRequest(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,const char* name)
 {
     if (currentWrite) {currentWrite->Invalid=true;return false;}
-    if (HomeGuestSave::Busy()) return false;
     // Avoid persisting a half-executed native purchase / free replay stack.
     if(CityHomeClient::Busy())
     {Utils::ShowHudMessage("Сохранение: дождитесь завершения покупки дома.");return false;}
     if(Workbench::LumberBusy())
     {Utils::ShowHudMessage("Сохранение: дождитесь завершения строительства и сверки брёвен.");return false;}
     auto* world=World::Exists()?&World::Get():nullptr;
-    if (HomeOriginalOverlay::Dirty()||HomeInstance::NativeGuestActive())
-    {
-        // A deferred native request has NOT saved anything yet. Capture on
-        // the game thread only; never wait on a loading/saving worker.
-        if (!world||!HomeGuestSave::HooksReady()||manager!=SaveManager()||!world->BeginCheckpointWrite()) return false;
-        struct Unlock {World& Instance;~Unlock(){Instance.EndCheckpointWrite();}} unlock{*world};
-        try
-        {
-            PendingGuestSave request;request.Device=device;request.Stats=stats;
-            if (name) request.Name=std::string(name);
-            if (request.Name&&request.Name->size()>1024) return false;
-            auto visit=HomeGuestSave::CaptureAndLeave(*world);
-            if (!visit)
-            {Utils::ShowHudMessage("Сохранение: дождитесь завершения операций в гостях.");return false;}
-            request.Visit=std::move(*visit);
-            request.Until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
-            pendingGuestSave=std::move(request);guestSaveBusy.store(true);
-            Utils::ShowHudMessage("Подготовка личного сохранения. Не перемещайте персонажа.");
-        }
-        catch (...) {spdlog::warn("STM could not defer guest save");}
-        return false;
-    }
     if (!world||!world->BeginCheckpointWrite())
     {
         if (world&&world->GetTransport().IsOnline())
@@ -366,44 +322,6 @@ TiltedPhoques::Initializer s_worldSaveLoadHooks([]()
     realSaveWorld=reinterpret_cast<SaveWorld*>(write);
     TP_HOOK(&realSaveRequest,HookSaveRequest);
     TP_HOOK(&realSaveWorld,HookSaveWorld);
-    guestHooksReady.store(true);
     spdlog::info("STM registered native save checkpoint hooks for Steam 1.6.1170");
 });
-}
-
-bool HomeGuestSave::HooksReady() noexcept {return guestHooksReady.load();}
-bool HomeGuestSave::Busy() noexcept {return guestSaveBusy.load();}
-void HomeGuestSave::Cancel() noexcept
-{
-    pendingGuestSave.reset();guestSaveBusy.store(false);
-}
-void HomeGuestSave::Pump(World& world) noexcept
-{
-    if (!Busy()||!world.BeginCheckpointWrite()) return;
-    struct Unlock {World& Instance;~Unlock(){Instance.EndCheckpointWrite();}} unlock{world};
-    try
-    {
-        if (!pendingGuestSave) {Cancel();return;}
-        auto& request=*pendingGuestSave;
-        if (std::chrono::steady_clock::now()>=request.Until||!world.GetTransport().IsOnline())
-        {Cancel();Utils::ShowHudMessage("Отложенное сохранение отменено: переход не завершён или нет соединения.");return;}
-        if (HomeInstance::NativeGuestActive()||HomeOriginalOverlay::Dirty()||!CampaignAccess::GameReady()) return;
-        const auto identity=CampaignAccess::Current(world);
-        if (!identity||identity->Save!=request.Visit.Checkpoint.Save||!AtReturn(request.Visit))
-        {Cancel();Utils::ShowHudMessage("Сохранение отменено: личная позиция или персонаж изменились.");return;}
-        if (!InventoryReady(world)) return;
-        auto* manager=SaveManager();
-        if (!manager) {Cancel();return;}
-        auto record=request.Visit.Checkpoint;
-        bool queued{};
-        // Only the personal state and return location can reach the writer.
-        // The saved guest pose is metadata, not a mutation of the ESS.
-        const bool success=WriteWithCheckpoint(manager,request.Device,request.Stats,
-            request.Name?request.Name->c_str():nullptr,record,queued);
-        Cancel();
-        if (success&&queued) Utils::ShowHudMessage("Личное сохранение записано; точка визита ожидает подтверждения сервера.");
-        else Utils::ShowHudMessage("Точка визита не подтверждена: проверьте сохранение.");
-        if (!Resume(world,record)) Utils::ShowHudMessage("Возобновление визита недоступно. Вы остались в личном мире.");
-    }
-    catch (...) {Cancel();spdlog::warn("STM deferred guest save failed");}
 }

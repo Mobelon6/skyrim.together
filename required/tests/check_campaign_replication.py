@@ -130,6 +130,19 @@ int main(int argc,char** argv)
     assert(c.OpenAutomatic(base,true,102,true)&&c.Journal.Current().Revision==0);
     assert(a.Journal.Current().Revision==1&&fs::is_directory(base/"101")&&fs::is_directory(base/"102"));
     assert(!c.OpenAutomatic(base,true,103,false)&&c.Campaign==102);
+    // Retired operations still belong to the hash chain of an existing campaign.
+    for (const auto* kind:{"quest-word-v1","dragon-death-v1","quest-sleep-move-v1"})
+    {
+        const auto initial=a.Journal.Current();
+        assert(a.Journal.Append(initial,{kind,kind,"historical"})==Result::Committed);
+        Pull next{101,initial.Revision+20,a.Profile,initial};
+        assert(Receive(b.Journal,next,Serve(a.Journal,101,a.Profile,next))==Result::Committed);
+    }
+    Link reopenedAuto;
+    assert(reopenedAuto.OpenAutomatic(base,false,101,false));
+    assert(reopenedAuto.Journal.Current()==a.Journal.Current());
+    assert(reopenedAuto.Journal.Operations().size()==4);
+
 }
 """
 with tempfile.TemporaryDirectory() as folder:

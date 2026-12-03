@@ -29,7 +29,6 @@
 
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
-#include <Messages/NotifyQuestJournal.h>
 #include <Messages/NotifyCampaignRecord.h>
 #include <Services/PapyrusService.h>
 #include <InventoryEvidence.h>
@@ -232,8 +231,6 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
 {
     m_campaignClock = aDispatcher.sink<UpdateEvent>().connect<&QuestService::PollCampaign>(this);
     m_campaignRecords = aDispatcher.sink<NotifyCampaignRecord>().connect<&QuestService::OnCampaignRecord>(this);
-    m_journalClock = aDispatcher.sink<UpdateEvent>().connect<&QuestService::PollJournal>(this);
-    m_journalRecords = aDispatcher.sink<NotifyQuestJournal>().connect<&QuestService::OnJournalRecord>(this);
     m_joinedConnection = aDispatcher.sink<ConnectedEvent>().connect<&QuestService::OnConnected>(this);
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&QuestService::OnUpdate>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&QuestService::OnDisconnected>(this);

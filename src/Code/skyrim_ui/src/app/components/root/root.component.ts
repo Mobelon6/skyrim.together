@@ -50,8 +50,6 @@ export class RootComponent implements OnInit {
   answerProgress(token: number, accept: boolean): void {
     skyrimtogether.answerProgress(token, accept ? 1 : 0);
   }
-  readonly home$ = this.client.home.asObservable();
-  chooseHome(token: number, choice: number): void { skyrimtogether.chooseHome(token,choice); }
   readonly rescueReturn$ = this.client.rescueReturn.asObservable();
   returnEntrance(): void { skyrimtogether.returnEntrance(); }
   readonly trade$ = this.client.trade.asObservable();

@@ -108,22 +108,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-unused-parameter",
         "-I",str(common),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(p),"-o",str(exe)],check=True)
     subprocess.run([str(exe),str(Path(tmp,"journal"))],check=True)
-home=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-server=(root/"Code/server/Services/PartyHome.cpp").read_text()
-assert "SyncObjects(world,*cell,*identity,slot,encoded,*state)" in home
-assert "ApplyObjectChanges(m_world,*current,*copy,*state,visit.Campaign,visit.Slot)" in home
-assert "TryTrade(form); // Always consume activation" in home
-assert "if (IsExit(copy,*binding)) continue;" in home
-assert "PapyrusFunction<TESObjectREFR::OpenState,TESObjectREFR>" in home
-assert "HomeObjects::Set(link.Journal,character,*change,e.AccessRevision)" in server
-print("PASS object state authority, CAS, restart, replica, lock and placed property conservation")
-
-assert "RestoreObject(world,cell,*object,old.Type,old.Value.Disabled!=0,old.Value)" in home
-assert "if (!hide && ref->IsDisabled()) ref->Enable();" in home
-assert "if (ctx.SaveRevision<old.SaveRevision)" in home
-assert "Never publish a value in the same tick that restores it" in home
-
-assert "HomeObjects::SetGuestDoor(link.Journal,character,e.House" in server
-assert "e.AccessOp=7;e.AccessRevision=it->second.Revision" in home
-assert "copy->GuestDoors.count(key)" in home
-assert "visit.Right=e.AccessRight" in home
+print("PASS historical object state, revision checks, restart, replica and placed property conservation")

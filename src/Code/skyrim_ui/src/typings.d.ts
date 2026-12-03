@@ -111,10 +111,6 @@ interface SkyrimTogether {
   on(event: 'hideProgress', callback: () => void): void;
   off(event: 'peerRange' | 'observerMode' | 'offerProgress' | 'hideProgress'): void;
   answerProgress(token: number, accept: number): void;
-  on(event: 'offerHome', callback: (token: number, names: string) => void): void;
-  on(event: 'hideHome', callback: () => void): void;
-  off(event: 'offerHome' | 'hideHome'): void;
-  chooseHome(token: number, choice: number): void;
   returnEntrance(): void;
   on(event: 'rescueReturn', callback: (visible: boolean) => void): void;
   off(event: 'rescueReturn'): void;

@@ -63,8 +63,7 @@ World::World()
 }
 
 #include <Services/CampaignCheckpointClient.h>
-#include <Services/HomeOriginalOverlay.h>
-#include <Services/HomeGuestSave.h>
+#include <Services/HomeInstance.h>
 
 World::~World() = default;
 
@@ -102,7 +101,6 @@ bool World::BeginSaveLoad() noexcept
         spdlog::warn("STM save load deferred: active session must disconnect on game thread; retry load");
         return false;
     }
-    HomeGuestSave::Cancel();
     CampaignCheckpointClient::ForgetLoaded();
     m_loadedWorld=m_loadFailed=m_successfulLoadPending=false;
     m_saveLoadDepth.store(1,std::memory_order_release);
@@ -157,7 +155,6 @@ void World::ResetWorldTracking() noexcept
 
 void World::Update() noexcept
 {
-    HomeGuestSave::Pump(*this);
     std::unique_lock lock(m_saveLoadMutex,std::try_to_lock);
     if (!lock.owns_lock() || IsLoadingSave() || m_inWorldFrame) return;
     // Load hooks can request cleanup from a worker. That request must
@@ -187,14 +184,14 @@ void World::Update() noexcept
     if (!m_transport.PrepareWorldFrame())
     {
         if (!wasSuspended && m_transport.AtTitle())
-        {HomeGuestSave::Cancel();CampaignCheckpointClient::ForgetLoaded();ResetWorldTracking();}
+        {CampaignCheckpointClient::ForgetLoaded();ResetWorldTracking();}
         m_runner.OnUpdate(UpdateEvent(cDeltaSeconds)); // suspended tickets are discarded
         m_transport.Update();
         return;
     }
     if (m_successfulLoadPending)
     {
-        HomeOriginalOverlay::ForgetReplacedWorld();
+        HomeInstance::ResetAfterLoad();
         CampaignCheckpointClient::CompleteLoad();
         GetOverlayService().RecheckTradeAfterLoad();
         m_successfulLoadPending=false;

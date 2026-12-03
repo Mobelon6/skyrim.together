@@ -70,13 +70,4 @@ with tempfile.TemporaryDirectory() as tmp:
     p=Path(tmp,"plan.cpp");p.write_text(source);exe=Path(tmp,"plan")
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(common),str(p),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-client=(root/"Code/client/Services/Generic/PartyHome.cpp").read_text()
-actor=(root/"Code/client/Services/Generic/CharacterService.cpp").read_text()
-assert "HomeResidentPlan::Build(cell,state,*records)" in client
-assert "HomeResidentProjection::Sync(world,target,slot,entries)" in client
-assert "state.ResidentKeys.insert(encoded)" in client
-assert "HomeResidentProjection::Clear();residentDisplayNext={};" in client
-assert "if (LiveResident(world,slot,reference) || s.Hidden())" in actor
-assert "actor->GetHandle().handle.iBits!=display.Handle" in actor
-assert "if (actor) DropResidentDisplay" in actor
-print("PASS resident coverage, legacy incompatibility, explicit catalog bindings, replica projection integration")
+print("PASS historical resident coverage and explicit catalog bindings")

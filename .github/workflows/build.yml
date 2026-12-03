@@ -72,7 +72,6 @@ jobs:
           run_check python3 reusable/tests/check_home_catalog.py upstream
           run_check python3 important/tests/check_home_inventory_ledger.py upstream
           run_check python3 important/tests/check_home_container_menu.py upstream
-          run_check python3 obsolete/tests/check_home_visit.py upstream
           run_check python3 important/tests/check_home_locks.py upstream
           run_check python3 reusable/tests/check_home_residents.py upstream
           run_check python3 reusable/tests/check_home_actor_protection.py upstream
@@ -97,10 +96,6 @@ jobs:
           run_check python3 required/tests/check_campaign_replication.py upstream
           run_check python3 required/tests/check_campaign_identity.py upstream
           run_check python3 required/tests/check_campaign_checkpoint.py upstream
-          run_check python3 reusable/tests/check_home_native_state.py upstream
-          run_check python3 obsolete/tests/check_home_original_overlay.py upstream
-          run_check python3 obsolete/tests/check_home_original_visit.py upstream
-          run_check python3 obsolete/tests/check_home_guest_save.py upstream
           run_check python3 reusable/tests/check_home_native_capabilities.py upstream
           run_check python3 important/tests/check_home_seat_leases.py upstream
           run_check python3 obsolete/tests/check_home_native_residents.py upstream

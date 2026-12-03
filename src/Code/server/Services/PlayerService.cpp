@@ -139,8 +139,6 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
     if (!SpatialEpoch::Finite(message.Position.x,message.Position.y,message.Position.z)) return;
     if (!pPlayer->AdvanceSpatialEpoch(message.SpatialEpoch)) return;
     auto cell = CellIdComponent{message.CellId, {}, {}};
-    if (HomeRegistry::Scoped(message.CellId.ModId))
-        cell.Estate=HomeVisit::EstateFor(*pPlayer,message.CellId.ModId,message.CellId.BaseId);
     pPlayer->SetCellComponent(cell);
 
     m_world.GetDispatcher().trigger(PlayerLeaveCellEvent(oldCell));

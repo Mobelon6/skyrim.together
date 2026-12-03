@@ -4,16 +4,12 @@
 #include <Services/QuestService.h>
 #include <Services/PartyService.h>
 #include <Services/TransportService.h>
-#include <Messages/RequestQuestJournal.h>
-#include <Messages/NotifyQuestJournal.h>
 #include <Events/UpdateEvent.h>
 #include <QuestJournalDisk.h>
 #include <CampaignReplication.h>
 #include <CampaignIdentity.h>
 #include <Services/CampaignAccess.h>
 #include <Services/CampaignCheckpointClient.h>
-#include <QuestWordReward.h>
-#include <CampaignRewardPolicy.h>
 #include <UniqueQuestReward.h>
 #include <KeywordQuestReward.h>
 #include <QuestPhysicalStage.h>
@@ -33,7 +29,6 @@
 #include <QuestRunMember.h>
 #include <tuple>
 #include <Events/ActivateEvent.h>
-#include <DragonAbsorption.h>
 #include <Utils.h>
 #include <atomic>
 #include <Services/HomeInstance.h>
@@ -57,12 +52,6 @@
 #include <Misc/GameVM.h>
 #include <HomeRegistry.h>
 
-bool TeachCampaignWord(TESForm*) noexcept;
-bool DragonAwardHookReady() noexcept;
-void ResetCampaignDragonAwards() noexcept;
-void RefreshCampaignDragonAwards() noexcept;
-void RememberCampaignDragonAward(uint32_t) noexcept;
-int ApplyCampaignDragonAward(uint32_t) noexcept;
 uint32_t NativeUniqueRewardQuest() noexcept;
 uint16_t NativeUniqueRewardStage() noexcept;
 uint32_t NativeUniqueRewardInstance() noexcept;
@@ -221,7 +210,6 @@ std::string LoadedDigest()
     std::lock_guard lock(checkpointLoadMutex);
     return confirmedLoad?loadedDigest:std::string{};
 }
-bool enrollmentUsed{};
 bool saveWarning{};
 uint64_t nonce{};
 std::chrono::steady_clock::time_point nextPull{};
@@ -240,12 +228,8 @@ bool SaveWorldReady()
 }
 std::optional<CampaignIdentity::Credential> ActiveCredential()
 {
-    if (campaignLink.Automatic())
-    {
-        if (!authRequested.Character||automaticSecret.empty()) return {};
-        return CampaignIdentity::Credential{authRequested.Character,automaticSecret};
-    }
-    return CampaignIdentity::ReadCredential(campaignLink.Root);
+    if (!campaignLink.Automatic() || !authRequested.Character || automaticSecret.empty()) return {};
+    return CampaignIdentity::Credential{authRequested.Character,automaticSecret};
 }
 std::optional<CampaignIdentity::Fields> NativeIdentityFields(TESGlobal* (&fields)[CampaignIdentity::FieldCount])
 {
@@ -263,7 +247,7 @@ std::optional<CampaignIdentity::Fields> NativeIdentityFields(TESGlobal* (&fields
     }
     return values;
 }
-std::optional<CampaignIdentity::Stamp> ReadSave(World& world, const CampaignIdentity::Credential& credential, bool enroll)
+std::optional<CampaignIdentity::Stamp> ReadSave(const CampaignIdentity::Credential& credential)
 {
     using namespace CampaignIdentity;
     TESGlobal* fields[FieldCount]{};
@@ -271,34 +255,9 @@ std::optional<CampaignIdentity::Stamp> ReadSave(World& world, const CampaignIden
     if (!native) return {};
     auto values=*native;
     Stamp stamp;
-    auto state=Decode(values,stamp);
-    if (!campaignLink.Automatic() && state==SaveState::Empty && enroll && !enrollmentUsed &&
-        campaignLink.Journal.Current().Revision==0)
-    {
-        const auto* flag=std::getenv("STM_CAMPAIGN_ENROLL");
-        if (!flag || std::string_view(flag)!="1") return {};
-        enrollmentUsed=true; // at most one explicit enrollment attempt per process
-        stamp={campaignLink.Campaign,credential.Character,campaignLink.Journal.Current()};
-        auto encoded=Encode(stamp);
-        const auto* method=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
-        if (!encoded || !method) return {};
-        PapyrusFunction<void,TESGlobal,float> set(method);
-        // Publish schema marker last. A partial initialization is invalid, not a new character.
-        for (unsigned i=0;i<FieldCount;++i) set(fields[i],(*encoded)[i]);
-        for (unsigned i=0;i<FieldCount;++i) values[i]=fields[i]->f;
-        state=Decode(values,stamp);
-        if (state==SaveState::Valid) spdlog::info("STM campaign save enrolled; save the game to persist its identity");
-    }
-    if (state!=SaveState::Valid || stamp.Campaign!=campaignLink.Campaign || stamp.Character!=credential.Character)
+    if (Decode(values,stamp)!=SaveState::Valid || stamp.Campaign!=campaignLink.Campaign || stamp.Character!=credential.Character)
         return {};
     return stamp;
-}
-std::filesystem::path Mirror()
-{
-    auto* local = _wgetenv(L"LOCALAPPDATA");
-    if (!local || !*local)
-        throw std::runtime_error("LOCALAPPDATA is unavailable");
-    return std::filesystem::path(local) / "SkyrimTogetherReborn" / "CoopJournal";
 }
 }
 
@@ -396,7 +355,7 @@ bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationRespo
 CampaignReplication::Link::Mode CampaignAccess::Mode()
 {
     if (campaignLink.Automatic()&&!Automatic()) return CampaignReplication::Link::Mode::Disabled;
-    return campaignLink.Start(false);
+    return campaignLink.State();
 }
 bool CampaignAccess::GameReady() { return SaveWorldReady(); }
 void CampaignAccess::RememberRecoveryWitness(World& world,std::string_view value) noexcept
@@ -410,7 +369,7 @@ void CampaignAccess::RememberRecoveryWitness(World& world,std::string_view value
         // discard signed, opaque recovery evidence during that catch-up.
         // This only stores evidence; it never authorizes an item or a stage.
         const auto credential=ActiveCredential();
-        const auto stamp=credential?ReadSave(world,*credential,false):std::nullopt;
+        const auto stamp=credential?ReadSave(*credential):std::nullopt;
         if(!receipt||!stamp||*stamp!=authRequested||stamp->Campaign!=receipt->Campaign||
             QuestRecoveryWitness::Recorded(campaignLink.Journal,*receipt)) return;
         const RecoveryKey key{stamp->Character,receipt->Signature};
@@ -431,27 +390,6 @@ uint32_t CampaignAccess::HomeScope(uint64_t campaign,uint64_t character,std::str
     return home?home->Slot:0;
 }
 
-uint32_t CampaignAccess::HomeBaselineState(uint64_t campaign,uint32_t slot)
-{
-    if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return 2;
-    const auto state=HomeSnapshot::Read(campaignLink.Journal,slot).State;
-    return state==HomeSnapshot::Status::Missing?0:state==HomeSnapshot::Status::Ready?1:2;
-}
-
-std::vector<std::pair<uint32_t,uint64_t>> CampaignAccess::HomeOffers(uint64_t campaign,uint64_t character,std::string_view root)
-{
-    std::vector<std::pair<uint32_t,uint64_t>> out;
-    if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return out;
-    auto key=TradeProperties::DecodeForm(root);
-    auto homes=HomeRegistry::Read(campaignLink.Journal);
-    if (!key || !homes) return out;
-    for (const auto& h:*homes)
-        if (h.Owner!=character && h.Root.Encode()==key->Encode() &&
-            HomePermissions::Effective(campaignLink.Journal,h.Slot,character)!=HomePermissions::Right::None &&
-            HomeSnapshot::Read(campaignLink.Journal,h.Slot).State==HomeSnapshot::Status::Ready)
-            out.emplace_back(h.Slot,h.Owner);
-    return out;
-}
 std::optional<std::string> CampaignAccess::HomeBaseline(uint64_t campaign,uint32_t slot)
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return {};
@@ -505,43 +443,11 @@ bool CampaignAccess::HomeCanModify(uint64_t campaign,uint32_t slot,uint64_t char
         HomePermissions::Effective(campaignLink.Journal,slot,character)==HomePermissions::Right::Modify;
 }
 
-std::optional<HomeObjects::Records> CampaignAccess::HomeObjectView(uint64_t campaign,uint32_t slot)
-{
-    if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return {};
-    return HomeObjects::Read(campaignLink.Journal,slot);
-}
-std::optional<HomeEstateConstruction::Record> CampaignAccess::EstateConstruction(uint64_t campaign,uint64_t owner,const std::string& plot)
-{
-    if (Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign) return {};
-    return HomeEstateConstruction::Read(campaignLink.Journal,owner,plot);
-}
 std::optional<HomeEstateConstruction::Record> CampaignAccess::SharedEstateConstruction(uint64_t campaign,const std::string& plot)
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign) return {};
     return HomeEstateConstruction::ReadShared(campaignLink.Journal,plot);
 }
-std::optional<std::string> CampaignAccess::EstateRoomShape(uint64_t campaign,uint32_t slot,const std::string& root)
-{
-    const auto& catalog=HomeEstateCatalog::Host();
-    if (!catalog||Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign) return {};
-    return HomeEstateConstruction::RoomShape(campaignLink.Journal,*catalog,slot,root);
-}
-std::optional<HomeResidents::Residents> CampaignAccess::HomeResidentView(uint64_t campaign,uint32_t slot)
-{
-    if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return {};
-    return HomeResidents::Read(campaignLink.Journal,slot);
-}
-
-std::optional<std::map<std::string,std::array<uint32_t,3>>> CampaignAccess::HomeLockView(uint64_t campaign,uint32_t slot)
-{
-    if (Mode()!=CampaignReplication::Link::Mode::Ready || campaign!=campaignLink.Campaign) return {};
-    auto locks=HomeLocks::Read(campaignLink.Journal,slot);
-    if (!locks) return {};
-    std::map<std::string,std::array<uint32_t,3>> result;
-    for (const auto& [key,value]:*locks) result[key]={value.State,value.Level,value.Revision};
-    return result;
-}
-
 std::optional<HomeCityPurchase::State> CampaignAccess::CityHome(uint64_t campaign,uint32_t cell)
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready||campaign!=campaignLink.Campaign) return {};
@@ -589,11 +495,7 @@ bool CampaignAccess::NativeEstateStorage(const HomeSharedStorage::Address& addre
 bool CampaignAccess::TradeEnabled()
 {
     using Mode=CampaignReplication::Link::Mode;
-    const auto mode=CampaignAccess::Mode();
-    if (mode==Mode::Disabled) return true;
-    if (campaignLink.Automatic()) return mode==Mode::Ready;
-    const auto* flag=std::getenv("STM_CAMPAIGN_TRADE");
-    return mode==Mode::Ready && flag && std::string_view(flag)=="1";
+    return CampaignAccess::Mode()==Mode::Ready;
 }
 bool CampaignAccess::ConfirmReceipt(World& world,uint64_t stream,uint64_t savedStream,uint32_t cursor,
                                      uint32_t receipt,std::string_view plugin,uint32_t base,int count,int64_t before,std::string_view variant,uint32_t rescueFall)
@@ -620,7 +522,7 @@ std::optional<CampaignAccess::Identity> CampaignAccess::LocalIdentity(World& wor
 {
     if (Mode()!=CampaignReplication::Link::Mode::Ready) return {};
     const auto credential=ActiveCredential();
-    const auto stamp=credential ? ReadSave(world,*credential,false) : std::nullopt;
+    const auto stamp=credential ? ReadSave(*credential) : std::nullopt;
     if (!stamp || !CampaignIdentity::Known(campaignLink.Journal,campaignLink.Campaign,*stamp)) return {};
     return Identity{*stamp,*credential,campaignLink.Profile};
 }
@@ -648,219 +550,6 @@ uint32_t CampaignAccess::HomeContainerState(uint64_t campaign,uint32_t slot,std:
 
 namespace
 {
-std::optional<QuestWordReward::Sample> wordBaseline;
-uint64_t wordAttemptCharacter{};
-std::map<uint32_t,std::chrono::steady_clock::time_point> attemptedWords;
-struct PendingWord
-{
-    std::set<std::string> Words;
-    uint64_t Character{};
-    uint32_t Peer{},Cell{},CellMod{},CellBase{};
-};
-std::optional<PendingWord> pendingWord;
-
-bool IsLearnedWord(const TESForm* form)
-{
-    // WOOP, TESForm::GetKnown reads flag 6.
-    return form&&static_cast<uint8_t>(form->formType)==0x76&&(form->flags&0x40u);
-}
-
-std::optional<QuestWordReward::Sample> CaptureWordSample(World& world,uint64_t character)
-{
-    if (!character||world.IsLoadingSave()||!SaveWorldReady()||!world.GetPartyService().IsInParty()) return {};
-    const auto own=world.GetTransport().GetLocalPlayerId();
-    uint32_t peer{};
-    for (auto id:world.GetPartyService().GetPartyMembers())
-        if (id&&id!=own)
-        {
-            if (peer&&peer!=id) return {};
-            peer=id;
-        }
-    auto* player=PlayerCharacter::Get();
-    auto* cell=player?player->GetParentCellEx():nullptr;
-    auto* mods=ModManager::Get();
-    if (!own||!peer||!cell||!cell->IsAttached()||!mods) return {};
-    const auto& words=mods->words;
-    if (!words.data||!words.length||words.length>words.capacity||words.length>4096) return {};
-    QuestWordReward::Sample sample{character,cell->formID,peer,{}};
-    for (uint32_t i=0;i<words.length;++i)
-    {
-        const auto* word=words[i];
-        if (IsLearnedWord(word)&&word->formID&&!word->IsTemporary()) sample.Known.insert(word->formID);
-    }
-    return sample;
-}
-
-void ObserveLearnedWord(World& world,uint64_t character,RequestCampaignPull& request)
-{
-    if (!CampaignRewardPolicy::SupplementWords) return;
-    auto sample=CaptureWordSample(world,character);
-    if (!sample) {wordBaseline.reset();pendingWord.reset();return;}
-    const auto grants=QuestWordReward::Read(campaignLink.Journal.Operations());
-    if (!grants) return;
-    if (pendingWord&&(pendingWord->Character!=character||pendingWord->Peer!=sample->Peer||
-        pendingWord->Cell!=sample->Cell)) pendingWord.reset();
-    if (pendingWord)
-    {
-        std::erase_if(pendingWord->Words,[&](const auto& word){
-            return QuestWordReward::Entitled(*grants,word,character);
-        });
-        if (pendingWord->Words.empty()) pendingWord.reset();
-    }
-    if (!wordBaseline) return; // seed only after the server confirms a full prefix
-    const auto words=QuestWordReward::NewWords(*wordBaseline,*sample);
-    wordBaseline=sample;
-    if (!words.empty())
-    {
-        std::vector<InventoryEvidence::PluginSlot> slots;
-        auto* manager=ModManager::Get();
-        if (!manager) return;
-        for (const auto* mod:manager->mods)
-        {
-            if (!mod||!mod->IsLoaded()) continue;
-            const auto* end=std::find(mod->filename,mod->filename+sizeof(mod->filename),'\0');
-            if (end!=mod->filename+sizeof(mod->filename))
-                slots.push_back({mod->GetId(),mod->IsLite(),std::string(mod->filename,end)});
-        }
-        GameId cell{};
-        if (!world.GetModSystem().GetServerModId(sample->Cell,cell)) return;
-        if (!pendingWord) pendingWord=PendingWord{{},character,sample->Peer,sample->Cell,cell.ModId,cell.BaseId};
-        for (const auto word:words)
-        {
-            const auto stable=InventoryEvidence::Resolve(word,slots);
-            if (!stable) continue;
-            const TradeProperties::FormKey key{stable->Plugin,stable->Local};
-            if (!key.Valid()||QuestWordReward::Entitled(*grants,key.Encode(),character)) continue;
-            pendingWord->Words.insert(key.Encode());
-        }
-    }
-    if (!pendingWord||pendingWord->Words.empty()) return;
-    // Send all observed words that fit the existing authenticated pull.
-    // Until their individual rows are confirmed, retain them in this exact
-    // context even if another word becomes known in the meantime.
-    request.LearnedWord=QuestWordReward::EncodeBatch(pendingWord->Words).c_str();
-    request.WordPeer=pendingWord->Peer;request.WordCellMod=pendingWord->CellMod;
-    request.WordCellBase=pendingWord->CellBase;
-}
-
-void RestoreLearnedWords(World& world,const CampaignJournal::Journal& journal,uint64_t character)
-{
-    if (!CampaignRewardPolicy::SupplementWords) return;
-    if (!character||world.IsLoadingSave()||!SaveWorldReady()) return;
-    if (wordAttemptCharacter!=character) {attemptedWords.clear();wordAttemptCharacter=character;}
-    const auto grants=QuestWordReward::Read(journal.Operations());
-    if (!grants) return;
-    for (const auto& grant:*grants)
-    {
-        if (!grant.Entitles(character)) continue;
-        const auto key=TradeProperties::DecodeForm(grant.Word);
-        auto* mods=ModManager::Get();
-        auto* mod=key&&mods?mods->GetByName(key->Plugin.c_str()):nullptr;
-        if (!mod||!mod->IsLoaded()||(mod->IsLite()&&key->Local>0xFFF)) continue;
-        auto* word=TESForm::GetById(mod->GetFormId(key->Local));
-        if (!word||static_cast<uint8_t>(word->formType)!=0x76) continue;
-        if (!IsLearnedWord(word))
-        {
-            const auto now=std::chrono::steady_clock::now();
-            auto& retry=attemptedWords[word->formID];
-            if (now>=retry)
-            {
-                retry=now+std::chrono::seconds(5);
-                if (TeachCampaignWord(word)&&IsLearnedWord(word))
-                    spdlog::info("STM restored learned word {:X}",word->formID);
-                else spdlog::warn("STM native TeachWord failed for {:X}; retry after cooldown, no unlock or soul change attempted",word->formID);
-            }
-        }
-        if (IsLearnedWord(word)) attemptedWords.erase(word->formID);
-        // Never propagate a word applied from the campaign as a new acquisition.
-        if (IsLearnedWord(word)&&wordBaseline&&wordBaseline->Character==character)
-            wordBaseline->Known.insert(word->formID);
-    }
-    auto current=CaptureWordSample(world,character);
-    if (!current) wordBaseline.reset();
-    else if (!wordBaseline||wordBaseline->Character!=character||
-             wordBaseline->Cell!=current->Cell||wordBaseline->Peer!=current->Peer)
-        wordBaseline=std::move(current);
-}
-
-struct PendingDragonAbsorption
-{
-    DragonAbsorption::Receipt Receipt;
-    uint64_t Campaign{};
-    uint32_t Entity{};
-    std::chrono::steady_clock::time_point Deadline{};
-};
-std::vector<PendingDragonAbsorption> pendingDragonAbsorptions;
-
-void SendDragonAbsorption(const CampaignIdentity::Stamp& stamp,RequestCampaignPull& request)
-{
-    if (!CampaignRewardPolicy::SupplementDragonSouls) return;
-    const auto receipts=DragonAbsorption::Read(campaignLink.Journal.Operations());
-    if (!receipts) {pendingDragonAbsorptions.clear();return;}
-    const auto now=std::chrono::steady_clock::now();
-    std::erase_if(pendingDragonAbsorptions,[&](const auto& entry){
-        return entry.Campaign!=stamp.Campaign||entry.Receipt.Character!=stamp.Character||entry.Deadline<=now||
-            receipts->contains(entry.Receipt.Encode());
-    });
-    if (pendingDragonAbsorptions.empty()) return;
-    const auto& next=pendingDragonAbsorptions.front();
-    request.AbsorbedDragon=next.Receipt.Dragon.c_str();request.DragonEntity=next.Entity;
-    std::rotate(pendingDragonAbsorptions.begin(),pendingDragonAbsorptions.begin()+1,pendingDragonAbsorptions.end());
-}
-
-uint64_t dragonObservedEpoch{},dragonObservedCharacter{};
-std::optional<uint32_t> dragonSessionStart;
-void ApplySharedDragonGrants(World& world,const CampaignJournal::Journal& journal,uint64_t character)
-{
-    if (!CampaignRewardPolicy::SupplementDragonSouls) return;
-    if (!character||!DragonAwardHookReady()||!SaveWorldReady()||world.IsLoadingSave()||
-        !world.GetPartyService().IsInParty()) return;
-    const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
-    if (dragonObservedEpoch!=epoch||dragonObservedCharacter!=character)
-    {
-        dragonSessionStart.reset();dragonObservedEpoch=epoch;dragonObservedCharacter=character;
-    }
-    if (!dragonSessionStart) dragonSessionStart=journal.Current().Revision;
-    const auto history=DragonAbsorption::ReadShared(journal.Operations());
-    if (!history) return;
-    auto* mods=ModManager::Get();
-    auto* plugin=mods?mods->GetByName("SkyrimCoopTrade.esp"):nullptr;
-    const auto* method=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
-    if (!plugin||!plugin->IsLoaded()||!method) return;
-    PapyrusFunction<void,TESGlobal,float> set(method);
-    for (uint32_t i=0;i<history->Grants.size();++i)
-    {
-        const auto& grant=history->Grants[i];
-        if (grant.Recipient!=character||history->Retired.contains(grant.Dragon)) continue;
-        const auto key=TradeProperties::DecodeForm(grant.Dragon);
-        auto* mod=key?mods->GetByName(key->Plugin.c_str()):nullptr;
-        if (!mod||!mod->IsLoaded()||(mod->IsLite()&&key->Local>0xFFF)) continue;
-        const auto form=mod->GetFormId(key->Local);
-        auto* dragon=Cast<Actor>(TESForm::GetById(form));
-        if (!dragon||!dragon->IsDragon()||!dragon->IsDead()||!dragon->GetNiNode()) continue;
-        auto* field=TESForm::GetById(plugin->GetFormId(DragonAbsorption::ReceiptBase+i/DragonAbsorption::BitsPerWord));
-        if (!field||static_cast<unsigned>(field->formType)!=9) continue;
-        auto* global=static_cast<TESGlobal*>(field);
-        const auto mask=DragonAbsorption::Mask(global->f);
-        if (!mask) continue;
-        const uint32_t bit=1u<<(i%DragonAbsorption::BitsPerWord);
-        if (*mask&bit)
-        {
-            RememberCampaignDragonAward(form);continue;
-        }
-        const auto kill=history->Kills.find(grant.Dragon);
-        if (kill==history->Kills.end()||kill->second.Revision<=*dragonSessionStart) continue;
-        const auto result=ApplyCampaignDragonAward(form);
-        if (!result) continue;
-        const auto next=*mask|bit;
-        set(global,static_cast<float>(next));
-        if (DragonAbsorption::Mask(global->f)!=next)
-            spdlog::warn("STM shared dragon receipt could not be persisted for {:X}",form);
-        else if (result==2)
-            spdlog::info("STM shared dragon soul granted for {:X}",form);
-    }
-}
-
 // Reuse the campaign journal, pull and existing progress window. A native
 // quest grant is deferred only for an explicitly catalogued reward.
 std::atomic<uint64_t> uniqueRewardEpoch{};
@@ -1380,7 +1069,7 @@ bool CampaignCheckpointClient::Queue(CampaignCheckpoint::Record r) noexcept
 }
 void CampaignCheckpointClient::ForgetLoaded() noexcept
 {
-    ResetCampaignDragonAwards();dragonLoadEpoch.fetch_add(1,std::memory_order_acq_rel);
+    dragonLoadEpoch.fetch_add(1,std::memory_order_acq_rel);
     std::lock_guard lock(checkpointLoadMutex);loadedDigest.clear();confirmedLoad=false;
 }
 void CampaignCheckpointClient::NoteLoadedFile(std::string digest) noexcept
@@ -1811,11 +1500,6 @@ void ResetQuestReplayForLoad()
     deferredQuestPickup.reset();
     pendingQuestReceipts.clear();
     deferredQuestTurnIn.reset();
-    pendingWord.reset();
-    wordBaseline.reset();
-    attemptedWords.clear();
-    wordAttemptCharacter=0;
-    pendingDragonAbsorptions.clear();
     pending={};
     pendingSave={};
     nextPull={};
@@ -2008,62 +1692,6 @@ uint32_t ExpectedRepeatRun(uint32_t form) noexcept
 
 // Called by the world runner after the exact native script call returned.
 // Resolve the actor anew: the VM thread never retains a world/actor pointer.
-void RecordNativeDragonAbsorption(uint32_t form) noexcept
-{
-    if (!CampaignRewardPolicy::SupplementDragonSouls) return;
-    try
-    {
-        auto& world=World::Get();
-        if (world.IsLoadingSave()||!SaveWorldReady()||
-            !world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()) return;
-        const auto identity=CampaignAccess::Current(world);
-        if (!identity) return;
-        auto* dragon=Cast<Actor>(TESForm::GetById(form));
-        if (!dragon||!dragon->IsDragon()||!dragon->IsDead()) return;
-        if (dragon->IsTemporary())
-        {
-            spdlog::debug("STM dragon absorption {:X}: native award observed, dynamic life identity not durable",form);
-            return;
-        }
-        std::vector<InventoryEvidence::PluginSlot> slots;
-        auto* mods=ModManager::Get();
-        if (!mods) return;
-        for (const auto* mod:mods->mods)
-        {
-            if (!mod||!mod->IsLoaded()) continue;
-            const auto* end=std::find(mod->filename,mod->filename+sizeof(mod->filename),'\0');
-            if (end!=mod->filename+sizeof(mod->filename))
-                slots.push_back({mod->GetId(),mod->IsLite(),std::string(mod->filename,end)});
-        }
-        const auto stable=InventoryEvidence::Resolve(form,slots);
-        if (!stable) return;
-        const TradeProperties::FormKey key{stable->Plugin,stable->Local};
-        DragonAbsorption::Receipt receipt{key.Encode(),identity->Save.Character};
-        if (!receipt.Valid()) return;
-        const auto receipts=DragonAbsorption::Read(campaignLink.Journal.Operations());
-        if (!receipts||receipts->contains(receipt.Encode())) return;
-        if (std::any_of(pendingDragonAbsorptions.begin(),pendingDragonAbsorptions.end(),
-                [&](const auto& entry){return entry.Receipt.Encode()==receipt.Encode();})) return;
-        uint32_t serverId{};
-        const auto view=world.view<FormIdComponent>();
-        for (const auto entity:view)
-            if (view.get<FormIdComponent>(entity).Id==form)
-            {
-                const auto id=Utils::GetServerId(entity);
-                if (id) serverId=*id;
-                break;
-            }
-        if (pendingDragonAbsorptions.size()>=16) return;
-        // A disappeared network entity is not a new identity. The server
-        // may already have the exact stable death cohort in its journal.
-        pendingDragonAbsorptions.push_back({receipt,identity->Save.Campaign,serverId,
-            std::chrono::steady_clock::now()+std::chrono::minutes(2)});
-        nextPull={};
-        spdlog::info("STM native dragon absorption {:X}, character {}",form,receipt.Character);
-    }
-    catch (...) {spdlog::warn("STM native dragon absorption observation failed");}
-}
-
 uint64_t ScriptedTravelEpoch() noexcept
 {return dragonLoadEpoch.load(std::memory_order_acquire);}
 
@@ -2208,22 +1836,18 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
 {
     ResetQuestReplayForLoad();
     questDialogueThread=true;
-    if (CampaignRewardPolicy::SupplementDragonSouls&&!m_world.IsLoadingSave()&&SaveWorldReady()) RefreshCampaignDragonAwards();
     if (!m_world.GetTransport().IsOnline()||!m_world.GetPartyService().IsInParty())
     {
         uniqueRewardEpoch.store(0,std::memory_order_release);uniqueRewardChoices.clear();
         deferredQuestPickup.reset();deferredQuestTurnIn.reset();
         attemptedQuestPickups.clear();
         attemptedQuestConsumption.clear();
-        wordBaseline.reset();
-        pendingWord.reset(); // a transient peer ID is not durable identity
         // Keep already observed native receipts across a brief transport
         // break. ResetQuestReplayForLoad still clears them on a new ESS.
     }
     if (!m_world.GetTransport().IsOnline()||m_world.IsLoadingSave()||!SaveWorldReady())
     {
         uniqueRewardEpoch.store(0,std::memory_order_release);
-        wordBaseline.reset();pendingWord.reset();attemptedWords.clear();wordAttemptCharacter=0;
         deferredQuestPickup.reset();deferredQuestTurnIn.reset();
     }
     if (!m_world.GetTransport().IsOnline()||m_world.IsLoadingSave()||!SaveWorldReady())
@@ -2243,7 +1867,7 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
         // visibility lag on the receiving client. Catch-up stays immediate.
         nextPull=now+std::chrono::milliseconds(500);
         const auto credential=ActiveCredential();
-        const auto stamp=credential ? ReadSave(m_world,*credential,true) : std::nullopt;
+        const auto stamp=credential ? ReadSave(*credential) : std::nullopt;
         if (!stamp)
         {
             pending={};
@@ -2265,8 +1889,6 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
         SendKeywordRewards(m_world,*stamp,request);
         SendUniqueReward(m_world,*stamp,request);
         SendRecoveryWitness(*stamp,request); // never displace a protected receipt
-        ObserveLearnedWord(m_world,stamp->Character,request);
-        SendDragonAbsorption(*stamp,request);
         if (deferredQuestPickup)
         {
             if (deferredQuestPickup->Deadline<=std::chrono::steady_clock::now()||deferredQuestPickup->Character!=stamp->Character)
@@ -2304,7 +1926,7 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
     try
     {
         const auto credential=ActiveCredential();
-        const auto stamp=credential ? ReadSave(m_world,*credential,false) : std::nullopt;
+        const auto stamp=credential ? ReadSave(*credential) : std::nullopt;
         if (!stamp || *stamp!=pendingSave) {pending={};return;}
         CampaignReplication::Reply reply;
         reply.Campaign=packet.Campaign;reply.Nonce=packet.Nonce;
@@ -2347,10 +1969,8 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
             try
             {
                 CityHomeClient::ReconcileRooms(m_world);
-                ApplySharedDragonGrants(m_world,campaignLink.Journal,stamp->Character);
                 UpdateUniqueRewards(m_world,*stamp);
                 UpdateKeywordRewards(m_world,*stamp);
-                RestoreLearnedWords(m_world,campaignLink.Journal,stamp->Character);
                 RestoreOwnQuestPickups(m_world,campaignLink.Journal,stamp->Character);
                 // Reconcile against observed native state, not a permanent
                 // "offered" set. Do not enqueue duplicates while the native
@@ -2369,57 +1989,4 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
         }
     }
     catch (...) {campaignLink.Fail();spdlog::error("Campaign replica import failed");}
-}
-
-void QuestService::PollJournal(const UpdateEvent&) noexcept
-{
-    // Automatic campaigns already use PollCampaign. Never poll the old
-    // independent stream, even during a load or failed replica recovery.
-    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled ||
-        !m_world.GetPartyService().IsInParty() || !m_world.GetTransport().IsConnected())
-    {
-        m_journalStream = 0;
-        m_journalConfirmed = 0;
-        m_nextJournalPoll = {};
-        return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (now < m_nextJournalPoll)
-        return;
-    m_nextJournalPoll = now + std::chrono::seconds(4);
-    RequestQuestJournal pull;
-    pull.Stream = m_journalStream;
-    pull.Sequence = m_journalConfirmed;
-    m_world.GetTransport().Send(pull);
-}
-
-void QuestService::OnJournalRecord(const NotifyQuestJournal& record) noexcept
-{
-    if (campaignLink.State()!=CampaignReplication::Link::Mode::Disabled ||
-        !record.Stream || !m_world.GetPartyService().IsInParty() || record.Sequence > record.Total)
-        return;
-    try
-    {
-        if (!record.Sequence)
-        {
-            const auto localCount = QuestJournalDisk::Contiguous(Mirror(), record.Stream);
-            if (localCount > record.Total)
-                return;
-            m_journalStream = record.Stream;
-            m_journalConfirmed = localCount;
-            m_nextJournalPoll = {};
-            return;
-        }
-        if (record.Stream != m_journalStream || record.Sequence != m_journalConfirmed + 1)
-            return;
-        if (!QuestJournalDisk::Store(Mirror(), record.Stream, record.Sequence, {record.Row.data(), record.Row.size()}))
-        {
-            spdlog::error("Cannot store co-op quest journal record {}", record.Sequence);
-            return;
-        }
-        ++m_journalConfirmed;
-        if (record.Sequence < record.Total && record.Sequence % 8 == 0)
-            m_nextJournalPoll = {};
-    }
-    catch (const std::exception& e) { spdlog::error("Mirroring co-op quest journal: {}", e.what()); }
 }

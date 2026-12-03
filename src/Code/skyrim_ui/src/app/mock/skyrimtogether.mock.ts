@@ -126,7 +126,6 @@ export class SkyrimtogetherMock extends EventEmitter implements SkyrimTogether {
   diagnosticsAction(_action: number): void {}
   travelPreferences(_npc: number, _markers: number): void {}
   answerProgress(_token: number, _accept: number): void {}
-  chooseHome(_token: number, _choice: number): void {}
   tradeAction(_session: number, _action: number, _row: number, _count: number): void {}
   answerCarriage(_rider: number, _trip: number, _decision: number): void {}
 

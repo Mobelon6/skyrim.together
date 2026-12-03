@@ -64,6 +64,4 @@ assert "cellKey->Plugin!=ProjectionPlugin" in trade
 assert "ref->GetParentCellEx()!=&cell" in trade
 assert "if (!current || !current->empty()) return false;" in trade
 assert "Never create a second spendable copy" in trade
-server=(root/"Code/server/Services/PartyHome.cpp").read_text()
-assert "HomePermissions::Set(link.Journal,character" in server
 print("PASS complete isolated reference mapping, fail-closed unsupported state and durable owner-only access")

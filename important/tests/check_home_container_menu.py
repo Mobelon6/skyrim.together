@@ -12,8 +12,8 @@ assert "ShowHomeStock(p,e.Session,*updated)" in server
 assert "ProtectHome(from) || ProtectHome(to)" in client
 assert "ProtectHome(to) || ProtectHome(from)" in client
 assert "PartyTrade request{TradeOp::HomeOpen" in client
-assert "CampaignAccess::LocalIdentity(world)" in client
-assert "HomeInstance::GuestReference(object->formID,source)" in client
+assert "CampaignAccess::LocalIdentity(World::Get())" in client
+assert "if (HomeInstance::ProjectionForm(cell->formID)) return {};" in client
 # Protection must include guest shells as well as journal-backed temporary stacks.
 protect=client.split("bool ProtectHome(const TESObjectREFR* object) noexcept",1)[1].split("catch (...)",1)[0]
 assert "HomeInstance::ProjectionForm(object->formID)" in protect
