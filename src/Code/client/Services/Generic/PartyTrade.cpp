@@ -43,6 +43,7 @@
 #include <mutex>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESWorldSpace.h>
+#include <Structs/GridCellCoords.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESNPC.h>
 #include <ExtraData/ExtraCount.h>
@@ -2024,10 +2025,13 @@ uint32_t LiveDropClient::SpawnProjection(const LiveDropHistory::Snapshot& snapsh
             !HomeSnapshot::LooseType(static_cast<uint32_t>(base->formType)) ||
             HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID) ||
             HomeInstance::ManagedCell(cell->formID)) return 0;
+        auto position=PlacementPoint(ground.Pose,0), rotation=PlacementPoint(ground.Pose,3);
         if (snapshot.Exterior)
         {
             auto* world=PropertyForm<TESWorldSpace>(snapshot.Location);
             if (!world || player->GetWorldSpace()!=world || cell->worldspace!=world) return 0;
+            const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
+            if (mods->GetCellFromCoordinates(coords.X,coords.Y,world,false)!=cell) return 0;
         }
         else if (cell->worldspace || player->GetParentCellEx()!=cell ||
             ground.Cell.Plugin!=snapshot.Location.Plugin || ground.Cell.Local!=snapshot.Location.Local) return 0;
@@ -2036,7 +2040,6 @@ uint32_t LiveDropClient::SpawnProjection(const LiveDropHistory::Snapshot& snapsh
         if (!properties || !PropertiesAvailable(*properties)) return 0;
         const HomeSnapshot::Item item{snapshot.Item,snapshot.Remaining,ground.Variant};
         ScopedInventoryOverride suppress;
-        auto position=PlacementPoint(ground.Pose,0), rotation=PlacementPoint(ground.Pose,3);
         const auto handle=mods->SpawnObject(position,rotation,cell,base);
         auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
         if (!ref || !ref->IsTemporary() || ref->baseForm!=base) return 0;

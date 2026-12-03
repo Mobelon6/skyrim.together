@@ -379,3 +379,44 @@ assert "InventoryService::SendLiveDrops(m_world,*pPlayer)" in (root/"Code/server
 for message in ("AuthenticationRequest", "AuthenticationResponse"):
     assert (root/f"Code/encoding/Messages/{message}.cpp").read_text().count('ends_with("-stm-auto4")')==2
 print("PASS late projection: independent inventory path, stale location, partial/full pickup, reconnect and duplicate delivery")
+
+mod_manager=(root/"Code/client/Games/ModManager.cpp").read_text()
+spawn_object=mod_manager[mod_manager.index("uint32_t ModManager::SpawnObject("):mod_manager.index("Mod* ModManager::GetByName(")]
+spawn_test=r'''
+#include <cassert>
+#include <cstdint>
+#include <utility>
+struct NiPoint3 {};
+struct TESWorldSpace {};
+struct TESObjectCELL { TESWorldSpace* worldspace{}; };
+struct TESForm {};
+struct Actor {};
+struct ModManager { uint32_t SpawnObject(NiPoint3&,NiPoint3&,TESObjectCELL*,TESForm*) noexcept; };
+namespace TiltedPhoques {
+    template<class F,class... Args> void ThisCall(F function,Args&&... args) {function(std::forward<Args>(args)...);}
+}
+void Observe(ModManager*,uint32_t& result,TESForm*,NiPoint3*,NiPoint3*,TESObjectCELL* cell,TESWorldSpace* space,
+             Actor*,uintptr_t,uintptr_t linkedRoom,char,char) {
+    assert(cell->worldspace==space);
+    assert(*reinterpret_cast<const uint32_t*>(linkedRoom)==0);
+    result=space?17:18;
+}
+auto* RealSpawnNewREFR=&Observe;
+'''+spawn_object+r'''
+int main() {
+    ModManager mods;
+    TESForm base;
+    TESWorldSpace space;
+    TESObjectCELL exterior{&space},interior;
+    NiPoint3 position,rotation;
+    assert(mods.SpawnObject(position,rotation,&exterior,&base)==17);
+    assert(mods.SpawnObject(position,rotation,&interior,&base)==18);
+    assert(!mods.SpawnObject(position,rotation,nullptr,&base));
+}
+'''
+with tempfile.TemporaryDirectory() as work:
+    exe=Path(work,"spawn-worldspace")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-x","c++","-","-o",str(exe)],
+                   input=spawn_test,text=True,check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native loose object creation receives the verified exterior worldspace or the interior cell")

@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Games/TES.h>
+#include <Forms/TESObjectCELL.h>
 
 #include <Actor.h>
 
@@ -53,7 +54,7 @@ uint32_t ModManager::SpawnObject(NiPoint3& position,NiPoint3& rotation,TESObject
     if (!cell || !base || !RealSpawnNewREFR) return 0;
     uint32_t handle{},linkedRoom{};
     // CreateReferenceAtLocation takes const ObjectRefHandle& for linked room.
-    TiltedPhoques::ThisCall(RealSpawnNewREFR,this,handle,base,&position,&rotation,cell,nullptr,
+    TiltedPhoques::ThisCall(RealSpawnNewREFR,this,handle,base,&position,&rotation,cell,cell->worldspace,
         static_cast<Actor*>(nullptr),uintptr_t{0},reinterpret_cast<uintptr_t>(&linkedRoom),
         static_cast<char>(0),static_cast<char>(1));
     return handle;
