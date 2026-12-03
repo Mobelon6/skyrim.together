@@ -51,6 +51,28 @@ void SendPlayerCellChanged(const Player* apPlayer) noexcept
     GameServer::Get()->SendToPlayers(notify, apPlayer);
 }
 
+static void SendExteriorActors(World& world, Player& player, const CellIdComponent* previous = nullptr) noexcept
+{
+    const auto& location = player.GetCellComponent();
+    auto characterView = world.view<CellIdComponent, CharacterComponent, OwnerComponent>();
+    for (auto entity : characterView)
+    {
+        const auto* owner = characterView.get<OwnerComponent>(entity).GetOwner();
+        if (!owner || owner == &player) continue;
+
+        const auto& actorLocation = characterView.get<CellIdComponent>(entity);
+        const bool dragon = characterView.get<CharacterComponent>(entity).IsDragon();
+        // Use the same exterior range as the movement relay. The actor's
+        // parent cell can be temporary and absent from the reported grid list.
+        if (!actorLocation.WorldSpaceId || !actorLocation.IsInRange(location, dragon) ||
+            (previous && actorLocation.IsInRange(*previous, dragon))) continue;
+
+        CharacterSpawnRequest snapshot;
+        CharacterService::Serialize(world, entity, &snapshot);
+        player.Send(snapshot);
+    }
+}
+
 void PlayerService::HandleGridCellShift(const PacketEvent<ShiftGridCellRequest>& acMessage) const noexcept
 {
     auto* pPlayer = acMessage.pPlayer;
@@ -66,30 +88,7 @@ void PlayerService::HandleGridCellShift(const PacketEvent<ShiftGridCellRequest>&
 
     m_world.GetDispatcher().trigger(PlayerLeaveCellEvent(oldCell));
 
-    auto characterView = m_world.view<CellIdComponent, CharacterComponent, OwnerComponent>();
-    for (auto character : characterView)
-    {
-        const auto& ownedComponent = characterView.get<OwnerComponent>(character);
-        const auto& characterCellComponent = characterView.get<CellIdComponent>(character);
-
-        if (!ownedComponent.GetOwner() || ownedComponent.GetOwner() == pPlayer)
-            continue;
-
-        const auto& characterComponent = characterView.get<CharacterComponent>(character);
-        // An actor's parent cell can be temporary and absent from the client's cell list.
-        // Use the same worldspace/position range as movement broadcasts, including dragon range.
-        const bool isInRange = cell.IsInRange(characterCellComponent, characterComponent.IsDragon());
-
-        if (!isInRange)
-        {
-            continue;
-        }
-
-        CharacterSpawnRequest spawnMessage;
-        CharacterService::Serialize(m_world, character, &spawnMessage);
-
-        pPlayer->Send(spawnMessage);
-    }
+    SendExteriorActors(m_world, *pPlayer);
 }
 
 void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellRequest>& acMessage) const noexcept
@@ -106,15 +105,18 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
 
         auto cell = CellIdComponent{message.CellId, message.WorldSpaceId, message.CurrentCoords};
 
-        const bool hadCell=bool(pPlayer->GetCellComponent());
+        const auto previous = pPlayer->GetCellComponent();
         pPlayer->SetCellComponent(cell);
         if (auto* location=m_world.try_get<CellIdComponent>(entity)) *location=cell;
         if (auto* movement=m_world.try_get<MovementComponent>(entity)) movement->Position=message.Position;
-        if (hadCell)
+        if (previous)
         {
             m_world.GetDispatcher().trigger(CharacterExteriorCellChangeEvent{pPlayer, entity, message.WorldSpaceId, message.CurrentCoords});
         }
 
+        // A cell change can advance the player's interest range without a
+        // separate grid shift. Standing actors may have no movement to relay.
+        SendExteriorActors(m_world, *pPlayer, previous ? &previous : nullptr);
         SendPlayerCellChanged(pPlayer);
     }
 }

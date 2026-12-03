@@ -222,15 +222,21 @@ print('PASS witnessed topic, unrelated stages, fight gap, background start/stop 
 
 movement = (root / "server/Services/CharacterService.cpp").read_text()
 entered = movement[movement.index("        const bool npcChangedArea ="):movement.index("            auto& relay = messages[pPlayer];")]
+player_server = (root / "server/Services/PlayerService.cpp").read_text()
+exterior_actors = player_server[player_server.index("static void SendExteriorActors"):
+                               player_server.index("void PlayerService::HandleGridCellShift")]
 entry_fixture = r"""
 #include <SpatialEpoch.h>
 #include <cassert>
 #include <cstdlib>
 #include <optional>
+#include <type_traits>
+#include <vector>
 namespace spdlog { template<class... A> void debug(A...) {} }
 struct Form {
  int Value{};
  bool operator==(const Form&) const = default;
+ explicit operator bool() const { return Value != 0; }
  int LogFormat() const { return Value; }
 };
 struct Location {
@@ -238,7 +244,7 @@ struct Location {
  int CenterCoords{};
  bool IsInRange(const Location& other, bool dragon) const {
   return WorldSpaceId == other.WorldSpaceId &&
-   (WorldSpaceId.Value ? std::abs(CenterCoords - other.CenterCoords) <= (dragon ? 8 : 2) : Cell == other.Cell);
+   (WorldSpaceId.Value ? std::abs(CenterCoords - other.CenterCoords) <= (dragon ? 10 : 2) : Cell == other.Cell);
  }
 };
 struct Character {
@@ -250,16 +256,39 @@ struct CharacterSpawnRequest { int Id{}; };
 struct Player {
  Location Cell;
  int Received{};
+ std::vector<int> Snapshots;
  const Location& GetCellComponent() const { return Cell; }
  int GetId() const { return 1; }
- void Send(const CharacterSpawnRequest& snapshot) { assert(snapshot.Id == 42); ++Received; }
+ void Send(const CharacterSpawnRequest& snapshot) { Snapshots.push_back(snapshot.Id); ++Received; }
 };
+using CellIdComponent = Location;
+using CharacterComponent = Character;
+struct OwnerComponent { Player* Owner{}; Player* GetOwner() const { return Owner; } };
 struct World {
  Player* Players[5];
  int Serialized{};
  const auto& GetPlayerManager() const { return Players; }
+ struct Actor { int Id; Location Cell; Character Type; OwnerComponent Owner; };
+ std::vector<Actor> Actors;
+ struct View {
+    std::vector<Actor>& Actors;
+    auto begin() const { return Actors.begin(); }
+    auto end() const { return Actors.end(); }
+    template<class T> const T& get(const Actor& actor) const {
+        if constexpr (std::is_same_v<T, CellIdComponent>) return actor.Cell;
+        else if constexpr (std::is_same_v<T, CharacterComponent>) return actor.Type;
+        else return actor.Owner;
+    }
+ };
+ template<class... T> View view() { return {Actors}; }
 };
 void Serialize(World& world, int id, CharacterSpawnRequest* snapshot) { ++world.Serialized; snapshot->Id = id; }
+struct CharacterService {
+    static void Serialize(World& world, const World::Actor& actor, CharacterSpawnRequest* snapshot) {
+        ::Serialize(world, actor.Id, snapshot);
+    }
+};
+EXTERIOR_ACTORS
 void route(World& m_world, Player& sender, Location previousLocation, Location cellIdComponent,
            SpatialEpoch::Order order, Character characterComponent = {}) {
  const struct { Player* pPlayer; } acMessage{&sender};
@@ -281,17 +310,37 @@ int main() {
  assert(world.Serialized == 0);
  route(world, sender, before, after, Order::Newest);
  assert(world.Serialized == 1 && entering.Received == 1 && otherEntering.Received == 1);
+ assert(entering.Snapshots == std::vector<int>{42} && otherEntering.Snapshots == std::vector<int>{42});
  assert(sender.Received == 0 && alreadyVisible.Received == 0 && wrongWorld.Received == 0);
  route(world, sender, before, after, Order::Newest, {false,true});
  assert(world.Serialized == 1);
+
+ // The player crosses a CELL boundary without shifting the loaded grid.
+ world.Actors = {{1, {{10}, {1}, 8}, {}, {&sender}},
+                 {2, {{9}, {1}, 5}, {}, {&sender}},
+                 {3, {{10}, {2}, 8}, {}, {&sender}},
+                 {4, {{10}, {1}, 8}, {}, {}},
+                 {5, {{10}, {1}, 8}, {}, {&entering}},
+                 {6, {{10}, {1}, 16}, {false,true}, {&sender}},
+                 {7, {{10}, {}, 8}, {}, {&sender}}};
+ const Location nearby{{9},{1},5};
+ entering.Snapshots.clear();
+ SendExteriorActors(world, entering, &nearby);
+ assert((entering.Snapshots == std::vector<int>{1,6}));
+ SendExteriorActors(world, entering, &entering.Cell);
+ assert(entering.Snapshots.size() == 2);
+ entering.Snapshots.clear();
+ SendExteriorActors(world, entering);
+ assert((entering.Snapshots == std::vector<int>{1,2,6}));
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp, "movement-entry")
     subprocess.run(["g++", "-std=c++20", "-I", str(root / "common"), "-x", "c++", "-", "-o", str(exe)],
-                   input=entry_fixture.replace("ROUTING", entered), text=True, check=True)
+                   input=entry_fixture.replace("ROUTING", entered).replace("EXTERIOR_ACTORS", exterior_actors), text=True, check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS full snapshot for newly visible NPC, stable peers, player movements and stale samples")
+print("PASS exterior entry snapshot for standing actors, already visible actors and other worlds")
 
 character = (root / "client/Services/Generic/CharacterService.cpp").read_text()
 header = (root / "client/Services/CharacterService.h").read_text()
