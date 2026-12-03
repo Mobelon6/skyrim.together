@@ -4,6 +4,7 @@
 #include <LiveDropRegistry.h>
 
 struct World;
+struct Player;
 struct UpdateEvent;
 struct RequestObjectInventoryChanges;
 struct RequestInventoryChanges;
@@ -19,7 +20,9 @@ class InventoryService
 {
 public:
     InventoryService(World& aWorld, entt::dispatcher& aDispatcher);
-    static std::vector<LiveDropRegistry::Status> ReconcileLiveDrops(World& world, const std::vector<uint64_t>& tokens);
+    static std::vector<LiveDropRegistry::Status> ReconcileLiveDrops(World& world, Player& player,
+        const std::vector<uint64_t>& tokens, const std::vector<uint64_t>& originals);
+    static void SendLiveDrops(World& world, Player& player) noexcept;
 
     /**
      * @brief Relays inventory changes to other clients and updates server side inventories.

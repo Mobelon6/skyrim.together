@@ -9,6 +9,7 @@
 #include <HomeRegistry.h>
 #include <Services/HomeVisit.h>
 #include <Services/CharacterService.h>
+#include <Services/InventoryService.h>
 #include <GameServer.h>
 
 #include <Messages/ShiftGridCellRequest.h>
@@ -89,6 +90,7 @@ void PlayerService::HandleGridCellShift(const PacketEvent<ShiftGridCellRequest>&
     m_world.GetDispatcher().trigger(PlayerLeaveCellEvent(oldCell));
 
     SendExteriorActors(m_world, *pPlayer);
+    InventoryService::SendLiveDrops(m_world,*pPlayer);
 }
 
 void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellRequest>& acMessage) const noexcept
@@ -117,6 +119,7 @@ void PlayerService::HandleExteriorCellEnter(const PacketEvent<EnterExteriorCellR
         // A cell change can advance the player's interest range without a
         // separate grid shift. Standing actors may have no movement to relay.
         SendExteriorActors(m_world, *pPlayer, previous ? &previous : nullptr);
+        InventoryService::SendLiveDrops(m_world,*pPlayer);
         SendPlayerCellChanged(pPlayer);
     }
 }
@@ -177,6 +180,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
     }
 
     ObjectService::SendEstateDoors(m_world,*pPlayer);
+    InventoryService::SendLiveDrops(m_world,*pPlayer);
     SendPlayerCellChanged(pPlayer);
 }
 

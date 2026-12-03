@@ -1,6 +1,7 @@
 
 #include <Services/TransportService.h>
 #include <Services/CampaignAccess.h>
+#include <Services/LiveDropClient.h>
 #include <Utils.h>
 
 #include <Events/ConnectedEvent.h>
@@ -193,7 +194,7 @@ void TransportService::OnConnected()
         return;
     }
     AuthenticationRequest request{};
-    request.Version = BUILD_COMMIT "-stm-auto3";
+    request.Version = BUILD_COMMIT "-stm-auto4";
     if (!CampaignAccess::PrepareAuthentication(m_world,request))
     {
         Utils::ShowHudMessage("STM: не удалось подготовить сохранение кампании.");
@@ -258,6 +259,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
     const bool requested=m_connectionRequested;
     m_connected = false;
     m_spatialEpoch.Reset();
+    LiveDropClient::ForgetPendingProjections();
     m_connectionRequested=false;
     m_serverPassword.clear();
     m_world.GetRunner().InvalidateWorld();

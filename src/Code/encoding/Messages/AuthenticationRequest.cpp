@@ -13,7 +13,7 @@ void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
     CellId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, Level);
     PlayerTime.Serialize(aWriter);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto3"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto4"))
     {
         Serialization::WriteVarInt(aWriter,CampaignSave.Campaign);
         Serialization::WriteVarInt(aWriter,CampaignSave.Character);
@@ -22,6 +22,8 @@ void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
         Serialization::WriteString(aWriter,CampaignSecret);
         Serialization::WriteVarInt(aWriter,DropTokens.size());
         for (const auto token:DropTokens) Serialization::WriteVarInt(aWriter,token);
+        Serialization::WriteVarInt(aWriter,DropOriginalTokens.size());
+        for (const auto token:DropOriginalTokens) Serialization::WriteVarInt(aWriter,token);
     }
 }
 
@@ -40,7 +42,7 @@ void AuthenticationRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     CellId.Deserialize(aReader);
     Level = Serialization::ReadVarInt(aReader) & 0xFFFF;
     PlayerTime.Deserialize(aReader);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto3"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto4"))
     {
         CampaignSave.Campaign=Serialization::ReadVarInt(aReader);
         CampaignSave.Character=Serialization::ReadVarInt(aReader);
@@ -51,5 +53,9 @@ void AuthenticationRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
         if (count>LiveDropRegistry::MaxRecoveryTokens) {CampaignSecret.clear();return;}
         DropTokens.clear();
         for (uint64_t i=0;i<count;++i) DropTokens.push_back(Serialization::ReadVarInt(aReader));
+        const auto originalCount=Serialization::ReadVarInt(aReader);
+        if (originalCount>count) {CampaignSecret.clear();return;}
+        DropOriginalTokens.clear();
+        for (uint64_t i=0;i<originalCount;++i) DropOriginalTokens.push_back(Serialization::ReadVarInt(aReader));
     }
 }

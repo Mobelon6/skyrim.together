@@ -45,6 +45,7 @@ struct TransportService : Client
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected && !AtTitle(); }
     void SetServerPassword(const std::string& acPassword) noexcept { m_serverPassword = acPassword; }
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
+    uint64_t GetLocationEpoch() const noexcept { return m_spatialEpoch.Value(); }
 
     // Times below are in ms on the networking library's local clock, which keeps running while the game thread is stalled
 

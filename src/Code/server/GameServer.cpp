@@ -794,7 +794,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
     info.m_addrRemote.ToString(remoteAddress, 48, false);
 
     AuthenticationResponse serverResponse;
-    serverResponse.Version = BUILD_COMMIT "-stm-auto3";
+    serverResponse.Version = BUILD_COMMIT "-stm-auto4";
 
     using RT = AuthenticationResponse::ResponseType;
     auto sendKick = [&](const RT type)
@@ -806,7 +806,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
     };
 #if 1
     // to make our testing life a bit easier.
-    if (acRequest->Version != BUILD_COMMIT "-stm-auto3")
+    if (acRequest->Version != BUILD_COMMIT "-stm-auto4")
     {
         spdlog::info("New player {:x} '{}' tried to connect with client {} - Version mismatch", aConnectionId, remoteAddress, acRequest->Version.c_str());
         sendKick(RT::kWrongVersion);
@@ -952,7 +952,8 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         serverResponse.CampaignSave=*campaign;
         if (acRequest->CampaignSave.Campaign==campaign->Campaign &&
             acRequest->CampaignSave.Character==campaign->Character)
-            serverResponse.DropStatus=InventoryService::ReconcileLiveDrops(*m_pWorld,acRequest->DropTokens);
+            serverResponse.DropStatus=InventoryService::ReconcileLiveDrops(*m_pWorld,*pPlayer,
+                acRequest->DropTokens,acRequest->DropOriginalTokens);
         serverResponse.PlayerId = pPlayer->GetId();
 
         auto modList = PrettyPrintModList(acRequest->UserMods.ModList);
@@ -974,6 +975,8 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         {
             if (pOtherPlayer == pPlayer)
                 continue;
+
+            if (!acRequest->DropOriginalTokens.empty()) InventoryService::SendLiveDrops(*m_pWorld,*pOtherPlayer);
 
             NotifyPlayerJoined notify{};
             notify.PlayerId = pOtherPlayer->GetId();

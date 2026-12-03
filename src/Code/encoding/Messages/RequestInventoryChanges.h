@@ -20,7 +20,7 @@ struct RequestInventoryChanges final : ClientMessage
 
     bool operator==(const RequestInventoryChanges& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && UpdateClients == acRhs.UpdateClients && QuestId == acRhs.QuestId && QuestRef == acRhs.QuestRef && QuestAlias == acRhs.QuestAlias && QuestInitialEvidence == acRhs.QuestInitialEvidence && DropToken == acRhs.DropToken && Motion == acRhs.Motion;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && UpdateClients == acRhs.UpdateClients && QuestId == acRhs.QuestId && QuestRef == acRhs.QuestRef && QuestAlias == acRhs.QuestAlias && QuestInitialEvidence == acRhs.QuestInitialEvidence && DropToken == acRhs.DropToken && Motion == acRhs.Motion && DropPlacement == acRhs.DropPlacement;
     }
 
     uint32_t ServerId{};
@@ -30,6 +30,7 @@ struct RequestInventoryChanges final : ClientMessage
     uint32_t QuestAlias{};
     uint64_t DropToken{};
     LiveDropMotion::Sample Motion{};
+    String DropPlacement;
     bool QuestInitialEvidence{};
     bool Drop = false;
     bool UpdateClients = true;

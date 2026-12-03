@@ -76,6 +76,65 @@ std::optional<LiveDropRegistry::Base> RuntimeDropForm(const ModsComponent& mods,
     return result;
 }
 
+LiveDropMotion::Sample GroundPose(const LiveDropHistory::Placement& placement)
+{
+    LiveDropMotion::Sample sample;
+    sample.State=LiveDropMotion::Phase::Released;
+    for (size_t i=0;i<3;++i)
+    {
+        sample.Position[i]=std::bit_cast<float>(placement.Pose[i]);
+        sample.Rotation[i]=std::bit_cast<float>(placement.Pose[i+3]);
+    }
+    return sample;
+}
+
+std::optional<LiveDropHistory::Placement> ReadDropPlacement(World& world, const Player& player,
+    std::string_view payload, const LiveDropMotion::Sample* release = nullptr)
+{
+    auto placement=LiveDropHistory::DecodePlacement(payload);
+    const auto actor=player.GetCharacter();
+    const auto* movement=actor?world.try_get<MovementComponent>(*actor):nullptr;
+    if (!placement || !movement) return {};
+    const auto cell=RuntimeDropForm(world.ctx().at<ModsComponent>(),placement->Cell);
+    const auto& location=player.GetCellComponent();
+    if (!cell || (!location.WorldSpaceId && location.Cell!=GameId{cell->Mod,cell->Form})) return {};
+    const auto pose=GroundPose(*placement);
+    if (!pose.Valid() || !pose.Near(movement->Position.x,movement->Position.y,movement->Position.z,1536.f) ||
+        (release && (pose.Position!=release->Position || pose.Rotation!=release->Rotation))) return {};
+    return placement;
+}
+
+void SendDropSnapshot(World& world, Player& player, uint64_t character,
+    const LiveDropHistory::Snapshot& snapshot, std::chrono::steady_clock::time_point now, bool visibleOnly=true)
+{
+    const auto& presence=player.GetCellComponent();
+    if (!snapshot.Remaining || !snapshot.Ground || !player.LocationEpoch() || character==snapshot.Creator ||
+        presence.HasExteriorEstate() || HomeScope::Private(presence.Cell.ModId) || liveDrops.IsMoving(snapshot.Token,now)) return;
+    const auto* creator=world.GetPlayerManager().GetById(liveDrops.CreatorPlayer(snapshot.Token));
+    if (!creator || CampaignAccess::Character(*creator)!=snapshot.Creator) return;
+    if (visibleOnly)
+    {
+        const auto location=RuntimeDropForm(world.ctx().at<ModsComponent>(),snapshot.Location);
+        if (!location) return;
+        const GameId id{location->Mod,location->Form};
+        if (snapshot.Exterior)
+        {
+            if (presence.WorldSpaceId!=id) return;
+            const auto pose=GroundPose(*snapshot.Ground);
+            const auto cell=GridCellCoords::CalculateGridCellCoords(pose.Position[0],pose.Position[1]);
+            if (!GridCellCoords::IsCellInGridCell(cell,presence.CenterCoords,false)) return;
+        }
+        else if (presence.WorldSpaceId || presence.Cell!=id) return;
+    }
+
+    NotifyInventoryChanges notice;
+    notice.DropToken=snapshot.Token;
+    notice.DropLocationEpoch=player.LocationEpoch();
+    const auto encoded=snapshot.Encode();
+    notice.DropSnapshot.assign(encoded.data(),encoded.size());
+    player.Send(notice);
+}
+
 void RestoreDrop(World& world, uint64_t token)
 {
     if (liveDrops.Remaining(token)) return;
@@ -105,8 +164,8 @@ bool QueueDropSnapshot(uint64_t token)
     return true;
 }
 
-void RecordDrop(World& world, uint64_t token, uint64_t creator, LiveDropRegistry::Base item,
-    uint32_t count, LiveDropRegistry::Scope scope)
+void RecordDrop(World& world, Player& player, uint64_t token, LiveDropRegistry::Base item,
+    uint32_t count, LiveDropRegistry::Scope scope, std::string_view placement)
 {
     const auto& mods = world.ctx().at<ModsComponent>();
     auto stableItem = StableDropForm(mods, item);
@@ -116,10 +175,34 @@ void RecordDrop(World& world, uint64_t token, uint64_t creator, LiveDropRegistry
         spdlog::warn("STM drop history: token {} has no stable item or location", token);
         return;
     }
-    dropSnapshots.emplace(token, LiveDropHistory::Snapshot{
-        token, creator, std::move(*stableItem), std::move(*stableLocation), count, scope.Exterior});
+    const auto [it,inserted]=dropSnapshots.emplace(token, LiveDropHistory::Snapshot{
+        token, CampaignAccess::Character(player), std::move(*stableItem), std::move(*stableLocation), count,
+        scope.Exterior, ReadDropPlacement(world,player,placement)});
+    if (!inserted) return;
+    spdlog::info("STM drop: token {}, ground pose {}",token,it->second.Ground?"confirmed":"unavailable");
     pendingDrops.insert(token);
     if (!QueueDropSnapshot(token)) spdlog::warn("STM drop history: pending write for token {}", token);
+    const auto now=std::chrono::steady_clock::now();
+    for (auto* peer:world.GetPlayerManager())
+        if (const auto character=CampaignAccess::Character(*peer); character && peer!=&player)
+            SendDropSnapshot(world,*peer,character,it->second,now);
+}
+
+void RecordDropRelease(World& world, Player& player, uint64_t token, std::string_view placement,
+    const LiveDropMotion::Sample& motion)
+{
+    const auto it=dropSnapshots.find(token);
+    if (it==dropSnapshots.end() || !it->second.Remaining) return;
+    auto ground=ReadDropPlacement(world,player,placement,&motion);
+    if (!ground || (it->second.Ground && it->second.Ground->Variant!=ground->Variant)) return;
+    it->second.Ground=std::move(ground);
+    pendingDrops.insert(token);
+    if (!QueueDropSnapshot(token)) spdlog::warn("STM drop history: pending release for token {}",token);
+
+    const auto now=std::chrono::steady_clock::now();
+    for (auto* peer:world.GetPlayerManager())
+        if (const auto character=CampaignAccess::Character(*peer); character && peer!=&player)
+            SendDropSnapshot(world,*peer,character,it->second,now,false);
 }
 
 void RecordDropPickup(uint64_t token, uint32_t count)
@@ -180,17 +263,21 @@ void InventoryService::OnUpdate(const UpdateEvent&) noexcept
     catch (...) { spdlog::error("STM drop history: retry failed"); }
 }
 
-std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(World& world, const std::vector<uint64_t>& tokens)
+std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(World& world, Player& player,
+    const std::vector<uint64_t>& tokens, const std::vector<uint64_t>& originals)
 {
-    if (tokens.size() > LiveDropRegistry::MaxRecoveryTokens) return {};
+    if (tokens.size() > LiveDropRegistry::MaxRecoveryTokens || originals.size()>tokens.size()) return {};
     try
     {
         LoadDropHistory();
         std::vector<LiveDropRegistry::Status> result;
         result.reserve(tokens.size());
+        const auto character=CampaignAccess::Character(player);
         for (const auto token : tokens)
         {
             RestoreDrop(world, token);
+            if (character && std::find(originals.begin(),originals.end(),token)!=originals.end())
+                liveDrops.ConfirmCreator(token,character,player.GetId());
             if (const auto remaining = liveDrops.Remaining(token))
                 result.push_back({token, *remaining});
             else if (const auto it = dropSnapshots.find(token); it != dropSnapshots.end())
@@ -199,6 +286,21 @@ std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(World
         return result;
     }
     catch (...) { spdlog::error("STM drop history: could not reconcile known tokens"); return {}; }
+}
+
+void InventoryService::SendLiveDrops(World& world, Player& player) noexcept
+{
+    if (!bEnableItemDrops || CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready) return;
+    try
+    {
+        const auto character=CampaignAccess::Character(player);
+        if (!character) return;
+        LoadDropHistory();
+        const auto now=std::chrono::steady_clock::now();
+        for (const auto& entry:dropSnapshots)
+            SendDropSnapshot(world,player,character,entry.second,now);
+    }
+    catch (...) { spdlog::error("STM drop history: could not send ground snapshots"); }
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
@@ -295,13 +397,19 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         const auto scope=DropScope(acMessage.pPlayer->GetCellComponent());
         const auto sender=CampaignAccess::Character(*acMessage.pPlayer);
         if (!liveDrops.Move(message.DropToken,sender,scope,message.Motion.State,std::chrono::steady_clock::now())) return;
+        liveDrops.ConfirmCreator(message.DropToken,sender,acMessage.pPlayer->GetId());
         NotifyInventoryChanges notify;
         notify.DropToken=message.DropToken;
         notify.Motion=message.Motion;
         notify.Motion.Tick=GameServer::Get()->GetTick();
         GameServer::Get()->SendToPlayersInRange(notify,*it,acMessage.GetSender());
         if (message.Motion.State==LiveDropMotion::Phase::Released)
+        {
             spdlog::info("STM drop motion authority: token {}, release relayed",message.DropToken);
+            try { RecordDropRelease(m_world,*acMessage.pPlayer,message.DropToken,
+                {message.DropPlacement.data(),message.DropPlacement.size()},message.Motion); }
+            catch (...) { spdlog::error("STM drop history: could not record release of token {}",message.DropToken); }
+        }
         return;
     }
     // A replayed drop token, including a consumed tombstone, must not
@@ -384,6 +492,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         const auto count = message.Drop&&appliedItem.Count<0?static_cast<uint32_t>(-appliedItem.Count):0;
         if (bEnableItemDrops&&count&&liveDrops.Drop(message.DropToken,creator,base,count,scope))
         {
+            liveDrops.ConfirmCreator(message.DropToken,creator,acMessage.pPlayer->GetId());
             notify.Drop=true;
             notify.DropToken=message.DropToken;
             notify.DropRemaining=static_cast<uint32_t>(-appliedItem.Count);
@@ -415,9 +524,11 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     if (automatic && ownPlayer && notify.Drop && notify.DropToken)
         try
         {
-            const auto creator = CampaignAccess::Character(*acMessage.pPlayer);
-            RecordDrop(m_world, notify.DropToken, creator, {appliedItem.BaseId.ModId, appliedItem.BaseId.BaseId},
-                notify.DropRemaining, DropScope(acMessage.pPlayer->GetCellComponent()));
+            const std::string_view placement=appliedItem.IsQuestItem?std::string_view{}:
+                std::string_view(message.DropPlacement.data(),message.DropPlacement.size());
+            RecordDrop(m_world, *acMessage.pPlayer, notify.DropToken, {appliedItem.BaseId.ModId, appliedItem.BaseId.BaseId},
+                notify.DropRemaining, DropScope(acMessage.pPlayer->GetCellComponent()),
+                placement);
         }
         catch (...) { spdlog::error("STM drop history: could not record token {}", notify.DropToken); }
     if(message.Drop||message.DropToken)

@@ -19,7 +19,7 @@ struct NotifyInventoryChanges final : ServerMessage
 
     bool operator==(const NotifyInventoryChanges& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && DropToken == acRhs.DropToken && DropRemaining == acRhs.DropRemaining && Motion == acRhs.Motion;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && DropToken == acRhs.DropToken && DropRemaining == acRhs.DropRemaining && Motion == acRhs.Motion && DropSnapshot == acRhs.DropSnapshot && DropLocationEpoch == acRhs.DropLocationEpoch;
     }
 
     uint32_t ServerId{};
@@ -29,4 +29,6 @@ struct NotifyInventoryChanges final : ServerMessage
     uint64_t DropToken{};
     uint32_t DropRemaining{};
     LiveDropMotion::Sample Motion{};
+    String DropSnapshot;
+    uint64_t DropLocationEpoch{};
 };

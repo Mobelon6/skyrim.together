@@ -26,7 +26,7 @@ struct AuthenticationRequest final : ClientMessage
     {
         return GetOpcode() == achRhs.GetOpcode() && DiscordId == achRhs.DiscordId && SKSEActive == achRhs.SKSEActive && MO2Active == achRhs.MO2Active && Token == achRhs.Token && Version == achRhs.Version && UserMods == achRhs.UserMods && Username == achRhs.Username &&
                WorldSpaceId == achRhs.WorldSpaceId && CellId == achRhs.CellId && Level == achRhs.Level
-            && PlayerTime == achRhs.PlayerTime && CampaignSave==achRhs.CampaignSave && CampaignSecret==achRhs.CampaignSecret && DropTokens==achRhs.DropTokens;
+            && PlayerTime == achRhs.PlayerTime && CampaignSave==achRhs.CampaignSave && CampaignSecret==achRhs.CampaignSecret && DropTokens==achRhs.DropTokens && DropOriginalTokens==achRhs.DropOriginalTokens;
     }
 
     uint64_t DiscordId{};
@@ -43,4 +43,5 @@ struct AuthenticationRequest final : ClientMessage
     CampaignIdentity::Stamp CampaignSave{};
     String CampaignSecret{};
     std::vector<uint64_t> DropTokens{};
+    std::vector<uint64_t> DropOriginalTokens{};
 };

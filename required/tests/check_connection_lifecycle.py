@@ -12,6 +12,7 @@ disconnect=section(transport,"void TransportService::OnDisconnected(","void Tran
 harness=r"""
 #include <string>
 #include <cassert>
+namespace LiveDropClient { inline void ForgetPendingProjections() {} }
 #include <cstdlib>
 #include <utility>
 #include <netdb.h>

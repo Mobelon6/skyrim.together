@@ -76,7 +76,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
-    LiveDropClient::RetryPickups();
+    LiveDropClient::UpdateRecovery(m_transport.GetLocationEpoch());
     UpdateDropMotion();
     RenderDropMotion();
     if (m_evidenceEnabled) ObserveInventory();
@@ -103,6 +103,11 @@ bool InventoryService::SendDropMotion(uint64_t token,Actor& player,LiveDropMotio
         request.Motion.Rotation={std::copysign(1.f,rz)*std::atan2(r[1][0],r[1][1]),
             request.Motion.Rotation[1],0.f};
     if (!request.Motion.Valid()) return false;
+    if (phase==LiveDropMotion::Phase::Released)
+    {
+        const auto placement=LiveDropClient::CapturePlacement(*ref,&request.Motion);
+        request.DropPlacement.assign(placement.data(),placement.size());
+    }
     auto view=m_world.view<FormIdComponent,LocalComponent>();
     for (auto entity : view)
     {
@@ -519,6 +524,12 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
 
     request.ServerId = serverId;
     request.OwnershipEpoch = ownershipEpoch;
+    if (request.Drop && request.DropToken)
+        if (auto* ref=LiveDropClient::Reference(request.DropToken))
+        {
+            const auto placement=LiveDropClient::CapturePlacement(*ref);
+            request.DropPlacement.assign(placement.data(),placement.size());
+        }
     const bool sent=m_transport.Send(request);
     if(request.Drop||request.DropToken)
         spdlog::info("STM drop relay: token {}, count {}, drop {}, sent {}",request.DropToken,request.Item.Count,request.Drop,sent);
@@ -578,6 +589,14 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
+    if (!acMessage.DropSnapshot.empty())
+    {
+        if (!acMessage.ServerId && !acMessage.OwnershipEpoch && !acMessage.Item.Count && !acMessage.Drop &&
+            acMessage.Motion.State==LiveDropMotion::Phase::None && acMessage.DropLocationEpoch==m_transport.GetLocationEpoch())
+            LiveDropClient::ReceiveSnapshot(acMessage.DropToken,
+                {acMessage.DropSnapshot.data(),acMessage.DropSnapshot.size()},acMessage.DropLocationEpoch);
+        return;
+    }
     if (acMessage.Motion.State!=LiveDropMotion::Phase::None)
     {
         QueueDropMotion(acMessage);

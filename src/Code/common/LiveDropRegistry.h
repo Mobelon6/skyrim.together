@@ -38,6 +38,7 @@ struct Stack
     uint64_t Mover{};
     LiveDropMotion::Phase Phase{};
     std::chrono::steady_clock::time_point LastMotion{};
+    uint32_t CreatorPlayer{};
 };
 class State
 {
@@ -48,6 +49,21 @@ public:
         const auto it=m_stacks.find(token);
         if (it==m_stacks.end()) return {};
         return it->second.Remaining;
+    }
+    bool IsMoving(uint64_t token, std::chrono::steady_clock::time_point now) const noexcept
+    {
+        const auto it=m_stacks.find(token);
+        return it!=m_stacks.end() && it->second.Mover && now-it->second.LastMotion<std::chrono::milliseconds(1500);
+    }
+    void ConfirmCreator(uint64_t token,uint64_t character,uint32_t player) noexcept
+    {
+        const auto it=m_stacks.find(token);
+        if (it!=m_stacks.end() && it->second.Creator==character) it->second.CreatorPlayer=player;
+    }
+    uint32_t CreatorPlayer(uint64_t token) const noexcept
+    {
+        const auto it=m_stacks.find(token);
+        return it==m_stacks.end()?0:it->second.CreatorPlayer;
     }
     std::vector<Status> Reconcile(const std::vector<uint64_t>& tokens) const
     {

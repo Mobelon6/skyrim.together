@@ -14,7 +14,11 @@ void RequestInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     Serialization::WriteVarInt(aWriter, QuestAlias);
     Serialization::WriteBool(aWriter, QuestInitialEvidence);
     Serialization::WriteVarInt(aWriter, DropToken);
-    if (DropToken) LiveDropMotion::Write(aWriter,Motion);
+    if (DropToken)
+    {
+        LiveDropMotion::Write(aWriter,Motion);
+        Serialization::WriteString(aWriter, DropPlacement);
+    }
 }
 
 void RequestInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -32,4 +36,5 @@ void RequestInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     QuestInitialEvidence = Serialization::ReadBool(aReader);
     DropToken = Serialization::ReadVarInt(aReader);
     Motion = DropToken ? LiveDropMotion::Read(aReader) : LiveDropMotion::Sample{};
+    DropPlacement = DropToken ? Serialization::ReadString(aReader) : String{};
 }

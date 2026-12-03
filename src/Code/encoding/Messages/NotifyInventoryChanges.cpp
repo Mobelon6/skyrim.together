@@ -10,7 +10,12 @@ void NotifyInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     Serialization::WriteBool(aWriter, Drop);
     Serialization::WriteVarInt(aWriter, DropToken);
     Serialization::WriteVarInt(aWriter, DropRemaining);
-    if (DropToken) LiveDropMotion::Write(aWriter,Motion);
+    if (DropToken)
+    {
+        LiveDropMotion::Write(aWriter,Motion);
+        Serialization::WriteString(aWriter, DropSnapshot);
+        if (!DropSnapshot.empty()) Serialization::WriteVarInt(aWriter,DropLocationEpoch);
+    }
 }
 
 void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -24,4 +29,6 @@ void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     DropToken = Serialization::ReadVarInt(aReader);
     DropRemaining = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     Motion = DropToken ? LiveDropMotion::Read(aReader) : LiveDropMotion::Sample{};
+    DropSnapshot = DropToken ? Serialization::ReadString(aReader) : String{};
+    DropLocationEpoch = DropSnapshot.empty() ? 0 : Serialization::ReadVarInt(aReader);
 }

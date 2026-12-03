@@ -293,7 +293,10 @@ bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& r
         // Only reconcile handles retained in the same loaded world and
         // character. No inferred identity after a different ESS load.
         if (Automatic()&&campaignLink.Campaign==stamp.Campaign&&authRequested.Character==stamp.Character)
+        {
             request.DropTokens=LiveDropClient::KnownTokens();
+            request.DropOriginalTokens=LiveDropClient::KnownOriginalTokens();
+        }
         authRequested=stamp;
         authEpoch=dragonLoadEpoch.load(std::memory_order_acquire);
         automaticSecret=*secret;

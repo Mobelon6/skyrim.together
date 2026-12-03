@@ -1,7 +1,11 @@
 #pragma once
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <vector>
 struct TESObjectREFR;
+namespace LiveDropHistory { struct Snapshot; }
+namespace LiveDropMotion { struct Sample; }
 namespace LiveDropClient
 {
 // Both hooks observe actual native results; never defer the native action.
@@ -28,11 +32,16 @@ StackCheck InspectStack(uint32_t handle,uint32_t expectedBase,uint32_t expectedC
 uint64_t TokenFor(const TESObjectREFR*) noexcept;
 TESObjectREFR* Reference(uint64_t token) noexcept;
 void ObservedPickup(uint64_t token,uint32_t count) noexcept;
-void RecordRemote(uint64_t token,uint32_t handle,uint32_t count) noexcept;
+bool RecordRemote(uint64_t token,uint32_t handle,uint32_t count) noexcept;
 bool Seen(uint64_t token) noexcept;
 void ApplyPickup(uint64_t token,uint32_t remaining) noexcept;
-void RetryPickups() noexcept;
+std::string CapturePlacement(TESObjectREFR& ref, const LiveDropMotion::Sample* release = nullptr) noexcept;
+uint32_t SpawnProjection(const LiveDropHistory::Snapshot&) noexcept;
+void ReceiveSnapshot(uint64_t token,std::string_view payload,uint64_t locationEpoch) noexcept;
+void UpdateRecovery(uint64_t locationEpoch) noexcept;
+void ForgetPendingProjections() noexcept;
 // Same-world reconnect only: do not carry FF handles across an ESS load.
 std::vector<uint64_t> KnownTokens();
+std::vector<uint64_t> KnownOriginalTokens();
 void Forget() noexcept;
 }

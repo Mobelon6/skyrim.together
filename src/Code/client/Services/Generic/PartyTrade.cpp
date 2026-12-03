@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <TradeLedger.h>
+#include <LiveDropHistory.h>
+#include <LiveDropMotion.h>
 #include <RescuePotionPolicy.h>
 #include <Misc/InventoryEntry.h>
 #include <HomeEstateConstruction.h>
@@ -37,8 +39,10 @@
 #include <Services/HomeInstance.h>
 #include <Services/HomeActorProtection.h>
 #include <Services/HomePlacementClient.h>
+#include <Services/LiveDropClient.h>
 #include <mutex>
 #include <Forms/TESObjectCELL.h>
+#include <Forms/TESWorldSpace.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESNPC.h>
 #include <ExtraData/ExtraCount.h>
@@ -866,7 +870,7 @@ bool PropertiesAvailable(const TradeProperties::Values& value)
         (!(value.Mask&value.HasOwnership) || (PropertyOwner(value.Owner) && ResolveOwnershipTable()));
 }
 struct ObservedExtra { std::string Variant; int Count=1; };
-std::optional<ObservedExtra> ReadExtra(ExtraDataList* list)
+std::optional<ObservedExtra> ReadExtra(ExtraDataList* list, bool ignoreRuntimeHavok = false)
 {
     if (!list) return ObservedExtra{};
     TradeProperties::Values value;
@@ -878,6 +882,9 @@ std::optional<ObservedExtra> ReadExtra(ExtraDataList* list)
         uint32_t bit=0;
         switch (data->GetType())
         {
+        case static_cast<ExtraDataType>(0x01): // ExtraHavok owns engine physics pointers.
+            if (!ignoreRuntimeHavok) valid=false;
+            break;
         case ExtraDataType::Count:
             if (hasCount) valid=false;
             hasCount=true;out.Count=static_cast<ExtraCount*>(data)->count;
@@ -1959,16 +1966,16 @@ bool HomePlacementClient::Tracked(const TESObjectREFR* object) noexcept
     const auto it=protectedPlacements.find(object->formID);
     return it!=protectedPlacements.end() && it->second==object;
 }
-std::optional<HomeSnapshot::LegacyStack> HomePlacementClient::CaptureLegacy(TESObjectREFR& object)
+static std::optional<HomeSnapshot::LegacyStack> CaptureLooseReference(TESObjectREFR& object,bool ignoreRuntimeHavok)
 {
     if (!object.IsTemporary() || object.IsDeleted() || object.scale!=100 ||
         !object.baseForm || object.baseForm->IsTemporary() || Cast<Actor>(&object) ||
         !HomeSnapshot::LooseType(static_cast<uint32_t>(object.baseForm->formType)) ||
-        NativeTrade::IsProxy(&object) || Tracked(&object)) return {};
+        NativeTrade::IsProxy(&object) || HomePlacementClient::Tracked(&object)) return {};
     auto base=PropertyKey(object.baseForm->formID);
     auto* extra=object.GetExtraDataList();
     if (extra && extra->HasQuestObjectAlias()) return {};
-    auto observed=ReadExtra(extra);
+    auto observed=ReadExtra(extra,ignoreRuntimeHavok);
     if (!base || !observed || observed->Count<=0 || observed->Count>9999) return {};
     auto props=TradeProperties::Decode(observed->Variant);
     if (!props || !PropertiesAvailable(*props)) return {};
@@ -1976,6 +1983,73 @@ std::optional<HomeSnapshot::LegacyStack> HomePlacementClient::CaptureLegacy(TESO
         {*base,static_cast<uint32_t>(observed->Count),observed->Variant},
         PlacementPose(object.position,object.rotation)};
     return result.Valid()?std::optional<HomeSnapshot::LegacyStack>(result):std::nullopt;
+}
+
+std::optional<HomeSnapshot::LegacyStack> HomePlacementClient::CaptureLegacy(TESObjectREFR& object)
+{
+    return CaptureLooseReference(object,false);
+}
+
+std::string LiveDropClient::CapturePlacement(TESObjectREFR& ref, const LiveDropMotion::Sample* release) noexcept
+{
+    try
+    {
+        const auto cell=OrdinaryPlacementCell(&ref);
+        const auto observed=CaptureLooseReference(ref,true);
+        if (!cell || !observed) return {};
+        auto pose=observed->Transform;
+        if (release)
+            for (size_t i=0;i<3;++i)
+            {
+                pose[i]=std::bit_cast<uint32_t>(release->Position[i]);
+                pose[i+3]=std::bit_cast<uint32_t>(release->Rotation[i]);
+            }
+        auto payload=LiveDropHistory::Placement{*cell,pose,observed->Value.Variant}.Encode();
+        return LiveDropHistory::DecodePlacement(payload)?std::move(payload):std::string{};
+    }
+    catch (...) { return {}; }
+}
+
+uint32_t LiveDropClient::SpawnProjection(const LiveDropHistory::Snapshot& snapshot) noexcept
+{
+    try
+    {
+        if (!snapshot.Ground || !snapshot.Remaining || snapshot.Remaining>9999) return 0;
+        const auto& ground=*snapshot.Ground;
+        auto* player=PlayerCharacter::Get();
+        auto* cell=PropertyForm<TESObjectCELL>(ground.Cell);
+        auto* base=Cast<TESBoundObject>(ResolvePropertyForm(snapshot.Item));
+        auto* mods=ModManager::Get();
+        if (!player || !cell || !cell->IsAttached() || !base || !mods ||
+            !HomeSnapshot::LooseType(static_cast<uint32_t>(base->formType)) ||
+            HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID) ||
+            HomeInstance::ManagedCell(cell->formID)) return 0;
+        if (snapshot.Exterior)
+        {
+            auto* world=PropertyForm<TESWorldSpace>(snapshot.Location);
+            if (!world || player->GetWorldSpace()!=world || cell->worldspace!=world) return 0;
+        }
+        else if (cell->worldspace || player->GetParentCellEx()!=cell ||
+            ground.Cell.Plugin!=snapshot.Location.Plugin || ground.Cell.Local!=snapshot.Location.Local) return 0;
+
+        const auto properties=TradeProperties::Decode(ground.Variant);
+        if (!properties || !PropertiesAvailable(*properties)) return 0;
+        const HomeSnapshot::Item item{snapshot.Item,snapshot.Remaining,ground.Variant};
+        ScopedInventoryOverride suppress;
+        auto position=PlacementPoint(ground.Pose,0), rotation=PlacementPoint(ground.Pose,3);
+        const auto handle=mods->SpawnObject(position,rotation,cell,base);
+        auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+        if (!ref || !ref->IsTemporary() || ref->baseForm!=base) return 0;
+        ref->SetSkipSaveFlag(true);
+        try
+        {
+            if (ref->GetParentCellEx()==cell && ref->GetHandle().handle.iBits==handle && ApplyDisplayProperties(*ref,item))
+                return handle;
+        }
+        catch (...) {}
+        ref->Disable();ref->Delete();return 0;
+    }
+    catch (...) { return 0; }
 }
 bool HomePlacementClient::LegacyBlocked(const TESObjectREFR* object) noexcept
 {
