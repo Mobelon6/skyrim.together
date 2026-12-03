@@ -112,7 +112,8 @@ private:
 
     Actor* CreateCharacterForEntity(entt::entity aEntity) const noexcept;
     ActorData BuildActorData(Actor* apActor) const noexcept;
-    void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;
+    void ApplyLeveledNpcPick(entt::entity aEntity, Actor* apActor, const GameId& acPickId) const noexcept;
+    void CancelLeveledConform(uint32_t aFormId) const noexcept;
     void ProcessLeveledConforms() noexcept;
 
     void RunLocalUpdates() const noexcept;
@@ -144,9 +145,15 @@ private:
 
     Map<uint32_t, WeaponDrawData> m_weaponDrawUpdates{};
 
-    // Actor form ID -> pick form ID. The active stage lives in ActorExtension.
-    // Written from const message handlers, drained by ProcessLeveledConforms.
-    mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
+    struct PendingLeveledConform
+    {
+        entt::entity Entity;
+        Actor* Reference; // identity only; resolve the form again before touching it
+        uint32_t ServerId;
+        uint32_t OwnershipEpoch;
+        uint32_t PickFormId;
+    };
+    mutable Map<uint32_t, PendingLeveledConform> m_pendingLeveledConforms{};
     struct PendingCellSpawn
     {
         CharacterSpawnRequest Request;

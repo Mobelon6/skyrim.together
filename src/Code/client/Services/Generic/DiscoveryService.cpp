@@ -283,9 +283,9 @@ void DiscoveryService::VisitForms() noexcept
             using ReconciliationStage = ActorExtension::ReconciliationStage;
             const auto cStage = pActor->GetExtension()->Reconciliation;
             const auto* pCell = pActor->GetParentCellEx();
-            // Finish the disable/enable pair even if the cell starts unloading.
-            // Once enabled, an unloaded cell is a real removal.
-            if (cStage == ReconciliationStage::WaitingForDisable || (cStage == ReconciliationStage::WaitingFor3D && pCell && pCell->IsAttached()))
+            // An attached actor can be absent while its model is rebuilding.
+            // Detachment still retires the replica and cancels any queued disable.
+            if (cStage != ReconciliationStage::None && pCell && pCell->IsAttached())
             {
                 continue;
             }

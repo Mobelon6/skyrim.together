@@ -261,3 +261,132 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=entry_fixture.replace("ROUTING", entered), text=True, check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS full snapshot for newly visible NPC, stable peers, player movements and stale samples")
+
+character = (root / "client/Services/Generic/CharacterService.cpp").read_text()
+header = (root / "client/Services/CharacterService.h").read_text()
+cancel_disable = character[character.index("void ReleaseLeveledDisable("):character.index("\n}\n\nCharacterService::CharacterService")]
+conform = character[character.index("void CharacterService::ApplyLeveledNpcPick("):character.index("void CharacterService::RunLocalUpdates(")]
+pending = header[header.index("    struct PendingLeveledConform"):header.index("    struct PendingCellSpawn")]
+conform_fixture = r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <optional>
+namespace entt { using entity = unsigned; }
+template<class K, class V> using Map = std::map<K,V>;
+namespace spdlog {
+template<class... A> void info(A...) {}
+template<class... A> void warn(A...) {}
+template<class... A> void debug(A...) {}
+}
+struct GameId { unsigned ModId{}, BaseId{}; bool operator==(const GameId&) const = default; };
+struct ActorExtension {
+    enum class ReconciliationStage { None, WaitingForDisable, WaitingFor3D };
+    ReconciliationStage Reconciliation{};
+    unsigned GraphDescriptorHash{1};
+};
+struct TESForm {
+    unsigned formID{};
+    bool temporary{};
+    static TESForm* GetById(unsigned id);
+    bool IsTemporary() const { return temporary; }
+};
+struct TESNPC : TESForm {} original{{100,false}}, chosen{{101,false}}, other{{102,false}}, resolved{{200,true}};
+template<class T> T* Cast(TESForm* form) { return static_cast<T*>(form); }
+struct Cell { bool attached{true}; bool IsAttached() const { return attached; } };
+struct Actor : TESForm {
+    ActorExtension extension;
+    Cell cell;
+    TESForm* baseForm{&original};
+    TESNPC* pick{};
+    bool deleted{}, disabled{}, have3D{true}, loadedState{true};
+    unsigned disables{}, enables{}, applied{};
+    Actor() { formID = 9; }
+    ActorExtension* GetExtension() { return &extension; }
+    Cell* GetParentCellEx() { return &cell; }
+    TESNPC* GetLeveledPick() { return pick; }
+    bool IsDeleted() const { return deleted; }
+    bool IsDisabled() const { return disabled; }
+    const Actor* GetNiNode() const { return have3D ? this : nullptr; }
+    void DisableImpl() { ++disables; }
+    void EnableImpl() { ++enables; disabled = false; }
+};
+Actor actor, replacement;
+Actor* reference = &actor;
+TESForm* TESForm::GetById(unsigned id) {
+    if (id == 9) return reference;
+    if (id == 101) return &chosen;
+    if (id == 102) return &other;
+    return nullptr;
+}
+namespace LeveledNpcSystem {
+TESNPC* GetOriginalBase(Actor*) { return &original; }
+bool IsLeveledNpcBase(TESNPC*) { return true; }
+bool ApplyPick(Actor* a, TESNPC* pick) { ++a->applied; a->pick = pick; a->baseForm = &resolved; return true; }
+}
+struct BSFixedString { explicit BSFixedString(const char*) {} };
+struct UI { static UI* Get() { return nullptr; } bool GetMenuOpen(const BSFixedString&) { return false; } };
+struct FormIdComponent {};
+struct RemoteComponent {};
+struct WaitingFor3D {};
+struct World {
+    unsigned serverId{42}, epoch{3};
+    bool loading{}, bound{true};
+    bool IsLoadingSave() const { return loading; }
+    bool valid(entt::entity e) const { return bound && e == 7; }
+    template<class... T> bool all_of(entt::entity) { return sizeof...(T) == 2; }
+    struct Mods { unsigned GetGameId(GameId id) { return id.BaseId; } } mods;
+    Mods& GetModSystem() { return mods; }
+    static World& Get() { static World world; return world; }
+};
+namespace Utils { std::optional<unsigned> GetServerId(entt::entity) { return World::Get().serverId; } }
+namespace OwnershipSystem { unsigned GetOwnershipEpoch(World& world, entt::entity) { return world.epoch; } }
+struct CharacterService {
+    World& m_world = World::Get();
+    unsigned claims{};
+    void ApplyLeveledNpcPick(entt::entity, Actor*, const GameId&) const noexcept;
+    void CancelLeveledConform(uint32_t) const noexcept;
+    void ProcessLeveledConforms() noexcept;
+    void ProcessNewEntity(entt::entity) { ++claims; }
+PENDING
+};
+""".replace("PENDING", pending)
+conform_cases = r"""
+int main() {
+    CharacterService service;
+    auto& world = World::Get();
+    auto queue = [&](unsigned pick = 101) { service.ApplyLeveledNpcPick(7, reference, {0,pick}); };
+    auto frame = [&] { service.ProcessLeveledConforms(); };
+    queue(); frame();
+    assert(actor.disables == 1 && actor.applied == 0);
+    actor.disabled = true; actor.have3D = false;
+    ++world.epoch; queue(); frame(); // handoff during the controlled disable
+    assert(actor.applied == 1 && actor.disables == 1 && actor.enables == 1 && actor.pick == &chosen);
+    actor.have3D = true; frame();
+    assert(service.claims == 1 && service.m_pendingLeveledConforms.empty());
+
+    queue(102); frame();
+    actor.disabled = true; actor.have3D = false; actor.cell.attached = false;
+    frame(); // unloading while our disable is pending balances it without touching the old base
+    assert(actor.applied == 1 && actor.enables == 2 && service.m_pendingLeveledConforms.empty());
+    actor.cell.attached = true; actor.have3D = true;
+    queue(102); frame();
+    ++world.serverId; frame(); // the same local form has been assigned to a different server entity
+    assert(actor.applied == 1 && actor.enables == 3 && service.m_pendingLeveledConforms.empty());
+
+    actor.disabled = true;
+    queue(102); frame(); service.CancelLeveledConform(9);
+    assert(actor.disabled && actor.enables == 3); // the game disabled it, so STM must not enable it
+    actor.disabled = false;
+    queue(102); frame(); reference = &replacement; replacement.disabled = true;
+    frame();
+    assert(replacement.disabled && !replacement.enables && !replacement.applied);
+    assert(service.m_pendingLeveledConforms.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp, "leveled-conform")
+    subprocess.run(["g++", "-std=c++20", "-x", "c++", "-", "-o", str(exe)],
+                   input=conform_fixture + cancel_disable + conform + conform_cases, text=True, check=True)
+    subprocess.run([str(exe)], check=True)
+print("PASS leveled actor rebuild across handoff, detach, stale server binding and native disable")
