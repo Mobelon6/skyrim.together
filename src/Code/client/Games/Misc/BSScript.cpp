@@ -682,6 +682,7 @@ struct EncounterStoryRequest
 {
     uint32_t Trigger{}, Keyword{}, Controller{};
     uint64_t Epoch{};
+    const char* Origin{};
 };
 
 EncounterStoryRequest ReadEncounterStoryRequest(void* argument, BSScript::IVirtualMachine* vm)
@@ -706,7 +707,21 @@ EncounterStoryRequest ReadEncounterStoryRequest(void* argument, BSScript::IVirtu
     const auto* keyword = static_cast<TESForm*>(ExteriorObject(policy, &native->Self, keywordType));
     if (!keyword || !keyword->formID) return {};
     const auto* controller = static_cast<TESObjectREFR*>(ExteriorObject(policy, ExteriorArg(native, 2), referenceType));
-    return {trigger->formID, keyword->formID, controller ? controller->formID : 0, ScriptedTravelEpoch()};
+
+    // Skyrim's StartEncounter is called from both the trigger and cell-load
+    // handlers. Do not equate loading the trigger volume with entering it.
+    const auto* origin = caller->Previous;
+    const char* cause = "other";
+    if (ExteriorFrame(caller, "WETriggerScript", "StartEncounter", 0) &&
+        origin && origin->Parent == native->Parent &&
+        trigger == ExteriorObject(policy, &origin->Self, referenceType))
+    {
+        if (ExteriorFrame(origin, "WETriggerScript", "OnTriggerEnter", 1))
+            cause = "trigger-enter";
+        else if (ExteriorFrame(origin, "WETriggerScript", "OnCellLoad", 0))
+            cause = "cell-load";
+    }
+    return {trigger->formID, keyword->formID, controller ? controller->formID : 0, ScriptedTravelEpoch(), cause};
 }
 
 // Only a real dialogue fragment calling the installed adoption helper may
@@ -2181,8 +2196,9 @@ BSScript::CallResult TP_MAKE_THISCALL(HookDragonNativeCall, BSScript::NativeFunc
 
     const auto result=TiltedPhoques::ThisCall(realDragonNativeCall,apThis,stackArgument,logger,vm,flag);
     if (encounter.Trigger && encounter.Epoch == ScriptedTravelEpoch())
-        spdlog::info("STM npc trace: story request epoch {} trigger {:X} keyword {:X} controller {:X} VM result {}",
-                     encounter.Epoch, encounter.Trigger, encounter.Keyword, encounter.Controller, static_cast<int>(result));
+        spdlog::info("STM npc trace: story request epoch {} trigger {:X} keyword {:X} controller {:X} origin {} VM result {}",
+                     encounter.Epoch, encounter.Trigger, encounter.Keyword, encounter.Controller, encounter.Origin,
+                     static_cast<int>(result));
     if(room&&World::Exists()&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         World::Get().GetRunner().Queue([cell=room->Cell,childRoom,roomEpoch]{CityHomeClient::ObservedRoom(cell,childRoom,roomEpoch);});
     stewardInventory.reset();

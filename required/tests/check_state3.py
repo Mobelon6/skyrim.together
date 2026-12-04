@@ -1548,13 +1548,14 @@ template<class T>T* Cast(Actor* actor){return static_cast<T*>(actor);}
 struct World{
  uint64_t tick=0;
  bool attached=false,allowed=true;
+ GameId currentWorld{};
  uint64_t GetTick()const{return tick;}
  struct Mods{uint32_t GetGameId(uint32_t id){return id;}} mods;
  Mods& GetModSystem(){return mods;}
 };
-bool AcceptHomeSpawn(World& world,GameId){return world.allowed;}
-bool ReplicaCell(World& world,GameId,int){return world.attached;}
-struct CharacterSpawnRequest{GameId CellId,FormId; int Position;};
+bool AcceptHomeSpawn(World& world,GameId,GameId space){return world.allowed&&space==world.currentWorld;}
+bool ReplicaCell(World& world,GameId,GameId,int){return world.attached;}
+struct CharacterSpawnRequest{GameId CellId,FormId; int Position;GameId WorldSpaceId{};};
 struct CharacterService{
  World& m_world;
  struct Pending{CharacterSpawnRequest Request;uint64_t Expires;};
@@ -1579,6 +1580,9 @@ int main(){
  assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
  service.m_pendingCellSpawns.emplace(4,CharacterService::Pending{{10,3,0},5000});
  world.allowed=true;world.tick=5000;service.RunPendingCellSpawns();
+ assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
+ service.m_pendingCellSpawns.emplace(5,CharacterService::Pending{{10,3,0,9},10000});
+ world.currentWorld=8;service.RunPendingCellSpawns();
  assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
 }
 ''')

@@ -494,3 +494,84 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)], check=True)
 print("PASS leveled actor rebuild across handoff, detach, stale server binding and native disable")
 print("PASS native reset flags only the known placed actor and uses the writable iterator value")
+
+replica_world = (root / "client/Services/Generic/CharacterService.cpp").read_text()
+replica_world = replica_world[replica_world.index("bool MatchesReplicaWorld("):
+                              replica_world.index("Actor* ReadyPlacedReplica(")]
+location_fixture = r"""
+#include <cassert>
+#include <cstdint>
+namespace glm { struct vec3 { float x{},y{}; }; }
+struct GameId { unsigned ModId{},BaseId{}; explicit operator bool() const { return BaseId!=0; } };
+struct TESObjectCELL;
+struct TESForm { static TESObjectCELL* GetById(unsigned); unsigned formID{}; };
+struct TESWorldSpace : TESForm {};
+struct TESObjectCELL : TESForm {
+    TESWorldSpace* worldspace{};
+    bool attached=true;
+    bool IsAttached() const { return attached; }
+};
+TESWorldSpace outside{{31}}, unrelated{{32}};
+TESObjectCELL exterior{{71}, &outside}, other{{72}, &unrelated}, interior{{81},nullptr};
+TESObjectCELL* current=&exterior;
+TESObjectCELL* proposed=&exterior;
+TESObjectCELL* TESForm::GetById(unsigned id) {
+    return id==71?&exterior:id==72?&other:id==81?&interior:nullptr;
+}
+template<class T>T* Cast(TESObjectCELL* p){return p;}
+TESObjectCELL* CurrentActorCell(){return current;}
+struct World {
+    struct Mods {
+        unsigned GetGameId(const GameId& id) { return id.ModId==0 ? id.BaseId : 0; }
+        bool GetServerModId(unsigned id, GameId& key) { key={0,id}; return true; }
+    } mods;
+    Mods& GetModSystem(){return mods;}
+};
+namespace HomeInstance { bool ProjectionForm(unsigned){return false;} bool PrivateCell(unsigned){return false;} }
+namespace HomeScope { bool Private(unsigned){return false;} bool Compatible(GameId,GameId){return true;} }
+struct GridCellCoords {
+    int X{},Y{};
+    static GridCellCoords CalculateGridCellCoords(float x,float y){return {int(x),int(y)};}
+};
+struct ModManager {
+    unsigned reads{};
+    static ModManager* Get(){static ModManager manager;return &manager;}
+    TESObjectCELL* GetCellFromCoordinates(int x,int y,TESWorldSpace* space,bool create) {
+        assert(x==3&&y==4&&space==&outside&&!create);
+        ++reads;return proposed;
+    }
+};
+"""
+location_cases = r"""
+int main(){
+    World world;
+    const glm::vec3 pose{3,4};
+    assert(ReplicaCell(world,{0,71},{0,31},pose)==&exterior);
+    assert(!ReplicaCell(world,{0,71},{0,32},pose));
+    assert(!ReplicaCell(world,{0,72},{0,31},pose));
+    assert(!ReplicaCell(world,{}, {0,32},pose));
+    assert(!ReplicaCell(world,{}, {},pose));
+    assert(!ReplicaCell(world,{}, {1,31},pose));
+    assert(ModManager::Get()->reads==0);
+    assert(ReplicaCell(world,{}, {0,31},pose)==&exterior);
+    proposed=&other;
+    assert(!ReplicaCell(world,{}, {0,31},pose)); // identical coordinates, wrong world
+    exterior.attached=false;
+    const auto reads=ModManager::Get()->reads;
+    assert(!ReplicaCell(world,{0,71},{0,31},pose)&&ModManager::Get()->reads==reads);
+    assert(!AcceptHomeSpawn(world,{0,71},{0,32}));
+    current=&interior;
+    assert(ReplicaCell(world,{0,81},{},pose)==&interior);
+    assert(!ReplicaCell(world,{0,81},{0,31},pose));
+    assert(!AcceptHomeSpawn(world,{0,71},{0,31}));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp, "replica-world")
+    subprocess.run(["g++", "-std=c++20", "-x", "c++", "-", "-o", str(exe)],
+                   input=location_fixture + replica_world + location_cases, text=True, check=True)
+    subprocess.run([str(exe)], check=True)
+wire = (root / "encoding/Messages/CharacterSpawnRequest.cpp").read_text()
+assert "WorldSpaceId.Serialize(aWriter);" in wire and "WorldSpaceId.Deserialize(aReader);" in wire
+assert "apSpawnRequest->WorldSpaceId = pCellIdComponent->WorldSpaceId;" in (root / "server/Services/CharacterService.cpp").read_text()
+print("PASS NPC snapshot and movement recovery use the confirmed world, including a temporary exterior cell")

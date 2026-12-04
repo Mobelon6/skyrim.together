@@ -134,6 +134,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     if (pCellIdComponent)
     {
         apSpawnRequest->CellId = pCellIdComponent->Cell;
+        apSpawnRequest->WorldSpaceId = pCellIdComponent->WorldSpaceId;
     }
 
     auto& animationComponent = aRegistry.get<AnimationComponent>(aEntity);

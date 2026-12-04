@@ -96,7 +96,7 @@ assert "HomeScope::AdmittedCell(acMessage.pPlayer->GetCellComponent().Cell,objec
 assert inventory.count("!HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell)")==3
 assert "if (HomeScope::Private(message.PlayerCell.ModId) || HomeScope::Private(message.WorldSpaceId.ModId)) return;" in player
 client=(root/"Code/client/Services/Generic/CharacterService.cpp").read_text()
-assert "if (!AcceptHomeSpawn(m_world,acMessage.CellId)) return;" in client
+assert "if (!AcceptHomeSpawn(m_world,acMessage.CellId,acMessage.WorldSpaceId)) return;" in client
 assert "if (HomeInstance::ProjectionForm(cell->formID)) return false;" in client
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*acMessage.pPlayer)" in actor
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*apPlayer)" in actor
