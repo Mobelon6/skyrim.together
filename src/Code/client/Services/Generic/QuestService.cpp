@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <Services/WorldEncounterService.h>
 
 #include <Events/ConnectedEvent.h>
 #include <Events/DisconnectedEvent.h>
@@ -205,12 +206,44 @@ std::string QuestService::CaptureQuestTargets(TESQuest* quest)
 
 uint32_t ExpectedRepeatRun(uint32_t form) noexcept;
 
+#ifdef TP_SKYRIM_1_6_1170
+static bool IsGrantedEncounterQuest(World& world, TESQuest& quest)
+{
+    const auto& aliases = quest.aliases;
+    if (!aliases.data || aliases.length > aliases.capacity || aliases.length > 128) return false;
+
+    for (const auto* raw : aliases)
+    {
+        const auto* alias = static_cast<const NativeQuestAlias*>(raw);
+        if (!alias || alias->Owner != &quest || alias->FillType != 3) continue;
+        const auto* type = alias->QType().AsAscii();
+        if (!type || std::string_view(type) != "Ref") continue;
+
+        // Only a reference filled by the native Script Event can identify
+        // the encounter run. A normal quest may also reference the trigger.
+        uint32_t event{};
+        std::memcpy(&event, static_cast<const char*>(raw) + sizeof(NativeQuestAlias), sizeof(event));
+        if (event != 3) continue;
+        const auto* ref = quest.GetAliasedRef(alias->Id);
+        if (ref && world.ctx().at<WorldEncounterService>().Started(ref->formID)) return true;
+    }
+    return false;
+}
+#endif
+
 bool QuestService::FillQuestTargets(uint32_t form,uint32_t instance,RequestQuestUpdate& update) noexcept
 {
     try
     {
         auto* quest=Cast<TESQuest>(TESForm::GetById(form));
         if (!quest||quest->currentInstanceID!=instance) return false;
+#ifdef TP_SKYRIM_1_6_1170
+        if (IsGrantedEncounterQuest(m_world, *quest))
+            m_encounterQuestInstances[form] = instance;
+        const auto encounter = m_encounterQuestInstances.find(form);
+        if (encounter != m_encounterQuestInstances.end() && encounter->second == instance)
+            return false; // The selected actors use the normal actor stream.
+#endif
         // Publish observed results, not a failed/obsolete native stage request.
         if (update.Status==RequestQuestUpdate::StageUpdate&&!quest->IsStageReached(update.Stage)) return false;
         std::string targets;
@@ -516,6 +549,7 @@ bool QuestService::PrepareQuestEvent() noexcept
         m_heldStages.clear();
         m_questRetryAt.clear();
         m_lastQuestTargets.clear();
+        m_encounterQuestInstances.clear();
         m_branchConflicts.clear();
         RefreshPhysicalEpoch();
     }
@@ -603,6 +637,7 @@ void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_heldStages.clear();
     m_questRetryAt.clear();
     m_lastQuestTargets.clear();
+    m_encounterQuestInstances.clear();
     m_branchConflicts.clear();
 }
 
@@ -613,6 +648,7 @@ void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
     m_heldStages.clear();
     m_questRetryAt.clear();
     m_lastQuestTargets.clear();
+    m_encounterQuestInstances.clear();
     m_branchConflicts.clear();
 }
 

@@ -68,7 +68,6 @@ protected:
     void OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) noexcept;
     void UpdateDialogue(const PlayerDialogueEvent* apChoice = nullptr) noexcept;
     void OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const noexcept;
-    void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
     void OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept;
 
 private:
@@ -135,6 +134,5 @@ private:
     entt::scoped_connection m_cellChangeConnection;
     entt::scoped_connection m_playerDialogueConnection;
     entt::scoped_connection m_playerLevelConnection;
-    entt::scoped_connection m_partyJoinedConnection;
     entt::scoped_connection m_partyLeftConnection;
 };

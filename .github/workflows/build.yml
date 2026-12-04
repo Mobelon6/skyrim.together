@@ -63,6 +63,7 @@ jobs:
           run_check python3 required/tests/check_runtime_diagnostics.py upstream
           run_check python3 required/tests/check_diagnostic_analysis.py
           run_check python3 required/tests/check_encounter_combat.py upstream
+          run_check python3 required/tests/check_world_encounter.py upstream
           run_check python3 obsolete/tests/check_home_routes.py upstream
           run_check python3 obsolete/tests/check_home_registry.py upstream
           run_check python3 reusable/tests/check_home_scope.py upstream

@@ -2,10 +2,12 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import zipfile
 
 tool = Path(__file__).resolve().parents[1] / "tools" / "assemble_profile_release.py"
+sys.path.insert(0, str(tool.parent))
 spec = importlib.util.spec_from_file_location("release", tool)
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)

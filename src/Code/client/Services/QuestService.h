@@ -72,6 +72,7 @@ public:
 private:
     bool FillQuestTargets(uint32_t form, uint32_t instance, RequestQuestUpdate& update) noexcept;
     std::map<uint32_t,std::pair<uint32_t,std::string>> m_lastQuestTargets;
+    std::map<uint32_t, uint32_t> m_encounterQuestInstances;
     std::map<uint32_t,uint32_t> m_branchConflicts; // form -> current native instance
     void PollCampaign(const UpdateEvent&) noexcept;
     void OnCampaignRecord(const NotifyCampaignRecord&) noexcept;

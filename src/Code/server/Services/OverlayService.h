@@ -12,6 +12,7 @@ struct RequestPartyTrade;
 #include <Messages/NotifyPartyTravel.h>
 #include <chrono>
 #include <map>
+#include <set>
 
 struct RequestCoopInteraction;
 struct PartyTravelRequest;
@@ -19,6 +20,8 @@ struct UpdateEvent;
 struct PlayerDialogueRequest;
 struct TeleportRequest;
 struct RequestPlayerHealthUpdate;
+struct RequestWorldEncounter;
+struct PlayerLeaveEvent;
 
 /**
  * @brief Dispatches UI events that modify the UI view of other cients.
@@ -45,6 +48,17 @@ private:
     entt::scoped_connection m_tradeConnection;
     void OnInteraction(const PacketEvent<RequestCoopInteraction>&) noexcept;
     entt::scoped_connection m_interactionConnection;
+    struct EncounterRun
+    {
+        uint32_t PlayerId{};
+        uint64_t Nonce{};
+        bool Entered{};
+    };
+    std::set<uint32_t> m_encounterReady;
+    std::map<std::pair<uint64_t, uint64_t>, EncounterRun> m_encounters;
+    void OnWorldEncounter(const PacketEvent<RequestWorldEncounter>&) noexcept;
+    void OnEncounterPlayerLeft(const PlayerLeaveEvent&) noexcept;
+    entt::scoped_connection m_encounterConnection, m_encounterLeaveConnection;
     struct Ride
     {
         uint32_t party{}, number{};

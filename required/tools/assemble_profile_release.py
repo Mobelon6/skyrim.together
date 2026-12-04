@@ -11,8 +11,11 @@ import re
 import shutil
 import zipfile
 
+import patch_world_encounter
+
 PROFILE_PEX_SHA256 = "049e4f8b69fb4c604e94469607d372bc04618b1b672cc0ae6f73c419d0b0037e"
 PEX = "scripts/BYOHHouseBuildingScript.pex"
+ENCOUNTER_PEX = "scripts/WETriggerScript.pex"
 RUNTIME = "SkyrimTogetherReborn/"
 REVISION = RUNTIME + "BUILD-REVISION.txt"
 MANIFEST = RUNTIME + "RELEASE-MANIFEST.txt"
@@ -44,11 +47,14 @@ def index(archive):
     return result
 
 
-def assemble(build, profile, output, commit):
+def assemble(build, profile, output, commit, encounter_script=None):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Expected complete Git commit SHA")
     if output.exists():
         raise FileExistsError(output)
+    encounter = patch_world_encounter.patch(encounter_script.read_bytes()) if encounter_script else None
+    if encounter is not None and digest(encounter) != patch_world_encounter.PATCHED_SHA256:
+        raise ValueError("Patched encounter script does not match the client guard")
     with zipfile.ZipFile(build) as src, zipfile.ZipFile(profile) as prev:
         files, old = index(src), index(prev)
         for name in REQUIRED:
@@ -65,7 +71,7 @@ def assemble(build, profile, output, commit):
             raise ValueError("Profile PEX hash is not the inspected variant")
         if src.testzip() is not None:
             raise ValueError("Corrupt CI archive")
-        excluded = {PEX.casefold(), MANIFEST.casefold(), (RUNTIME+"patch_steward.py").casefold()}
+        excluded = {PEX.casefold(), ENCOUNTER_PEX.casefold(), MANIFEST.casefold(), (RUNTIME+"patch_steward.py").casefold()}
         with output.open("xb") as target:
             try:
                 with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED,
@@ -79,11 +85,17 @@ def assemble(build, profile, output, commit):
                             with src.open(entry) as inp, dst.open(entry.filename, "w", force_zip64=True) as out:
                                 shutil.copyfileobj(inp, out)
                     dst.writestr(PEX, pex)
-                    dst.writestr(MANIFEST, f"STM commit: {commit}\nProfile PEX SHA256: {PROFILE_PEX_SHA256}\n")
+                    manifest = f"STM commit: {commit}\nProfile PEX SHA256: {PROFILE_PEX_SHA256}\n"
+                    if encounter is not None:
+                        dst.writestr(ENCOUNTER_PEX, encounter)
+                        manifest += f"Encounter PEX SHA256: {patch_world_encounter.PATCHED_SHA256}\n"
+                    dst.writestr(MANIFEST, manifest)
                 with zipfile.ZipFile(output) as dst:
                     out = index(dst)
                     if dst.testzip() is not None or digest(dst.read(PEX)) != PROFILE_PEX_SHA256:
                         raise ValueError("Corrupt output or incorrect PEX")
+                    if encounter is not None and digest(dst.read(ENCOUNTER_PEX)) != patch_world_encounter.PATCHED_SHA256:
+                        raise ValueError("Incorrect encounter script in output")
                     if not all(name.casefold() in out for name in REQUIRED):
                         raise ValueError("Incomplete output")
                     if any(key.endswith("/patch_steward.py") for key in out):
@@ -100,8 +112,9 @@ def main():
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--encounter-script", type=Path, help="Verified stock WETriggerScript.pex from the private profile")
     args = parser.parse_args()
-    assemble(args.build, args.profile, args.output, args.commit)
+    assemble(args.build, args.profile, args.output, args.commit, args.encounter_script)
     print("Complete private profile archive:", args.output)
 
 

@@ -14,7 +14,6 @@
 #include <Games/Misc/MenuTopicManager.h>
 #include <Forms/TESWorldSpace.h>
 #include <Events/PlayerLevelEvent.h>
-#include <Events/PartyJoinedEvent.h>
 #include <Events/PartyLeftEvent.h>
 #include <Events/BeastFormChangeEvent.h>
 
@@ -55,7 +54,6 @@ PlayerService::PlayerService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     m_cellChangeConnection = m_dispatcher.sink<CellChangeEvent>().connect<&PlayerService::OnCellChangeEvent>(this);
     m_playerDialogueConnection = m_dispatcher.sink<PlayerDialogueEvent>().connect<&PlayerService::OnPlayerDialogueEvent>(this);
     m_playerLevelConnection = m_dispatcher.sink<PlayerLevelEvent>().connect<&PlayerService::OnPlayerLevelEvent>(this);
-    m_partyJoinedConnection = aDispatcher.sink<PartyJoinedEvent>().connect<&PlayerService::OnPartyJoinedEvent>(this);
     m_partyLeftConnection = aDispatcher.sink<PartyLeftEvent>().connect<&PlayerService::OnPartyLeftEvent>(this);
 }
 
@@ -74,9 +72,6 @@ void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
     // TODO: SkyrimTogether.esm
     TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
     pKillMove->f = 0.f;
-
-    TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-    pWorldEncountersEnabled->f = 0.f;
 }
 
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
@@ -98,8 +93,6 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
     float* greetDistance = Settings::GetGreetDistance();
     if (greetDistance) *greetDistance = 150.f;
 
-    TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-    if (pWorldEncountersEnabled) pWorldEncountersEnabled->f = 1.f;
 }
 
 void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) noexcept
@@ -303,21 +296,9 @@ void PlayerService::OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const no
     m_transport.Send(request);
 }
 
-void PlayerService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
-{
-    if (auto* pEncounters = Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
-        pEncounters->f = acEvent.IsLeader ? 1.f : 0.f;
-}
-
 void PlayerService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
     m_peerToken = 0;
-    // TODO: this can be done a bit prettier
-    if (World::Get().GetTransport().IsConnected())
-    {
-        TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-        pWorldEncountersEnabled->f = 0.f;
-    }
 }
 
 void PlayerService::RunRespawnUpdates() noexcept

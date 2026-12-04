@@ -31,6 +31,7 @@
 #include <Forms/BGSListForm.h>
 #include <Services/CityHomeClient.h>
 #include <Services/Workbench.h>
+#include <Services/WorldEncounterService.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESGlobal.h>
@@ -678,6 +679,33 @@ void* ExteriorObject(BSScript::IObjectHandlePolicy* policy,const BSScript::Varia
         policy->GetObjectForHandle(type,handle):nullptr;
 }
 
+struct EncounterGateFunction final : BSScript::NativeFunction
+{
+    EncounterGateFunction() : NativeFunction("STMEncounterGate", "WETriggerScript", false, 2)
+    {
+        returnType = BSScript::Variable::kBoolean;
+        parameters.data[0].type = BSScript::Variable::kInteger;
+        parameters.data[1].type = BSScript::Variable::kInteger;
+    }
+
+    bool HasCallback() override { return true; }
+    bool MarshallAndDispatch(BSScript::Variable* base, BSScript::IVirtualMachine* vm, uint32_t,
+        BSScript::Variable* result, BSScript::StackFrame* frame) override
+    {
+        constexpr uint32_t referenceType = 61;
+        const auto* ref = static_cast<TESObjectREFR*>(ExteriorObject(vm ? vm->GetObjectHandlePolicy() : nullptr, base, referenceType));
+        const auto page = frame ? frame->GetPageForFrame() : 0;
+        const auto* operation = frame ? frame->GetStackFrameVariable(0, page) : nullptr;
+        const auto* permit = frame ? frame->GetStackFrameVariable(1, page) : nullptr;
+        const auto allowed = ref && operation && permit && operation->type == BSScript::Variable::kInteger &&
+            permit->type == BSScript::Variable::kInteger &&
+            (!World::Exists() ? !permit->data.i :
+                World::Get().ctx().at<WorldEncounterService>().Gate(ref->formID, operation->data.i, permit->data.i));
+        result->Set<bool>(allowed);
+        return true;
+    }
+};
+
 struct EncounterStoryRequest
 {
     uint32_t Trigger{}, Keyword{}, Controller{};
@@ -712,7 +740,9 @@ EncounterStoryRequest ReadEncounterStoryRequest(void* argument, BSScript::IVirtu
     // handlers. Do not equate loading the trigger volume with entering it.
     const auto* origin = caller->Previous;
     const char* cause = "other";
-    if (ExteriorFrame(caller, "WETriggerScript", "StartEncounter", 0) &&
+    if (ExteriorFrame(caller, "WETriggerScript", "STMRunEncounter", 1))
+        cause = "server-grant";
+    else if (ExteriorFrame(caller, "WETriggerScript", "StartEncounter", 0) &&
         origin && origin->Parent == native->Parent &&
         trigger == ExteriorObject(policy, &origin->Self, referenceType))
     {
@@ -2272,6 +2302,40 @@ bool Workbench::Construction(const TESObjectREFR* ref) noexcept
     }
     catch (...) {return false;}
 }
+bool EncounterPapyrus::Dispatch(uint32_t form, int permit) noexcept
+{
+    auto* ref = Cast<TESObjectREFR>(TESForm::GetById(form));
+    auto* game = GameVM::Get();
+    auto* vm = game && !game->inactive ? game->virtualMachine : nullptr;
+    if (!ref || !vm) return false;
+    constexpr uint32_t referenceType = 61;
+    auto* policy = vm->GetObjectHandlePolicy();
+    const auto handle = policy ? policy->GetHandleForObject(referenceType, ref) : 0;
+    if (!handle || !policy->HandleIsType(referenceType, handle) || !policy->IsHandleObjectAvailable(handle) ||
+        policy->GetObjectForHandle(referenceType, handle) != ref) return false;
+    BoundScript bound;
+    constexpr auto* script = "WETriggerScript";
+    if (!vm->FindBoundObject(handle, script, bound.Value) || !bound.Value || bound.Value->GetHandle() != handle)
+        return false;
+    struct Arguments final : BSScript::IFunctionArguments
+    {
+        explicit Arguments(int permit) : Permit(permit) {}
+        static void operator delete(void* p) noexcept { Memory::Free(p); }
+        bool Prepare(Statement& out) const noexcept override
+        {
+            out.SetSize(1);
+            if (out.size != 1 || !out.vars) return false;
+            out.vars[0].Set<int32_t>(Permit);
+            return true;
+        }
+        int32_t Permit;
+    };
+    auto* storage = Memory::Allocate(sizeof(Arguments));
+    if (!storage) return false;
+    BSFixedString scope(script), method("STMRunEncounter");
+    void* callback = nullptr;
+    return vm->DispatchMethodCall2(handle, scope, method, ::new(storage) Arguments(permit), callback);
+}
 #else
 bool Workbench::DescribeTrophy(HomeLumber::Exterior&) noexcept {return false;}
 bool Workbench::DescribeRemodel(HomeLumber::Exterior&) noexcept {return false;}
@@ -2303,6 +2367,7 @@ uint32_t NativeUniqueRewardInstance() noexcept {return 0;}
 uint32_t NativeQuestRemovalQuest() noexcept {return 0;}
 PersonalSleepEffect PreparePersonalSleepBonus(uint8_t) noexcept {return {};}
 bool DispatchPersonalSleepBonus(PersonalSleepEffect) noexcept {return false;}
+bool EncounterPapyrus::Dispatch(uint32_t, int) noexcept { return false; }
 #endif
 
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
@@ -2375,6 +2440,9 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
 
 void TP_MAKE_THISCALL(HookBindEverythingToScript, BSScript::IVirtualMachine*)
 {
+#ifdef TP_SKYRIM_1_6_1170
+    (*apThis)->BindNativeMethod(new EncounterGateFunction);
+#endif
     (*apThis)->BindNativeMethod(new BSScript::IsRemotePlayerFunc("IsRemotePlayer", "SkyrimTogetherUtils", PapyrusFunctions::IsRemotePlayer, BSScript::Variable::kBoolean));
     (*apThis)->BindNativeMethod(new BSScript::IsPlayerFunc("IsPlayer", "SkyrimTogetherUtils", PapyrusFunctions::IsPlayer, BSScript::Variable::kBoolean));
     (*apThis)->BindNativeMethod(new BSScript::DidLaunchSkyrimTogetherFunc("DidLaunchSkyrimTogether", "SkyrimTogetherVerifyLaunchScript", PapyrusFunctions::DidLaunchSkyrimTogether, BSScript::Variable::kBoolean));

@@ -11,6 +11,7 @@ status=section(connect,"    void Client::OnSteamNetConnectionStatusChanged(","  
 disconnect=section(transport,"void TransportService::OnDisconnected(","void TransportService::OnUpdate()")
 harness=r"""
 #include <string>
+#include <atomic>
 #include <cassert>
 namespace LiveDropClient { inline void ForgetPendingProjections() {} }
 #include <cstdlib>
@@ -75,6 +76,7 @@ struct TransportService {
  static constexpr auto kAborted=Client::kAborted;
  bool m_connected{},m_connectionRequested{},title{};
  SpatialEpoch::Counter m_spatialEpoch;
+ std::atomic<uint64_t> m_publishedSpatialEpoch{};
  std::string m_serverPassword="secret";
  unsigned m_localPlayerId=42;
  World m_world;Dispatcher m_dispatcher;
@@ -104,8 +106,8 @@ int main(){
  TransportService t;t.m_connectionRequested=true;t.OnDisconnected(Client::kCannotResolve);
  assert(!t.m_dispatcher.game&&t.m_dispatcher.errors==1&&t.m_world.ui.overlay.calls==1);
  assert(!t.m_connectionRequested&&t.m_serverPassword.empty()&&!t.m_localPlayerId);
- t.m_connected=true;t.m_connectionRequested=true;assert(t.m_spatialEpoch.Next());t.OnDisconnected(Client::kKicked);
- assert(t.m_spatialEpoch.Value()==0);
+ t.m_connected=true;t.m_connectionRequested=true;assert(t.m_spatialEpoch.Next());t.m_publishedSpatialEpoch.store(1);t.OnDisconnected(Client::kKicked);
+ assert(t.m_spatialEpoch.Value()==0 && t.m_publishedSpatialEpoch.load()==0);
  assert(t.m_dispatcher.game==1&&t.m_dispatcher.errors==1);
  t.OnDisconnected(Client::kAborted);assert(t.m_dispatcher.game==1);
 }

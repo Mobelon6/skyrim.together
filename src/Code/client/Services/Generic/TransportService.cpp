@@ -155,6 +155,7 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
 
         const auto opcode=acMessage.GetOpcode();
         if (SpatialWire::Location(opcode)&&!m_spatialEpoch.Next()) return false;
+        if (SpatialWire::Location(opcode)) m_publishedSpatialEpoch.store(m_spatialEpoch.Value(), std::memory_order_release);
         if (SpatialWire::Stamped(opcode)) acMessage.SpatialEpoch=m_spatialEpoch.Value();
         acMessage.Serialize(writer);
         TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), writer.Size());
@@ -259,6 +260,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
     const bool requested=m_connectionRequested;
     m_connected = false;
     m_spatialEpoch.Reset();
+    m_publishedSpatialEpoch.store(0, std::memory_order_release);
     LiveDropClient::ForgetPendingProjections();
     m_connectionRequested=false;
     m_serverPassword.clear();

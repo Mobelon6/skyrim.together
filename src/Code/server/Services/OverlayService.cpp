@@ -24,6 +24,8 @@
 #include <Messages/RequestPartyTrade.h>
 #include <Messages/PartyTravelRequest.h>
 #include <Events/UpdateEvent.h>
+#include <Events/PlayerLeaveEvent.h>
+#include <Messages/WorldEncounterMessages.h>
 
 
 OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -32,6 +34,8 @@ OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
     m_homeConnection = aDispatcher.sink<PacketEvent<RequestPartyHome>>().connect<&OverlayService::OnHome>(this);
     m_tradeConnection = aDispatcher.sink<PacketEvent<RequestPartyTrade>>().connect<&OverlayService::OnTrade>(this);
     m_interactionConnection = aDispatcher.sink<PacketEvent<RequestCoopInteraction>>().connect<&OverlayService::OnInteraction>(this);
+    m_encounterConnection = aDispatcher.sink<PacketEvent<RequestWorldEncounter>>().connect<&OverlayService::OnWorldEncounter>(this);
+    m_encounterLeaveConnection = aDispatcher.sink<PlayerLeaveEvent>().connect<&OverlayService::OnEncounterPlayerLeft>(this);
     m_rideConnection = aDispatcher.sink<PacketEvent<PartyTravelRequest>>().connect<&OverlayService::OnPartyTravel>(this);
     m_tickRides = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::UpdateRides>(this);
     m_chatMessageConnection = aDispatcher.sink<PacketEvent<SendChatMessageRequest>>().connect<&OverlayService::HandleChatMessage>(this);

@@ -63,6 +63,7 @@ enum ClientOpcode : unsigned char
     kRequestPartyHome,
     kRequestCampaignPull,
     kRequestRestTime,
+    kRequestWorldEncounter,
     kClientOpcodeMax
 };
 
@@ -131,5 +132,6 @@ enum ServerOpcode : unsigned char
     kNotifyPartyTrade,
     kNotifyPartyHome,
     kNotifyCampaignRecord,
+    kNotifyWorldEncounter,
     kServerOpcodeMax
 };

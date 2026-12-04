@@ -45,7 +45,7 @@ struct TransportService : Client
     [[nodiscard]] bool IsOnline() const noexcept { return m_connected && !AtTitle(); }
     void SetServerPassword(const std::string& acPassword) noexcept { m_serverPassword = acPassword; }
     const uint32_t& GetLocalPlayerId() const noexcept { return m_localPlayerId; }
-    uint64_t GetLocationEpoch() const noexcept { return m_spatialEpoch.Value(); }
+    uint64_t GetLocationEpoch() const noexcept { return m_publishedSpatialEpoch.load(std::memory_order_acquire); }
 
     // Times below are in ms on the networking library's local clock, which keeps running while the game thread is stalled
 
@@ -70,6 +70,7 @@ private:
     entt::dispatcher& m_dispatcher;
     bool m_connected;
     mutable SpatialEpoch::Counter m_spatialEpoch;
+    mutable std::atomic<uint64_t> m_publishedSpatialEpoch{};
     std::atomic<bool> m_title{};
     bool m_connectionRequested{};
     String m_serverPassword{};

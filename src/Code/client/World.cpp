@@ -20,6 +20,7 @@
 #include <Services/PlayerService.h>
 #include <Services/CombatService.h>
 #include <Services/WeatherService.h>
+#include <Services/WorldEncounterService.h>
 #include <Services/MapService.h>
 
 #include <Events/PreUpdateEvent.h>
@@ -54,6 +55,7 @@ World::World()
     ctx().emplace<MagicService>(*this, m_dispatcher, m_transport);
     ctx().emplace<CommandService>(*this, m_transport, m_dispatcher);
     ctx().emplace<PlayerService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<WorldEncounterService>(*this, m_transport, m_dispatcher);
     ctx().emplace<StringCacheService>(m_dispatcher);
     ctx().emplace<CombatService>(*this, m_transport, m_dispatcher);
     ctx().emplace<WeatherService>(*this, m_transport, m_dispatcher);
@@ -151,6 +153,7 @@ void World::ResetWorldTracking() noexcept
     ctx().at<InventoryService>().ResetDropMotion();
     ctx().at<MagicService>().ResetWorldTracking();
     ctx().at<PlayerService>().ResetWorldTracking();
+    ctx().at<WorldEncounterService>().Reset();
     m_dispatcher.clear();
 }
 
