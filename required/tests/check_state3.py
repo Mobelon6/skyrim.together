@@ -1450,6 +1450,8 @@ print('PASS campaign local physical state preserves native activation, object in
 # The original server still relays weather and optional combat XP; test the
 # actual network handler branches. An in-memory transport represents recipients.
 serverObjects=extract('server/Services/ObjectService.cpp','void ObjectService::OnActivate(', 'void ObjectService::OnLockChange(')
+serverDoors=(extract('server/Services/ObjectService.cpp','void ObjectService::UseEstateDoorCampaign(', 'ObjectService::ObjectService(')
+    +extract('server/Services/ObjectService.cpp','void ObjectService::OnUpdate(', '// TODO(cosideci): the cell handling'))
 weather=extract('server/Services/WeatherService.cpp','void WeatherService::OnWeatherChange(', 'void WeatherService::OnRequestCurrentWeather(')
 weather_source=(code/'server/Services/WeatherService.cpp').read_text()
 weather += weather_source[weather_source.index('void WeatherService::OnRequestCurrentWeather('):]
@@ -1472,31 +1474,58 @@ struct Player{
 template<class T>struct PacketEvent{Player* pPlayer;T Packet;Player* GetSender()const{return pPlayer;}};
 namespace HomeScope{bool Private(uint32_t id){return id==99;}}
 struct Party{GameId CachedWeather;};
+struct ModsComponent{
+ struct Mod{uint32_t id{};};
+ std::map<std::string,Mod> standard{{"hearthfires.esm",{0}}},lite;
+ const auto& GetStandardMods()const{return standard;}
+ const auto& GetLiteMods()const{return lite;}
+};
 struct World{
  std::vector<Player*> players;Party party;
+ ModsComponent mods;
+ World& ctx(){return *this;}
+ template<class T>const T& at(){return mods;}
  World& GetPartyService(){return *this;}
  Party* GetPlayerParty(Player* p){return p->party?&party:nullptr;}
  const auto& GetPlayerManager()const{return players;}
 };
-namespace CampaignJournal {enum class Result{Accepted};}
+namespace InventoryEvidence{std::string CanonicalPlugin(std::string_view name){return std::string(name);}}
+namespace TradeProperties{
+ struct Form{std::string Plugin="hearthfires.esm";uint32_t Local=5;bool Valid()const{return true;}};
+ std::optional<Form> DecodeForm(std::string_view value){return value=="hearthfire-door"?std::optional<Form>(Form{}):std::nullopt;}
+}
+namespace CampaignJournal {enum class Result{Accepted,StorageError};}
+namespace CampaignReplication{struct Link{enum class Mode{Ready,Failed};};}
 namespace CampaignAccess {
  uint64_t Character(const Player& p){return p.character;}
  struct Link {
+    uint64_t Campaign=1;
+    CampaignReplication::Link::Mode mode=CampaignReplication::Link::Mode::Ready;
+    auto State()const{return mode;}
     struct JournalMock {
         struct Head{uint32_t Revision{};};
         struct Op{std::string Id,Kind,Payload;};
-        unsigned writes{};std::string result;
-        Head Current(){return {writes};}
-        CampaignJournal::Result AppendDeferred(Head,Op op){++writes;result=op.Payload;return CampaignJournal::Result::Accepted;}
+        bool blocked{};
+        std::vector<Op> rows;
+        const auto& Operations()const{return rows;}
+        Head Current(){return {static_cast<uint32_t>(rows.size())};}
+        CampaignJournal::Result AppendDeferred(Head head,Op op){
+            assert(head.Revision==rows.size());
+            if(blocked)return CampaignJournal::Result::StorageError;
+            rows.push_back(std::move(op));
+            return CampaignJournal::Result::Accepted;
+        }
     } Journal;
  };
  Link& Authority(){static Link link;return link;}
 }
-std::string EstateDoorRoom(World&,Player& p){return p.location.Cell.BaseId==10?"10 ":"";}
+std::string EstateDoorRoom(World&,Player& p){
+ return CampaignAccess::Authority().Campaign&&p.character&&p.location.Cell.BaseId==10?"10 ":"";
+}
 std::string EstateDoorReference(World&,GameId id){return id.BaseId==5?"hearthfire-door":"";}
 void SendEstateDoor(Player& p,GameId id,int state){p.Send({id,0,state});}
 const std::string EstateDoorRecord="estate-door-v1";
-namespace spdlog{template<class...T>void info(T&&...){}template<class...T>void error(T&&...){}}
+namespace spdlog{template<class...T>void info(T&&...){}template<class...T>void error(T&&...){}template<class...T>void warn(T&&...){}}
 struct GameServer{
  static GameServer* Get(){static GameServer s;return &s;}
  int weatherRelays=0,xpRelays=0;float xp=0;Player* sender{};int group=0;
@@ -1504,10 +1533,20 @@ struct GameServer{
  void SendToParty(const NotifySyncExperience& n,int p,Player* s){++xpRelays;xp=n.Experience;group=p;sender=s;}
 };
 bool bEnableXpSync=false;
-struct ObjectService{World& m_world;void OnActivate(const PacketEvent<ActivateRequest>&)const noexcept;};
+struct UpdateEvent{};
+struct ObjectService{
+ World& m_world;
+ uint64_t m_estateDoorCampaign{};
+ std::map<std::string,uint8_t> m_pendingEstateDoors;
+ std::chrono::steady_clock::time_point m_nextEstateDoorWrite{};
+ void OnActivate(const PacketEvent<ActivateRequest>&) noexcept;
+ void OnUpdate(const UpdateEvent&) noexcept;
+ void UseEstateDoorCampaign(uint64_t) noexcept;
+ void SendEstateDoors(Player&) noexcept;
+};
 struct WeatherService{World& m_world;void OnWeatherChange(const PacketEvent<RequestWeatherChange>&)const noexcept;void OnRequestCurrentWeather(const PacketEvent<RequestCurrentWeather>&)const noexcept;};
 struct CharacterService{void OnSyncExperienceRequest(const PacketEvent<SyncExperienceRequest>&)const noexcept;};
-'''+wire_door+serverObjects+weather+xp+'''
+'''+wire_door+serverDoors+serverObjects+weather+xp+'''
 int main(){
  Player a,b,c; a.location.Cell=b.location.Cell={0,10};c.location.Cell={0,11};
  World world{{&a,&b,&c}};ObjectService objects{world};
@@ -1518,11 +1557,33 @@ int main(){
  objects.OnActivate({&a,{{0,11},{0,5},1,EstateDoor::Open}});
  assert(a.acts.empty()&&c.acts.empty()&&b.acts.size()==1);
  b.location.estate=false;
+ auto& link=CampaignAccess::Authority();
  objects.OnActivate({&a,{{0,10},{0,5},1,EstateDoor::Open}});
  assert(a.acts.size()==1&&b.acts.size()==2&&c.acts.empty());
- assert(CampaignAccess::Authority().Journal.result=="10 hearthfire-door 6");
+ assert(link.Journal.rows.empty()); // live relay before any journal write
+ objects.OnUpdate({});
+ assert(link.Journal.rows.size()==1&&link.Journal.rows.back().Payload=="10 hearthfire-door 6");
+ link.Journal.blocked=true;
  objects.OnActivate({&b,{{0,10},{0,5},1,EstateDoor::Closed}});
  assert(a.acts.back().PreActivationOpenState==EstateDoor::Closed&&b.acts.back().PreActivationOpenState==EstateDoor::Closed);
+ objects.OnUpdate({});assert(link.Journal.rows.size()==1);
+ c.location.Cell={0,10};objects.SendEstateDoors(c);
+ assert(c.acts.size()==1&&c.acts.back().PreActivationOpenState==EstateDoor::Closed); // catch-up beats old open on disk
+ objects.OnActivate({&a,{{0,10},{0,5},1,EstateDoor::Open}});
+ objects.OnActivate({&b,{{0,10},{0,5},1,EstateDoor::Closed}});
+ link.Journal.blocked=false;objects.m_nextEstateDoorWrite={};objects.OnUpdate({});
+ assert(link.Journal.rows.size()==2&&link.Journal.rows.back().Payload=="10 hearthfire-door 5");
+ assert(objects.m_pendingEstateDoors.empty());
+ c.acts.clear();objects.SendEstateDoors(c);
+ assert(c.acts.size()==1&&c.acts.back().PreActivationOpenState==EstateDoor::Closed);
+ link.mode=CampaignReplication::Link::Mode::Failed;
+ objects.OnActivate({&a,{{0,10},{0,5},1,EstateDoor::Open}});
+ objects.OnUpdate({});assert(link.Journal.rows.size()==2);
+ c.acts.clear();objects.SendEstateDoors(c);
+ assert(c.acts.size()==1&&c.acts.back().PreActivationOpenState==EstateDoor::Open);
+ link.Campaign=2;link.Journal.rows.clear();link.mode=CampaignReplication::Link::Mode::Ready;
+ c.acts.clear();objects.SendEstateDoors(c);objects.OnUpdate({});
+ assert(c.acts.empty()&&objects.m_pendingEstateDoors.empty()&&link.Journal.rows.empty());
  auto* game=GameServer::Get();WeatherService svc{world};svc.OnWeatherChange({&a,{{0,42}}});
  assert(game->weatherRelays==1&&world.party.CachedWeather==(GameId{0,42}));
  svc.OnRequestCurrentWeather({&b,{}});assert(b.weather.size()==1&&b.weather[0].Id==(GameId{0,42}));

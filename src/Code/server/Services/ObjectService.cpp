@@ -11,6 +11,7 @@
 #include <set>
 
 #include <Events/PlayerLeaveCellEvent.h>
+#include <Events/UpdateEvent.h>
 
 #include <Messages/ActivateRequest.h>
 #include <Messages/NotifyActivate.h>
@@ -30,7 +31,7 @@ std::string EstateDoorRoom(World& world,Player& player)
     const auto& location=player.GetCellComponent();
     if (location.WorldSpaceId || HomeScope::Private(location.Cell.ModId) ||
         !HomeEstateConstruction::SharedMode() || !HomeCityPurchase::PlotByInteriorCell(location.Cell.BaseId) ||
-        CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready ||
+        !CampaignAccess::Authority().Campaign ||
         !CampaignAccess::Character(player)) return {};
     for (const auto& [name,mod]:world.ctx().at<ModsComponent>().GetStandardMods())
         if (mod.id==location.Cell.ModId &&
@@ -62,31 +63,48 @@ void SendEstateDoor(Player& player,const GameId& id,uint8_t state)
 }
 }
 
-void ObjectService::SendEstateDoors(World& world,Player& player) noexcept
+void ObjectService::UseEstateDoorCampaign(uint64_t campaign) noexcept
+{
+    if (m_estateDoorCampaign==campaign) return;
+    m_pendingEstateDoors.clear();
+    m_nextEstateDoorWrite={};
+    m_estateDoorCampaign=campaign;
+}
+
+void ObjectService::SendEstateDoors(Player& player) noexcept
 {
     try
     {
-        const auto room=EstateDoorRoom(world,player);
+        auto& link=CampaignAccess::Authority();
+        UseEstateDoorCampaign(link.Campaign);
+        const auto room=EstateDoorRoom(m_world,player);
         if (room.empty()) return;
-        const auto& mods=world.ctx().at<ModsComponent>();
-        const auto& operations=CampaignAccess::Authority().Journal.Operations();
+        const auto& mods=m_world.ctx().at<ModsComponent>();
         std::set<std::string_view> sent;
+        const auto sendLatest=[&](std::string_view raw,uint8_t state)
+        {
+            if (!EstateDoor::Result(state) || sent.contains(raw)) return;
+            const auto form=TradeProperties::DecodeForm(raw);
+            if (!form || !form->Valid()) return;
+            sent.insert(raw);
+            for (const auto* list:{&mods.GetStandardMods(),&mods.GetLiteMods()})
+                for (const auto& [name,mod]:*list)
+                    if (InventoryEvidence::CanonicalPlugin({name.data(),name.size()})==form->Plugin &&
+                        (list!=&mods.GetLiteMods() || form->Local<=0xfff))
+                        SendEstateDoor(player,GameId{mod.id,form->Local},state);
+        };
+        // A door changed while the disk queue was full has a newer state than its journal row.
+        for (const auto& [key,state]:m_pendingEstateDoors)
+            if (key.starts_with(room)) sendLatest(std::string_view(key).substr(room.size()),state);
+        if (link.State()!=CampaignReplication::Link::Mode::Ready) return;
+        const auto& operations=link.Journal.Operations();
         for (auto it=operations.rbegin();it!=operations.rend();++it)
         {
             if (it->Kind!=EstateDoorRecord || !it->Payload.starts_with(room)) continue;
             const auto payload=std::string_view(it->Payload).substr(room.size());
             const auto separator=payload.rfind(' ');
             if (separator==std::string_view::npos || separator+2!=payload.size()) continue;
-            const auto raw=payload.substr(0,separator);
-            const auto state=static_cast<uint8_t>(payload.back()-'0');
-            if (!EstateDoor::Result(state) || !sent.insert(raw).second) continue;
-            const auto form=TradeProperties::DecodeForm(raw);
-            if (!form || !form->Valid()) continue;
-            for (const auto* list:{&mods.GetStandardMods(),&mods.GetLiteMods()})
-                for (const auto& [name,mod]:*list)
-                    if (InventoryEvidence::CanonicalPlugin({name.data(),name.size()})==form->Plugin &&
-                        (list!=&mods.GetLiteMods() || form->Local<=0xfff))
-                        SendEstateDoor(player,GameId{mod.id,form->Local},state);
+            sendLatest(payload.substr(0,separator),static_cast<uint8_t>(payload.back()-'0'));
         }
     }
     catch (const std::exception& e) {spdlog::error("STM estate door restoration failed: {}",e.what());}
@@ -95,11 +113,41 @@ void ObjectService::SendEstateDoors(World& world,Player& player) noexcept
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
+    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&ObjectService::OnUpdate>(this);
     m_leaveCellConnection = aDispatcher.sink<PlayerLeaveCellEvent>().connect<&ObjectService::OnPlayerLeaveCellEvent>(this);
     m_assignObjectConnection = aDispatcher.sink<PacketEvent<AssignObjectsRequest>>().connect<&ObjectService::OnAssignObjectsRequest>(this);
     m_activateConnection = aDispatcher.sink<PacketEvent<ActivateRequest>>().connect<&ObjectService::OnActivate>(this);
     m_lockChangeConnection = aDispatcher.sink<PacketEvent<LockChangeRequest>>().connect<&ObjectService::OnLockChange>(this);
     m_scriptAnimationConnection = aDispatcher.sink<PacketEvent<ScriptAnimationRequest>>().connect<&ObjectService::OnScriptAnimationRequest>(this);
+}
+
+void ObjectService::OnUpdate(const UpdateEvent&) noexcept
+{
+    if (m_pendingEstateDoors.empty()) return;
+    try
+    {
+        auto& link=CampaignAccess::Authority();
+        UseEstateDoorCampaign(link.Campaign);
+        const auto now=std::chrono::steady_clock::now();
+        if (link.State()!=CampaignReplication::Link::Mode::Ready || now<m_nextEstateDoorWrite) return;
+        for (unsigned attempt=0;attempt<16 && !m_pendingEstateDoors.empty();++attempt)
+        {
+            const auto it=m_pendingEstateDoors.begin();
+            const auto head=link.Journal.Current();
+            const auto payload=it->first+" "+std::to_string(it->second);
+            if (link.Journal.AppendDeferred(head,{"estate-door-"+std::to_string(head.Revision+1),
+                std::string(EstateDoorRecord),payload})!=CampaignJournal::Result::Accepted)
+            {
+                if (m_nextEstateDoorWrite==std::chrono::steady_clock::time_point{})
+                    spdlog::warn("STM estate door journal: keeping {} current states for retry",m_pendingEstateDoors.size());
+                m_nextEstateDoorWrite=now+std::chrono::milliseconds(250);
+                break;
+            }
+            m_pendingEstateDoors.erase(it);
+        }
+        if (m_pendingEstateDoors.empty()) m_nextEstateDoorWrite={};
+    }
+    catch (const std::exception& e) {spdlog::error("STM estate door journal retry failed: {}",e.what());}
 }
 
 // TODO(cosideci): the cell handling of objects need to be revamped.
@@ -199,7 +247,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
         acMessage.pPlayer->Send(response);
 }
 
-void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
+void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) noexcept
 {
     const auto& request=acMessage.Packet;
     if (EstateDoor::Result(request.PreActivationOpenState))
@@ -210,11 +258,8 @@ void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) co
             const auto room=EstateDoorRoom(m_world,*acMessage.pPlayer);
             const auto form=EstateDoorReference(m_world,request.Id);
             if (room.empty() || form.empty()) return;
-            auto& journal=CampaignAccess::Authority().Journal;
-            const auto head=journal.Current();
-            const auto payload=room+form+" "+std::to_string(request.PreActivationOpenState);
-            if (journal.AppendDeferred(head,{"estate-door-"+std::to_string(head.Revision+1),
-                std::string(EstateDoorRecord),payload})!=CampaignJournal::Result::Accepted) return;
+            UseEstateDoorCampaign(CampaignAccess::Authority().Campaign);
+            m_pendingEstateDoors.insert_or_assign(room+form,request.PreActivationOpenState);
             // Keep the last accepted absolute state even when both players use the door.
             for (auto* player:m_world.GetPlayerManager())
                 if (player->GetCellComponent().Cell==request.CellId &&

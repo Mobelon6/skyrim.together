@@ -179,7 +179,7 @@ void PlayerService::HandleInteriorCellEnter(const PacketEvent<EnterInteriorCellR
         pPlayer->Send(spawnMessage);
     }
 
-    ObjectService::SendEstateDoors(m_world,*pPlayer);
+    m_world.ctx().at<ObjectService>().SendEstateDoors(*pPlayer);
     InventoryService::SendLiveDrops(m_world,*pPlayer);
     SendPlayerCellChanged(pPlayer);
 }
