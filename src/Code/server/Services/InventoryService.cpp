@@ -312,8 +312,10 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             spdlog::info("STM drop authority blocked: token {}, reason {}, entity {}, epoch {}, drop {}, count {}",message.DropToken,reason,message.ServerId,message.OwnershipEpoch,message.Drop,message.Item.Count);
     };
     const bool motion=message.Motion.State!=LiveDropMotion::Phase::None;
+    const bool originalProof=message.DropToken && !message.Drop && !motion && !message.Item.Count && message.Item.BaseId &&
+        !message.QuestId && !message.QuestRef && message.DropPlacement.empty();
     // INT32_MIN cannot be negated by the native signed count API.
-    if(!motion&&(!message.Item.Count||message.Item.Count==INT32_MIN)){dropBlocked("invalid count");return;}
+    if(!motion&&!originalProof&&(!message.Item.Count||message.Item.Count==INT32_MIN)){dropBlocked("invalid count");return;}
 
     auto view = m_world.view<InventoryComponent>();
 
@@ -387,6 +389,26 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             RestoreDrop(m_world, message.DropToken);
         }
         catch (...) { spdlog::error("STM drop history: could not recover token {}", message.DropToken); }
+    }
+    if (originalProof)
+    {
+        if (!automatic || !ownPlayer || CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready) return;
+        auto& player=*acMessage.pPlayer;
+        const auto owner=CampaignAccess::Character(player);
+        if (!owner) return;
+        const auto remaining=liveDrops.VerifyOriginal(message.DropToken,owner,{message.Item.BaseId.ModId,message.Item.BaseId.BaseId});
+        if (!remaining) return;
+        const bool newProof=liveDrops.CreatorPlayer(message.DropToken)!=player.GetId();
+        liveDrops.ConfirmCreator(message.DropToken,owner,player.GetId());
+        NotifyInventoryChanges status;
+        status.DropToken=message.DropToken;
+        status.DropRemaining=*remaining;
+        player.Send(status);
+        if (newProof) spdlog::info("STM drop: confirmed restored original token {}, remaining {}",message.DropToken,*remaining);
+        if (newProof && *remaining)
+            for (auto* peer:m_world.GetPlayerManager())
+                if (peer!=&player) SendLiveDrops(m_world,*peer);
+        return;
     }
     if (motion)
     {

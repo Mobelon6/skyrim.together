@@ -13,6 +13,7 @@
 #include <cmath>
 #include <TradeLedger.h>
 #include <LiveDropHistory.h>
+#include <LiveDropEss.h>
 #include <LiveDropMotion.h>
 #include <RescuePotionPolicy.h>
 #include <Misc/InventoryEntry.h>
@@ -1989,6 +1990,23 @@ static std::optional<HomeSnapshot::LegacyStack> CaptureLooseReference(TESObjectR
 std::optional<HomeSnapshot::LegacyStack> HomePlacementClient::CaptureLegacy(TESObjectREFR& object)
 {
     return CaptureLooseReference(object,false);
+}
+
+bool LiveDropClient::InspectEssOriginal(uint64_t token,TESObjectREFR& ref,LiveDropEss::Original& result) noexcept
+{
+    try
+    {
+        const auto* parent=ref.GetParentCellEx();
+        if (!parent || !parent->IsAttached() || ref.IsDisabled()) return false;
+        const auto cell=OrdinaryPlacementCell(&ref);
+        const auto original=CaptureLooseReference(ref,true);
+        if (!cell || !original) return false;
+        LiveDropHistory::Placement ground{*cell,original->Transform,original->Value.Variant};
+        if (ground.Encode().size()>LiveDropHistory::MaxPlacementBytes) return false;
+        result={token,original->Source,original->Value.Count,original->Value.Base,std::move(ground)};
+        return true;
+    }
+    catch (...) {return false;}
 }
 
 std::string LiveDropClient::CapturePlacement(TESObjectREFR& ref, const LiveDropMotion::Sample* release) noexcept

@@ -1,10 +1,12 @@
 #include <Services/LiveDropClient.h>
 #include <Services/CampaignAccess.h>
 #include <CampaignIdentity.h>
+#include <LiveDropEss.h>
 #include <LiveDropHistory.h>
 #include <LiveDropRegistry.h>
 #include <World.h>
 #include <TiltedOnlinePCH.h>
+#include <Forms/TESObjectCELL.h>
 #include <Games/Skyrim/TESObjectREFR.h>
 #include <Games/Skyrim/ExtraData/ExtraDataList.h>
 #include <Games/Skyrim/ExtraData/ExtraCount.h>
@@ -27,6 +29,11 @@ std::map<uint64_t,Entry> drops;
 std::map<uint64_t,uint32_t> pendingPickups;
 struct PendingProjection {LiveDropHistory::Snapshot Snapshot;uint64_t LocationEpoch{};};
 std::map<uint64_t,PendingProjection> pendingProjections;
+// Rebound only during authentication and frame updates. The load boundary
+// excludes both before discarding the old world's candidates.
+std::vector<LiveDropEss::Original> loadedOriginals;
+std::set<uint64_t> originalProofs;
+bool preparedEss{};
 std::chrono::steady_clock::time_point nextPickupRetry{};
 TESObjectREFR* Resolve(const Entry& e)
 {
@@ -46,6 +53,126 @@ Entry Describe(uint32_t handle,uint32_t count)
     if (!count||!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm) return {};
     return {handle,ref->formID,ref->baseForm->formID,count};
 }
+
+void ResolveLoadedOriginals(bool announce)
+{
+    for (auto it=loadedOriginals.begin();it!=loadedOriginals.end();)
+    {
+        const auto& expected=*it;
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(expected.Form));
+        const auto* cell=ref?ref->GetParentCellEx():nullptr;
+        if (!cell || !cell->IsAttached())
+        {
+            ++it;
+            continue;
+        }
+        LiveDropEss::Original observed;
+        const auto handle=ref->GetHandle().handle.iBits;
+        if (!handle || TESObjectREFR::GetByHandle(handle)!=ref ||
+            !InspectEssOriginal(expected.Token,*ref,observed) || !LiveDropEss::Matches(expected,observed))
+        {
+            spdlog::info("STM drop: loaded original did not match token {}, reference {:X}",expected.Token,expected.Form);
+            it=loadedOriginals.erase(it);
+            continue;
+        }
+        if (const auto token=TokenFor(ref);!token || token==expected.Token)
+        {
+            const auto entry=Describe(handle,observed.Count);
+            if (entry.Handle)
+            {
+                std::scoped_lock lock(guard);
+                if (const auto [row,inserted]=drops.try_emplace(expected.Token,Entry{entry.Handle,entry.Form,entry.Base,entry.Remaining,true});inserted)
+                {
+                    if (announce) originalProofs.insert(row->first);
+                    spdlog::info("STM drop: restored original token {} from exact ESS, reference {:X}",row->first,entry.Form);
+                }
+            }
+        }
+        it=loadedOriginals.erase(it);
+    }
+}
+}
+
+std::vector<LiveDropEss::Original> CaptureEssOriginals() noexcept
+{
+    try
+    {
+        std::vector<std::pair<uint64_t,Entry>> candidates;
+        {
+            std::scoped_lock lock(guard);
+            for (const auto& [token,entry]:drops)
+            {
+                if (!entry.Original || !entry.Remaining) continue;
+                candidates.emplace_back(token,entry);
+                if (candidates.size()==LiveDropRegistry::MaxRecoveryTokens) break;
+            }
+        }
+        std::vector<LiveDropEss::Original> result;
+        for (const auto& [token,entry]:candidates)
+        {
+            auto* ref=Resolve(entry);
+            LiveDropEss::Original observed;
+            if (ref && InspectEssOriginal(token,*ref,observed) && observed.Count==entry.Remaining)
+                result.push_back(std::move(observed));
+        }
+        return result;
+    }
+    catch (...) {return {};}
+}
+
+void StoreEssOriginals(const std::filesystem::path& root,const CampaignCheckpoint::Record& save,
+    std::vector<LiveDropEss::Original> originals) noexcept
+{
+    if (originals.empty()) return;
+    try
+    {
+        const auto after=CaptureEssOriginals();
+        std::erase_if(originals,[&](const auto& item)
+        {
+            const auto it=std::lower_bound(after.begin(),after.end(),item.Token,
+                [](const auto& actual,uint64_t token){return actual.Token<token;});
+            return it==after.end() || !LiveDropEss::Matches(item,*it);
+        });
+        if (!LiveDropEss::Store(root,save,originals)) spdlog::warn("STM drop: write of ESS originals failed");
+    }
+    catch (...) {spdlog::warn("STM drop: could not store ESS originals");}
+}
+
+bool PrepareLoadedOriginals(const std::filesystem::path& root,const CampaignIdentity::Stamp& save,std::string_view digest) noexcept
+{
+    if (!CampaignCheckpoint::DigestValid(digest)) return false;
+    try
+    {
+        if (!preparedEss)
+        {
+            loadedOriginals=LiveDropEss::Read(root,save,digest);
+            preparedEss=true;
+            if (!loadedOriginals.empty()) spdlog::info("STM drop: loaded {} original locators for exact ESS",loadedOriginals.size());
+        }
+        ResolveLoadedOriginals(false);
+        return true;
+    }
+    catch (...) {spdlog::warn("STM drop: could not prepare originals for the loaded ESS");return false;}
+}
+
+std::optional<OriginalProof> PendingOriginalProof() noexcept
+{
+    std::scoped_lock lock(guard);
+    for (auto it=originalProofs.begin();it!=originalProofs.end();)
+    {
+        const auto row=drops.find(*it);
+        if (row==drops.end() || !row->second.Remaining)
+        {it=originalProofs.erase(it);continue;}
+        if (Resolve(row->second)) return OriginalProof{row->first,row->second.Base};
+        ++it;
+    }
+    return {};
+}
+
+void MarkOriginalProofSent(uint64_t token) noexcept
+{
+    std::scoped_lock lock(guard);
+    originalProofs.erase(token);
 }
 uint64_t RecordLocal(uint32_t handle,uint32_t count) noexcept
 {
@@ -311,7 +438,7 @@ void UpdateRecovery(uint64_t locationEpoch) noexcept
         std::vector<uint64_t> projections;
         {
             std::scoped_lock lock(guard);
-            if (pendingPickups.empty() && pendingProjections.empty()) return;
+            if (pendingPickups.empty() && pendingProjections.empty() && loadedOriginals.empty()) return;
             const auto now=std::chrono::steady_clock::now();
             if (now<nextPickupRetry) return;
             nextPickupRetry=now+std::chrono::milliseconds(250);
@@ -320,6 +447,7 @@ void UpdateRecovery(uint64_t locationEpoch) noexcept
             projections.reserve(pendingProjections.size());
             for (const auto& pending:pendingProjections) projections.push_back(pending.first);
         }
+        ResolveLoadedOriginals(true);
         for (const auto token:tokens) ApplyPendingPickup(token,true);
         for (const auto token:projections) ApplyProjection(token,locationEpoch);
     }
@@ -362,6 +490,9 @@ void Forget() noexcept
     drops.clear();
     pendingPickups.clear();
     pendingProjections.clear();
+    loadedOriginals.clear();
+    originalProofs.clear();
+    preparedEss=false;
     nextPickupRetry={};
 }
 }

@@ -65,6 +65,12 @@ public:
         const auto it=m_stacks.find(token);
         return it==m_stacks.end()?0:it->second.CreatorPlayer;
     }
+    std::optional<uint32_t> VerifyOriginal(uint64_t token,uint64_t character,Base item) const noexcept
+    {
+        const auto it=m_stacks.find(token);
+        if (it==m_stacks.end() || it->second.Creator!=character || it->second.Item!=item) return {};
+        return it->second.Remaining;
+    }
     std::vector<Status> Reconcile(const std::vector<uint64_t>& tokens) const
     {
         std::vector<Status> result;

@@ -85,6 +85,7 @@ private:
     void ResetEvidence() noexcept;
     void UpdateDropMotion() noexcept;
     bool SendDropMotion(uint64_t token,Actor& player,LiveDropMotion::Phase phase) noexcept;
+    void SendDropOriginalProof() noexcept;
     void QueueDropMotion(const NotifyInventoryChanges&) noexcept;
     void RenderDropMotion() noexcept;
     bool ApplyDropMotion(uint64_t token,const LiveDropMotion::Sample&) noexcept;

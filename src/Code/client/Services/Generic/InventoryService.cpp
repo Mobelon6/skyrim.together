@@ -77,9 +77,32 @@ void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
     LiveDropClient::UpdateRecovery(m_transport.GetLocationEpoch());
+    SendDropOriginalProof();
     UpdateDropMotion();
     RenderDropMotion();
     if (m_evidenceEnabled) ObserveInventory();
+}
+
+void InventoryService::SendDropOriginalProof() noexcept
+{
+    if (!m_transport.IsOnline() || !CampaignAccess::Automatic() || m_world.IsLoadingSave()) return;
+    const auto proof=LiveDropClient::PendingOriginalProof();
+    const auto* player=PlayerCharacter::Get();
+    if (!proof || !player) return;
+    RequestInventoryChanges request;
+    request.DropToken=proof->Token;
+    if (!m_world.GetModSystem().GetServerModId(proof->Base,request.Item.BaseId)) return;
+    auto view=m_world.view<FormIdComponent,LocalComponent>();
+    for (auto entity:view)
+    {
+        if (view.get<FormIdComponent>(entity).Id!=player->formID) continue;
+        const auto ownership=OwnershipSystem::GetOutgoingOwnership(m_world,entity,false);
+        if (!ownership) return;
+        request.ServerId=ownership->ServerId;
+        request.OwnershipEpoch=ownership->OwnershipEpoch;
+        if (m_transport.Send(request)) LiveDropClient::MarkOriginalProofSent(proof->Token);
+        return;
+    }
 }
 
 bool InventoryService::SendDropMotion(uint64_t token,Actor& player,LiveDropMotion::Phase phase) noexcept
@@ -600,6 +623,11 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     if (acMessage.Motion.State!=LiveDropMotion::Phase::None)
     {
         QueueDropMotion(acMessage);
+        return;
+    }
+    if (acMessage.DropToken && !acMessage.Drop && !acMessage.ServerId && !acMessage.OwnershipEpoch && !acMessage.Item.Count)
+    {
+        LiveDropClient::ApplyPickup(acMessage.DropToken,acMessage.DropRemaining);
         return;
     }
     // Ground references may remain visible after the picking actor leaves

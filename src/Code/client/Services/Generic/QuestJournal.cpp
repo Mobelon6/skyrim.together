@@ -290,9 +290,9 @@ bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& r
         }
         const auto secret=InstallationSecret(runtimeRoot);
         if (!secret) return false;
-        // Only reconcile handles retained in the same loaded world and
-        // character. No inferred identity after a different ESS load.
-        if (Automatic()&&campaignLink.Campaign==stamp.Campaign&&authRequested.Character==stamp.Character)
+        const bool sameWorld=Automatic()&&campaignLink.Campaign==stamp.Campaign&&authRequested.Character==stamp.Character;
+        const bool exactEss=state==SaveState::Valid&&LiveDropClient::PrepareLoadedOriginals(runtimeRoot,stamp,LoadedDigest());
+        if (sameWorld||exactEss)
         {
             request.DropTokens=LiveDropClient::KnownTokens();
             request.DropOriginalTokens=LiveDropClient::KnownOriginalTokens();
@@ -1073,6 +1073,7 @@ bool CampaignCheckpointClient::Queue(CampaignCheckpoint::Record r) noexcept
 void CampaignCheckpointClient::ForgetLoaded() noexcept
 {
     dragonLoadEpoch.fetch_add(1,std::memory_order_acq_rel);
+    LiveDropClient::Forget();
     std::lock_guard lock(checkpointLoadMutex);loadedDigest.clear();confirmedLoad=false;
 }
 void CampaignCheckpointClient::NoteLoadedFile(std::string digest) noexcept
@@ -1490,7 +1491,6 @@ void ResetQuestReplayForLoad()
     const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
     if (questObservedLoadEpoch==epoch) return;
     questObservedLoadEpoch=epoch;
-    LiveDropClient::Forget();
     if (campaignLink.Automatic()&&!CampaignAccess::Automatic())
         HomeEstateConstruction::DisableAutomaticSharedMode();
     repeatJoins.clear();

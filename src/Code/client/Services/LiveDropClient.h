@@ -1,11 +1,16 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 struct TESObjectREFR;
 namespace LiveDropHistory { struct Snapshot; }
 namespace LiveDropMotion { struct Sample; }
+namespace LiveDropEss { struct Original; }
+namespace CampaignIdentity { struct Stamp; }
+namespace CampaignCheckpoint { struct Record; }
 namespace LiveDropClient
 {
 // Both hooks observe actual native results; never defer the native action.
@@ -40,7 +45,15 @@ uint32_t SpawnProjection(const LiveDropHistory::Snapshot&) noexcept;
 void ReceiveSnapshot(uint64_t token,std::string_view payload,uint64_t locationEpoch) noexcept;
 void UpdateRecovery(uint64_t locationEpoch) noexcept;
 void ForgetPendingProjections() noexcept;
-// Same-world reconnect only: do not carry FF handles across an ESS load.
+bool InspectEssOriginal(uint64_t token,TESObjectREFR&,LiveDropEss::Original&) noexcept;
+std::vector<LiveDropEss::Original> CaptureEssOriginals() noexcept;
+void StoreEssOriginals(const std::filesystem::path&,const CampaignCheckpoint::Record&,
+    std::vector<LiveDropEss::Original>) noexcept;
+bool PrepareLoadedOriginals(const std::filesystem::path&,const CampaignIdentity::Stamp&,std::string_view digest) noexcept;
+struct OriginalProof {uint64_t Token{};uint32_t Base{};};
+std::optional<OriginalProof> PendingOriginalProof() noexcept;
+void MarkOriginalProofSent(uint64_t token) noexcept;
+// Reconnect retains live handles. Loading an exact ESS must resolve each original again.
 std::vector<uint64_t> KnownTokens();
 std::vector<uint64_t> KnownOriginalTokens();
 void Forget() noexcept;

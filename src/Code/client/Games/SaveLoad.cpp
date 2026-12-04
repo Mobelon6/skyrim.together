@@ -11,6 +11,8 @@
 #include <Services/CityHomeClient.h>
 #include <Services/Workbench.h>
 #include <Services/CampaignAccess.h>
+#include <Services/LiveDropClient.h>
+#include <LiveDropEss.h>
 #include <Utils.h>
 #include <Games/CampaignCheckpointFile.h>
 
@@ -159,6 +161,7 @@ struct CheckpointWrite
 {
     std::filesystem::path Path;
     std::string Before;
+    std::vector<LiveDropEss::Original> Originals;
     bool Entered{},Returned{},Invalid{};
 };
 thread_local CheckpointWrite* currentWrite{};
@@ -178,6 +181,7 @@ void HookSaveWorld(BGSSaveLoadManager* manager,uint64_t* data)
             if (!before) write->Invalid=true;
             else write->Before=std::move(*before);
         }
+        if (!write->Invalid) write->Originals=LiveDropClient::CaptureEssOriginals();
     }
     realSaveWorld(manager,data);
     if (write) write->Returned=true;
@@ -196,6 +200,7 @@ bool WriteWithCheckpoint(BGSSaveLoadManager* manager,int32_t device,uint32_t sta
         {
             record.Digest=std::move(*digest);
             queued=CampaignCheckpointClient::Queue(record);
+            if (queued) LiveDropClient::StoreEssOriginals(CampaignAccess::RuntimeRoot(),record,std::move(write.Originals));
         }
         else spdlog::warn("STM checkpoint skipped: ESS not changed or not readable after save");
     }

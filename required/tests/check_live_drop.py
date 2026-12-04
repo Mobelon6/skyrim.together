@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory() as work:
     code.write_text(r'''
 #include "LiveDropRegistry.h"
 #include "LiveDropHistory.h"
+#include "LiveDropEss.h"
 #include "Services/LiveDropClient.h"
 #include <cassert>
 #include <mutex>
@@ -26,10 +27,13 @@ struct ExtraDataList {
     // Pinned STR counts the extra-data nodes; unrelated metadata can exist.
     uint32_t GetCount() const {return 2;}
 };
+struct TESTCell {bool attached=true;bool IsAttached() const{return attached;}};
 struct TESObjectREFR {
     uint32_t formID=100,handle=30;BaseForm* baseForm{};
     bool deleted=false,disabled=false,skip=false;
     ExtraDataList extra;
+    TESTCell cell;
+    TESTCell* GetParentCellEx(){return &cell;}
     bool IsTemporary()const{return true;}
     bool IsDeleted()const{return deleted;}
     struct Handle {struct{uint32_t iBits;}handle;};
@@ -42,6 +46,13 @@ struct TESObjectREFR {
     ExtraDataList* GetExtraDataList(){return &extra;}
 };
 std::map<uint32_t,TESObjectREFR*> TESObjectREFR::refs;
+struct TESForm {
+    static TESObjectREFR* GetById(uint32_t form) {
+        for (const auto& entry:TESObjectREFR::refs) if (entry.second->formID==form) return entry.second;
+        return nullptr;
+    }
+};
+template<class T> T* Cast(TESObjectREFR* ref) {return ref;}
 struct World {
     bool loading=false,online=true;
     static bool Exists(){return true;}
@@ -51,13 +62,18 @@ struct World {
     bool IsLoadingSave(){return loading;}
 };
 namespace CampaignAccess{bool Automatic(){return true;}}
-namespace CampaignIdentity{uint64_t RandomId(){static uint64_t n=10;return ++n;}}
 namespace spdlog{template<class...T>void error(T...){ }template<class...T>void warn(T...){ }template<class...T>void info(T...){ }}
 struct ScopedInventoryOverride{ScopedInventoryOverride(){}~ScopedInventoryOverride(){}};
 namespace LiveDropClient {
     std::vector<uint32_t> projected;
     TESObjectREFR projection;
     BaseForm projectedBase;
+    bool InspectEssOriginal(uint64_t token,TESObjectREFR& ref,LiveDropEss::Original& original) noexcept {
+        if (ref.disabled || ref.deleted || ref.skip || !ref.baseForm) return false;
+        original={token,ref.formID,static_cast<uint32_t>(ref.extra.data.count),{"skyrim.esm",ref.baseForm->formID},
+                  {{"skyrim.esm",42},{},TradeProperties::Values{}.Encode()}};
+        return true;
+    }
     uint32_t SpawnProjection(const LiveDropHistory::Snapshot& snapshot) noexcept {
         projected.push_back(snapshot.Remaining);
         projection.formID=105;projection.handle=35;projection.baseForm=&projectedBase;
@@ -67,7 +83,7 @@ namespace LiveDropClient {
     }
 }
 '''+native+r'''
-int main(){
+int main(int,char** argv){
     using namespace LiveDropRegistry;
     State state;Base key{0,17},other{0,18};
     assert(!state.Drop(0,1,key,5)&&!state.Drop(2,0,key,5));
@@ -89,6 +105,8 @@ int main(){
     assert(a->Accepted+b->Accepted+late->Accepted==5);
     assert(!simultaneous.ClaimPickup(99,key,1)&&!simultaneous.ClaimPickup(20,other,1));
     assert(!simultaneous.Drop(20,1,key,5));
+    assert(simultaneous.VerifyOriginal(20,1,key)==0);
+    assert(!simultaneous.VerifyOriginal(20,2,key)&&!simultaneous.VerifyOriginal(20,1,other));
     const auto statuses=state.Reconcile({11,13,99});
     assert(statuses.size()==2&&statuses[0].Token==11&&statuses[0].Remaining==0);
     assert(statuses[1].Token==13&&statuses[1].Remaining==3);
@@ -226,11 +244,83 @@ int main(){
     assert(LiveDropClient::InspectStack(32,17,1).Result==LiveDropClient::StackCheck::State::WrongCount);
     World::Get().online=false;
     assert(!LiveDropClient::RecordLocal(32,1));
+
+    LiveDropClient::Forget();
+    World::Get().online=true;
+    TESObjectREFR saved,loaded;
+    saved.formID=0xff000123;saved.handle=67;saved.baseForm=&base;
+    TESObjectREFR::refs={{67,&saved}};
+    const auto originalToken=LiveDropClient::RecordLocal(67,5);
+    auto evidence=LiveDropClient::CaptureEssOriginals();
+    assert(originalToken&&evidence.size()==1&&evidence[0].Token==originalToken);
+    CampaignCheckpoint::Record checkpoint;
+    checkpoint.Save={71,5,{0,99}};checkpoint.Observed=checkpoint.Save.Applied;
+    checkpoint.Digest=std::string(64,'a');checkpoint.Cell={"skyrim.esm",42};
+    assert(checkpoint.Valid());
+    const std::filesystem::path root=argv[1];
+    LiveDropClient::StoreEssOriginals(root,checkpoint,evidence);
+    assert(LiveDropEss::Read(root,checkpoint.Save,checkpoint.Digest).size()==1);
+    auto different=checkpoint;
+    different.Digest=std::string(64,'b');
+    auto differentCharacter=checkpoint.Save;
+    differentCharacter.Character=8;
+    auto differentStamp=checkpoint.Save;
+    differentStamp.Applied.Tag=100;
+    assert(LiveDropEss::Read(root,differentCharacter,checkpoint.Digest).empty());
+    assert(LiveDropEss::Read(root,differentStamp,checkpoint.Digest).empty());
+    const auto interruptedDigest=std::string(64,'c');
+    const auto interrupted=LiveDropEss::Directory(root,checkpoint.Save,interruptedDigest);
+    assert(QuestJournalDisk::Store(interrupted,checkpoint.Save.Character,2,evidence.front().Encode()));
+    assert(LiveDropEss::Read(root,checkpoint.Save,interruptedDigest).empty());
+    assert(QuestJournalDisk::Store(interrupted,checkpoint.Save.Character,1,LiveDropEss::Prefix(checkpoint.Save)+"2"));
+    assert(LiveDropEss::Read(root,checkpoint.Save,interruptedDigest).empty());
+    saved.extra.data.count=4;
+    LiveDropClient::StoreEssOriginals(root,different,evidence);
+    assert(LiveDropEss::Read(root,checkpoint.Save,different.Digest).empty());
+
+    LiveDropClient::Forget();
+    loaded=saved;loaded.handle=68;loaded.extra.data.count=5;
+    TESObjectREFR::refs={{68,&loaded}};
+    assert(LiveDropClient::PrepareLoadedOriginals(root,checkpoint.Save,different.Digest));
+    assert(!LiveDropClient::Seen(originalToken));
+    LiveDropClient::Forget();
+    assert(LiveDropClient::PrepareLoadedOriginals(root,checkpoint.Save,checkpoint.Digest));
+    assert(LiveDropClient::Reference(originalToken)==&loaded&&!loaded.skip);
+    assert(LiveDropClient::KnownOriginalTokens()==std::vector<uint64_t>{originalToken});
+    assert(!LiveDropClient::PendingOriginalProof());
+
+    LiveDropClient::Forget();
+    TESObjectREFR::refs.clear();
+    assert(LiveDropClient::PrepareLoadedOriginals(root,checkpoint.Save,checkpoint.Digest));
+    assert(!LiveDropClient::Seen(originalToken));
+    loaded.extra.data.count=4;
+    TESObjectREFR::refs[68]=&loaded;
+    LiveDropClient::UpdateRecovery(9);
+    assert(!LiveDropClient::Seen(originalToken));
+    loaded.extra.data.count=5;
+    LiveDropClient::nextPickupRetry={}; // advance the mock update without sleeping
+    LiveDropClient::UpdateRecovery(9);
+    assert(!LiveDropClient::Seen(originalToken)); // a contradicted locator cannot become valid by matching later
+
+    LiveDropClient::Forget();
+    loaded.cell.attached=false;
+    assert(LiveDropClient::PrepareLoadedOriginals(root,checkpoint.Save,checkpoint.Digest));
+    assert(!LiveDropClient::Seen(originalToken));
+    loaded.cell.attached=true;
+    LiveDropClient::UpdateRecovery(9);
+    assert(LiveDropClient::PendingOriginalProof()->Token==originalToken);
+    assert(LiveDropClient::PendingOriginalProof()->Base==17);
+    LiveDropClient::ApplyPickup(originalToken,2);
+    assert(loaded.extra.data.count==2&&!saved.deleted);
+    LiveDropClient::MarkOriginalProofSent(originalToken);
+    assert(!LiveDropClient::PendingOriginalProof());
 }
 ''')
     exe=work/"test"
-    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I"+str(common),"-I"+str(root/"Code/client"),str(code),"-o",str(exe)],check=True)
-    subprocess.run([str(exe)],check=True)
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I"+str(common),"-I"+str(root/"Code/client"),
+                    str(code),str(common/"QuestJournalDisk.cpp"),str(common/"CampaignIdentity.cpp"),str(common/"CampaignJournal.cpp"),
+                    "-o",str(exe)],check=True)
+    subprocess.run([str(exe),str(work)],check=True)
 
 trade=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
 gate=trade[trade.index("bool HomePlacementClient::InterceptDrop("):trade.index("void HomePlacementClient::Update(")]
@@ -267,6 +357,14 @@ assert "InventoryService::ReconcileLiveDrops(*m_pWorld,*pPlayer," in game
 assert "acRequest->DropTokens,acRequest->DropOriginalTokens);" in game
 assert "if (acRequest->CampaignSave.Campaign==campaign->Campaign &&" in game
 print("PASS same-world reconnect known-token reconciliation (mock engine/static wiring)")
+save=(root/"Code/client/Games/SaveLoad.cpp").read_text()
+assert save.index("write->Originals=LiveDropClient::CaptureEssOriginals();") < save.index("realSaveWorld(manager,data);")
+assert "if (queued) LiveDropClient::StoreEssOriginals(" in save
+assert "LiveDropClient::PrepareLoadedOriginals(runtimeRoot,stamp,LoadedDigest())" in auth
+assert server.index("liveDrops.VerifyOriginal(message.DropToken") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
+assert "status.DropRemaining=*remaining;" in server
+assert "LiveDropClient::MarkOriginalProofSent(proof->Token)" in inventory
+print("PASS exact ESS originals: wrong save/stamp, changed count, new native handle, delayed cell attachment, proof without debit")
 
 for p in ("Actor.cpp","TESObjectREFR.cpp"):
     source=(root/"Code/client/Games/Skyrim"/p).read_text()
