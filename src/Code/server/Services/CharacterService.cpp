@@ -307,8 +307,8 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
         return;
     }
 
-    // Raw form teleport cannot distinguish two incarnations of the same NPC.
-    // Scoped actors keep their namespace until an explicit reassignment.
+    // Send the final pose to peers in the old area before granting a new
+    // simulator. The next simulator gets the updated snapshot on handoff.
     if (message.Reason == OwnershipReleaseReason::Relinquish && (message.WorldSpaceId || message.CellId) &&
         SpatialEpoch::Finite(message.Position.x, message.Position.y, message.Position.z) &&
         !view.get<CellIdComponent>(*it).HasExteriorEstate() &&
@@ -318,12 +318,14 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
         if (pFormIdComponent)
         {
             NotifyActorTeleport notify{};
+            notify.ServerId = message.ServerId;
+            notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
             notify.FormId = pFormIdComponent->Id;
             notify.WorldSpaceId = message.WorldSpaceId;
             notify.CellId = message.CellId;
             notify.Position = message.Position;
 
-            GameServer::Get()->SendToPlayers(notify, acMessage.pPlayer);
+            GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer);
         }
 
         auto& cellIdComponent = view.get<CellIdComponent>(*it);

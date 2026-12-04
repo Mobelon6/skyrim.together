@@ -169,5 +169,118 @@ print("PASS production ownership: leader default, follower owner, challenger, ex
 print("PASS placed leveled actor keeps its server ID and corpse state while unowned; reset requires the last simulator and epoch")
 client=(root.parent/"client/Services/Generic/CharacterService.cpp").read_text()
 teleport=client[client.index("void CharacterService::OnNotifyActorTeleport("):client.index("void CharacterService::OnPartyJoinedEvent(")]
-assert teleport.index("quest && quest->GetAliasedRef(0)==pActor")<teleport.index("MoveActor(pActor,")
-print("PASS follower hirer preference during fallback handoff and native alias teleport guard")
+server_release=source[source.index("void CharacterService::OnOwnershipTransferRequest("):
+                      source.index("void CharacterService::OnOwnershipTransferEvent(")]
+start=server_release.index("NotifyActorTeleport notify{};")
+send=server_release.index("SendToPlayersInRange(notify, cEntity, acMessage.pPlayer);",start)
+assert "notify.ServerId = message.ServerId;" in server_release[start:send]
+assert "notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;" in server_release[start:send]
+assert send<server_release.index("cellIdComponent.WorldSpaceId = message.WorldSpaceId;",send)
+
+messages=root.parent/"encoding/Messages"
+teleport_header="\n".join(line for line in (messages/"NotifyActorTeleport.h").read_text().splitlines()
+                          if not line.startswith(("#include", "#pragma")))
+teleport_codec=(messages/"NotifyActorTeleport.cpp").read_text().split("\n",1)[1]
+teleport_wire_fixture=r"""
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <type_traits>
+namespace TiltedPhoques {
+struct Buffer {
+    struct Writer { std::array<uint64_t,6> fields{}; unsigned count{}; };
+    struct Reader { Writer output; unsigned index{}; };
+};
+}
+namespace Serialization {
+void WriteVarInt(TiltedPhoques::Buffer::Writer& w,uint64_t value){w.fields.at(w.count++)=value;}
+uint64_t ReadVarInt(TiltedPhoques::Buffer::Reader& r){return r.output.fields.at(r.index++);}
+}
+enum ServerOpcode { kNotifyActorTeleport };
+struct ServerMessage {
+    explicit ServerMessage(ServerOpcode) {}
+    ServerOpcode GetOpcode() const { return kNotifyActorTeleport; }
+    virtual void SerializeRaw(TiltedPhoques::Buffer::Writer&) const noexcept {}
+    virtual void DeserializeRaw(TiltedPhoques::Buffer::Reader&) noexcept {}
+};
+struct Scalar {
+    uint32_t Value{};
+    void Serialize(TiltedPhoques::Buffer::Writer& w) const { Serialization::WriteVarInt(w,Value); }
+    void Deserialize(TiltedPhoques::Buffer::Reader& r){ Value=Serialization::ReadVarInt(r); }
+    bool operator==(const Scalar&)const=default;
+};
+struct GameId:Scalar {uint32_t ModId{};uint64_t LogFormat()const{return Value;}bool operator==(const GameId&)const=default;};
+using Vector3_NetQuantize=Scalar;
+"""
+teleport_runtime_fixture=r"""
+namespace spdlog {template<class...T>void info(T...){}}
+namespace HomeScope {bool Private(uint32_t mod){return mod!=0;}}
+namespace HomeInstance {bool PrivateCell(uint32_t cell){return cell==6;}bool ProjectionForm(uint32_t cell){return cell==7;}}
+struct TESObjectCELL {uint32_t formID{};};
+struct TESForm {
+    virtual ~TESForm()=default;
+    static TESForm* GetById(uint32_t id);
+    uint32_t formID=17;
+};
+struct Actor:TESForm { TESObjectCELL* GetParentCellEx(){return &cell;} TESObjectCELL cell; } npc;
+struct TESQuest:TESForm { Actor* follower{}; Actor* GetAliasedRef(unsigned){return follower;} } quest;
+TESForm* TESForm::GetById(uint32_t id){return id==17?static_cast<TESForm*>(&npc):id==0x750BA?&quest:nullptr;}
+template<class T>T* Cast(TESForm* p){return dynamic_cast<T*>(p);}
+struct LocalComponent {};
+struct RemoteComponent {uint32_t OwnershipEpoch{4},CachedRefId{17};};
+struct FormIdComponent {uint32_t Id{17};};
+struct World {
+    bool local{},compatible{true};
+    RemoteComponent remote;
+    FormIdComponent form;
+    template<class T>bool any_of(unsigned){return local;}
+    template<class T>const T* try_get(unsigned){
+        if constexpr(std::is_same_v<T,RemoteComponent>)return &remote;
+        else return &form;
+    }
+    World& GetModSystem(){return *this;}
+    uint32_t GetGameId(const GameId& id){return id.Value;}
+};
+namespace Utils {std::optional<unsigned> FindEntityByServerId(uint32_t id){return id==42?std::optional<unsigned>(1):std::nullopt;}}
+bool AcceptHomeSpawn(World& world,const GameId&,const GameId&){return world.compatible;}
+struct CharacterService {
+    World m_world;
+    unsigned moves{};
+    void MoveActor(Actor* actor,const GameId&,const GameId&,const Vector3_NetQuantize&){assert(actor==&npc);++moves;}
+    void OnNotifyActorTeleport(const NotifyActorTeleport&) noexcept;
+};
+"""
+teleport_cases=r"""
+int main(){
+    NotifyActorTeleport message;
+    message.ServerId=42;message.OwnershipEpoch=4;message.FormId.Value=17;
+    message.CellId.Value=6;message.WorldSpaceId.Value=9;message.Position.Value=18;
+    TiltedPhoques::Buffer::Writer writer;
+    message.SerializeRaw(writer);
+    TiltedPhoques::Buffer::Reader reader{writer};
+    NotifyActorTeleport decoded;decoded.DeserializeRaw(reader);
+    assert(decoded==message && reader.index==6);
+
+    CharacterService service;
+    service.OnNotifyActorTeleport(decoded);assert(service.moves==1);
+    decoded.ServerId=41;service.OnNotifyActorTeleport(decoded);decoded.ServerId=42;
+    decoded.OwnershipEpoch=3;service.OnNotifyActorTeleport(decoded);
+    decoded.OwnershipEpoch=0;service.OnNotifyActorTeleport(decoded);decoded.OwnershipEpoch=4;
+    service.m_world.local=true;service.OnNotifyActorTeleport(decoded);service.m_world.local=false;
+    decoded.FormId.Value=18;service.OnNotifyActorTeleport(decoded);decoded.FormId.Value=17;
+    service.m_world.remote.CachedRefId=16;service.OnNotifyActorTeleport(decoded);service.m_world.remote.CachedRefId=17;
+    quest.follower=&npc;service.OnNotifyActorTeleport(decoded);quest.follower=nullptr;
+    decoded.CellId.ModId=1;service.OnNotifyActorTeleport(decoded);decoded.CellId.ModId=0;
+    npc.cell.formID=7;service.OnNotifyActorTeleport(decoded);npc.cell.formID=0;
+    service.m_world.compatible=false;service.OnNotifyActorTeleport(decoded);
+    assert(service.moves==1);
+}
+"""
+with tempfile.TemporaryDirectory() as temp:
+    binary=Path(temp,"teleport")
+    subprocess.run(["g++","-std=c++20","-x","c++","-","-o",binary],
+                   input=teleport_wire_fixture+teleport_header+teleport_codec+
+                   teleport_runtime_fixture+teleport+teleport_cases,text=True,check=True)
+    subprocess.run([binary],check=True)
+print("PASS relinquish relocation is scoped to the current replica, preserves follower and room guards, and round-trips both identity fields")

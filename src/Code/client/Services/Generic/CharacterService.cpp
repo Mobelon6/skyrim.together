@@ -1611,15 +1611,19 @@ void CharacterService::OnNotifySubtitle(const NotifySubtitle& acMessage) noexcep
 
 void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessage) noexcept
 {
-    auto& modSystem = m_world.GetModSystem();
+    if (!acMessage.OwnershipEpoch) return;
+    const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
+    if (!entity || m_world.any_of<LocalComponent>(*entity)) return;
 
-    const uint32_t cActorId = World::Get().GetModSystem().GetGameId(acMessage.FormId);
-    Actor* pActor = Cast<Actor>(TESForm::GetById(cActorId));
-    if (!pActor)
-    {
-        spdlog::error(__FUNCTION__ ": failed to retrieve actor to teleport.");
+    const auto* replica = m_world.try_get<RemoteComponent>(*entity);
+    const auto* form = m_world.try_get<FormIdComponent>(*entity);
+    if (!replica || replica->OwnershipEpoch != acMessage.OwnershipEpoch ||
+        !form || form->Id != replica->CachedRefId ||
+        form->Id != m_world.GetModSystem().GetGameId(acMessage.FormId))
         return;
-    }
+
+    auto* pActor = Cast<Actor>(TESForm::GetById(form->Id));
+    if (!pActor) return;
 
     // This notification describes a previous simulator's relinquished
     // reference, not a native teleport requested by the follower's hirer.
@@ -1629,12 +1633,14 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
         quest && quest->GetAliasedRef(0)==pActor)
         return;
 
-    if (HomeScope::Private(acMessage.CellId.ModId)) return;
+    if (HomeScope::Private(acMessage.CellId.ModId) || !AcceptHomeSpawn(m_world, acMessage.CellId, acMessage.WorldSpaceId)) return;
     if (const auto* cell=pActor->GetParentCellEx();cell &&
         (HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID))) return;
     MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
 
-    spdlog::info("Successfully teleported actor, form id: {:X}, world space: {:X}, cell: {:X}, position: ({}, {}, {})", pActor->formID, acMessage.WorldSpaceId.BaseId, acMessage.CellId.BaseId, acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
+    spdlog::info("Requested relocation of actor {:X}, epoch {}, form {:X}, world {:X}, cell {:X}",
+        acMessage.ServerId, acMessage.OwnershipEpoch, pActor->formID, acMessage.WorldSpaceId.LogFormat(),
+        acMessage.CellId.LogFormat());
 }
 
 void CharacterService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
