@@ -142,11 +142,17 @@ static bool LocalPhysicalActivation(const TESObjectREFR* object)
     }
 }
 
-void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
+void ObjectService::ResetWorldTracking() noexcept
 {
     m_pendingEstateDoors.clear();
+    m_localEstateDoors.clear();
     m_estateDoorCell = 0;
     m_estateDoorRetryAt = {};
+}
+
+void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
+{
+    ResetWorldTracking();
 
     // Server object IDs are connection-scoped. Remove the entire entities
     // rather than leaving doors/containers in the actor discovery view.
@@ -162,7 +168,11 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
     TESObjectCELL* pCell = pPlayer?pPlayer->parentCell:nullptr;
-    if (!pCell || pCell->formID != m_estateDoorCell) m_pendingEstateDoors.clear();
+    if (!pCell || pCell->formID != m_estateDoorCell)
+    {
+        ResetWorldTracking();
+        m_estateDoorCell = pCell ? pCell->formID : 0;
+    }
     if (!pCell) return;
 
     if (HomeInstance::ManagedCell(pCell->formID)) return;
@@ -335,13 +345,9 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     if (!m_transport.IsConnected()) return;
     if (SharedEstateDoor(acEvent.pObject) && acEvent.pActivator==PlayerCharacter::Get())
     {
-        const auto after=DoorResult(acEvent.PostActivationOpenState);
-        if (!after || after==DoorResult(acEvent.PreActivationOpenState)) return;
-        ActivateRequest request{};
-        if (!m_world.GetModSystem().GetServerModId(acEvent.pObject->formID,request.Id) ||
-            !m_world.GetModSystem().GetServerModId(acEvent.pObject->GetParentCellEx()->formID,request.CellId)) return;
-        request.PreActivationOpenState=after;
-        m_transport.Send(request);
+        if (acEvent.ObservedEstateActivation)
+            ObserveEstateDoor(*acEvent.pObject, DoorResult(acEvent.PreActivationOpenState),
+                DoorResult(acEvent.PostActivationOpenState));
         return;
     }
 
@@ -402,6 +408,28 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     m_transport.Send(request);
 }
 
+void ObjectService::ObserveEstateDoor(TESObjectREFR& door, uint8_t before, uint8_t after) noexcept
+{
+    if (!before || m_world.IsLoadingSave()) return;
+    const auto cell = door.GetParentCellEx()->formID;
+    if (m_estateDoorCell != cell)
+    {
+        ResetWorldTracking();
+        m_estateDoorCell = cell;
+    }
+
+    if (after && after != before)
+    {
+        m_localEstateDoors.erase(door.formID);
+        PublishEstateDoor(door, after);
+        return;
+    }
+
+    // Native activation succeeded, but may start its animation on a later frame.
+    m_localEstateDoors.insert_or_assign(door.formID, EstateDoorObservation{
+        before, std::chrono::steady_clock::now() + std::chrono::seconds(1)});
+}
+
 void ObjectService::QueueEstateDoor(uint32_t form, uint8_t state) noexcept
 {
     auto* player = PlayerCharacter::Get();
@@ -409,31 +437,70 @@ void ObjectService::QueueEstateDoor(uint32_t form, uint8_t state) noexcept
     if (!form || !cell || cell->worldspace || !m_transport.IsConnected() || m_world.IsLoadingSave()) return;
     if (m_estateDoorCell != cell->formID)
     {
-        m_pendingEstateDoors.clear();
+        ResetWorldTracking();
         m_estateDoorCell = cell->formID;
     }
     m_pendingEstateDoors.insert_or_assign(form, state);
     m_estateDoorRetryAt = {};
 }
 
+void ObjectService::PublishEstateDoor(TESObjectREFR& door, uint8_t state) noexcept
+{
+    ActivateRequest request{};
+    auto& mods = m_world.GetModSystem();
+    if (!mods.GetServerModId(door.formID, request.Id) ||
+        !mods.GetServerModId(door.GetParentCellEx()->formID, request.CellId)) return;
+    request.PreActivationOpenState = state;
+    if (m_transport.Send(request))
+        m_pendingEstateDoors.erase(door.formID);
+}
+
 void ObjectService::OnUpdate(const UpdateEvent&) noexcept
 {
-    if (m_pendingEstateDoors.empty()) return;
+    if (m_pendingEstateDoors.empty() && m_localEstateDoors.empty()) return;
     auto* player = PlayerCharacter::Get();
     const auto* cell = player ? player->GetParentCellEx() : nullptr;
     if (!cell || cell->formID != m_estateDoorCell || m_world.IsLoadingSave() || !m_transport.IsConnected())
     {
-        m_pendingEstateDoors.clear();
+        ResetWorldTracking();
         return;
     }
 
     auto now = std::chrono::steady_clock::now();
+    const bool attached = HomeInstance::SharedEstateInterior(cell->formID) && cell->IsAttached();
+    for (auto it = m_localEstateDoors.begin(); it != m_localEstateDoors.end();)
+    {
+        if (now >= it->second.Expires)
+        {
+            it = m_localEstateDoors.erase(it);
+            continue;
+        }
+        auto* door = attached ? Cast<TESObjectREFR>(TESForm::GetById(it->first)) : nullptr;
+        if (door && door->GetNiNode() && SharedEstateDoor(door))
+        {
+            const auto actual = DoorResult(door->GetOpenState());
+            if (actual && actual != it->second.Before)
+            {
+                PublishEstateDoor(*door, actual);
+                it = m_localEstateDoors.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+
+    if (m_pendingEstateDoors.empty() || !attached) return;
     if (now < m_estateDoorRetryAt) return;
     m_estateDoorRetryAt = now + std::chrono::milliseconds(250);
-    if (!HomeInstance::SharedEstateInterior(cell->formID) || !cell->IsAttached()) return;
 
     for (auto it = m_pendingEstateDoors.begin(); it != m_pendingEstateDoors.end();)
     {
+        // A remote SetOpen must never be reported as a result of a local activation.
+        if (m_localEstateDoors.contains(it->first))
+        {
+            ++it;
+            continue;
+        }
         auto* door = Cast<TESObjectREFR>(TESForm::GetById(it->first));
         if (!door || !door->GetNiNode())
         {

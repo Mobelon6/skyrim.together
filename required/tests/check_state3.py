@@ -1227,10 +1227,11 @@ int main(){
 # Native-first acceptance: execute the real ordinary STR object handlers,
 # not a second implementation of locks, doors, or personal jail stashes.
 objects = 'client/Services/Generic/ObjectService.cpp'
-stash = extract(objects, 'Set<const TESObjectREFR*> GetPlayerStashContainers()', 'void ObjectService::OnDisconnected(')
+stash = extract(objects, 'Set<const TESObjectREFR*> GetPlayerStashContainers()', 'void ObjectService::ResetWorldTracking(')
+reset_doors = extract(objects, 'void ObjectService::ResetWorldTracking(', 'void ObjectService::OnDisconnected(')
 door_result=extract(objects,'static uint8_t DoorResult(', 'void ObjectService::OnActivate(')
 wire_door=(code/'encoding/Structs/EstateDoor.h').read_text().replace('#pragma once','')
-activate = extract(objects, 'void ObjectService::QueueEstateDoor(', 'void ObjectService::OnLockChange(')
+activate = extract(objects, 'void ObjectService::ObserveEstateDoor(', 'void ObjectService::OnLockChange(')
 lock = extract(objects, 'void ObjectService::OnLockChangeNotify(', 'void ObjectService::OnScriptAnimationEvent(')
 run('campaign physical doors, locks and activators stay local; legacy STR and confiscated inventory unchanged', headers+'''
 template<class T> using Set=std::set<T>;
@@ -1270,7 +1271,10 @@ namespace CampaignAccess{auto mode=CampaignReplication::Link::Mode::Disabled;aut
 namespace HomeInstance{bool ManagedCell(uint32_t id){return id==99;}bool SharedEstateInterior(uint32_t id){return id==11;}}
 namespace Workbench{bool owned=false,ordinary=false;bool Owns(const TESObjectREFR*){return owned;}bool OrdinaryRoute(const TESObjectREFR*){return ordinary;}}
 struct World{
- struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}} mods;
+ struct ModSystem{
+  uint32_t GetGameId(uint32_t id){return id;}
+  bool GetServerModId(uint32_t id,uint32_t& result){result=id;return id!=0;}
+ } mods;
  static World& Get(){static World w;return w;}
  ModSystem& GetModSystem(){return mods;}
  bool loading=false; bool IsLoadingSave() const {return loading;}
@@ -1283,20 +1287,30 @@ template<class Ret,class Obj,class Arg>struct PapyrusFunction{
  const void* fn;void operator()(Obj* o,Arg open){o->state=open?Obj::kOpen:Obj::kClosed;++o->sets;}
 };
 struct NotifyActivate{uint32_t Id,ActivatorId;int PreActivationOpenState;};
+struct ActivateRequest{uint32_t Id,CellId;uint8_t PreActivationOpenState;};
 struct NotifyLockChange{uint32_t Id;bool IsLocked;int LockLevel;};
 struct UpdateEvent{};
 struct ObjectService{
  World& m_world=World::Get();
- struct Transport{bool IsConnected() const {return true;}} m_transport;
+ struct Transport{
+  std::vector<ActivateRequest> sent;
+  bool IsConnected() const {return true;}
+  bool Send(const ActivateRequest& request){sent.push_back(request);return true;}
+ } m_transport;
  uint32_t m_estateDoorCell{};
  std::map<uint32_t,uint8_t> m_pendingEstateDoors;
+ struct EstateDoorObservation{uint8_t Before;std::chrono::steady_clock::time_point Expires;};
+ std::map<uint32_t,EstateDoorObservation> m_localEstateDoors;
  std::chrono::steady_clock::time_point m_estateDoorRetryAt{};
  void OnActivateNotify(const NotifyActivate&) noexcept;
  void OnLockChangeNotify(const NotifyLockChange&) noexcept;
  void QueueEstateDoor(uint32_t,uint8_t) noexcept;
+ void ObserveEstateDoor(TESObjectREFR&,uint8_t,uint8_t) noexcept;
+ void PublishEstateDoor(TESObjectREFR&,uint8_t) noexcept;
+ void ResetWorldTracking() noexcept;
  void OnUpdate(const UpdateEvent&) noexcept;
 };
-'''+wire_door+stash+door_result+activate+lock+'''
+'''+wire_door+stash+door_result+reset_doors+activate+lock+'''
 int main(){
  TESFaction faction{{&stashA,&stashB}};
  ModManager::Get()->factions={nullptr,&faction};
@@ -1368,7 +1382,22 @@ int main(){
  door.cell.formID=11;
  svc.OnActivateNotify({1,0,EstateDoor::Open});World::Get().loading=true;retry();
  assert(door.sets==2&&svc.m_pendingEstateDoors.empty());
- World::Get().loading=false;door.cell.formID=10;
+ World::Get().loading=false;
+ door.formID=1;door.state=TESObjectREFR::kClosed;
+ svc.ObserveEstateDoor(door,EstateDoor::Closed,EstateDoor::Closed);
+ svc.OnActivateNotify({1,0,EstateDoor::Open});retry();
+ assert(svc.m_transport.sent.empty()&&door.sets==2); // peer state cannot be mistaken for our activation
+ door.state=TESObjectREFR::kOpening;retry();
+ assert(svc.m_localEstateDoors.empty()&&svc.m_pendingEstateDoors.empty()&&door.sets==2);
+ assert(svc.m_transport.sent.size()==1&&svc.m_transport.sent[0].Id==1&&svc.m_transport.sent[0].CellId==11&&
+        svc.m_transport.sent[0].PreActivationOpenState==EstateDoor::Open);
+ door.state=TESObjectREFR::kOpen;
+ svc.ObserveEstateDoor(door,EstateDoor::Open,0);
+ svc.m_localEstateDoors.at(1).Expires={};
+ retry();assert(svc.m_transport.sent.size()==1&&svc.m_localEstateDoors.empty());
+ svc.ObserveEstateDoor(door,EstateDoor::Open,0);
+ svc.ResetWorldTracking();door.state=TESObjectREFR::kClosed;retry();assert(svc.m_transport.sent.size()==1);
+ door.cell.formID=10;
  CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
  door.base.formType=FormType::Door;
  assert(!LocalPhysicalActivation(&door));
@@ -1468,6 +1497,57 @@ int main(){
  a.party=0;svc.OnWeatherChange({&a,{{0,43}}});assert(game->weatherRelays==1&&world.party.CachedWeather==(GameId{0,42}));
  a.party=1;CharacterService cs;cs.OnSyncExperienceRequest({&a,{10.f}});assert(game->xpRelays==0);
  bEnableXpSync=true;cs.OnSyncExperienceRequest({&a,{10.f}});assert(game->xpRelays==1&&game->xp==10.f&&game->sender==&a&&game->group==1);
+}
+''')
+
+client_actors = 'client/Services/Generic/CharacterService.cpp'
+placed_replica = extract(client_actors, 'Actor* ReadyPlacedReplica(', 'void ReleaseLeveledDisable(')
+cell_spawns = extract(client_actors, 'void CharacterService::RunPendingCellSpawns(', 'void CharacterService::RunSpawnUpdates(')
+run('placed NPC snapshots wait for both the cell and the native reference', headers+'''
+template<class T>using Vector=std::vector<T>;
+using GameId=uint32_t;
+struct Actor{
+ bool loading=true;
+ bool IsStillLoading() const{return loading;}
+} npc;
+Actor* registered=nullptr;
+struct TESForm{static Actor* GetById(uint32_t id){return id==3?registered:nullptr;}};
+template<class T>T* Cast(Actor* actor){return static_cast<T*>(actor);}
+struct World{
+ uint64_t tick=0;
+ bool attached=false,allowed=true;
+ uint64_t GetTick()const{return tick;}
+ struct Mods{uint32_t GetGameId(uint32_t id){return id;}} mods;
+ Mods& GetModSystem(){return mods;}
+};
+bool AcceptHomeSpawn(World& world,GameId){return world.allowed;}
+bool ReplicaCell(World& world,GameId,int){return world.attached;}
+struct CharacterSpawnRequest{GameId CellId,FormId; int Position;};
+struct CharacterService{
+ World& m_world;
+ struct Pending{CharacterSpawnRequest Request;uint64_t Expires;};
+ mutable std::map<uint32_t,Pending> m_pendingCellSpawns;
+ mutable std::vector<GameId> spawned;
+ void OnCharacterSpawn(const CharacterSpawnRequest& request)const {spawned.push_back(request.FormId);}
+ void RunPendingCellSpawns()const noexcept;
+};
+'''+placed_replica+cell_spawns+'''
+int main(){
+ World world;
+ CharacterService service{world,{{1,{{10,3,0},5000}}},{}};
+ service.RunPendingCellSpawns();assert(service.spawned.empty());
+ world.attached=true;service.RunPendingCellSpawns();assert(service.spawned.empty());
+ registered=&npc;service.RunPendingCellSpawns();assert(service.spawned.empty());
+ npc.loading=false;service.RunPendingCellSpawns();service.RunPendingCellSpawns();
+ assert(service.spawned==std::vector<GameId>{3}&&service.m_pendingCellSpawns.empty());
+ service.m_pendingCellSpawns.emplace(2,CharacterService::Pending{{10,0,0},5000});
+ service.RunPendingCellSpawns();assert(service.spawned.size()==2&&service.spawned.back()==0);
+ service.m_pendingCellSpawns.emplace(3,CharacterService::Pending{{10,3,0},5000});
+ world.allowed=false;service.RunPendingCellSpawns();
+ assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
+ service.m_pendingCellSpawns.emplace(4,CharacterService::Pending{{10,3,0},5000});
+ world.allowed=true;world.tick=5000;service.RunPendingCellSpawns();
+ assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
 }
 ''')
 

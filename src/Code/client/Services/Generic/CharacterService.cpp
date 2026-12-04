@@ -107,6 +107,13 @@ TESObjectCELL* ReplicaCell(World& world,const GameId& id,const glm::vec3& positi
     return cell && cell->IsAttached()?cell:nullptr;
 }
 
+Actor* ReadyPlacedReplica(World& world, const GameId& form) noexcept
+{
+    const auto id = world.GetModSystem().GetGameId(form);
+    auto* actor = id ? Cast<Actor>(TESForm::GetById(id)) : nullptr;
+    return actor && !actor->IsStillLoading() ? actor : nullptr;
+}
+
 void ReleaseLeveledDisable(Actor& aActor) noexcept
 {
     using Stage = ActorExtension::ReconciliationStage;
@@ -676,13 +683,11 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             return;
         }
 
-        auto* const pForm = TESForm::GetById(cActorId);
-        pActor = Cast<Actor>(pForm);
-
+        pActor = ReadyPlacedReplica(m_world, acMessage.FormId);
         if (!pActor)
         {
-            spdlog::error("Failed to retrieve Actor {:X}, it will not be spawned, possibly missing mod", cActorId);
-            spdlog::error("\tForm : {:X}", pForm ? pForm->formID : 0);
+            // A cell can be attached before its placed reference has finished loading.
+            m_pendingCellSpawns.insert_or_assign(acMessage.ServerId, PendingCellSpawn{acMessage, m_world.GetTick() + 5000});
             return;
         }
 
@@ -690,13 +695,6 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         if ((actorCell && HomeInstance::ProjectionForm(actorCell->formID)) ||
             (HomeScope::Private(acMessage.CellId.ModId) && actorCell!=CurrentActorCell()) ||
             (actorCell && HomeInstance::PrivateCell(actorCell->formID) && !HomeInstance::Tagged(acMessage.CellId.ModId))) return;
-        // Moving an uninitialized reference crashes (e.g. null race); discovery will request its assignment once it loads
-        if (pActor->IsStillLoading())
-        {
-            spdlog::info("Skipped spawn for actor {:X} because it is still loading, server id: {:X}", cActorId, acMessage.ServerId);
-            return;
-        }
-
         const auto view = m_world.view<FormIdComponent>();
         const auto itor = std::find_if(std::begin(view), std::end(view), [cActorId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == cActorId; });
 
@@ -2331,27 +2329,36 @@ void CharacterService::RunFactionsUpdates() const noexcept
         m_transport.Send(message);
 }
 
-void CharacterService::RunSpawnUpdates() const noexcept
+void CharacterService::RunPendingCellSpawns() const noexcept
 {
-    const auto now=m_world.GetTick();
-    std::erase_if(m_replicaRequests,[now](const auto& entry){return now>=entry.second;});
+    const auto now = m_world.GetTick();
+    Vector<CharacterSpawnRequest> ready;
     for (auto it=m_pendingCellSpawns.begin();it!=m_pendingCellSpawns.end();)
     {
         const auto& pending=it->second;
-        if (m_world.GetTick()>=pending.Expires || !AcceptHomeSpawn(m_world,pending.Request.CellId))
+        if (now>=pending.Expires || !AcceptHomeSpawn(m_world,pending.Request.CellId))
         {
             it=m_pendingCellSpawns.erase(it);
             continue;
         }
-        if (!ReplicaCell(m_world,pending.Request.CellId,pending.Request.Position))
+        if (!ReplicaCell(m_world,pending.Request.CellId,pending.Request.Position) ||
+            (pending.Request.FormId && !ReadyPlacedReplica(m_world, pending.Request.FormId)))
         {
             ++it;
             continue;
         }
-        const auto spawn=std::move(it->second.Request);
+        ready.push_back(pending.Request);
         it=m_pendingCellSpawns.erase(it);
-        OnCharacterSpawn(spawn);
     }
+    for (const auto& spawn : ready)
+        OnCharacterSpawn(spawn);
+}
+
+void CharacterService::RunSpawnUpdates() const noexcept
+{
+    const auto now=m_world.GetTick();
+    std::erase_if(m_replicaRequests,[now](const auto& entry){return now>=entry.second;});
+    RunPendingCellSpawns();
 
     auto invisibleView = m_world.view<RemoteComponent, InterpolationComponent, RemoteAnimationComponent, WaitingFor3D>(entt::exclude<FormIdComponent>);
     Vector<entt::entity> entities(invisibleView.begin(), invisibleView.end());

@@ -30,4 +30,5 @@ struct ActivateEvent
     TESObjectREFR::OpenState PreActivationOpenState;
     bool ActivateFlag;
     TESObjectREFR::OpenState PostActivationOpenState{TESObjectREFR::kNone};
+    bool ObservedEstateActivation{};
 };

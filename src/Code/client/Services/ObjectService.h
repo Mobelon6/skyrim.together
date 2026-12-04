@@ -19,6 +19,7 @@ struct CellChangeEvent;
 struct ScriptAnimationEvent;
 struct AssignObjectsResponse;
 struct NotifyScriptAnimation;
+struct TESObjectREFR;
 
 /**
  * @brief Handles objects in the environment.
@@ -27,11 +28,14 @@ class ObjectService final : public BSTEventSink<TESActivateEvent>, public BSTEve
 {
 public:
     ObjectService(World&, entt::dispatcher&, TransportService&);
+    void ResetWorldTracking() noexcept;
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;
     void OnUpdate(const UpdateEvent&) noexcept;
+    void ObserveEstateDoor(TESObjectREFR& door, uint8_t before, uint8_t after) noexcept;
     void QueueEstateDoor(uint32_t form, uint8_t state) noexcept;
+    void PublishEstateDoor(TESObjectREFR& door, uint8_t state) noexcept;
     void OnCellChange(const CellChangeEvent&) noexcept;
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     void OnActivate(const ActivateEvent&) noexcept;
@@ -51,6 +55,12 @@ private:
 
     uint32_t m_estateDoorCell{};
     std::map<uint32_t, uint8_t> m_pendingEstateDoors;
+    struct EstateDoorObservation
+    {
+        uint8_t Before;
+        std::chrono::steady_clock::time_point Expires;
+    };
+    std::map<uint32_t, EstateDoorObservation> m_localEstateDoors;
     std::chrono::steady_clock::time_point m_estateDoorRetryAt{};
 
     entt::scoped_connection m_disconnectedConnection;

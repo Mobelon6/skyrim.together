@@ -147,6 +147,7 @@ void World::ResetWorldTracking() noexcept
     clear();
     ctx().at<DiscoveryService>().ResetWorldTracking();
     ctx().at<CharacterService>().ResetWorldTracking();
+    ctx().at<ObjectService>().ResetWorldTracking();
     ctx().at<InventoryService>().ResetDropMotion();
     ctx().at<MagicService>().ResetWorldTracking();
     ctx().at<PlayerService>().ResetWorldTracking();

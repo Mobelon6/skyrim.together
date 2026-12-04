@@ -1146,6 +1146,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
                 const auto result=TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
                 if (result)
                 {
+                    event.ObservedEstateActivation = true;
                     event.PostActivationOpenState=apThis->GetOpenState();
                     World::Get().GetRunner().Trigger(event);
                 }
