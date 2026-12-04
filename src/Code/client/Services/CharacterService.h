@@ -2,6 +2,7 @@
 #include "Structs/Inventory.h"
 #include "Structs/ActorData.h"
 #include <Messages/CharacterSpawnRequest.h>
+#include <Messages/NotifyOwnershipTransfer.h>
 #include <map>
 
 struct ActorAddedEvent;
@@ -18,7 +19,6 @@ struct NotifyActionEvents;
 struct NotifyInventoryChanges;
 struct NotifyFactionsChanges;
 struct NotifyRemoveCharacter;
-struct NotifyOwnershipTransfer;
 struct SpellCastEvent;
 struct NotifySpellCast;
 struct InterruptCastEvent;
@@ -63,6 +63,7 @@ struct CharacterService
         m_pendingLeveledConforms.clear();
         m_placedSimulations.clear();
         m_pendingCellSpawns.clear();
+        m_pendingOwnershipGrants.clear();
         m_replicaRequests.clear();
         m_cachedExperience=0.f;
     }
@@ -110,6 +111,9 @@ private:
     void CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
     void DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept;
     void DeclineOwnership(uint32_t aServerId, uint32_t aOwnershipEpoch) const noexcept;
+    bool DeferOwnershipGrant(const NotifyOwnershipTransfer&, CharacterSpawnRequest&) noexcept;
+    void AdoptOwnership(entt::entity, Actor&, const NotifyOwnershipTransfer&) noexcept;
+    void RunPendingOwnershipGrants() noexcept;
     void ReconcileActorData(entt::entity aEntity, Actor* apActor, uint32_t aOwnershipEpoch, const ActorData& acActorData, bool aApplyInventory, bool aIsLocalOwner) noexcept;
 
     Actor* CreateCharacterForEntity(entt::entity aEntity) const noexcept;
@@ -171,6 +175,14 @@ private:
         uint64_t Expires{};
     };
     mutable Map<uint32_t,PendingCellSpawn> m_pendingCellSpawns;
+    struct PendingOwnershipGrant
+    {
+        NotifyOwnershipTransfer Message;
+        GameId CellId, WorldSpaceId;
+        glm::vec3 Position;
+        uint64_t Expires;
+    };
+    mutable std::map<uint32_t, PendingOwnershipGrant> m_pendingOwnershipGrants;
     mutable std::map<uint32_t,uint64_t> m_replicaRequests;
 
     entt::scoped_connection m_referenceAddedConnection;

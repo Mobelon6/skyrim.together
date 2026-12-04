@@ -1091,6 +1091,16 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         return true;
 
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
+    if ((aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable) &&
+        !view.get<CharacterComponent>(*it).IsPlayer())
+    {
+        // The next simulator can still be entering the cell. Send the actor
+        // description before giving it the new epoch on the reliable stream.
+        CharacterSpawnRequest snapshot{};
+        Serialize(m_world, aEntity, &snapshot);
+        apPlayer->Send(snapshot);
+    }
+
     const uint32_t oldEpoch = ownerComponent.OwnershipEpoch;
     uint32_t newEpoch = oldEpoch + 1;
     if (newEpoch == 0)

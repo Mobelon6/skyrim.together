@@ -273,7 +273,8 @@ bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t a
     }
 
     const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(aEntity);
-    if (!pRemoteComponent || pRemoteComponent->Id != aServerId || pRemoteComponent->OwnershipEpoch == 0)
+    if (!pRemoteComponent || pRemoteComponent->Id != aServerId || pRemoteComponent->OwnershipEpoch == 0 ||
+        m_pendingOwnershipGrants.contains(aServerId))
         return false;
 
     RequestOwnershipClaim request;
@@ -372,6 +373,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunLocalUpdates();
     RunFactionsUpdates();
     RunRemoteUpdates();
+    RunPendingOwnershipGrants();
     RunExperienceUpdates();
     ApplyCachedWeaponDraws(acUpdateEvent);
 }
@@ -402,6 +404,7 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) const noexcept
 {
     m_pendingCellSpawns.clear();
+    m_pendingOwnershipGrants.clear();
     m_replicaRequests.clear();
     m_placedSimulations.clear();
     auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
@@ -925,6 +928,17 @@ void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) c
     }
 }
 
+static void SetSpawnAuthority(CharacterSpawnRequest& spawn, const NotifyOwnershipTransfer& message) noexcept
+{
+    spawn.OwnershipEpoch = message.OwnershipEpoch;
+    spawn.LeveledNpcPickId = message.LeveledNpcPickId;
+    spawn.InitialActorValues = message.CurrentActorData.InitialActorValues;
+    spawn.InventoryContent = message.CurrentActorData.InitialInventory;
+    spawn.IsDead = message.CurrentActorData.IsDead;
+    spawn.IsWeaponDrawn = message.CurrentActorData.IsWeaponDrawn;
+    spawn.FactionsContent = message.FactionsContent;
+}
+
 void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMessage) noexcept
 {
     if (acMessage.OwnershipEpoch == 0)
@@ -945,10 +959,28 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         return;
     }
 
+    if (const auto pending = m_pendingOwnershipGrants.find(acMessage.ServerId); pending != m_pendingOwnershipGrants.end())
+    {
+        if (acMessage.OwnershipEpoch <= pending->second.Message.OwnershipEpoch) return;
+        m_pendingOwnershipGrants.erase(pending);
+    }
+
     const bool isLocalOwner = acMessage.OwnerPlayerId == m_transport.GetLocalPlayerId();
     if (!entity)
     {
-        // A transfer does not contain enough form data to recreate an unknown actor. Decline so the server can try another loaded client.
+        const auto spawn = m_pendingCellSpawns.find(acMessage.ServerId);
+        if (spawn != m_pendingCellSpawns.end())
+        {
+            auto& waiting = spawn.value().Request;
+            if (acMessage.OwnershipEpoch < waiting.OwnershipEpoch) return;
+            if (!isLocalOwner)
+            {
+                SetSpawnAuthority(waiting, acMessage);
+                return;
+            }
+            if (DeferOwnershipGrant(acMessage, waiting)) return;
+        }
+        // A transfer alone cannot recreate an actor.
         if (isLocalOwner)
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
         else
@@ -961,12 +993,13 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
 
     // Preserve the accepted epoch's pick for actors that still need to be created.
-    if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(cEntity))
+    auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(cEntity);
+    if (pWaitingFor3D)
         pWaitingFor3D->SpawnRequest.LeveledNpcPickId = acMessage.LeveledNpcPickId;
 
     if (isLocalOwner)
     {
-        if (!pFormIdComponent || !pActor || !pActor->GetNiNode())
+        if (!pActor || !pActor->GetNiNode() || pWaitingFor3D)
         {
             uint32_t cachedRefId = pFormIdComponent ? pFormIdComponent->Id : 0;
             if (const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
@@ -981,34 +1014,22 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
 
-            if (auto* pWaiting = m_world.try_get<WaitingFor3D>(cEntity))
-                pWaiting->SpawnRequest.FactionsContent = acMessage.FactionsContent;
+            if (pWaitingFor3D && DeferOwnershipGrant(acMessage, pWaitingFor3D->SpawnRequest))
+            {
+                pWaitingFor3D->PendingDeathState.reset();
+                pWaitingFor3D->PendingEquipmentChanges.clear();
+                if (pActor) ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
+                return;
+            }
+            if (pWaitingFor3D)
+                pWaitingFor3D->SpawnRequest.FactionsContent = acMessage.FactionsContent;
 
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
 
-        // Reconcile while hooks still treat the actor as remote/non-authoritative.
-        pActor->GetExtension()->SetRemote(true);
-        m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
-
-        ApplyFactionSnapshot(cEntity, pActor, acMessage.FactionsContent);
-        ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, true, true);
-        ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
-
-        DeleteRemoteEntityComponents(cEntity);
-        CacheSystem::Setup(m_world, cEntity, pActor);
-        m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
-        auto& localComponent = m_world.emplace_or_replace<LocalComponent>(cEntity, acMessage.ServerId, acMessage.OwnershipEpoch);
-        localComponent.IsDead = acMessage.CurrentActorData.IsDead;
-        localComponent.IsWeaponDrawn = acMessage.CurrentActorData.IsWeaponDrawn;
-
-        // LocalComponent is installed only after canonical reconciliation is complete.
-        pActor->GetExtension()->SetRemote(false);
-        RememberPlacedSimulation(*pActor, acMessage.LeveledNpcPickId, acMessage.ServerId, acMessage.OwnershipEpoch);
-        spdlog::info("Gained ownership of actor {:X} at epoch {}", acMessage.ServerId, acMessage.OwnershipEpoch);
+        AdoptOwnership(cEntity, *pActor, acMessage);
         return;
     }
 
@@ -1048,9 +1069,92 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         ProcessNewEntity(cEntity);
 }
 
+bool CharacterService::DeferOwnershipGrant(const NotifyOwnershipTransfer& message, CharacterSpawnRequest& spawn) noexcept
+{
+    if (spawn.IsPlayer || spawn.IsPlayerSummon || message.OwnershipEpoch < spawn.OwnershipEpoch ||
+        !AcceptHomeSpawn(m_world, spawn.CellId, spawn.WorldSpaceId))
+        return false;
+
+    m_pendingOwnershipGrants.insert_or_assign(message.ServerId,
+        PendingOwnershipGrant{message, spawn.CellId, spawn.WorldSpaceId, spawn.Position, m_world.GetTick() + 5000});
+    // The full grant is newer than the snapshot driving the replica's initial appearance.
+    SetSpawnAuthority(spawn, message);
+    spdlog::info("STM npc trace: waiting for actor {:X} before adopting epoch {}", message.ServerId, message.OwnershipEpoch);
+    return true;
+}
+
+void CharacterService::AdoptOwnership(entt::entity entity, Actor& actor, const NotifyOwnershipTransfer& message) noexcept
+{
+    // Reconcile while hooks still treat the actor as a remote replica.
+    actor.GetExtension()->SetRemote(true);
+    m_world.remove<LocalAnimationComponent, LocalComponent>(entity);
+    m_world.emplace_or_replace<RemoteComponent>(entity, message.ServerId, actor.formID, message.OwnershipEpoch);
+    ApplyFactionSnapshot(entity, &actor, message.FactionsContent);
+    ReconcileActorData(entity, &actor, message.OwnershipEpoch, message.CurrentActorData, true, true);
+    ApplyLeveledNpcPick(entity, &actor, message.LeveledNpcPickId);
+
+    DeleteRemoteEntityComponents(entity);
+    CacheSystem::Setup(m_world, entity, &actor);
+    m_world.emplace_or_replace<LocalAnimationComponent>(entity);
+    auto& local = m_world.emplace_or_replace<LocalComponent>(entity, message.ServerId, message.OwnershipEpoch);
+    local.IsDead = message.CurrentActorData.IsDead;
+    local.IsWeaponDrawn = message.CurrentActorData.IsWeaponDrawn;
+    actor.GetExtension()->SetRemote(false);
+    RememberPlacedSimulation(actor, message.LeveledNpcPickId, message.ServerId, message.OwnershipEpoch);
+    spdlog::info("Gained ownership of actor {:X} at epoch {}", message.ServerId, message.OwnershipEpoch);
+}
+
+void CharacterService::RunPendingOwnershipGrants() noexcept
+{
+    const auto now = m_world.GetTick();
+    for (auto it = m_pendingOwnershipGrants.begin(); it != m_pendingOwnershipGrants.end();)
+    {
+        const auto& pending = it->second;
+        const auto id = it->first;
+        const auto epoch = pending.Message.OwnershipEpoch;
+        const auto entity = Utils::FindEntityByServerId(id);
+        const auto* remote = entity ? m_world.try_get<RemoteComponent>(*entity) : nullptr;
+        if (entity && (!remote || remote->OwnershipEpoch != epoch))
+        {
+            it = m_pendingOwnershipGrants.erase(it);
+            continue;
+        }
+        const char* decline = nullptr;
+        if (now >= pending.Expires)
+            decline = "replica did not become ready";
+        else if (!AcceptHomeSpawn(m_world, pending.CellId, pending.WorldSpaceId))
+            decline = "location changed";
+        else if (!entity && !m_pendingCellSpawns.contains(id))
+            decline = "spawn no longer pending";
+        if (decline)
+        {
+            spdlog::info("STM npc trace: declining deferred actor {:X}, epoch {}: {}", id, epoch, decline);
+            it = m_pendingOwnershipGrants.erase(it);
+            DeclineOwnership(id, epoch);
+            continue;
+        }
+
+        const auto* form = entity ? m_world.try_get<FormIdComponent>(*entity) : nullptr;
+        auto* actor = form ? Cast<Actor>(TESForm::GetById(form->Id)) : nullptr;
+        const auto* cell = actor ? actor->GetParentCellEx() : nullptr;
+        const auto* target = ReplicaCell(m_world, pending.CellId, pending.WorldSpaceId, pending.Position);
+        if (!target || !cell || !MatchesReplicaWorld(m_world, *cell, pending.WorldSpaceId) ||
+            (!pending.WorldSpaceId && cell != target) || !actor->GetNiNode() || m_world.all_of<WaitingFor3D>(*entity))
+        {
+            ++it;
+            continue;
+        }
+
+        auto grant = std::move(it->second.Message);
+        it = m_pendingOwnershipGrants.erase(it);
+        AdoptOwnership(*entity, *actor, grant);
+    }
+}
+
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
     m_pendingCellSpawns.erase(acMessage.ServerId);
+    m_pendingOwnershipGrants.erase(acMessage.ServerId);
     m_replicaRequests.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
@@ -1739,6 +1843,13 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
 {
     if (m_world.all_of<RemoteComponent>(aEntity))
     {
+        const auto id = m_world.get<RemoteComponent>(aEntity).Id;
+        if (const auto grant = m_pendingOwnershipGrants.find(id); grant != m_pendingOwnershipGrants.end())
+        {
+            const auto epoch = grant->second.Message.OwnershipEpoch;
+            m_pendingOwnershipGrants.erase(grant);
+            DeclineOwnership(id, epoch);
+        }
         Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
 
         if (pActor)
