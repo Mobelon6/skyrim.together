@@ -1,5 +1,6 @@
 """Compile the production scope policy and cell range implementation."""
 from pathlib import Path
+import re
 import subprocess,sys,tempfile
 root=Path(sys.argv[1])
 common=(root/"Code/common").resolve()
@@ -96,7 +97,11 @@ assert "HomeScope::AdmittedCell(acMessage.pPlayer->GetCellComponent().Cell,objec
 assert inventory.count("!HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell)")==3
 assert "if (HomeScope::Private(message.PlayerCell.ModId) || HomeScope::Private(message.WorldSpaceId.ModId)) return;" in player
 client=(root/"Code/client/Services/Generic/CharacterService.cpp").read_text()
-assert "if (!AcceptHomeSpawn(m_world,acMessage.CellId,acMessage.WorldSpaceId)) return;" in client
+spawn = client[client.index("void CharacterService::OnCharacterSpawn("):
+               client.index("void CharacterService::OnReferencesMoveRequest(")]
+before_replica = spawn[:spawn.index("ReplicaCell(")]
+assert re.search(r"if\s*\(!AcceptHomeSpawn\(m_world,\s*acMessage\.CellId,\s*acMessage\.WorldSpaceId\)\)"
+                 r"\s*(?:return;|\{\s*[^{}]*\breturn;\s*\})", before_replica)
 assert "if (HomeInstance::ProjectionForm(cell->formID)) return false;" in client
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*acMessage.pPlayer)" in actor
 assert "HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*apPlayer)" in actor
