@@ -8,6 +8,13 @@ void NotifyOwnershipTransfer::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     CurrentActorData.Serialize(aWriter);
     LeveledNpcPickId.Serialize(aWriter);
     FactionsContent.Serialize(aWriter);
+    Serialization::WriteBool(aWriter, FinalPosition.has_value());
+    if (FinalPosition)
+    {
+        FinalPosition->CellId.Serialize(aWriter);
+        FinalPosition->WorldSpaceId.Serialize(aWriter);
+        FinalPosition->Position.Serialize(aWriter);
+    }
 }
 
 void NotifyOwnershipTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -20,4 +27,13 @@ void NotifyOwnershipTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     CurrentActorData.Deserialize(aReader);
     LeveledNpcPickId.Deserialize(aReader);
     FactionsContent.Deserialize(aReader);
+    if (Serialization::ReadBool(aReader))
+    {
+        auto& location = FinalPosition.emplace();
+        location.CellId.Deserialize(aReader);
+        location.WorldSpaceId.Deserialize(aReader);
+        location.Position.Deserialize(aReader);
+    }
+    else
+        FinalPosition.reset();
 }

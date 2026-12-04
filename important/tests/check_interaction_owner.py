@@ -181,6 +181,9 @@ messages=root.parent/"encoding/Messages"
 teleport_header="\n".join(line for line in (messages/"NotifyActorTeleport.h").read_text().splitlines()
                           if not line.startswith(("#include", "#pragma")))
 teleport_codec=(messages/"NotifyActorTeleport.cpp").read_text().split("\n",1)[1]
+grant_header="\n".join(line for line in (messages/"NotifyOwnershipTransfer.h").read_text().splitlines()
+                        if not line.startswith(("#include", "#pragma")))
+grant_codec=(messages/"NotifyOwnershipTransfer.cpp").read_text().split("\n",1)[1]
 teleport_wire_fixture=r"""
 #include <array>
 #include <cassert>
@@ -189,18 +192,21 @@ teleport_wire_fixture=r"""
 #include <type_traits>
 namespace TiltedPhoques {
 struct Buffer {
-    struct Writer { std::array<uint64_t,6> fields{}; unsigned count{}; };
+    struct Writer { std::array<uint64_t,10> fields{}; unsigned count{}; };
     struct Reader { Writer output; unsigned index{}; };
 };
 }
 namespace Serialization {
 void WriteVarInt(TiltedPhoques::Buffer::Writer& w,uint64_t value){w.fields.at(w.count++)=value;}
 uint64_t ReadVarInt(TiltedPhoques::Buffer::Reader& r){return r.output.fields.at(r.index++);}
+void WriteBool(TiltedPhoques::Buffer::Writer& w,bool value){WriteVarInt(w,value);}
+bool ReadBool(TiltedPhoques::Buffer::Reader& r){return ReadVarInt(r)!=0;}
 }
-enum ServerOpcode { kNotifyActorTeleport };
+enum ServerOpcode { kNotifyActorTeleport,kNotifyOwnershipTransfer };
 struct ServerMessage {
-    explicit ServerMessage(ServerOpcode) {}
-    ServerOpcode GetOpcode() const { return kNotifyActorTeleport; }
+    explicit ServerMessage(ServerOpcode id): opcode(id) {}
+    ServerOpcode GetOpcode() const { return opcode; }
+    ServerOpcode opcode;
     virtual void SerializeRaw(TiltedPhoques::Buffer::Writer&) const noexcept {}
     virtual void DeserializeRaw(TiltedPhoques::Buffer::Reader&) noexcept {}
 };
@@ -212,6 +218,8 @@ struct Scalar {
 };
 struct GameId:Scalar {uint32_t ModId{};uint64_t LogFormat()const{return Value;}bool operator==(const GameId&)const=default;};
 using Vector3_NetQuantize=Scalar;
+using ActorData=Scalar;
+using Factions=Scalar;
 """
 teleport_runtime_fixture=r"""
 namespace spdlog {template<class...T>void info(T...){}}
@@ -262,6 +270,20 @@ int main(){
     NotifyActorTeleport decoded;decoded.DeserializeRaw(reader);
     assert(decoded==message && reader.index==6);
 
+    NotifyOwnershipTransfer grant;
+    grant.ServerId=42;grant.OwnershipEpoch=5;grant.OwnerPlayerId=2;
+    grant.FinalPosition.emplace();
+    grant.FinalPosition->CellId.Value=6;
+    grant.FinalPosition->WorldSpaceId.Value=9;
+    grant.FinalPosition->Position.Value=18;
+    writer={};grant.SerializeRaw(writer);reader={writer};
+    NotifyOwnershipTransfer decodedGrant;decodedGrant.DeserializeRaw(reader);
+    assert(decodedGrant==grant && reader.index==10);
+    grant.FinalPosition.reset();
+    writer={};grant.SerializeRaw(writer);reader={writer};
+    decodedGrant.DeserializeRaw(reader);
+    assert(decodedGrant==grant && reader.index==7);
+
     CharacterService service;
     service.OnNotifyActorTeleport(decoded);assert(service.moves==1);
     decoded.ServerId=41;service.OnNotifyActorTeleport(decoded);decoded.ServerId=42;
@@ -280,7 +302,7 @@ int main(){
 with tempfile.TemporaryDirectory() as temp:
     binary=Path(temp,"teleport")
     subprocess.run(["g++","-std=c++20","-x","c++","-","-o",binary],
-                   input=teleport_wire_fixture+teleport_header+teleport_codec+
+                   input=teleport_wire_fixture+teleport_header+teleport_codec+grant_header+grant_codec+
                    teleport_runtime_fixture+teleport+teleport_cases,text=True,check=True)
     subprocess.run([binary],check=True)
 print("PASS relinquish relocation is scoped to the current replica, preserves follower and room guards, and round-trips both identity fields")

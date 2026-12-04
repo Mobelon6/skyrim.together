@@ -1097,9 +1097,11 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         return false;
     }
 
-    const auto& cell=view.get<CellIdComponent>(*it).Cell;
-    if (!apPlayer->GetCellComponent().SamePresence(view.get<CellIdComponent>(*it))) return false;
-    if (!view.get<CharacterComponent>(*it).IsPlayer() && HomeRegistry::Scoped(cell.ModId))
+    const auto& location = view.get<CellIdComponent>(*it);
+    const auto& cell = location.Cell;
+    const auto& character = view.get<CharacterComponent>(*it);
+    if (!apPlayer->GetCellComponent().SamePresence(location)) return false;
+    if (!character.IsPlayer() && HomeRegistry::Scoped(cell.ModId))
     {
         // A guest's ephemeral actor is not an authoritative incarnation.
         auto& link=CampaignAccess::Authority();
@@ -1112,8 +1114,9 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         return true;
 
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
-    if ((aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable) &&
-        !view.get<CharacterComponent>(*it).IsPlayer())
+    const bool previousSimulatorLeft = aReason == OwnershipTransferReason::Relinquish ||
+        aReason == OwnershipTransferReason::OwnerUnavailable;
+    if (previousSimulatorLeft && !character.IsPlayer())
     {
         // The next simulator can still be entering the cell. Send the actor
         // description before giving it the new epoch on the reliable stream.
@@ -1132,8 +1135,19 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     notify.OwnerPlayerId = apPlayer->GetId();
     notify.OwnershipEpoch = newEpoch;
     notify.CurrentActorData = BuildActorData(aEntity);
-    notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
-    notify.FactionsContent = view.get<CharacterComponent>(*it).FactionsContent;
+    notify.LeveledNpcPickId = character.LeveledNpcPickId.Id;
+    notify.FactionsContent = character.FactionsContent;
+    if ((previousSimulatorLeft || aReason == OwnershipTransferReason::ResumeSimulation) &&
+        !character.IsPlayer() && !character.IsPlayerSummon() && (cell || location.WorldSpaceId))
+    {
+        if (const auto* movement = m_world.try_get<MovementComponent>(aEntity))
+        {
+            auto& finalPosition = notify.FinalPosition.emplace();
+            finalPosition.CellId = cell;
+            finalPosition.WorldSpaceId = location.WorldSpaceId;
+            finalPosition.Position = movement->Position;
+        }
+    }
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
@@ -1147,7 +1161,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     if (pOldOwner)
         pOldOwner->Send(notify);
 
-    if (!view.get<CharacterComponent>(*it).IsPlayer())
+    if (!character.IsPlayer())
         NpcTrace::Record(notify.ServerId, newEpoch, notify.OwnerPlayerId, "grant-issued", pReasonName);
 
     spdlog::debug(

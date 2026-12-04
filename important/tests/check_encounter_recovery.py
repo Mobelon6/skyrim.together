@@ -587,9 +587,10 @@ server_handoff = (root / "server/Services/CharacterService.cpp").read_text()
 server_handoff = server_handoff[server_handoff.index("bool CharacterService::TransferOwnership("):
                                server_handoff.index("void CharacterService::RememberLeveledSimulator(")]
 assert server_handoff.index("apPlayer->Send(snapshot);") < server_handoff.index("ownerComponent.SetOwner(apPlayer);")
-assert "DeferOwnershipGrant(acMessage, waiting)" in handoff
+assert "DeferOwnershipGrant(acMessage, &waiting)" in handoff
 assert "SetSpawnAuthority(waiting, acMessage);" in handoff
-assert "DeferOwnershipGrant(acMessage, pWaitingFor3D->SpawnRequest)" in handoff
+assert "DeferOwnershipGrant(acMessage, pWaitingFor3D ? &pWaitingFor3D->SpawnRequest : nullptr)" in handoff
+assert "finalPosition.Position = movement->Position;" in server_handoff
 grant_fixture = r"""
 #include <cassert>
 #include <cstdint>
@@ -600,11 +601,16 @@ grant_fixture = r"""
 #include <utility>
 #include <vector>
 using GameId=uint32_t;
-namespace glm { struct vec3 {}; }
+namespace glm {
+struct vec3 { float x{}; };
+float distance(const vec3& a,const vec3& b){return a.x>b.x?a.x-b.x:b.x-a.x;}
+}
 namespace entt { using entity=unsigned; }
 struct NotifyOwnershipTransfer {
  uint32_t ServerId{},OwnershipEpoch{},LeveledNpcPickId{},FactionsContent{};
  struct { unsigned InitialActorValues{},InitialInventory{};bool IsDead{},IsWeaponDrawn{}; } CurrentActorData;
+ struct HandoffLocation { GameId CellId{},WorldSpaceId{};glm::vec3 Position; };
+ std::optional<HandoffLocation> FinalPosition;
 };
 struct CharacterSpawnRequest {
  GameId CellId=8,WorldSpaceId=10;
@@ -612,7 +618,7 @@ struct CharacterSpawnRequest {
  uint32_t OwnershipEpoch{},LeveledNpcPickId{},InitialActorValues{},InventoryContent{},FactionsContent{};
  bool IsPlayer{},IsPlayerSummon{},IsDead{},IsWeaponDrawn{};
 };
-struct RemoteComponent { uint32_t OwnershipEpoch{}; };
+struct RemoteComponent { uint32_t OwnershipEpoch{},CachedRefId{30}; };
 struct FormIdComponent { uint32_t Id=30; };
 struct WaitingFor3D {};
 namespace spdlog { template<class... T> void info(T...){} }
@@ -625,8 +631,11 @@ Cell attached;
 struct Actor {
  bool ready=false;
  Cell* cell=&attached;
+ glm::vec3 position{};
+ unsigned moves{};
  Cell* GetParentCellEx(){return cell;}
  void* GetNiNode(){return ready?this:nullptr;}
+ void MoveTo(Cell* target,const glm::vec3& next){assert(target==&attached);position=next;++moves;}
 } npc;
 struct TESForm{static Actor* GetById(uint32_t form){return form==30?&npc:nullptr;}};
 template<class T>T* Cast(Actor* actor){return static_cast<T*>(actor);}
@@ -658,11 +667,12 @@ struct CharacterService {
  std::set<uint32_t> m_pendingCellSpawns;
  std::vector<std::pair<uint32_t,uint32_t>> declined;
  std::vector<uint32_t> adopted;
- bool DeferOwnershipGrant(const NotifyOwnershipTransfer&,CharacterSpawnRequest&) noexcept;
+ bool DeferOwnershipGrant(const NotifyOwnershipTransfer&,CharacterSpawnRequest*) noexcept;
  void RunPendingOwnershipGrants() noexcept;
  void DeclineOwnership(uint32_t id,uint32_t epoch){declined.emplace_back(id,epoch);}
  void AdoptOwnership(entt::entity entity,Actor& actor,const NotifyOwnershipTransfer& grant){
    assert(entity==1&&&actor==&npc);
+   if(grant.FinalPosition)assert(actor.position.x==grant.FinalPosition->Position.x);
    adopted.push_back(grant.OwnershipEpoch);
  }
 };
@@ -673,11 +683,11 @@ int main(){
  CharacterSpawnRequest spawn;
  NotifyOwnershipTransfer grant{9,41,11,22,{33,44,true,true}};
  spawn.OwnershipEpoch=40;spawn.IsPlayer=true;
- assert(!service.DeferOwnershipGrant(grant,spawn));
+ assert(!service.DeferOwnershipGrant(grant,&spawn));
  spawn.IsPlayer=false;spawn.IsPlayerSummon=true;
- assert(!service.DeferOwnershipGrant(grant,spawn));
+ assert(!service.DeferOwnershipGrant(grant,&spawn));
  spawn.IsPlayerSummon=false;service.m_pendingCellSpawns.insert(9);
- assert(service.DeferOwnershipGrant(grant,spawn));
+ assert(service.DeferOwnershipGrant(grant,&spawn));
  assert(spawn.OwnershipEpoch==41&&spawn.IsDead&&spawn.IsWeaponDrawn&&spawn.InventoryContent==44&&
         spawn.InitialActorValues==33&&spawn.LeveledNpcPickId==11&&spawn.FactionsContent==22);
  service.RunPendingOwnershipGrants(); // full snapshot still waiting for its cell
@@ -690,24 +700,56 @@ int main(){
  service.RunPendingOwnershipGrants();service.RunPendingOwnershipGrants();
  assert(service.adopted==std::vector<uint32_t>{41});
 
- grant.OwnershipEpoch=42;assert(service.DeferOwnershipGrant(grant,spawn));
+ grant.OwnershipEpoch=42;assert(service.DeferOwnershipGrant(grant,&spawn));
  world.remote.OwnershipEpoch=43;
  service.RunPendingOwnershipGrants();
  assert(service.m_pendingOwnershipGrants.empty()&&service.declined.empty());
  assert(service.adopted==std::vector<uint32_t>{41});
 
  grant.OwnershipEpoch=44;world.remote.OwnershipEpoch=44;npc.ready=false;
- assert(service.DeferOwnershipGrant(grant,spawn));
+ assert(service.DeferOwnershipGrant(grant,&spawn));
  world.tick=5000;
  service.RunPendingOwnershipGrants();
  assert(service.declined.size()==1&&service.declined.back().second==44);
 
  grant.OwnershipEpoch=45;world.remote.OwnershipEpoch=45;world.inScope=true;
- assert(service.DeferOwnershipGrant(grant,spawn));
+ assert(service.DeferOwnershipGrant(grant,&spawn));
  world.inScope=false;npc.ready=true;
  service.RunPendingOwnershipGrants();
  assert(service.declined.size()==2&&service.declined.back().second==45);
  assert(service.m_pendingOwnershipGrants.empty()&&service.adopted==std::vector<uint32_t>{41});
+
+ world.inScope=true;world.remote.OwnershipEpoch=46;world.visible=false;
+ grant.OwnershipEpoch=46;
+ assert(!service.DeferOwnershipGrant(grant,nullptr));
+ grant.FinalPosition=NotifyOwnershipTransfer::HandoffLocation{15,10,{70}};
+ assert(service.DeferOwnershipGrant(grant,nullptr)); // already known; no fresh spawn
+ service.RunPendingOwnershipGrants();
+ assert(npc.moves==0&&service.adopted.size()==1); // destination has not loaded
+ world.visible=true;
+ world.remote.CachedRefId=31;
+ service.RunPendingOwnershipGrants();
+ assert(npc.moves==0&&service.adopted.size()==1);
+ world.remote.CachedRefId=30;
+ service.RunPendingOwnershipGrants();service.RunPendingOwnershipGrants();
+ assert((npc.moves==1&&service.adopted==std::vector<uint32_t>{41,46}));
+
+ grant.OwnershipEpoch=47;world.remote.OwnershipEpoch=47;
+ assert(service.DeferOwnershipGrant(grant,&spawn));
+ assert(spawn.CellId==15&&spawn.WorldSpaceId==10&&spawn.Position.x==70);
+ world.waiting=true;
+ service.RunPendingOwnershipGrants();
+ assert(service.adopted.size()==2);
+ world.waiting=false;
+ service.RunPendingOwnershipGrants();
+ assert((npc.moves==1&&service.adopted==std::vector<uint32_t>{41,46,47}));
+
+ grant.OwnershipEpoch=48;world.remote.OwnershipEpoch=48;
+ grant.FinalPosition->Position.x=90;
+ assert(service.DeferOwnershipGrant(grant,nullptr));
+ world.inScope=false;
+ service.RunPendingOwnershipGrants();
+ assert(npc.moves==1&&service.adopted.size()==3&&service.declined.back().second==48);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

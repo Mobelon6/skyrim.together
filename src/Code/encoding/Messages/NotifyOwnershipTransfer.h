@@ -4,6 +4,8 @@
 #include <Structs/ActorData.h>
 #include <Structs/GameId.h>
 #include <Structs/Factions.h>
+#include <Structs/Vector3_NetQuantize.h>
+#include <optional>
 
 struct NotifyOwnershipTransfer final : ServerMessage
 {
@@ -20,8 +22,18 @@ struct NotifyOwnershipTransfer final : ServerMessage
 
     bool operator==(const NotifyOwnershipTransfer& achRhs) const noexcept
     {
-        return ServerId == achRhs.ServerId && OwnerPlayerId == achRhs.OwnerPlayerId && OwnershipEpoch == achRhs.OwnershipEpoch && CurrentActorData == achRhs.CurrentActorData && LeveledNpcPickId == achRhs.LeveledNpcPickId && FactionsContent == achRhs.FactionsContent && GetOpcode() == achRhs.GetOpcode();
+        return ServerId == achRhs.ServerId && OwnerPlayerId == achRhs.OwnerPlayerId &&
+            OwnershipEpoch == achRhs.OwnershipEpoch && CurrentActorData == achRhs.CurrentActorData &&
+            LeveledNpcPickId == achRhs.LeveledNpcPickId && FactionsContent == achRhs.FactionsContent &&
+            FinalPosition == achRhs.FinalPosition && GetOpcode() == achRhs.GetOpcode();
     }
+
+    struct HandoffLocation
+    {
+        GameId CellId{}, WorldSpaceId{};
+        Vector3_NetQuantize Position{};
+        bool operator==(const HandoffLocation&) const noexcept = default;
+    };
 
     uint32_t ServerId{};
     uint32_t OwnerPlayerId{};
@@ -29,4 +41,5 @@ struct NotifyOwnershipTransfer final : ServerMessage
     ActorData CurrentActorData{};
     GameId LeveledNpcPickId{};
     Factions FactionsContent{};
+    std::optional<HandoffLocation> FinalPosition;
 };

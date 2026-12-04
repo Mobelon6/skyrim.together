@@ -1018,7 +1018,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 SetSpawnAuthority(waiting, acMessage);
                 return;
             }
-            if (DeferOwnershipGrant(acMessage, waiting)) return;
+            if (DeferOwnershipGrant(acMessage, &waiting)) return;
         }
         // A transfer alone cannot recreate an actor.
         if (isLocalOwner)
@@ -1039,7 +1039,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
     if (isLocalOwner)
     {
-        if (!pActor || !pActor->GetNiNode() || pWaitingFor3D)
+        if (!pActor || !pActor->GetNiNode() || pWaitingFor3D || acMessage.FinalPosition)
         {
             uint32_t cachedRefId = pFormIdComponent ? pFormIdComponent->Id : 0;
             if (const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
@@ -1054,10 +1054,13 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
 
-            if (pWaitingFor3D && DeferOwnershipGrant(acMessage, pWaitingFor3D->SpawnRequest))
+            if (DeferOwnershipGrant(acMessage, pWaitingFor3D ? &pWaitingFor3D->SpawnRequest : nullptr))
             {
-                pWaitingFor3D->PendingDeathState.reset();
-                pWaitingFor3D->PendingEquipmentChanges.clear();
+                if (pWaitingFor3D)
+                {
+                    pWaitingFor3D->PendingDeathState.reset();
+                    pWaitingFor3D->PendingEquipmentChanges.clear();
+                }
                 if (pActor) ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
                 return;
             }
@@ -1112,18 +1115,32 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         ProcessNewEntity(cEntity);
 }
 
-bool CharacterService::DeferOwnershipGrant(const NotifyOwnershipTransfer& message, CharacterSpawnRequest& spawn) noexcept
+bool CharacterService::DeferOwnershipGrant(const NotifyOwnershipTransfer& message, CharacterSpawnRequest* spawn) noexcept
 {
-    if (spawn.IsPlayer || spawn.IsPlayerSummon || message.OwnershipEpoch < spawn.OwnershipEpoch ||
-        !AcceptHomeSpawn(m_world, spawn.CellId, spawn.WorldSpaceId))
+    if ((!spawn && !message.FinalPosition) ||
+        (spawn && (spawn->IsPlayer || spawn->IsPlayerSummon || message.OwnershipEpoch < spawn->OwnershipEpoch)))
+        return false;
+
+    const auto cell = message.FinalPosition ? message.FinalPosition->CellId : spawn->CellId;
+    const auto world = message.FinalPosition ? message.FinalPosition->WorldSpaceId : spawn->WorldSpaceId;
+    const auto position = message.FinalPosition ? message.FinalPosition->Position : spawn->Position;
+    if (!AcceptHomeSpawn(m_world, cell, world))
         return false;
 
     m_pendingOwnershipGrants.insert_or_assign(message.ServerId,
-        PendingOwnershipGrant{message, spawn.CellId, spawn.WorldSpaceId, spawn.Position, m_world.GetTick() + 5000});
-    // The full grant is newer than the snapshot driving the replica's initial appearance.
-    SetSpawnAuthority(spawn, message);
-    NpcTrace::Snapshot(spawn, m_transport.GetLocalPlayerId(), "grant-waiting", "replica-not-ready");
-    spdlog::info("STM npc trace: waiting for actor {:X} before adopting epoch {}", message.ServerId, message.OwnershipEpoch);
+        PendingOwnershipGrant{message, cell, world, position, m_world.GetTick() + 5000});
+    if (spawn)
+    {
+        // A pending replica must be created at the same location the new simulator will adopt.
+        SetSpawnAuthority(*spawn, message);
+        spawn->CellId = cell;
+        spawn->WorldSpaceId = world;
+        spawn->Position = position;
+        NpcTrace::Snapshot(*spawn, m_transport.GetLocalPlayerId(), "grant-waiting", "replica-not-ready");
+    }
+    else
+        NpcTrace::Record(message.ServerId, message.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+            "grant-waiting", "awaiting-handoff-position");
     return true;
 }
 
@@ -1183,15 +1200,19 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
         }
 
         const auto* form = entity ? m_world.try_get<FormIdComponent>(*entity) : nullptr;
-        auto* actor = form ? Cast<Actor>(TESForm::GetById(form->Id)) : nullptr;
+        auto* actor = form && remote && form->Id == remote->CachedRefId ? Cast<Actor>(TESForm::GetById(form->Id)) : nullptr;
         const auto* cell = actor ? actor->GetParentCellEx() : nullptr;
-        const auto* target = ReplicaCell(m_world, pending.CellId, pending.WorldSpaceId, pending.Position);
+        auto* target = ReplicaCell(m_world, pending.CellId, pending.WorldSpaceId, pending.Position);
         if (!target || !cell || !MatchesReplicaWorld(m_world, *cell, pending.WorldSpaceId) ||
             (!pending.WorldSpaceId && cell != target) || !actor->GetNiNode() || m_world.all_of<WaitingFor3D>(*entity))
         {
             ++it;
             continue;
         }
+
+        if (pending.Message.FinalPosition && (cell != target ||
+            glm::distance(static_cast<const glm::vec3&>(actor->position), pending.Position) > 1.f))
+            actor->MoveTo(target, pending.Position);
 
         auto grant = std::move(it->second.Message);
         it = m_pendingOwnershipGrants.erase(it);
