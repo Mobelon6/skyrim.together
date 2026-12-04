@@ -115,7 +115,8 @@ int main(){
     assert(CampaignAccess::retained==2&&service.applied.size()==3);
 }
 ''')
-bodies = (extract(qs,'bool QuestService::PrepareQuestEvent(', 'BSTEventResult QuestService::OnEvent(')
+bodies = (extract(qs,'static bool MatchesQuestTargets(', 'void QuestService::ReceiveQuestProgress(')
+        +extract(qs,'bool QuestService::PrepareQuestEvent(', 'BSTEventResult QuestService::OnEvent(')
         +extract(qs,'void QuestService::HoldStage','void QuestService::NotifyOverlayOfQuestUpdate')
         +extract(qs,'bool QuestService::StopQuest','static constexpr std::array kNonSyncableQuestIds'))
 # Exercise the real adapter to Papyrus, not a replacement ScriptSetStage.
@@ -145,7 +146,7 @@ template<class T> using Vector=std::vector<T>;
 template<class K,class V> using Map=std::map<K,V>;
 struct UpdateEvent{};struct DisconnectedEvent{};struct PartyLeftEvent{};
 struct ScopedQuestOverride{ScopedQuestOverride(){}};
-struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};GameId Id;uint16_t Stage;uint8_t Status;uint8_t ClientQuestType{};std::string Targets{};uint32_t LocalInstance{};bool CheckInstance{};uint32_t ExpectedInstance{};};
+struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};GameId Id;uint16_t Stage;uint8_t Status;uint8_t ClientQuestType{};std::string Targets{};uint32_t LocalInstance{};bool CheckInstance{};uint32_t ExpectedInstance{},SharedRun{};};
 struct TESForm{static TESForm* GetById(uint32_t);};
 template<class T> T* Cast(TESForm* p){return static_cast<T*>(p);}
 struct Conditions{uint16_t wants;};
@@ -161,7 +162,7 @@ struct BGSScene{bool isPlaying=true;int currentPhaseIndex=0;PhaseList phases;int
 struct TESQuest:TESForm{
 struct{struct{const char* AsAscii(){return "Quest";}}value;}fullName;enum class Type{Other,None,Miscellaneous};Type type=Type::Other;
 uint32_t formID=2,currentInstanceID=1;uint16_t currentStage=0;bool stopped=false;std::string targets;
-enum Flags{RunOnce=256,Completed=2,AllowRepeatStages=8};uint16_t flags{};
+enum Flags{RunOnce=256,Completed=2,AllowRepeatStages=8,Failed=64};uint16_t flags{};
 struct Stage{uint16_t stageIndex;std::vector<void*> items;};std::vector<Stage*> stages;
 bool IsStageDone(uint16_t s){return reached.contains(s);}
 enum class State{WaitingPromotion,Running,Stopped};bool pendingPromotion=false;int nativeStarts=0;
@@ -220,7 +221,6 @@ void FinishPhysicalQuestStage(World&,uint32_t,uint32_t,uint16_t){++physicalDone;
 void ClearPhysicalQuestStages(){}
 void RefreshPhysicalEpoch(){++physicalEpochRefreshes;}
 using HeldStages=QuestService::HeldStages;
-static bool MatchesQuestTargets(TESQuest* q,const NotifyQuestUpdate& u){return q&&(!u.CheckInstance||(!q->stopped&&q->currentInstanceID==u.ExpectedInstance))&&(u.Targets.empty()||(!q->stopped&&q->currentInstanceID==u.LocalInstance&&q->targets==u.Targets));}
 static void ReleaseStagesForWaitingPhases(TESQuest*,HeldStages&) noexcept;
 static void ReleaseUncheckedStages(TESQuest*,HeldStages&) noexcept;
 static bool IsCheckedByPlayingScene(TESQuest* q,uint16_t){return !q->scenes.empty()&&q->scenes[0]->isPlaying;}
@@ -238,7 +238,7 @@ struct QuestRun{
 int main(int argc,char** argv){
     QuestService service;
     BGSScenePhase phase{{20}}; BGSScene scene;scene.phases.phase=&phase;quest.scenes={&scene};
-    auto send=[&](uint16_t stage,uint8_t status){service.OnQuestUpdate({2,stage,status,0});};
+    auto send=[&](uint16_t stage,uint8_t status){service.OnQuestUpdate({2,stage,status,0,{},quest.currentInstanceID});};
     send(100,0);send(20,0);send(100,0);send(20,2);send(10,1);send(15,0);
     service.OnUpdate({});assert(quest.actions.empty());
     assert((service.m_heldStages.at(2).Stages==Vector<uint16_t>{100,20}));
@@ -276,6 +276,23 @@ int main(int argc,char** argv){
     quest.stopped=true;quest.flags=TESQuest::RunOnce|TESQuest::Completed;send(0,1);
     assert(quest.IsStopped()&&quest.nativeStarts==1&&service.m_afterHeldStages.empty());
     send(91,0);assert(quest.IsStopped()&&!quest.IsStageReached(91));
+    quest.flags=TESQuest::RunOnce;quest.reached.clear();quest.pendingPromotion=true;
+    NotifyQuestUpdate start{2,0,NotifyQuestUpdate::Started,6,{},quest.currentInstanceID};
+    start.SharedRun=1;
+    auto firstObjective=start;firstObjective.Status=NotifyQuestUpdate::StageUpdate;firstObjective.Stage=10;
+    service.OnQuestUpdate(start);service.OnQuestUpdate(firstObjective);
+    assert(service.m_afterHeldStages.at(2).size()==2&&!quest.IsStageReached(10));
+    ++quest.currentInstanceID;quest.stopped=false;quest.pendingPromotion=false;
+    service.m_questRetryAt.at(2)={};service.OnUpdate({});
+    assert(quest.IsStageReached(10)&&service.m_afterHeldStages.empty());
+    auto exact=firstObjective;exact.CheckInstance=true;exact.ExpectedInstance=exact.LocalInstance;
+    assert(!MatchesQuestTargets(&quest,exact));
+    auto scoped=firstObjective;scoped.Targets="2:r:616263.2;";
+    assert(!MatchesQuestTargets(&quest,scoped));
+    quest.flags=TESQuest::RunOnce|TESQuest::AllowRepeatStages;
+    assert(!MatchesQuestTargets(&quest,firstObjective));
+    quest.flags=TESQuest::RunOnce|TESQuest::Completed;
+    assert(!MatchesQuestTargets(&quest,firstObjective));
     // A guest must obey the same scene and fragment barriers as the host.
     quest.flags=0;quest.stopped=false;quest.reached.clear();quest.actions.clear();
     service.m_world.party.leader=false;
@@ -763,6 +780,21 @@ int main(){
     quest.reached.erase(40);stages=plan();
     assert(stages.size()==1&&stages[0].Stage==40&&stages[0].Status==NotifyQuestUpdate::StageUpdate);
     quest.reached.insert(40);assert(plan().empty());
+    const auto previousRows=journal.rows;
+    journal.rows={{"1","quest-progress-v1",key+" 1 1 0 6 101"},
+                  {"2","quest-progress-v1",key+" 1 0 10 6 101"},
+                  {"3","quest-progress-v1",key+" 1 0 200 6 101"},
+                  {"4","quest-progress-v1",key+" 1 0 255 6 101"},
+                  {"5","quest-completed-v1",key+" 1 2 255 6 101"}};
+    quest.flags=TESQuest::RunOnce|TESQuest::Completed;quest.reached={200};
+    stages=plan();
+    assert(stages.size()==1&&stages[0].Stage==255&&stages[0].Status==NotifyQuestUpdate::StageUpdate);
+    quest.reached.insert(255);assert(plan().empty());
+    quest.reached={123};assert(plan().empty()); // no overlap with the authoritative run
+    quest.reached={200};
+    journal.rows[3].Kind=std::string(QuestPhysicalStage::LocalProgressKind);
+    assert(plan().empty()); // the tail still respects the agreed local-stage barrier
+    journal.rows=previousRows;
     quest.stopped=true;quest.flags=TESQuest::RunOnce|TESQuest::Completed;assert(plan().empty());
     quest.flags=TESQuest::RunOnce|TESQuest::Failed;assert(plan().empty());
     quest.flags=TESQuest::RunOnce|TESQuest::AllowRepeatStages;assert(plan().empty());

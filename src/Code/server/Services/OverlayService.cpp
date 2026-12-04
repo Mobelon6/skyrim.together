@@ -140,7 +140,9 @@ void OverlayService::OnPlayerDialogue(const PacketEvent<PlayerDialogueRequest>& 
         fight->second.MayResume && fight->second.Expires > std::chrono::steady_clock::now() && fight->second.Anchor.Session != talk.Anchor.Session &&
         fight->second.Anchor.TargetForm == talk.Anchor.TargetForm;
     talk.Expires = std::chrono::steady_clock::now() + std::chrono::seconds(talk.Closed ? 6 : 4);
-    if (!talk.Closed && (opening || talk.Anchor.TargetEntity!=UINT32_MAX))
+    // The opening packet can precede actor assignment or its first matching position.
+    // Retry from the current anchor while the menu is still open.
+    if (!talk.Closed && (talk.Anchor.TargetForm || talk.Anchor.TargetEntity!=UINT32_MAX))
         m_world.GetCharacterService().AssignDialogueOwner(pSpeaker,talk.Anchor);
     message.Text = acMessage.Packet.Text;
     message.NpcLine = acMessage.Packet.NpcLine;

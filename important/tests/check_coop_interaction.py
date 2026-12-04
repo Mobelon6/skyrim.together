@@ -25,7 +25,7 @@ harness = r"""
 #include <vector>
 namespace glm { struct vec3 {float x{},y{},z{};}; float distance(vec3 a,vec3 b){return std::hypot(a.x-b.x,a.y-b.y,a.z-b.z);} }
 struct GameId {uint32_t id{};uint64_t LogFormat()const{return id;} explicit operator bool()const{return id!=0;} bool operator==(const GameId&)const=default;};
-struct DialogueAnchor {bool GameInitiated{};unsigned Session{},TargetEntity{},Choice{};GameId TargetForm{},Cell{},WorldSpace{},TopicInfo{},TopicQuest{};glm::vec3 Position{};};
+struct DialogueAnchor {bool GameInitiated{};unsigned Session{},TargetEntity{UINT32_MAX},Choice{};GameId TargetForm{},Cell{},WorldSpace{},TopicInfo{},TopicQuest{};glm::vec3 Position{};};
 """
 mocks = r"""
 struct CoopInteraction {Interaction Kind{};unsigned Speaker{},Session{},Value{};GameId Npc{};};
@@ -68,6 +68,15 @@ int main(){
  assert(!PartyService::WithinSyncRange(w,host,guest));guest.cell.WorldSpaceId={13};guest.cell.Cell={99};
  assert(PartyService::WithinSyncRange(w,host,guest));host.cell.WorldSpaceId=guest.cell.WorldSpaceId={};guest.cell.Cell={1};
  OverlayService s{w};
+ // A placed NPC can be identified by its canonical form before the guest has its entity.
+ PlayerDialogueRequest delayed{};delayed.Anchor.Session=10;delayed.Anchor.Cell={1};
+ s.OnPlayerDialogue({delayed,&guest});assert(w.ownerCalls==0);
+ delayed.Anchor.TargetForm={81};
+ s.OnPlayerDialogue({delayed,&guest});assert(w.ownerCalls==1);
+ s.OnPlayerDialogue({delayed,&guest});assert(w.ownerCalls==2);
+ delayed.Anchor.Cell={};
+ s.OnPlayerDialogue({delayed,&guest});assert(w.ownerCalls==2);
+ p.Talks.clear();
  auto act=[&](Player& player,Interaction k,unsigned who,unsigned session,unsigned npc,unsigned v=0){
   s.OnInteraction({{{k,who,session,v,GameId{npc}}},&player});};
  auto say=[&](unsigned session,unsigned npc,unsigned choice,unsigned quest,bool open,bool forced){

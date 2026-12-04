@@ -248,6 +248,13 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
     if (!quest) return false;
     if (update.CheckInstance&&(quest->IsStopped()||quest->currentInstanceID!=update.ExpectedInstance)) return false;
     if (quest->IsStopped()) return update.Targets.empty();
+    // Skyrim may assign the local instance only when a queued shared start
+    // is promoted. The first stage can already be waiting behind that start.
+    // A non-repeatable, unscoped run has no other valid local instance here.
+    if (!update.CheckInstance && update.SharedRun==1 && update.Targets.empty() &&
+        update.Status!=NotifyQuestUpdate::Stopped && (quest->flags&TESQuest::RunOnce) &&
+        !(quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages)))
+        return true;
     if (quest->currentInstanceID!=update.LocalInstance) return false;
     if (quest->flags&TESQuest::RunOnce) return update.Targets.empty();
     try {return QuestService::CaptureQuestTargets(quest)==std::string(update.Targets.data(),update.Targets.size());}

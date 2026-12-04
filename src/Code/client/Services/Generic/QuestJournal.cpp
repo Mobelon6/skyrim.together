@@ -1636,18 +1636,30 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
         const auto& state=*selected;
         if (targets!=state.Targets) continue;
         if (!(quest->flags&TESQuest::RunOnce)&&!bound) continue;
-        const bool finishedLocally=stopped&&(quest->flags&TESQuest::Completed);
-        if (!bound&&!localQuests.contains(id)&&!sharedStart&&!finishedLocally) continue;
+        const bool validCompletion=state.CompletedRunOnce&&(quest->flags&TESQuest::RunOnce)&&
+            !(quest->flags&(TESQuest::Failed|TESQuest::AllowRepeatStages));
+        if (state.CompletedRunOnce&&!validCompletion) continue;
+        const bool completedLocally=quest->flags&TESQuest::Completed;
+        const bool finishedLocally=stopped&&completedLocally;
+        // A completion stage may remove the objective and mark the quest
+        // completed before the native cleanup stage actually stops it.
+        std::optional<uint16_t> resumeAfter;
+        if (validCompletion&&!stopped&&completedLocally)
+        {
+            const auto stage=std::find_if(state.Stages.rbegin(),state.Stages.rend(),
+                [quest](const auto& entry){return entry.first&&quest->IsStageDone(entry.first);});
+            if (stage!=state.Stages.rend()) resumeAfter=stage->first;
+        }
+        if (!bound&&!localQuests.contains(id)&&!sharedStart&&!finishedLocally&&!resumeAfter) continue;
         if (!bound&&(state.Generation!=1||(state.Stopped&&!state.CompletedRunOnce)||
             latest.Members.contains(character))) continue;
-        if (state.CompletedRunOnce && (!(quest->flags & TESQuest::RunOnce) ||
-            (quest->flags & (TESQuest::Failed|TESQuest::AllowRepeatStages)))) continue;
-        const bool readbackOnly=stopped||(state.CompletedRunOnce&&(quest->flags&TESQuest::Completed));
         // Replay only recorded native stages. Do not synthesize a stop, reward,
         // completed flag or inventory grant from a completion record.
         auto stages=state.Stages;
         if (bound&&state.StartedBy&&!quest->IsStageReached(state.StartStage))
             stages.insert(stages.begin(),{state.StartStage,state.StartType});
+        const bool readbackOnly=stopped||(state.CompletedRunOnce&&completedLocally&&!resumeAfter);
+        bool afterCompletion=!resumeAfter;
         bool blocked=false;
         for (const auto& [stage,type]:stages)
         {
@@ -1668,6 +1680,11 @@ std::vector<NotifyQuestUpdate> MissingActiveQuestStages(World& world,
             if (readbackOnly) continue;
             if(QuestPhysicalStage::Blocks(barrier,character,quest->IsStageReached(stage),pending))
             {blocked=true;break;}
+            if (!afterCompletion)
+            {
+                afterCompletion=stage==*resumeAfter;
+                continue; // never replay an earlier objective or reward after completion
+            }
             if (quest->IsStageReached(stage)) continue;
             NotifyQuestUpdate update{};
             update.Id=gameId;update.Stage=stage;update.ClientQuestType=type;
