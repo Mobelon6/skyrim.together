@@ -1,6 +1,7 @@
 #include <Services/InventoryService.h>
 #include <Services/NativeTrade.h>
 #include <Services/LiveDropClient.h>
+#include <LiveDropHistory.h>
 #include <Services/PapyrusService.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
@@ -76,7 +77,14 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
-    LiveDropClient::UpdateRecovery(m_transport.GetLocationEpoch());
+    LiveDropClient::UpdateRecovery(m_transport.GetLocationEpoch(), [this](const LiveDropHistory::Snapshot& snapshot)
+    {
+        // A live drag keeps the same render timeline as the other actors.
+        if (m_movingDrop==snapshot.Token || m_dropPlayback.contains(snapshot.Token) ||
+            VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return false;
+        LiveDropMotion::Sample pose{};
+        return LiveDropClient::ReadSettledMotion(snapshot,pose) && ApplyDropMotion(snapshot.Token,pose);
+    });
     SendDropOriginalProof();
     UpdateDropMotion();
     RenderDropMotion();
@@ -160,6 +168,7 @@ void InventoryService::UpdateDropMotion() noexcept
     {
         if (m_movingDrop) SendDropMotion(m_movingDrop,*player,Phase::Released);
         m_movingDrop=token;
+        LiveDropClient::ForgetSettledPosition(token);
         m_dropSettledAt={};
         m_motionAt=now;
         spdlog::info("STM drop motion started: token {}",token);
@@ -215,6 +224,8 @@ void InventoryService::QueueDropMotion(const NotifyInventoryChanges& message) no
     if (track.Samples.size()==32) track.Samples.pop_front();
     track.Samples.push_back(sample);
     track.LastArrival=receive;
+    if (sample.State!=LiveDropMotion::Phase::Released)
+        LiveDropClient::ForgetSettledPosition(message.DropToken);
 }
 
 void InventoryService::RenderDropMotion() noexcept
@@ -238,6 +249,7 @@ void InventoryService::RenderDropMotion() noexcept
         const bool positioned=ApplyDropMotion(it->first,pose);
         if (positioned && pose.State==LiveDropMotion::Phase::Released)
         {
+            LiveDropClient::ForgetSettledPosition(it->first);
             spdlog::info("STM drop motion received: token {}, release at {:.2f} {:.2f} {:.2f}",
                 it->first,pose.Position[0],pose.Position[1],pose.Position[2]);
             it=m_dropPlayback.erase(it);

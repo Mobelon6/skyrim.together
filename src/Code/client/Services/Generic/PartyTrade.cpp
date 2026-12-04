@@ -1851,9 +1851,21 @@ uint32_t ScopedSlot(const TESObjectREFR* r) noexcept
     return cell && HomeInstance::Encode(cell->formID,mod,base) && HomeRegistry::Scoped(mod)?
         mod&HomeRegistry::MaxSlot:0;
 }
-std::optional<TradeProperties::FormKey> OrdinaryPlacementCell(const TESObjectREFR* r)
+std::optional<TradeProperties::FormKey> OrdinaryPlacementCell(const TESObjectREFR* r,
+    const LiveDropMotion::Sample* release = nullptr)
 {
-    const auto* cell=r?r->GetParentCellEx():nullptr;
+    auto* cell=r?r->GetParentCellEx():nullptr;
+    if (cell && release && cell->worldspace)
+    {
+        // The Havok node can cross the boundary before the reference's
+        // parent changes. Resolve the settled coordinates in its own world.
+        auto* mods=ModManager::Get();
+        if (!mods || !release->Valid()) return {};
+        auto* world=cell->worldspace;
+        const auto coords=GridCellCoords::CalculateGridCellCoords(release->Position[0],release->Position[1]);
+        cell=mods->GetCellFromCoordinates(coords.X,coords.Y,world,false);
+        if (!cell || !cell->IsAttached() || cell->worldspace!=world) return {};
+    }
     if (!cell||cell->IsTemporary()||HomeInstance::PrivateCell(cell->formID)||
         HomeInstance::ProjectionForm(cell->formID)||
         HomeInstance::ManagedCell(cell->formID)) return {};
@@ -2013,7 +2025,7 @@ std::string LiveDropClient::CapturePlacement(TESObjectREFR& ref, const LiveDropM
 {
     try
     {
-        const auto cell=OrdinaryPlacementCell(&ref);
+        const auto cell=OrdinaryPlacementCell(&ref,release);
         const auto observed=CaptureLooseReference(ref,true);
         if (!cell || !observed) return {};
         auto pose=observed->Transform;
@@ -2029,30 +2041,63 @@ std::string LiveDropClient::CapturePlacement(TESObjectREFR& ref, const LiveDropM
     catch (...) { return {}; }
 }
 
+static TESObjectCELL* DroppedStackCell(const LiveDropHistory::Snapshot& snapshot, ModManager& mods)
+{
+    if (!snapshot.Ground) return nullptr;
+    const auto& ground=*snapshot.Ground;
+    auto* player=PlayerCharacter::Get();
+    auto* cell=PropertyForm<TESObjectCELL>(ground.Cell);
+    if (!player || !cell || !cell->IsAttached() ||
+        HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID) ||
+        HomeInstance::ManagedCell(cell->formID)) return nullptr;
+    if (snapshot.Exterior)
+    {
+        auto* world=PropertyForm<TESWorldSpace>(snapshot.Location);
+        if (!world || player->GetWorldSpace()!=world || cell->worldspace!=world) return nullptr;
+        const auto position=PlacementPoint(ground.Pose,0);
+        const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
+        if (mods.GetCellFromCoordinates(coords.X,coords.Y,world,false)!=cell) return nullptr;
+    }
+    else if (cell->worldspace || player->GetParentCellEx()!=cell ||
+        ground.Cell.Plugin!=snapshot.Location.Plugin || ground.Cell.Local!=snapshot.Location.Local) return nullptr;
+    return cell;
+}
+
+bool LiveDropClient::ReadSettledMotion(const LiveDropHistory::Snapshot& snapshot, LiveDropMotion::Sample& motion) noexcept
+{
+    try
+    {
+        if (!snapshot.Settled || !snapshot.Remaining || !snapshot.Ground) return false;
+        auto* mods=ModManager::Get();
+        const auto* destination=mods?DroppedStackCell(snapshot,*mods):nullptr;
+        auto* ref=Reference(snapshot.Token);
+        const auto* origin=ref?ref->GetParentCellEx():nullptr;
+        if (!destination || !origin || (snapshot.Exterior ? origin->worldspace!=destination->worldspace : origin!=destination) ||
+            ref->baseForm!=ResolvePropertyForm(snapshot.Item)) return false;
+
+        const auto& pose=snapshot.Ground->Pose;
+        motion.State=LiveDropMotion::Phase::Released;
+        for (size_t i=0;i<3;++i)
+        {
+            motion.Position[i]=std::bit_cast<float>(pose[i]);
+            motion.Rotation[i]=std::bit_cast<float>(pose[i+3]);
+        }
+        return motion.Valid();
+    }
+    catch (...) { return false; }
+}
+
 uint32_t LiveDropClient::SpawnProjection(const LiveDropHistory::Snapshot& snapshot) noexcept
 {
     try
     {
         if (!snapshot.Ground || !snapshot.Remaining || snapshot.Remaining>9999) return 0;
         const auto& ground=*snapshot.Ground;
-        auto* player=PlayerCharacter::Get();
-        auto* cell=PropertyForm<TESObjectCELL>(ground.Cell);
-        auto* base=Cast<TESBoundObject>(ResolvePropertyForm(snapshot.Item));
         auto* mods=ModManager::Get();
-        if (!player || !cell || !cell->IsAttached() || !base || !mods ||
-            !HomeSnapshot::LooseType(static_cast<uint32_t>(base->formType)) ||
-            HomeInstance::PrivateCell(cell->formID) || HomeInstance::ProjectionForm(cell->formID) ||
-            HomeInstance::ManagedCell(cell->formID)) return 0;
+        auto* cell=mods?DroppedStackCell(snapshot,*mods):nullptr;
+        auto* base=Cast<TESBoundObject>(ResolvePropertyForm(snapshot.Item));
+        if (!cell || !base || !HomeSnapshot::LooseType(static_cast<uint32_t>(base->formType))) return 0;
         auto position=PlacementPoint(ground.Pose,0), rotation=PlacementPoint(ground.Pose,3);
-        if (snapshot.Exterior)
-        {
-            auto* world=PropertyForm<TESWorldSpace>(snapshot.Location);
-            if (!world || player->GetWorldSpace()!=world || cell->worldspace!=world) return 0;
-            const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
-            if (mods->GetCellFromCoordinates(coords.X,coords.Y,world,false)!=cell) return 0;
-        }
-        else if (cell->worldspace || player->GetParentCellEx()!=cell ||
-            ground.Cell.Plugin!=snapshot.Location.Plugin || ground.Cell.Local!=snapshot.Location.Local) return 0;
 
         const auto properties=TradeProperties::Decode(ground.Variant);
         if (!properties || !PropertiesAvailable(*properties)) return 0;

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,8 +43,11 @@ bool Seen(uint64_t token) noexcept;
 void ApplyPickup(uint64_t token,uint32_t remaining) noexcept;
 std::string CapturePlacement(TESObjectREFR& ref, const LiveDropMotion::Sample* release = nullptr) noexcept;
 uint32_t SpawnProjection(const LiveDropHistory::Snapshot&) noexcept;
+bool ReadSettledMotion(const LiveDropHistory::Snapshot&, LiveDropMotion::Sample&) noexcept;
 void ReceiveSnapshot(uint64_t token,std::string_view payload,uint64_t locationEpoch) noexcept;
-void UpdateRecovery(uint64_t locationEpoch) noexcept;
+void UpdateRecovery(uint64_t locationEpoch,
+    const std::function<bool(const LiveDropHistory::Snapshot&)>& reposition = {}) noexcept;
+void ForgetSettledPosition(uint64_t token) noexcept;
 void ForgetPendingProjections() noexcept;
 bool InspectEssOriginal(uint64_t token,TESObjectREFR&,LiveDropEss::Original&) noexcept;
 std::vector<LiveDropEss::Original> CaptureEssOriginals() noexcept;

@@ -221,6 +221,40 @@ int main(int,char** argv){
     LiveDropClient::ReceiveSnapshot(88,body,6);
     LiveDropClient::UpdateRecovery(6);
     assert(LiveDropClient::projected.size()==1);
+    auto settled=snapshot;
+    settled.Settled=true;
+    settled.Ground->Pose[0]=std::bit_cast<uint32_t>(24.f);
+    const auto release=std::string(LiveDropHistory::ExistingReferencePrefix)+settled.Encode();
+    int relocations=0;
+    bool ready=false;
+    const auto relocate=[&](const LiveDropHistory::Snapshot& target) {
+        assert(target.Token==88 && target.Remaining==3 && target.Settled);
+        assert(std::bit_cast<float>(target.Ground->Pose[0])==24.f);
+        if (ready) ++relocations;
+        return ready;
+    };
+    auto recover=[&](uint64_t epoch){
+        LiveDropClient::nextPickupRetry={};
+        LiveDropClient::UpdateRecovery(epoch,relocate);
+    };
+    const auto originalReference=LiveDropClient::Reference(88);
+    LiveDropClient::ReceiveSnapshot(88,release,6);
+    recover(6);assert(relocations==0); // the actor's motion renderer still owns this pose
+    ready=true;
+    recover(6);recover(6);
+    assert(relocations==1 && LiveDropClient::Reference(88)==originalReference &&
+        LiveDropClient::projected.size()==1);
+    LiveDropClient::ReceiveSnapshot(88,release,6);
+    recover(7);assert(relocations==1); // different admitted location
+    LiveDropClient::ReceiveSnapshot(88,release,7);
+    LiveDropClient::ForgetSettledPosition(88); // newer live movement
+    recover(7);assert(relocations==1);
+    LiveDropClient::ReceiveSnapshot(88,release,7);
+    LiveDropClient::ApplyPickup(88,0);
+    recover(7);assert(relocations==1 && !LiveDropClient::Reference(88));
+    LiveDropClient::Forget();
+    LiveDropClient::ReceiveSnapshot(88,release,6);
+    recover(6);assert(!LiveDropClient::Seen(88)&&LiveDropClient::projected.size()==1);
     LiveDropClient::Forget();
     LiveDropClient::ReceiveSnapshot(88,body,6);
     LiveDropClient::UpdateRecovery(7);
@@ -432,6 +466,7 @@ int main(int, char** argv) {
         assert(!stacks[51].Ground&&stacks[76].Ground->Cell.Local==88);
         auto release=distinct;
         release.Ground->Cell.Local=90;
+        release.Settled=true;
         assert(restart.AppendDeferred(restart.Current(),{"move-1",std::string(LiveDropHistory::Kind),release.Encode()})==Result::Accepted);
         assert(!LiveDropHistory::Apply(stacks,dropped)); // a stale snapshot cannot replenish a stack
         auto conflict=partial;
@@ -443,7 +478,9 @@ int main(int, char** argv) {
     CampaignJournal::Journal restart;
     auto stacks=load(restart);
     assert(stacks[51].Remaining==0&&stacks[76].Remaining==5);
-    assert(stacks[76].Ground->Cell.Local==90);
+    assert(stacks[76].Ground->Cell.Local==90&&stacks[76].Settled);
+    assert(LiveDropHistory::Apply(stacks,distinct)&&stacks[76].Ground->Cell.Local==90&&stacks[76].Settled);
+    assert(!LiveDropHistory::Decode(dropped.Encode()+"-released"));
     LiveDropRegistry::State state;
     // The restarted server need not assign the old numeric plugin slots.
     const LiveDropRegistry::Base key{8,22};
@@ -468,11 +505,87 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run([str(exe),work],check=True)
 assert server.index("SendToPlayersInRange(notify, cOrigin") < server.index("RecordDrop(m_world, *acMessage.pPlayer, notify.DropToken")
 print("PASS real deferred journal: restart, partial and consumed stacks, stale records, remapped slots and quest witness isolation")
+send_snapshot=server[server.index("void SendDropSnapshot("):server.index("void RestoreDrop(")]
+route_test=r'''
+#include "LiveDropHistory.h"
+#include "LiveDropMotion.h"
+#include <cassert>
+#include <chrono>
+#include <optional>
+#include <vector>
+struct GameId {uint32_t ModId{},BaseId{};explicit operator bool() const{return BaseId!=0;}bool operator==(const GameId&)const=default;};
+struct PresenceCell {GameId Cell,WorldSpaceId;int CenterCoords{};bool HasExteriorEstate()const{return false;}};
+struct NotifyInventoryChanges {uint64_t DropToken{},DropLocationEpoch{};std::string DropSnapshot;};
+struct Player {
+    uint64_t Character{},Epoch=7;
+    PresenceCell Presence{{0,42},{}};
+    std::vector<NotifyInventoryChanges> Notices;
+    const auto& GetCellComponent()const{return Presence;}
+    uint64_t LocationEpoch()const{return Epoch;}
+    void Send(const NotifyInventoryChanges& notice){Notices.push_back(notice);}
+};
+struct ModsComponent {};
+struct World {
+    Player* creator{};
+    World& GetPlayerManager(){return *this;}
+    Player* GetById(uint32_t id){return id==3?creator:nullptr;}
+    World& ctx(){return *this;}
+    template<class T>T at(){return {};}
+};
+namespace CampaignAccess {uint64_t Character(const Player& player){return player.Character;}}
+struct LiveDrops {
+    bool moving=false;
+    uint32_t CreatorPlayer(uint64_t)const{return 3;}
+    bool IsMoving(uint64_t,std::chrono::steady_clock::time_point)const{return moving;}
+} liveDrops;
+struct RuntimeForm {uint32_t Mod,Form;};
+std::optional<RuntimeForm> RuntimeDropForm(const ModsComponent&,const TradeProperties::FormKey& key){return RuntimeForm{0,key.Local};}
+LiveDropMotion::Sample GroundPose(const LiveDropHistory::Placement&){return {};}
+struct GridCellCoords {
+    static int CalculateGridCellCoords(float,float){return 0;}
+    static bool IsCellInGridCell(int,int,bool){return true;}
+};
+'''+send_snapshot+r'''
+int main(){
+    Player author;author.Character=2;
+    Player guest;guest.Character=4;
+    World world{&author};
+    LiveDropHistory::Snapshot snapshot{88,2,{"skyrim.esm",17},{"skyrim.esm",42},5,false,
+        LiveDropHistory::Placement{{"skyrim.esm",42},{},TradeProperties::Values{}.Encode()}};
+    const auto send=[&](Player& to){SendDropSnapshot(world,to,to.Character,snapshot,{});};
+    send(author);send(guest);
+    assert(author.Notices.empty()&&guest.Notices.size()==1&&guest.Notices.back().DropSnapshot==snapshot.Encode());
+    snapshot.Settled=true;
+    send(author);
+    assert(author.Notices.size()==1&&author.Notices.back().DropLocationEpoch==7);
+    assert(author.Notices.back().DropSnapshot==std::string(LiveDropHistory::ExistingReferencePrefix)+snapshot.Encode());
+    world.creator=nullptr;send(guest);
+    assert(guest.Notices.size()==2&&guest.Notices.back().DropSnapshot.starts_with(LiveDropHistory::ExistingReferencePrefix));
+    guest.Presence.Cell={0,43};send(guest);
+    guest.Presence.Cell={0,42};liveDrops.moving=true;send(guest);
+    snapshot.Remaining=0;liveDrops.moving=false;send(guest);
+    assert(guest.Notices.size()==2);
+}
+'''
+with tempfile.TemporaryDirectory() as work:
+    exe=Path(work,"drop-route")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I"+str(common),
+                    "-x","c++","-","-o",str(exe)],input=route_test,text=True,check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS verified release routes to existing references without original proof and stays in the admitted area")
+party_trade=(root/"Code/client/Services/Generic/PartyTrade.cpp").read_text()
+assert "OrdinaryPlacementCell(&ref,release)" in party_trade
+assert "CalculateGridCellCoords(release->Position[0],release->Position[1])" in party_trade
+assert "GetCellFromCoordinates(coords.X,coords.Y,world,false)" in party_trade
 assert inventory.index("if (!acMessage.DropSnapshot.empty())") < inventory.index("if (acMessage.OwnershipEpoch != 0)")
 assert "acMessage.DropLocationEpoch==m_transport.GetLocationEpoch()" in inventory
 assert "character==snapshot.Creator" in server
 assert "CampaignAccess::Character(*creator)!=snapshot.Creator" in server
 assert "notice.DropLocationEpoch=player.LocationEpoch();" in server
+assert "it->second.Settled=true;" in server
+assert "if (existingOnly) encoded.insert(0,LiveDropHistory::ExistingReferencePrefix);" in server
+assert "ReadSettledMotion(snapshot,pose) && ApplyDropMotion(snapshot.Token,pose)" in inventory
+assert "m_movingDrop==snapshot.Token || m_dropPlayback.contains(snapshot.Token)" in inventory
 assert "InventoryService::SendLiveDrops(m_world,*pPlayer)" in (root/"Code/server/Services/PlayerService.cpp").read_text()
 for message in ("AuthenticationRequest", "AuthenticationResponse"):
     assert (root/f"Code/encoding/Messages/{message}.cpp").read_text().count('ends_with("-stm-auto5")')==2

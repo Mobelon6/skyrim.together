@@ -7,6 +7,7 @@
 namespace LiveDropHistory
 {
 inline constexpr std::string_view Kind = "live-drop-v1";
+inline constexpr std::string_view ExistingReferencePrefix = "existing ";
 inline constexpr size_t MaxPlacementBytes = 1250;
 
 struct Placement
@@ -41,11 +42,13 @@ struct Snapshot
     uint32_t Remaining{};
     bool Exterior{};
     std::optional<Placement> Ground{};
+    bool Settled{};
 
     std::string Encode() const
     {
         return std::to_string(Token) + " " + std::to_string(Creator) + " " + Item.Encode() + " " +
             Location.Encode() + " " + std::to_string(Remaining) + " " + (Exterior ? "1" : "0") +
+            (Settled ? "-released" : "") +
             (Ground ? " " + Ground->Encode() : std::string{});
     }
 };
@@ -70,7 +73,12 @@ inline std::optional<Snapshot> Decode(std::string_view payload)
     auto item = TradeProperties::DecodeForm(fields[2]);
     auto location = TradeProperties::DecodeForm(fields[3]);
     const auto groundStart = payload.find(' ');
-    const auto exterior = payload.substr(0, groundStart);
+    auto exterior = payload.substr(0, groundStart);
+    if (exterior.ends_with("-released"))
+    {
+        snapshot.Settled = true;
+        exterior.remove_suffix(std::string_view("-released").size());
+    }
     if (!item || !item->Valid() || !location || !location->Valid() ||
         !id(fields[0], snapshot.Token) || !id(fields[1], snapshot.Creator) ||
         !TradeProperties::Number(fields[4], snapshot.Remaining) || snapshot.Remaining > INT32_MAX ||
@@ -83,6 +91,7 @@ inline std::optional<Snapshot> Decode(std::string_view payload)
         snapshot.Ground = DecodePlacement(payload.substr(groundStart + 1));
         if (!snapshot.Ground) return {};
     }
+    if (snapshot.Settled && !snapshot.Ground) return {};
     return snapshot;
 }
 
@@ -99,7 +108,11 @@ inline bool Apply(std::map<uint64_t, Snapshot>& stacks, const Snapshot& snapshot
         (previous.Ground && snapshot.Ground && previous.Ground->Variant!=snapshot.Ground->Variant)) return false;
 
     previous.Remaining = snapshot.Remaining;
-    if (snapshot.Ground) previous.Ground = snapshot.Ground;
+    if (snapshot.Ground && (!previous.Settled || snapshot.Settled))
+    {
+        previous.Ground = snapshot.Ground;
+        previous.Settled = snapshot.Settled;
+    }
     return true;
 }
 }

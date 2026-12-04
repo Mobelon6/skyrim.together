@@ -105,32 +105,31 @@ std::optional<LiveDropHistory::Placement> ReadDropPlacement(World& world, const 
 }
 
 void SendDropSnapshot(World& world, Player& player, uint64_t character,
-    const LiveDropHistory::Snapshot& snapshot, std::chrono::steady_clock::time_point now, bool visibleOnly=true)
+    const LiveDropHistory::Snapshot& snapshot, std::chrono::steady_clock::time_point now)
 {
     const auto& presence=player.GetCellComponent();
-    if (!snapshot.Remaining || !snapshot.Ground || !player.LocationEpoch() || character==snapshot.Creator ||
+    if (!snapshot.Remaining || !snapshot.Ground || !player.LocationEpoch() ||
         presence.HasExteriorEstate() || HomeScope::Private(presence.Cell.ModId) || liveDrops.IsMoving(snapshot.Token,now)) return;
     const auto* creator=world.GetPlayerManager().GetById(liveDrops.CreatorPlayer(snapshot.Token));
-    if (!creator || CampaignAccess::Character(*creator)!=snapshot.Creator) return;
-    if (visibleOnly)
+    const bool existingOnly=character==snapshot.Creator || !creator || CampaignAccess::Character(*creator)!=snapshot.Creator;
+    if (existingOnly && !snapshot.Settled) return;
+    const auto location=RuntimeDropForm(world.ctx().at<ModsComponent>(),snapshot.Location);
+    if (!location) return;
+    const GameId id{location->Mod,location->Form};
+    if (snapshot.Exterior)
     {
-        const auto location=RuntimeDropForm(world.ctx().at<ModsComponent>(),snapshot.Location);
-        if (!location) return;
-        const GameId id{location->Mod,location->Form};
-        if (snapshot.Exterior)
-        {
-            if (presence.WorldSpaceId!=id) return;
-            const auto pose=GroundPose(*snapshot.Ground);
-            const auto cell=GridCellCoords::CalculateGridCellCoords(pose.Position[0],pose.Position[1]);
-            if (!GridCellCoords::IsCellInGridCell(cell,presence.CenterCoords,false)) return;
-        }
-        else if (presence.WorldSpaceId || presence.Cell!=id) return;
+        if (presence.WorldSpaceId!=id) return;
+        const auto pose=GroundPose(*snapshot.Ground);
+        const auto cell=GridCellCoords::CalculateGridCellCoords(pose.Position[0],pose.Position[1]);
+        if (!GridCellCoords::IsCellInGridCell(cell,presence.CenterCoords,false)) return;
     }
+    else if (presence.WorldSpaceId || presence.Cell!=id) return;
 
     NotifyInventoryChanges notice;
     notice.DropToken=snapshot.Token;
     notice.DropLocationEpoch=player.LocationEpoch();
-    const auto encoded=snapshot.Encode();
+    auto encoded=snapshot.Encode();
+    if (existingOnly) encoded.insert(0,LiveDropHistory::ExistingReferencePrefix);
     notice.DropSnapshot.assign(encoded.data(),encoded.size());
     player.Send(notice);
 }
@@ -196,13 +195,14 @@ void RecordDropRelease(World& world, Player& player, uint64_t token, std::string
     auto ground=ReadDropPlacement(world,player,placement,&motion);
     if (!ground || (it->second.Ground && it->second.Ground->Variant!=ground->Variant)) return;
     it->second.Ground=std::move(ground);
+    it->second.Settled=true;
     pendingDrops.insert(token);
     if (!QueueDropSnapshot(token)) spdlog::warn("STM drop history: pending release for token {}",token);
 
     const auto now=std::chrono::steady_clock::now();
     for (auto* peer:world.GetPlayerManager())
         if (const auto character=CampaignAccess::Character(*peer); character && peer!=&player)
-            SendDropSnapshot(world,*peer,character,it->second,now,false);
+            SendDropSnapshot(world,*peer,character,it->second,now);
 }
 
 void RecordDropPickup(uint64_t token, uint32_t count)
@@ -407,7 +407,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         if (newProof) spdlog::info("STM drop: confirmed restored original token {}, remaining {}",message.DropToken,*remaining);
         if (newProof && *remaining)
             for (auto* peer:m_world.GetPlayerManager())
-                if (peer!=&player) SendLiveDrops(m_world,*peer);
+                SendLiveDrops(m_world,*peer);
         return;
     }
     if (motion)

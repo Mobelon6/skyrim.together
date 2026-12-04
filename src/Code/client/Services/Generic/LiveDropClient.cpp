@@ -27,7 +27,7 @@ struct Entry
 std::mutex guard;
 std::map<uint64_t,Entry> drops;
 std::map<uint64_t,uint32_t> pendingPickups;
-struct PendingProjection {LiveDropHistory::Snapshot Snapshot;uint64_t LocationEpoch{};};
+struct PendingProjection {LiveDropHistory::Snapshot Snapshot;uint64_t LocationEpoch{};bool ExistingOnly{};};
 std::map<uint64_t,PendingProjection> pendingProjections;
 // Rebound only during authentication and frame updates. The load boundary
 // excludes both before discarding the old world's candidates.
@@ -383,17 +383,21 @@ void ReceiveSnapshot(uint64_t token,std::string_view payload,uint64_t locationEp
     {
         if (!token || payload.size()>1800 || !World::Exists() || World::Get().IsLoadingSave() ||
             !CampaignAccess::Automatic()) return;
+        const bool existingOnly=payload.starts_with(LiveDropHistory::ExistingReferencePrefix);
+        if (existingOnly) payload.remove_prefix(LiveDropHistory::ExistingReferencePrefix.size());
         auto snapshot=LiveDropHistory::Decode(payload);
         if (!snapshot || snapshot->Token!=token || !snapshot->Remaining || !snapshot->Ground) return;
         bool known=false;
         {
             std::scoped_lock lock(guard);
-            known=drops.contains(token);
-            if (!known)
+            const auto entry=drops.find(token);
+            known=entry!=drops.end();
+            if ((known && entry->second.Remaining && snapshot->Settled) || (!known && !existingOnly))
             {
+                if (known) snapshot->Remaining=(std::min)(snapshot->Remaining,entry->second.Remaining);
                 if (const auto it=pendingProjections.find(token);it!=pendingProjections.end() && it->second.LocationEpoch==locationEpoch)
                     snapshot->Remaining=(std::min)(snapshot->Remaining,it->second.Snapshot.Remaining);
-                pendingProjections.insert_or_assign(token,PendingProjection{*snapshot,locationEpoch});
+                pendingProjections.insert_or_assign(token,PendingProjection{*snapshot,locationEpoch,existingOnly||known});
             }
         }
         if (known) ApplyPickup(token,snapshot->Remaining);
@@ -401,16 +405,28 @@ void ReceiveSnapshot(uint64_t token,std::string_view payload,uint64_t locationEp
     catch (...) {spdlog::error("STM drop receive: could not queue snapshot for token {}",token);}
 }
 
-static void ApplyProjection(uint64_t token,uint64_t locationEpoch)
+static void ApplyProjection(uint64_t token,uint64_t locationEpoch,
+    const std::function<bool(const LiveDropHistory::Snapshot&)>& reposition)
 {
     LiveDropHistory::Snapshot snapshot;
+    bool known=false;
     {
         std::scoped_lock lock(guard);
         const auto it=pendingProjections.find(token);
         if (it==pendingProjections.end()) return;
-        if (drops.contains(token) || it->second.LocationEpoch!=locationEpoch)
+        const auto entry=drops.find(token);
+        known=entry!=drops.end();
+        if (it->second.LocationEpoch!=locationEpoch ||
+            (known && (!entry->second.Remaining || !it->second.Snapshot.Settled)) ||
+            (!known && it->second.ExistingOnly))
         {pendingProjections.erase(it);return;}
         snapshot=it->second.Snapshot;
+    }
+    if (known)
+    {
+        if (reposition && reposition(snapshot))
+            ForgetSettledPosition(token);
+        return;
     }
     const auto handle=SpawnProjection(snapshot);
     if (!handle) return;
@@ -428,7 +444,8 @@ static void ApplyProjection(uint64_t token,uint64_t locationEpoch)
     spdlog::info("STM drop receive: projected token {}, count {}, native handle {:X}",token,snapshot.Remaining,handle);
 }
 
-void UpdateRecovery(uint64_t locationEpoch) noexcept
+void UpdateRecovery(uint64_t locationEpoch,
+    const std::function<bool(const LiveDropHistory::Snapshot&)>& reposition) noexcept
 {
     if (!World::Exists()||World::Get().IsLoadingSave()||!World::Get().GetTransport().IsOnline()||
         !CampaignAccess::Automatic()) return;
@@ -449,9 +466,14 @@ void UpdateRecovery(uint64_t locationEpoch) noexcept
         }
         ResolveLoadedOriginals(true);
         for (const auto token:tokens) ApplyPendingPickup(token,true);
-        for (const auto token:projections) ApplyProjection(token,locationEpoch);
+        for (const auto token:projections) ApplyProjection(token,locationEpoch,reposition);
     }
     catch (...) {spdlog::error("STM pickup retire: could not retry pending references");}
+}
+void ForgetSettledPosition(uint64_t token) noexcept
+{
+    std::scoped_lock lock(guard);
+    if (drops.contains(token)) pendingProjections.erase(token);
 }
 void ForgetPendingProjections() noexcept
 {
