@@ -205,6 +205,7 @@ template<class...T>void error(T&&...){}
 struct QuestService{
 World& m_world=World::Get();struct HeldStages{Vector<uint16_t> Stages,PendingItems;std::chrono::steady_clock::time_point RetryAt{};std::string Targets;uint32_t LocalInstance{};bool CheckInstance{};bool BranchConflict{};};
 std::map<uint32_t,std::pair<uint32_t,std::string>> m_lastQuestTargets;
+std::map<uint32_t,uint32_t> m_encounterQuestInstances;
 std::map<uint32_t,uint32_t> m_branchConflicts;
 static std::string CaptureQuestTargets(TESQuest* q){return q->targets;}
 Map<uint32_t,HeldStages> m_heldStages; Map<uint32_t,Vector<NotifyQuestUpdate>> m_afterHeldStages;
