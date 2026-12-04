@@ -4,6 +4,7 @@
 #include <Components.h>
 #include <GameServer.h>
 #include <World.h>
+#include <NpcTrace.h>
 
 #include <Events/CharacterSpawnedEvent.h>
 #include <Events/CharacterExteriorCellChangeEvent.h>
@@ -370,8 +371,14 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     NotifyRemoveCharacter response;
     response.ServerId = acEvent.ServerId;
 
+    const auto* character = m_world.try_get<CharacterComponent>(*it);
+    const auto epoch = view.get<OwnerComponent>(*it).OwnershipEpoch;
     for (auto pPlayer : m_world.GetPlayerManager())
+    {
         pPlayer->Send(response);
+        if (character && !character->IsPlayer())
+            NpcTrace::Record(response.ServerId, epoch, pPlayer->GetId(), "removal-dispatched", "server-retired-actor");
+    }
 
     m_world.destroy(*it);
     spdlog::debug("Character destroyed {:X}", acEvent.ServerId);
@@ -387,9 +394,21 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         const auto* owner=m_world.try_get<OwnerComponent>(cEntity);
         const auto* character=m_world.try_get<CharacterComponent>(cEntity);
         const auto* location=m_world.try_get<CellIdComponent>(cEntity);
-        if (!owner || !owner->GetOwner() || owner->GetOwner()==acMessage.pPlayer ||
-            !character || !location || !acMessage.pPlayer->GetCharacter() ||
-            !location->IsInRange(acMessage.pPlayer->GetCellComponent(),character->IsDragon())) return;
+        const char* rejection = nullptr;
+        if (!owner || !owner->GetOwner() || !character || !location)
+            rejection = "actor-unavailable";
+        else if (owner->GetOwner() == acMessage.pPlayer)
+            rejection = "requester-is-simulator";
+        else if (!acMessage.pPlayer->GetCharacter())
+            rejection = "requester-character-unavailable";
+        else if (!location->IsInRange(acMessage.pPlayer->GetCellComponent(), character->IsDragon()))
+            rejection = "outside-actor-area";
+        if (rejection)
+        {
+            NpcTrace::Record(message.ServerId, owner ? owner->OwnershipEpoch : 0,
+                acMessage.pPlayer->GetId(), "snapshot-request-refused", rejection);
+            return;
+        }
         CharacterSpawnRequest spawn{};
         Serialize(m_world,cEntity,&spawn);
         acMessage.pPlayer->Send(spawn);
@@ -1125,6 +1144,9 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     // The former owner may already be out of range, so notify it directly as well.
     if (pOldOwner)
         pOldOwner->Send(notify);
+
+    if (!view.get<CharacterComponent>(*it).IsPlayer())
+        NpcTrace::Record(notify.ServerId, newEpoch, notify.OwnerPlayerId, "grant-issued", pReasonName);
 
     spdlog::debug(
         "Transferred ownership of actor {:X} from player {:X} to player {:X} for {} (epoch {} to {})",

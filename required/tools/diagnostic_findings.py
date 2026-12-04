@@ -223,6 +223,13 @@ snapshot. A refresh request does not prove that the menu displayed it.
 A checked potion effect does not establish the reported remote pose.
 Use client reports and the server log from the same play session.
 
+npc_replica_traces groups NPC observations by server actor ID, ownership
+epoch and player ID. Local FormIDs can differ across clients. A dispatched
+snapshot is an outbound server call. A model-ready event observes native
+3D and completed replica setup. Epoch zero means the epoch was invalid or
+unavailable. Read each source in its own row order. Actor and player IDs
+are process-local, so do not join records from different server runs.
+
 CONFIRMED_FAILURE means an observed postcondition/API result failed.
 CONFIRMED_GATE means the named branch refused an operation, possibly correctly.
 CONFIRMED_CONDITION is an observed state, not necessarily a failure.

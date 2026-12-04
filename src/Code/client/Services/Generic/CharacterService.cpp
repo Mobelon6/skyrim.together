@@ -19,6 +19,7 @@
 
 #include <BranchInfo.h>
 #include <Components.h>
+#include <NpcTrace.h>
 
 #include <Systems/InterpolationSystem.h>
 #include <Systems/AnimationSystem.h>
@@ -352,6 +353,10 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
 
     const auto cId = *entityIt;
 
+    if (const auto* remote = m_world.try_get<RemoteComponent>(cId); remote && !m_world.any_of<PlayerComponent>(cId))
+        NpcTrace::Record(remote->Id, remote->OwnershipEpoch, m_transport.GetLocalPlayerId(),
+            "reference-unloaded", "native-remove-event", acEvent.FormId);
+
     auto& formIdComponent = view.get<FormIdComponent>(cId);
     CancelServerAssignment(*entityIt, formIdComponent.Id);
 
@@ -535,6 +540,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
         pActor->GetExtension()->SetRemote(false);
         RememberPlacedSimulation(*pActor, acMessage.LeveledNpcPickId, acMessage.ServerId, acMessage.OwnershipEpoch);
+        if (acMessage.PlayerId == 0 && !pActor->GetExtension()->IsPlayer())
+            NpcTrace::Record(acMessage.ServerId, acMessage.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+                "assignment-applied", "local-simulator", pActor->formID);
         // A newly assigned actor can still be an existing server incarnation.
         // Use its selected template while keeping local changes to the actor's state.
         ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
@@ -577,16 +585,32 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         // The owner's leveled pick rides the assignment response for actors we discovered ourselves
         ApplyLeveledNpcPick(cEntity, pActor, acMessage.LeveledNpcPickId);
+        if (acMessage.PlayerId == 0 && !pActor->GetExtension()->IsPlayer())
+            NpcTrace::Record(acMessage.ServerId, acMessage.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+                "assignment-applied", "remote-replica", pActor->formID);
     }
 }
 
 void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) const noexcept
 {
+    const auto trace = [&](std::string_view stage, std::string_view reason, uint32_t form = 0)
+    {
+        NpcTrace::Snapshot(acMessage, m_transport.GetLocalPlayerId(), stage, reason, form);
+    };
     // Reject private legacy rooms before resolving a reference.
-    if (!acMessage.IsPlayer && HomeInstance::Foreign(acMessage.CellId.ModId)) return;
-    if (!AcceptHomeSpawn(m_world,acMessage.CellId,acMessage.WorldSpaceId)) return;
+    if (!acMessage.IsPlayer && HomeInstance::Foreign(acMessage.CellId.ModId))
+    {
+        trace("snapshot-refused", "foreign-room");
+        return;
+    }
+    if (!AcceptHomeSpawn(m_world,acMessage.CellId,acMessage.WorldSpaceId))
+    {
+        trace("snapshot-refused", "location-incompatible");
+        return;
+    }
     if (acMessage.OwnershipEpoch == 0)
     {
+        trace("snapshot-refused", "invalid-epoch");
         spdlog::warn("Ignored spawn for actor {:X} because the ownership epoch is invalid", acMessage.ServerId);
         return;
     }
@@ -594,6 +618,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
     if (!spawnCell)
     {
+        trace("snapshot-waiting", "cell-unavailable");
         m_pendingCellSpawns.insert_or_assign(acMessage.ServerId,PendingCellSpawn{acMessage,m_world.GetTick()+5000});
         return;
     }
@@ -607,6 +632,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         auto& remoteComponent = remoteView.get<RemoteComponent>(*remoteItor);
         if (acMessage.OwnershipEpoch <= remoteComponent.OwnershipEpoch)
         {
+            trace("snapshot-ignored", "existing-epoch", remoteComponent.CachedRefId);
             spdlog::warn("Character with remote id {:X} is already spawned.", acMessage.ServerId);
             return;
         }
@@ -642,6 +668,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
         if (pRemoteActor && acMessage.FormId != GameId{})
             ApplyLeveledNpcPick(*remoteItor, pRemoteActor, acMessage.LeveledNpcPickId);
+        trace("snapshot-applied", "existing-replica", remoteComponent.CachedRefId);
         return;
     }
 
@@ -666,6 +693,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
             if (!pNpc)
             {
+                trace("snapshot-refused", "base-unavailable");
                 spdlog::error("Failed to retrieve NPC, it will not be spawned, possibly missing mod, base: {:X}:{:X}, form: {:X}:{:X}", acMessage.BaseId.BaseId, acMessage.BaseId.ModId, acMessage.FormId.BaseId, acMessage.FormId.ModId);
                 return;
             }
@@ -690,6 +718,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
         if (waitingItor != std::end(waitingView))
         {
+            trace("snapshot-ignored", "assignment-in-progress", cActorId);
             spdlog::info("Character with form id {:X} already has a spawn request in progress.", cActorId);
             return;
         }
@@ -698,6 +727,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         if (!pActor)
         {
             // A cell can be attached before its placed reference has finished loading.
+            trace("snapshot-waiting", "placed-reference-unavailable", cActorId);
             m_pendingCellSpawns.insert_or_assign(acMessage.ServerId, PendingCellSpawn{acMessage, m_world.GetTick() + 5000});
             return;
         }
@@ -705,7 +735,11 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         const auto* actorCell=pActor->GetParentCellEx();
         if ((actorCell && HomeInstance::ProjectionForm(actorCell->formID)) ||
             (HomeScope::Private(acMessage.CellId.ModId) && actorCell!=CurrentActorCell()) ||
-            (actorCell && HomeInstance::PrivateCell(actorCell->formID) && !HomeInstance::Tagged(acMessage.CellId.ModId))) return;
+            (actorCell && HomeInstance::PrivateCell(actorCell->formID) && !HomeInstance::Tagged(acMessage.CellId.ModId)))
+        {
+            trace("snapshot-refused", "placed-reference-scope", cActorId);
+            return;
+        }
         const auto view = m_world.view<FormIdComponent>();
         const auto itor = std::find_if(std::begin(view), std::end(view), [cActorId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == cActorId; });
 
@@ -717,6 +751,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     if (!pActor)
     {
+        trace("snapshot-refused", "native-actor-create-failed");
         spdlog::error("Actor object {:X} could not be created.", acMessage.ServerId);
         return;
     }
@@ -769,6 +804,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     AnimationSystem::Setup(m_world, *entity);
 
     m_world.emplace_or_replace<WaitingFor3D>(*entity, acMessage);
+    trace("snapshot-applied", "waiting-for-model", pActor->formID);
 
     auto& remoteAnimationComponent = m_world.get<RemoteAnimationComponent>(*entity);
 
@@ -806,7 +842,11 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
                 request.ServerId=serverId;
                 request.ExpectedOwnershipEpoch=RequestOwnershipClaim::ReplicaOnly;
                 if (m_transport.Send(request))
+                {
                     m_replicaRequests.emplace(serverId,m_world.GetTick()+1000);
+                    NpcTrace::Record(serverId, movement.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+                        "snapshot-requested", "movement-without-replica");
+                }
             }
             continue;
         }
@@ -1025,6 +1065,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 pWaitingFor3D->SpawnRequest.FactionsContent = acMessage.FactionsContent;
 
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
+            if (!m_world.any_of<PlayerComponent>(cEntity))
+                NpcTrace::Record(acMessage.ServerId, acMessage.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+                    "grant-declined", "replica-not-ready", cachedRefId);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
             return;
         }
@@ -1079,6 +1122,7 @@ bool CharacterService::DeferOwnershipGrant(const NotifyOwnershipTransfer& messag
         PendingOwnershipGrant{message, spawn.CellId, spawn.WorldSpaceId, spawn.Position, m_world.GetTick() + 5000});
     // The full grant is newer than the snapshot driving the replica's initial appearance.
     SetSpawnAuthority(spawn, message);
+    NpcTrace::Snapshot(spawn, m_transport.GetLocalPlayerId(), "grant-waiting", "replica-not-ready");
     spdlog::info("STM npc trace: waiting for actor {:X} before adopting epoch {}", message.ServerId, message.OwnershipEpoch);
     return true;
 }
@@ -1101,6 +1145,9 @@ void CharacterService::AdoptOwnership(entt::entity entity, Actor& actor, const N
     local.IsWeaponDrawn = message.CurrentActorData.IsWeaponDrawn;
     actor.GetExtension()->SetRemote(false);
     RememberPlacedSimulation(actor, message.LeveledNpcPickId, message.ServerId, message.OwnershipEpoch);
+    if (!actor.GetExtension()->IsPlayer())
+        NpcTrace::Record(message.ServerId, message.OwnershipEpoch, m_transport.GetLocalPlayerId(),
+            "grant-applied", "local-simulator", actor.formID);
     spdlog::info("Gained ownership of actor {:X} at epoch {}", message.ServerId, message.OwnershipEpoch);
 }
 
@@ -1129,6 +1176,7 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
         if (decline)
         {
             spdlog::info("STM npc trace: declining deferred actor {:X}, epoch {}: {}", id, epoch, decline);
+            NpcTrace::Record(id, epoch, m_transport.GetLocalPlayerId(), "grant-declined", decline);
             it = m_pendingOwnershipGrants.erase(it);
             DeclineOwnership(id, epoch);
             continue;
@@ -1153,6 +1201,8 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    if (const auto it = m_pendingCellSpawns.find(acMessage.ServerId); it != m_pendingCellSpawns.end())
+        NpcTrace::Snapshot(it->second.Request, m_transport.GetLocalPlayerId(), "snapshot-discarded", "server-remove");
     m_pendingCellSpawns.erase(acMessage.ServerId);
     m_pendingOwnershipGrants.erase(acMessage.ServerId);
     m_replicaRequests.erase(acMessage.ServerId);
@@ -1165,6 +1215,9 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
     const auto* pRemote = m_world.try_get<RemoteComponent>(cEntity);
     const auto formId = pFormIdComponent ? pFormIdComponent->Id : pRemote ? pRemote->CachedRefId : 0;
+    if (!m_world.any_of<PlayerComponent>(cEntity))
+        NpcTrace::Record(acMessage.ServerId, OwnershipSystem::GetOwnershipEpoch(m_world, cEntity),
+            m_transport.GetLocalPlayerId(), "replica-removed", "server-remove", formId);
     const auto pending = m_pendingLeveledConforms.find(formId);
     if (pending != m_pendingLeveledConforms.end() && pending->second.ServerId == acMessage.ServerId)
         CancelLeveledConform(formId);
@@ -2393,6 +2446,13 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         readyEntities.push_back(entity);
 
+        if (!waitingFor3D.SpawnRequest.IsPlayer && !waitingFor3D.SpawnRequest.IsPlayerSummon)
+        {
+            const auto* localPick = pActor->GetLeveledPick();
+            NpcTrace::Snapshot(waitingFor3D.SpawnRequest, m_transport.GetLocalPlayerId(),
+                "model-ready", pActor->IsDead() ? "native-dead" : "native-alive", pActor->formID,
+                localPick ? localPick->formID : 0);
+        }
         spdlog::info("Applied 3D for actor, form id: {:X}, dead: {}", pActor->formID, pActor->IsDead());
     }
 
@@ -2458,8 +2518,11 @@ void CharacterService::RunPendingCellSpawns() const noexcept
     for (auto it=m_pendingCellSpawns.begin();it!=m_pendingCellSpawns.end();)
     {
         const auto& pending=it->second;
-        if (now>=pending.Expires || !AcceptHomeSpawn(m_world,pending.Request.CellId,pending.Request.WorldSpaceId))
+        const bool expired = now >= pending.Expires;
+        if (expired || !AcceptHomeSpawn(m_world,pending.Request.CellId,pending.Request.WorldSpaceId))
         {
+            NpcTrace::Snapshot(pending.Request, m_transport.GetLocalPlayerId(), "snapshot-discarded",
+                expired ? "wait-expired" : "location-changed");
             it=m_pendingCellSpawns.erase(it);
             continue;
         }

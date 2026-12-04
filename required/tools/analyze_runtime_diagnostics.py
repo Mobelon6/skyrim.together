@@ -21,6 +21,46 @@ PATTERNS = {
 }
 PATTERNS = {k: re.compile(v) for k,v in PATTERNS.items()}
 
+NPC_TRACE_PREFIX = "STM npc trace: replica actor "
+NPC_TRACE = re.compile(
+    NPC_TRACE_PREFIX + r"(?P<actor>[0-9A-Fa-f]+), epoch (?P<epoch>\d+), player (?P<player>\d+), "
+    r"stage (?P<stage>[a-z-]+), local (?P<local>[0-9A-Fa-f]+), reason (?P<reason>[a-z0-9 -]+)"
+    r"(?:, form (?P<form>[0-9A-Fa-f]+), cell (?P<cell>[0-9A-Fa-f]+), world (?P<world>[0-9A-Fa-f]+), "
+    r"base (?P<base>[0-9A-Fa-f]+), pick (?P<pick>[0-9A-Fa-f]+), dead (?P<dead>true|false), "
+    r"local pick (?P<local_pick>[0-9A-Fa-f]+))?$"
+)
+NPC_SERVER_STAGES = {"snapshot-dispatched", "snapshot-request-refused", "grant-issued", "removal-dispatched"}
+
+
+def analyze_npc_replicas(host, guest, server, revision_mismatch):
+    if revision_mismatch or (host["build"] and guest["build"] and host["build"] != guest["build"]):
+        return {"status": "INCOMPATIBLE_CLIENT_BUILDS", "actors": []}
+
+    evidence = evidence_rows(host, "Host.tsv") + evidence_rows(guest, "Guest.tsv") + server_rows(server)
+    actors = {}
+    for row in evidence:
+        match = NPC_TRACE.search(row["message"])
+        if not match:
+            continue
+        fields = {name: value for name, value in match.groupdict().items() if value is not None}
+        if (fields["stage"] in NPC_SERVER_STAGES) != (row["file"] == "Server-events.log"):
+            continue
+        actor = actors.setdefault(fields["actor"], {})
+        replica = actor.setdefault((fields["epoch"], fields["player"]), [])
+        replica.append(dict(row, fields=fields))
+
+    return {
+        "status": "EVIDENCE_ONLY" if actors else "NO_EVIDENCE",
+        "actors": [
+            {"actor": actor, "replicas": [
+                {"epoch": epoch, "player": player, "events": rows}
+                for (epoch, player), rows in replicas.items()
+            ]}
+            for actor, replicas in actors.items()
+        ],
+    }
+
+
 TRADE_KEY = r"session (?P<session>\d+), player (?P<player>\d+), cursor (?P<cursor>\d+)"
 FALL_KEY = r"player (?P<player>\d+), token (?P<token>\d+)"
 TRADE_STAGES = {
@@ -261,11 +301,12 @@ def analyze(host,guest,server):
             "client_metadata":{role:{k:c.get(k) for k in ("build","complete","preflight","malformed_lines")} for role,c in zip(("host","guest"),clients)},
             "findings":findings,
             "source_revision_mismatch":revision_mismatch,
-            "scope":"native drop and single full pickup verification; deposit and rescue traces show observed native stages, without validating visible UI, pose or full game acceptance",
+            "scope":"native drop and single full pickup verification; deposit, rescue and NPC traces show observed native stages, without validating visible UI, pose or full game acceptance",
             "complete_compatible_client_reports":complete,
             "plugins":{"host":host["plugins"],"guest":guest["plugins"]},
             "results":results,
             "interaction_traces":analyze_interactions(host,guest,server,revision_mismatch),
+            "npc_replica_traces":analyze_npc_replicas(host,guest,server,revision_mismatch),
             "guided_scenarios":{role:{case:next((r.split(" ",1)[1] for r in c.get("scenario_results",[]) if r.startswith(case+" ")),"NOT_VERIFIED") for case in c.get("scenario_plan",[])}
                 for role,c in zip(("host","guest"),clients)},
             "unexercised":"All other scenarios remain NOT_VERIFIED; absence of evidence is not PASS."}
@@ -286,14 +327,20 @@ def main():
              "STM keyword reward could not be committed","STM scripted travel record could not be committed",
              "STM steward arrival evidence:", "STM native trade deposit checked:",
              "STM native trade stock acknowledged:", "STM rescue authority accepted:",
-             "STM rescue authority blocked:", "STM rescue open accepted:", "STM rescue open blocked:")
+             "STM rescue authority blocked:", "STM rescue open accepted:", "STM rescue open blocked:",
+             NPC_TRACE_PREFIX)
     server=[]
     for line in args.server.read_text(encoding="utf-8-sig",errors="replace").splitlines():
         for prefix in allowed:
             if prefix in line:
+                message = line[line.index(prefix):]
+                if prefix == NPC_TRACE_PREFIX:
+                    match = NPC_TRACE.fullmatch(message)
+                    if not match or match["stage"] not in NPC_SERVER_STAGES:
+                        continue
                 # Preserve only the timestamp, not unrelated logger prefixes.
                 stamp=re.search(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?",line[:line.index(prefix)])
-                server.append((stamp.group(0)+" | " if stamp else "")+line[line.index(prefix):])
+                server.append((stamp.group(0)+" | " if stamp else "")+message)
                 break
     report=analyze(host,guest,server)
     with zipfile.ZipFile(args.output,"x",compression=zipfile.ZIP_DEFLATED) as out:

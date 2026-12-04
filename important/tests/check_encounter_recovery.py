@@ -616,6 +616,10 @@ struct RemoteComponent { uint32_t OwnershipEpoch{}; };
 struct FormIdComponent { uint32_t Id=30; };
 struct WaitingFor3D {};
 namespace spdlog { template<class... T> void info(T...){} }
+namespace NpcTrace {
+void Snapshot(const CharacterSpawnRequest&,uint32_t,const char*,const char*){}
+void Record(uint32_t,uint32_t,uint32_t,const char*,const char*){}
+}
 struct Cell {};
 Cell attached;
 struct Actor {
@@ -646,6 +650,7 @@ bool MatchesReplicaWorld(World& world,const Cell&,GameId){return world.matchingW
 Cell* ReplicaCell(World& world,GameId,GameId,const glm::vec3&){return world.visible?&attached:nullptr;}
 struct CharacterService {
  World& m_world=world;
+ struct Transport { uint32_t GetLocalPlayerId() const { return 2; } } m_transport;
  struct PendingOwnershipGrant {
    NotifyOwnershipTransfer Message; GameId CellId,WorldSpaceId; glm::vec3 Position; uint64_t Expires;
  };

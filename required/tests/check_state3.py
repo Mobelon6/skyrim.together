@@ -1617,6 +1617,13 @@ struct World{
 bool AcceptHomeSpawn(World& world,GameId,GameId space){return world.allowed&&space==world.currentWorld;}
 bool ReplicaCell(World& world,GameId,GameId,int){return world.attached;}
 struct CharacterSpawnRequest{GameId CellId,FormId; int Position;GameId WorldSpaceId{};};
+std::vector<std::string> discardReasons;
+namespace NpcTrace {
+void Snapshot(const CharacterSpawnRequest&,uint32_t,const char* stage,const char* reason) {
+    assert(std::string_view(stage)=="snapshot-discarded");
+    discardReasons.emplace_back(reason);
+}
+}
 struct CharacterService{
  World& m_world;
  struct Pending{CharacterSpawnRequest Request;uint64_t Expires;};
@@ -1624,6 +1631,7 @@ struct CharacterService{
  mutable std::vector<GameId> spawned;
  void OnCharacterSpawn(const CharacterSpawnRequest& request)const {spawned.push_back(request.FormId);}
  void RunPendingCellSpawns()const noexcept;
+ struct Transport{uint32_t GetLocalPlayerId()const{return 2;}} m_transport;
 };
 '''+placed_replica+cell_spawns+'''
 int main(){
@@ -1645,6 +1653,7 @@ int main(){
  service.m_pendingCellSpawns.emplace(5,CharacterService::Pending{{10,3,0,9},10000});
  world.currentWorld=8;service.RunPendingCellSpawns();
  assert(service.spawned.size()==2&&service.m_pendingCellSpawns.empty());
+ assert((discardReasons==std::vector<std::string>{"location-changed","wait-expired","location-changed"}));
 }
 ''')
 

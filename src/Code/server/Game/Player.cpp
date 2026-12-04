@@ -1,5 +1,6 @@
 #include "Player.h"
 #include <GameServer.h>
+#include <NpcTrace.h>
 
 static uint32_t GenerateId()
 {
@@ -99,4 +100,7 @@ void Player::SetCellComponent(const CellIdComponent& aCellComponent) noexcept
 void Player::Send(const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
 {
     GameServer::Get()->Send(GetConnectionId(), acServerMessage, aPacketFlags);
+    if (acServerMessage.GetOpcode() == CharacterSpawnRequest::Opcode)
+        NpcTrace::Snapshot(static_cast<const CharacterSpawnRequest&>(acServerMessage), GetId(),
+            "snapshot-dispatched", "server-send");
 }

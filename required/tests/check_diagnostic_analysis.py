@@ -41,6 +41,20 @@ refusal="STM native ContainerMenu open refused: scratch chest inventory cannot b
 trade=diag.analyze(report([refusal]),report([]),[])
 assert trade["findings"][0]["actual"]["reason"]=="scratch chest inventory cannot be cleared"
 assert trade["findings"][0]["certainty"]=="CONFIRMED_GATE"
+
+def npc_event(player, epoch, stage, local, reason):
+    return (f"STM npc trace: replica actor 100002, epoch {epoch}, player {player}, "
+            f"stage {stage}, local {local}, reason {reason}")
+
+npc_fields = ", form FA2E1, cell 2853, world 3C, base 0, pick 23A8A, dead false, local pick "
+npc_sent = npc_event(20, 1, "snapshot-dispatched", "0", "server-send") + npc_fields + "0"
+npc_assigned = npc_event(10, 1, "assignment-applied", "FA2E1", "local-simulator")
+npc_wait = npc_event(20, 1, "snapshot-waiting", "0", "cell-unavailable") + npc_fields + "0"
+npc_ready = npc_event(20, 1, "model-ready", "FE001123", "native-alive") + npc_fields + "23A8A"
+npc_lost = npc_event(20, 1, "reference-unloaded", "FE001123", "native-remove-event")
+npc_grant = npc_event(20, 2, "grant-issued", "0", "owner became unavailable")
+npc_declined = npc_event(20, 2, "grant-declined", "0", "replica did not become ready")
+
 with tempfile.TemporaryDirectory() as tmp:
     root=Path(tmp)
     def write(path,data):
@@ -74,9 +88,11 @@ with tempfile.TemporaryDirectory() as tmp:
         "STM rescue open accepted: player 20, token 1, helper 10, session 8",
         "STM rescue authority blocked: player 10, token 1, reason party size 1",
     ]
-    write(root/"host.tsv",report(a["events"]+host_trade+host_rescue))
-    write(root/"guest.tsv",report(b["events"]+[peer_received,peer_projected]+guest_fall))
-    (root/"server.log").write_text("\n".join(["password=secret",authority,claim]+server_interactions),encoding="utf-8")
+    write(root/"host.tsv",report(a["events"]+host_trade+host_rescue+[npc_assigned]))
+    write(root/"guest.tsv",report(b["events"]+[peer_received,peer_projected]+guest_fall+
+                                  [npc_wait,npc_ready,npc_lost,npc_declined]))
+    (root/"server.log").write_text("\n".join(["password=secret",authority,claim]+server_interactions+
+                                         [npc_sent, npc_grant, npc_ready]),encoding="utf-8")
     out=root/"report.zip"
     subprocess.run([sys.executable,str(tool),str(root/"host.tsv"),str(root/"guest.tsv"),str(root/"server.log"),str(out)],check=True,capture_output=True)
     with zipfile.ZipFile(out) as z:
@@ -94,6 +110,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert accepted["stages"]["server_rescue_open"]["evidence"][0]["line"]==6
         assert blocked["player"]=="10" and blocked["stages"]["server_fall_accepted"]["status"]=="REFUSED_OR_FAILED"
         assert b"secret" not in z.read("Server-events.log")
+        npc_default, = result["npc_replica_traces"]["actors"]
+        assert result["npc_replica_traces"]["status"]=="EVIDENCE_ONLY" and npc_default["actor"]=="100002"
+        origin_actor, guest_actor, guest_after_grant = npc_default["replicas"]
+        assert origin_actor["player"]=="10" and origin_actor["events"][0]["file"]=="Host.tsv"
+        assert guest_actor["player"]=="20" and guest_actor["epoch"]=="1"
+        assert [row["fields"]["stage"] for row in guest_actor["events"]] == [
+            "snapshot-waiting", "model-ready", "reference-unloaded", "snapshot-dispatched"]
+        assert guest_actor["events"][1]["fields"]["pick"]=="23A8A"
+        assert guest_actor["events"][1]["fields"]["local_pick"]=="23A8A"
+        assert guest_actor["events"][1]["fields"]["local"]=="FE001123"
+        assert guest_actor["events"][-1]["file"]=="Server-events.log"
+        assert guest_after_grant["epoch"]=="2" and guest_after_grant["events"][0]["fields"]["stage"]=="grant-declined"
+        assert guest_after_grant["events"][0]["fields"]["reason"]=="replica did not become ready"
+        assert "model-ready" not in z.read("Server-events.log").decode()
     host=report(host_trade+host_rescue)
     guest=report([peer_received]+guest_fall)
     traces=diag.analyze(host,guest,server_interactions)["interaction_traces"]
@@ -118,4 +148,6 @@ with tempfile.TemporaryDirectory() as tmp:
     left=dict(a,preflight=["source_revision="+"a"*40]);right=dict(b,preflight=["source_revision="+"b"*40])
     mismatch=diag.analyze(left,right,[authority,claim])
     assert mismatch["source_revision_mismatch"] and mismatch["results"][0]["drop"]=="NOT_VERIFIED"
+    assert diag.analyze(report([npc_assigned]),report([npc_ready],build="build=y"),[npc_sent])[
+        "npc_replica_traces"]["status"]=="INCOMPATIBLE_CLIENT_BUILDS"
 print("PASS source-linked evidence, explicit upstream failure, scenario context, partial report recovery and diagnostic archive")
