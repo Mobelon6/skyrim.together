@@ -963,6 +963,13 @@ std::optional<ObservedExtra> ReadExtra(ExtraDataList* list, bool ignoreRuntimeHa
 }
 // Exact property groups are counted from live extra-data lists, not from
 // Inventory::Entry::CanBeMerged (which can ignore individual properties).
+// Skyrim uses both a null list and a single empty head for an untouched inventory.
+GameList<ExtraContainerChanges::Entry>* InventoryChanges(const TESObjectREFR& object)
+{
+    const auto* changes = object.GetContainerChanges();
+    auto* rows = changes ? changes->entries : nullptr;
+    return rows && (rows->entry.data || rows->entry.next) ? rows : nullptr;
+}
 struct VariantCount { int64_t Count{}; ExtraDataList* First{}; int FirstCount{}; };
 std::optional<VariantCount> CountVariant(TESObjectREFR& object,const LocalItem& key)
 {
@@ -973,10 +980,9 @@ std::optional<VariantCount> CountVariant(TESObjectREFR& object,const LocalItem& 
     const auto total=object.GetItemCountInInventory(form);
     if (total<0 || total>INT32_MAX) return {};
     VariantCount result;
-    const auto* changes=object.GetContainerChanges();
-    if (!changes) return result;
-    if (!changes->entries) return {};
-    for (auto* entry:*changes->entries)
+    auto* rows=InventoryChanges(object);
+    if (!rows) return result;
+    for (auto* entry:*rows)
     {
         if (!entry || !entry->form || entry->form->formID!=key.first) continue;
         if (entry->IsQuestObject()) return {};
@@ -1317,41 +1323,6 @@ bool Send(PartyTrade e)
     }
     RequestPartyTrade m; m.Event=std::move(e); return world.GetTransport().Send(m);
 }
-std::set<uint32_t> Unsuitable(PlayerCharacter& p)
-{
-    std::set<uint32_t> bad;
-    auto* changes=p.GetContainerChanges();
-    if (!changes || !changes->entries) return bad;
-    for (auto* e:*changes->entries)
-    {
-        if (!e || !e->form) continue;
-        if (e->IsQuestObject()) {bad.insert(e->form->formID);continue;}
-        if (!e->dataList) continue;
-        for (auto* list:*e->dataList)
-        {
-            if (!list) continue;
-            list->lock.LockForRead();
-            bool special=false;
-            for (auto* x=list->data;x;x=x->next)
-                if (x->GetType()!=ExtraDataType::Count) {special=true;break;}
-            list->lock.UnlockRead();
-            if (special) {bad.insert(e->form->formID);break;}
-        }
-    }
-    return bad;
-}
-std::map<uint32_t,int> Pocket(World& world, PlayerCharacter& p)
-{
-    std::map<uint32_t,int> items;
-    const auto bad=Unsuitable(p);
-    for (const auto& e:p.GetInventory().Entries)
-    {
-        const auto id=world.GetModSystem().GetGameId(e.BaseId);
-        if (id && (id>>24)!=0xFF && e.Count>0 && !e.ContainsExtraData() && !bad.count(id))
-            items[id]+=e.Count;
-    }
-    return items;
-}
 // Read only the base being consumed, not the entire backpack (which may
 // contain unrelated quest objects). Preserve actual supported variants.
 std::optional<CraftCounts> CaptureCraftCounts(TESObjectREFR& object,TESBoundObject& form)
@@ -1361,10 +1332,9 @@ std::optional<CraftCounts> CaptureCraftCounts(TESObjectREFR& object,TESBoundObje
     if(total<0||total>INT32_MAX)return {};
     int64_t listed=0,special=0;
     CraftCounts counts;
-    const auto* changes=object.GetContainerChanges();
-    if(changes&&!changes->entries)return {};
-    if(changes)
-        for(auto* row:*changes->entries)
+    auto* rows=InventoryChanges(object);
+    if(rows)
+        for(auto* row:*rows)
         {
             if(!row||!row->form)return {};
             if(row->form->formID!=form.formID)continue;
@@ -1441,7 +1411,7 @@ bool SendPeerActivation(const Wallet& w,uint32_t id,uint32_t fall)
     }
     return Send({TradeOp::Invite,id,0,w.Cursor(),0,w.Stream()});
 }
-std::optional<int64_t> ReceiptCount(World& world,PlayerCharacter& player,const LocalItem& key,bool credit=false)
+std::optional<int64_t> ReceiptCount(World&,PlayerCharacter& player,const LocalItem& key,bool credit=false)
 {
     if (!UnambiguousBase(player,key.first)) return {};
     if (!key.second.empty())
@@ -1454,19 +1424,11 @@ std::optional<int64_t> ReceiptCount(World& world,PlayerCharacter& player,const L
     if (!form) return {};
     const auto total=player.GetItemCountInInventory(form);
     if (total<0 || total>INT32_MAX) return {};
-    if (!credit)
-    {
-        // Without a selected list, an implicit clean debit of a mixed stack is ambiguous.
-        if (Unsuitable(player).count(key.first) || total!=Pocket(world,player)[key.first]) return {};
-        return total;
-    }
-    // Clean credit/refund may coexist with known special stacks. Count only
-    // the clean remainder, never an owned stack as part of a clean receipt.
+    // A native removal without a selected list is safe only when every
+    // stack of this base is plain. Other backpack entries are irrelevant.
     int64_t special=0,listed=0;
-    const auto* changes=player.GetContainerChanges();
-    if (changes && !changes->entries) return {};
-    if (changes)
-        for (auto* entry:*changes->entries)
+    if (auto* rows=InventoryChanges(player))
+        for (auto* entry:*rows)
         {
             if (!entry || !entry->form || entry->form->formID!=key.first) continue;
             if (entry->IsQuestObject()) return {};
@@ -1481,6 +1443,7 @@ std::optional<int64_t> ReceiptCount(World& world,PlayerCharacter& player,const L
                 if (!extra->Variant.empty()) special+=extra->Count;
             }
         }
+    if (!credit && special) return {};
     return total-special;
 }
 
@@ -1648,10 +1611,9 @@ std::optional<std::vector<HomeSnapshot::Item>> HomeInventory::Capture(TESObjectR
         if (!row || !row->form || row->data) return {};
         forms.emplace(row->form->formID,row->form);
     }
-    const auto* changes=object.GetContainerChanges();
-    if (changes && !changes->entries) return {};
-    if (changes)
-        for (auto* row:*changes->entries)
+    auto* rows=InventoryChanges(object);
+    if (rows)
+        for (auto* row:*rows)
         {
             if (!row || !row->form || row->IsQuestObject()) return {};
             forms.emplace(row->form->formID,row->form);
@@ -1663,8 +1625,8 @@ std::optional<std::vector<HomeSnapshot::Item>> HomeInventory::Capture(TESObjectR
         if (total<0 || total>INT32_MAX) return {};
         int64_t listed=0,special=0;
         std::map<std::string,int64_t> variants;
-        if (changes)
-            for (auto* row:*changes->entries)
+        if (rows)
+            for (auto* row:*rows)
             {
                 if (row->form!=form || !row->dataList) continue;
                 for (auto* list:*row->dataList)
