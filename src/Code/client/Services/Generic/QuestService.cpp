@@ -703,8 +703,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         }
         
         m_world.GetRunner().Queue(
-            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type,
-                instance = pQuest->currentInstanceID, epoch=ScriptedTravelEpoch(), itemCount=pQuest->GetStageItemCount(pQuest->currentStage), completedRunOnce = pQuest->IsStopped() && (pQuest->flags & TESQuest::RunOnce) &&
+            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type,
+                instance = pQuest->currentInstanceID, epoch=ScriptedTravelEpoch(), itemCount=pQuest->GetStageItemCount(pQuest->currentStage), completedRunOnce = !apEvent->started && (pQuest->flags & TESQuest::RunOnce) &&
                     (pQuest->flags & TESQuest::Completed) && !(pQuest->flags & (TESQuest::Failed | TESQuest::AllowRepeatStages))]()
             {
                 if(epoch!=ScriptedTravelEpoch()||!PrepareQuestEvent()||!m_world.GetPartyService().IsInParty()) return;

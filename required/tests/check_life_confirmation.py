@@ -74,7 +74,7 @@ struct ActorValueService{World&m_world;Transport&m_transport;
  void Observe(bool dead,std::chrono::steady_clock::time_point now){
  auto&remote=m_world.r;unsigned entity=8;
 """
-probe=body(client,'        if (!dead)\n        {\n            remote.ConfirmedCorpseEpoch','        if (dead != remote.ObservedDead')
+probe=body(client,'        const bool confirmedDead =','        if (dead != remote.ObservedDead')
 cltest=r"""
 int main(){
  World w;Transport network;ActorValueService s{w,network};
@@ -88,6 +88,7 @@ int main(){
  assert(!actor.dead&&actor.resurrects==1&&actor.positionUpdates==1&&!actor.resets);
  s.OnDeathStateChange({8,4,true});assert(actor.dead&&w.r.ConfirmedCorpseEpoch==4);
  s.Observe(true,t+10s);assert(network.probes.size()==1);
+ s.Observe(false,t+10s);s.Observe(false,t+11s);assert(network.probes.size()==2&&w.r.ConfirmedCorpseEpoch==4);
  w.r.OwnershipEpoch=5;s.Observe(true,t+11s);assert(network.probes.size()==2);
  s.Observe(false,t+12s);w.waiting=true;s.Observe(true,t+14s);assert(network.probes.size()==2);
  s.OnDeathStateChange({8,5,false});assert(w.wait.PendingDeathState.has_value()&&actor.dead);

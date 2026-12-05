@@ -303,12 +303,10 @@ void ActorValueService::RunDeathStateUpdates() noexcept
         auto& remote = remotes.get<RemoteComponent>(entity);
         const bool dead = pActor->IsDead();
         const bool bleedingOut = pActor->actorState.IsBleedingOut();
-        if (!dead)
-        {
-            remote.ConfirmedCorpseEpoch = 0;
+        const bool confirmedDead = remote.OwnershipEpoch && remote.ConfirmedCorpseEpoch == remote.OwnershipEpoch;
+        if (dead == confirmedDead)
             remote.NextLifeCheck = {};
-        }
-        else if (remote.ConfirmedCorpseEpoch != remote.OwnershipEpoch && !m_world.any_of<WaitingFor3D, PlayerComponent>(entity))
+        else if (!m_world.any_of<WaitingFor3D, PlayerComponent>(entity))
         {
             if (remote.NextLifeCheck == std::chrono::steady_clock::time_point{})
                 remote.NextLifeCheck = now + 1s;

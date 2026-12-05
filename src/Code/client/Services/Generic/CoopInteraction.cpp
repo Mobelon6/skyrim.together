@@ -644,7 +644,7 @@ void OverlayService::BrawlBleedout(uint32_t form) noexcept
 {
     if (!form || m_watch.Npc != form || m_watch.Settlement || !m_world.GetPartyService().IsInParty()) return;
     auto* actor = Cast<Actor>(TESForm::GetById(form));
-    if (!actor || (NativeBrawlOpponent() != actor && (!m_watch.Brawl || m_watch.State >= 2))) return;
+    if (!actor || NativeBrawlOpponent() != actor) return;
     const auto npc = NetworkForm(form);
     if (!npc) return;
     // The engine can enter bleedout before the next 100 ms interaction update.

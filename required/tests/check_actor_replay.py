@@ -170,5 +170,6 @@ int main(){
     assert 'CanRepairForeignFollowerRank(quest, actor)' in interaction
     assert 'm_peaceSession.clear();' in interaction and 'm_favorSettlements.clear();' in interaction
     brawl=interaction[interaction.index('void OverlayService::BrawlBleedout('):interaction.index('void OverlayService::UpdateInteraction(')]
+    assert brawl.index('if (!actor || NativeBrawlOpponent() != actor) return;') < brawl.index('GuardReplica(actor);')
     assert brawl.index('PublishAlive(localOpponent, localUntil, form);')<brawl.index('Transmit(Interaction::OpponentState')
     print("PASS nonlethal local/remote life guard, ownership handoff, late follower loading and alias protection (mock engine)")
