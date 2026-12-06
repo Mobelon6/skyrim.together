@@ -350,7 +350,7 @@ bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
     {
         auto* actor=Cast<Actor>(TESForm::GetById(locals.get<FormIdComponent>(entity).Id));
         if (!actor || actor==&player || actor->IsDead() || !actor->GetNiNode() || !actor->IsInCombat()) continue;
-        const auto* target=actor->GetCombatTarget();
+        auto* target=actor->GetCombatTarget();
         if (!target || !target->GetExtension() || !target->GetExtension()->IsPlayer()) continue;
         if (actor->GetParentCellEx()==cell) return true;
         if (!space || actor->GetWorldSpace()!=space) continue;
