@@ -195,7 +195,7 @@ void TransportService::OnConnected()
         return;
     }
     AuthenticationRequest request{};
-    request.Version = BUILD_COMMIT "-stm-auto5";
+    request.Version = BUILD_COMMIT "-stm-auto6";
     if (!CampaignAccess::PrepareAuthentication(m_world,request))
     {
         Utils::ShowHudMessage("STM: не удалось подготовить сохранение кампании.");

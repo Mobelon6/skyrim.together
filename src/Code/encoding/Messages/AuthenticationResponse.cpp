@@ -9,8 +9,9 @@ void AuthenticationResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     UserMods.Serialize(aWriter);
     Settings.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, PlayerId);
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto5"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto6"))
     {
+        Serialization::WriteBool(aWriter,HistoryAvailable);
         Serialization::WriteVarInt(aWriter,CampaignSave.Campaign);
         Serialization::WriteVarInt(aWriter,CampaignSave.Character);
         Serialization::WriteVarInt(aWriter,CampaignSave.Applied.Revision);
@@ -33,8 +34,9 @@ void AuthenticationResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     UserMods.Deserialize(aReader);
     Settings.Deserialize(aReader);
     PlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto5"))
+    if (std::string_view(Version.data(),Version.size()).ends_with("-stm-auto6"))
     {
+        HistoryAvailable=Serialization::ReadBool(aReader);
         CampaignSave.Campaign=Serialization::ReadVarInt(aReader);
         CampaignSave.Character=Serialization::ReadVarInt(aReader);
         CampaignSave.Applied.Revision=Serialization::ReadVarInt(aReader)&0xffffffff;

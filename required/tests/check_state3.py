@@ -86,7 +86,12 @@ struct World {
     struct Transport {uint32_t GetLocalPlayerId(){return 7;}} transport;
     Transport& GetTransport(){return transport;}
 };
-namespace CampaignAccess {unsigned retained{};void RememberRecoveryWitness(World&,std::string_view){++retained;}}
+namespace CampaignReplication {struct Link{enum class Mode{Disabled,Ready,Failed};};}
+namespace CampaignAccess {
+    auto mode=CampaignReplication::Link::Mode::Ready;
+    auto Mode(){return mode;}
+    unsigned retained{};void RememberRecoveryWitness(World&,std::string_view){++retained;}
+}
 bool matching=true;
 bool MatchesQuestTargets(TESQuest*,const NotifyQuestUpdate&){return matching;}
 struct QuestService {
@@ -113,6 +118,9 @@ int main(){
     assert(CampaignAccess::retained==1&&service.applied.size()==2);
     notice.Speaker=8;service.ReceiveQuestProgress(notice);
     assert(CampaignAccess::retained==2&&service.applied.size()==3);
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
+    service.ReceiveQuestProgress(notice);
+    assert(CampaignAccess::retained==2&&service.applied.size()==3); // no old replay without a verified history
 }
 ''')
 bodies = (extract(qs,'static bool MatchesQuestTargets(', 'void QuestService::ReceiveQuestProgress(')
@@ -1431,6 +1439,10 @@ int main(){
  svc.ObserveEstateDoor(door,EstateDoor::Open,0);
  svc.ResetWorldTracking();door.state=TESObjectREFR::kClosed;retry();assert(svc.m_transport.sent.size()==1);
  door.cell.formID=10;
+ CampaignAccess::mode=CampaignReplication::Link::Mode::Faulted;
+ door.base.formType=FormType::Door;
+ assert(LocalPhysicalActivation(&door));
+ svc.OnActivateNotify({1,2,TESObjectREFR::kClosed});assert(door.activations==3);
  CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
  door.base.formType=FormType::Door;
  assert(!LocalPhysicalActivation(&door));
@@ -2115,7 +2127,7 @@ int main(){
 }
 ''',['-I'+str(code/'common')])
 reference=(code/'client/Games/Skyrim/TESObjectREFR.cpp').read_text()
-assert 'CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready' in reference
+assert 'CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled' in reference
 assert 'nativeQuestRemovalQuest=quest->formID' in (code/'client/Games/Misc/BSScript.cpp').read_text()
 assert 'NativeQuestTransfer(apMoveToRef,aReason,change)' in reference
 assert 'destinationBefore+1' in reference

@@ -122,3 +122,116 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-I",str(common),str(common/"CampaignIdentity.cpp"),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe),folder],check=True)
 print("PASS stable ESP globals, save identity and revision codec, invalid stamps, participant admission and reconnect")
+
+# Exercise the real server admission routine with real journal/identity codecs.
+# Only game/world plumbing is substituted; no alternate policy implementation.
+server=(common.parent/"server/Services/QuestJournal.cpp").read_text(encoding="utf-8")
+auth=server[server.index("std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate("):server.index("bool CampaignAccess::Admit(")]
+fixture=r"""
+#include "CampaignIdentity.h"
+#include "CampaignReplication.h"
+#include "CampaignCheckpoint.h"
+#include <cassert>
+#include <filesystem>
+#include <map>
+#include <vector>
+namespace fs=std::filesystem;
+using namespace CampaignIdentity;
+CampaignReplication::Link campaignLink;
+Admission admission;
+bool admissionLoaded{},liveRegistration{},unboundLiveSession{};
+fs::path campaignRoot;
+struct Player {uint32_t id;uint32_t GetId()const{return id;}};
+struct World {
+    std::map<uint32_t,Player*> connected;
+    World& GetPlayerManager(){return *this;}
+    Player* GetById(uint32_t id){auto it=connected.find(id);return it==connected.end()?nullptr:it->second;}
+};
+struct GameServer {
+    bool publicServer{};
+    bool IsPublicServer()const{return publicServer;}
+    static GameServer* Get(){static GameServer s;return &s;}
+};
+namespace HomeEstateConstruction {void EnableAutomaticSharedMode(){}}
+namespace spdlog {
+    template<class... T>void warn(const char*,T...){}
+    template<class... T>void info(const char*,T...){}
+    template<class... T>void error(const char*,T...){}
+}
+namespace CampaignAccess {
+    bool InitializeStorage()noexcept{return false;}
+    std::optional<Stamp> Authenticate(World&,Player&,const Stamp&,std::string_view);
+}
+void reset(const fs::path& root,bool publicServer=false) {
+    campaignLink=CampaignReplication::Link{};admission=Admission{};
+    admissionLoaded=liveRegistration=unboundLiveSession=false;
+    campaignRoot=root;GameServer::Get()->publicServer=publicServer;
+}
+"""
+checks=r"""
+int main(int argc,char** argv){
+    namespace C=CampaignAccess;
+    using Mode=CampaignReplication::Link::Mode;
+    const auto root=fs::path(argv[1]);
+    const std::string one(64,'a'),two(64,'b'),three(64,'c');
+    assert(ValidSecret(RandomSecret()));
+    Player a{1},b{2},c{3};World world;world.connected={{1,&a},{2,&b},{3,&c}};
+    const Stamp sa{100,11,{4,123}},sb{100,22,{4,123}};
+    const auto missing=root/"missing";fs::create_directories(missing);
+    reset(missing);
+    assert(C::Authenticate(world,a,sa,one)==sa);
+    assert(campaignLink.Automatic()&&campaignLink.State()==Mode::Failed&&!campaignLink.Journal.Ready());
+    assert(!fs::exists(missing/"100"));
+    assert(!C::Authenticate(world,b,Stamp{200,22,{4,123}},two));
+    assert(!C::Authenticate(world,b,sa,two));
+    assert(!C::Authenticate(world,b,sa,one));
+    assert(!C::Authenticate(world,b,sb,one));
+    assert(!C::Authenticate(world,b,{},two));
+    assert(C::Authenticate(world,b,sb,two)==sb);
+    assert(!C::Authenticate(world,c,Stamp{100,33,{4,123}},three));
+    world.connected.erase(1);
+    assert(C::Authenticate(world,c,sa,one)==sa);
+    world.connected.emplace(1,&a);
+    // Verified old participants remain binding even if authority is gone.
+    const auto registry=root/"registry";
+    Admission saved;assert(saved.LoadAutomatic(registry,101,true));
+    auto ca=saved.RegisterAutomatic(registry,101,one),cb=saved.RegisterAutomatic(registry,101,two);
+    assert(ca&&cb);
+    reset(registry);
+    Stamp oldA{101,*ca,{8,111}},oldB{101,*cb,{7,222}};
+    assert(!C::Authenticate(world,a,oldA,two));
+    assert(C::Authenticate(world,a,oldA,one)==oldA);
+    assert(!C::Authenticate(world,b,Stamp{101,999,{8,111}},three));
+    assert(C::Authenticate(world,b,oldB,two)==oldB);
+    assert(!fs::exists(registry/"101"/"authority"));
+    reset(missing,true);
+    assert(!C::Authenticate(world,a,sa,one));
+    // Disk unavailable from startup: new characters can play together in
+    // memory, with no fabricated applied revision.
+    reset({});
+    const auto freshA=C::Authenticate(world,a,{},one);
+    const auto freshB=C::Authenticate(world,b,{},two);
+    assert(freshA&&freshB&&freshA->Campaign==freshB->Campaign&&freshA->Character!=freshB->Character);
+    assert(freshA->Applied==CampaignJournal::Head{}&&freshB->Applied==CampaignJournal::Head{});
+    assert(C::Authenticate(world,a,{},one)==freshA);
+    assert(!C::Authenticate(world,c,{},three));
+    assert(!C::Authenticate(world,c,sa,three));
+    // Healthy disk retains original durable admission, does not bypass mismatch.
+    reset(root/"healthy");
+    fs::create_directories(campaignRoot);
+    auto h=C::Authenticate(world,a,{},one),g=C::Authenticate(world,b,{},two);
+    assert(h&&g&&campaignLink.State()==Mode::Ready);
+    assert(Known(campaignLink.Journal,h->Campaign,*h));
+    auto conflicting=*h;++conflicting.Applied.Tag;
+    assert(!C::Authenticate(world,a,conflicting,one));
+    assert(!C::Authenticate(world,a,*h,two));
+}
+"""
+with tempfile.TemporaryDirectory() as folder:
+    src=Path(folder,"auth.cpp");src.write_text(fixture+auth+checks)
+    exe=Path(folder,"auth")
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-I",str(common),
+                    str(common/"CampaignIdentity.cpp"),str(common/"CampaignJournal.cpp"),str(common/"QuestJournalDisk.cpp"),
+                    str(common/"CampaignReplication.cpp"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe),folder],check=True)
+print("PASS production admission with missing authority, verified credentials, two-player live session, reconnect, public restriction and healthy history")

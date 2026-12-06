@@ -33,9 +33,12 @@ std::set<uint64_t> pendingDrops;
 void LoadDropHistory()
 {
     auto& link = CampaignAccess::Authority();
-    if (link.State() != CampaignReplication::Link::Mode::Ready || link.Campaign == dropCampaign) return;
+    if (!link.Automatic() || !link.Campaign || link.Campaign == dropCampaign) return;
 
     std::map<uint64_t, LiveDropHistory::Snapshot> restored;
+    // Load only verified history once. A live-only campaign starts with
+    // empty server-side references, not invented copies of old items.
+    if (link.State() == CampaignReplication::Link::Mode::Ready)
     for (const auto& operation : link.Journal.Operations())
         if (operation.Kind == LiveDropHistory::Kind)
         {
@@ -250,7 +253,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
 
 void InventoryService::OnUpdate(const UpdateEvent&) noexcept
 {
-    if (pendingDrops.empty()) return;
+    if (pendingDrops.empty() || CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready) return;
     const auto now = std::chrono::steady_clock::now();
     if (now < m_nextDropWrite) return;
     m_nextDropWrite = now + std::chrono::milliseconds(250);
@@ -290,7 +293,7 @@ std::vector<LiveDropRegistry::Status> InventoryService::ReconcileLiveDrops(World
 
 void InventoryService::SendLiveDrops(World& world, Player& player) noexcept
 {
-    if (!bEnableItemDrops || CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready) return;
+    if (!bEnableItemDrops || !CampaignAccess::Authority().Automatic()) return;
     try
     {
         const auto character=CampaignAccess::Character(player);
@@ -392,7 +395,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
     if (originalProof)
     {
-        if (!automatic || !ownPlayer || CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Ready) return;
+        if (!automatic || !ownPlayer) return;
         auto& player=*acMessage.pPlayer;
         const auto owner=CampaignAccess::Character(player);
         if (!owner) return;

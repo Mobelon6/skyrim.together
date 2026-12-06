@@ -18,8 +18,9 @@ std::map<uint32_t,std::string> plugins;
 bool CampaignAccess::RestoreFollowers(World& world)
 {
     auto& link=Authority();
-    if (link.State()==CampaignReplication::Link::Mode::Disabled) return true;
-    if (link.State()!=CampaignReplication::Link::Mode::Ready) return false;
+    // Actor ownership and the live follower map do not depend on disk.
+    // Without verified history, accept only native live reports, not old owners.
+    if (link.State()!=CampaignReplication::Link::Mode::Ready) return true;
     if (!owners) owners=CampaignFollower::Read(link.Journal);
     if (!owners) return false;
     const auto& mods=world.ctx().at<ModsComponent>();
@@ -53,6 +54,7 @@ bool CampaignAccess::RecordFollower(GameId id,uint64_t character,bool hire,bool 
 {
     auto& link=Authority();
     if (link.State()==CampaignReplication::Link::Mode::Disabled) return true;
+    if (link.State()!=CampaignReplication::Link::Mode::Ready) return character!=0;
     if (!owners||!character) return false;
     const auto it=plugins.find(id.ModId);
     // Temporary runtime forms have no persistent plugin key.

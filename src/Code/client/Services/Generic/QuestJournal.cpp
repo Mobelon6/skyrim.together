@@ -269,7 +269,7 @@ bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& r
     using namespace CampaignIdentity;
     try
     {
-        if (world.IsLoadingSave()||!runtimeRoot.is_absolute()) return false;
+        if (world.IsLoadingSave()) return false;
         const auto path=runtimeRoot.u8string();
         spdlog::info("STM client campaign storage: {}",std::string(path.begin(),path.end()));
         TESGlobal* fields[FieldCount]{};
@@ -288,8 +288,15 @@ bool CampaignAccess::PrepareAuthentication(World& world,AuthenticationRequest& r
                 if (!f||static_cast<unsigned>(f->formType)!=9||static_cast<TESGlobal*>(f)->f!=0.f) return false;
             }
         }
-        const auto secret=InstallationSecret(runtimeRoot);
-        if (!secret) return false;
+        auto secret=InstallationSecret(runtimeRoot);
+        if (!secret)
+        {
+            // Do not overwrite a corrupt credential. A verified old server
+            // registry still rejects an unknown key; no durable replay is
+            // authorized by a new process-local key.
+            secret=ValidSecret(automaticSecret)?automaticSecret:RandomSecret();
+            spdlog::warn("STM local campaign credential unavailable; using process-local live credential");
+        }
         const bool sameWorld=Automatic()&&campaignLink.Campaign==stamp.Campaign&&authRequested.Character==stamp.Character;
         const bool exactEss=state==SaveState::Valid&&LiveDropClient::PrepareLoadedOriginals(runtimeRoot,stamp,LoadedDigest());
         if (sameWorld||exactEss)
@@ -311,7 +318,7 @@ bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationRespo
     try
     {
         if (world.IsLoadingSave()||authEpoch!=dragonLoadEpoch.load(std::memory_order_acquire)||
-            !ValidSecret(automaticSecret)||!Encode(reply.CampaignSave)) return false;
+            !ValidSecret(automaticSecret)) return false;
         TESGlobal* fields[FieldCount]{};
         const auto native=NativeIdentityFields(fields);
         if (!native) return false;
@@ -319,18 +326,43 @@ bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationRespo
         const auto state=Decode(*native,current);
         if (state==SaveState::Invalid||current!=authRequested) return false;
         const auto& stamp=reply.CampaignSave;
+        if (!stamp.Campaign||!stamp.Character) return false;
         if (state==SaveState::Valid&&stamp!=current) return false;
-        if (state==SaveState::Empty&&stamp.Applied.Revision!=0) return false;
-        CampaignReplication::Link candidate;
-        if (!candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,false))
-        {
-            if (std::filesystem::exists(runtimeRoot/std::to_string(stamp.Campaign)/"replica"/std::to_string(stamp.Campaign))||
-                !candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,true)) return false;
-        }
-        if (const auto known=candidate.Journal.At(stamp.Applied.Revision);known&&*known!=stamp.Applied) return false;
         if (state==SaveState::Empty)
         {
-            if (!Known(candidate.Journal,stamp.Campaign,stamp)) return false;
+            if (reply.HistoryAvailable)
+            {
+                if (!Encode(stamp)||stamp.Applied.Revision!=0) return false;
+            }
+            else if (stamp.Applied!=CampaignJournal::Head{}) return false;
+        }
+        CampaignReplication::Link candidate;
+        bool history=reply.HistoryAvailable;
+        if (history)
+        {
+            if (!candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,false))
+            {
+                std::error_code ec;
+                const bool existing=std::filesystem::exists(runtimeRoot/std::to_string(stamp.Campaign)/"replica"/std::to_string(stamp.Campaign),ec);
+                history=!ec&&!existing&&candidate.OpenAutomatic(runtimeRoot,false,stamp.Campaign,true);
+            }
+            if (history)
+            {
+                const auto known=candidate.Journal.At(stamp.Applied.Revision);
+                if (known&&*known!=stamp.Applied) history=false;
+                if (state==SaveState::Empty&&!Known(candidate.Journal,stamp.Campaign,stamp)) history=false;
+            }
+        }
+        if (!history)
+        {
+            candidate=CampaignReplication::Link{};
+            if (!candidate.OpenLiveOnly(stamp.Campaign)) return false;
+            spdlog::warn("STM campaign {}: history unavailable; continuing live without protected replay",stamp.Campaign);
+        }
+        if (state==SaveState::Empty&&reply.HistoryAvailable)
+        {
+            // Only a server-confirmed real genesis is written to an empty ESS.
+            // A local replica error does not invalidate server identity.
             const auto encoded=Encode(stamp);
             const auto* method=world.ctx().at<PapyrusService>().Get("GlobalVariable","SetValue");
             if (!encoded||!method) return false;
@@ -342,15 +374,18 @@ bool CampaignAccess::AcceptAuthentication(World& world,const AuthenticationRespo
         campaignLink=std::move(candidate);
         // Loading these small records is a reconnect operation, not a
         // per-frame game action. Failure does not invalidate the ESS.
-        try {LoadRecoveryWitnesses(stamp);}
-        catch (...) {spdlog::warn("STM could not load local quest recovery witnesses");}
+        if (history)
+        {
+            try {LoadRecoveryWitnesses(stamp);}
+            catch (...) {spdlog::warn("STM could not load local quest recovery witnesses");}
+        }
         authRequested=stamp;
         pending={};pendingSave={};nextPull={};
         automaticEpoch.store(authEpoch,std::memory_order_release);
         HomeEstateConstruction::EnableAutomaticSharedMode();
         for (const auto& status:reply.DropStatus)
             LiveDropClient::ApplyPickup(status.Token,status.Remaining);
-        spdlog::info("STM campaign {} connected; character {}",stamp.Campaign,stamp.Character);
+        spdlog::info("STM campaign {} connected; character {}; history {}",stamp.Campaign,stamp.Character,history?"available":"unavailable");
         return true;
     }
     catch (...) {return false;}

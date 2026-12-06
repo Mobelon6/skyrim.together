@@ -101,6 +101,18 @@ uint64_t RandomId()
     }
     return 0;
 }
+std::string RandomSecret()
+{
+    std::random_device random;
+    constexpr char hex[]="0123456789abcdef";
+    std::string value;
+    for (unsigned i=0;i<32;++i)
+    {
+        const unsigned v=random()&255u;
+        value+=hex[v>>4];value+=hex[v&15u];
+    }
+    return value;
+}
 std::optional<std::string> InstallationSecret(const std::filesystem::path& root)
 {
     try
@@ -111,13 +123,7 @@ std::optional<std::string> InstallationSecret(const std::filesystem::path& root)
         if (QuestJournalDisk::Read(dir,1,1,value))
             return SecretValid(value)?std::optional<std::string>{value}:std::nullopt;
         if (std::filesystem::exists(dir/"1")) return {};
-        std::random_device random;
-        constexpr char hex[]="0123456789abcdef";
-        for (unsigned i=0;i<32;++i)
-        {
-            const unsigned v=random()&255u;
-            value+=hex[v>>4];value+=hex[v&15u];
-        }
+        value=RandomSecret();
         if (!QuestJournalDisk::Store(dir,1,1,value)) return {};
         return value;
     }
@@ -205,6 +211,16 @@ bool Admission::Claim(uint32_t connection,const Credential& c)
     for(const auto& [who,character]:m_active)
         if((who==connection&&character!=c.Character)||(who!=connection&&character==c.Character)) return false;
     m_active.insert_or_assign(connection,c.Character);return true;
+}
+bool Admission::ClaimLive(uint32_t connection,const Credential& c)
+{
+    if (!connection||!c.Character||!SecretValid(c.Secret)) return false;
+    if (m_credentials.contains(c.Character)) return Claim(connection,c);
+    if (m_credentials.size()>=2||m_active.contains(connection)||FindSecret(c.Secret)) return false;
+    m_credentials.emplace(c.Character,c.Secret);
+    if (Claim(connection,c)) return true;
+    m_credentials.erase(c.Character);
+    return false;
 }
 void Admission::Release(uint32_t connection){m_active.erase(connection);}
 }

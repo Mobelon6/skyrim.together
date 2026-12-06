@@ -32,6 +32,9 @@ class Link
 public:
     enum class Mode { Disabled, Failed, Ready };
     bool OpenAutomatic(const std::filesystem::path& root,bool authority,uint64_t campaign,bool create);
+    // A real live session with no authenticated history. Existing Failed
+    // guards keep old receipt/replay paths off; no synthetic journal is made.
+    bool OpenLiveOnly(uint64_t campaign);
     bool Automatic() const { return m_automatic; }
     static constexpr std::string_view AutomaticProfile="stm-v1";
     Mode State() const { return m_mode; }

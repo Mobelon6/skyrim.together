@@ -967,7 +967,7 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
     // even if its exact alias receipt could not be recorded. Keep the legacy
     // behavior outside campaign mode for unmodified STR sessions.
     if (arEntry.IsQuestItem && arEntry.Count > 0 && !aIsSettingInventory &&
-        CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready)
+        CampaignAccess::Mode()==CampaignReplication::Link::Mode::Disabled)
     {
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
 

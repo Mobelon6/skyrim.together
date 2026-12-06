@@ -26,6 +26,9 @@ namespace
 CampaignReplication::Link campaignLink;
 CampaignIdentity::Admission admission;
 bool admissionLoaded{};
+// A missing registry permits only a new private live session, not old receipts.
+bool liveRegistration{};
+bool unboundLiveSession{};
 std::filesystem::path campaignRoot;
 std::string recoveryKey;
 std::string RecoveryHex(const std::array<CryptoPP::byte,CryptoPP::SHA256::DIGESTSIZE>& bytes)
@@ -115,7 +118,7 @@ bool CampaignAccess::InitializeStorage() noexcept
         spdlog::info("STM server campaign storage: {}",std::string(path.begin(),path.end()));
         campaignRoot=root;
         // Reuse the existing persistent-secret helper. This server-only key
-        // is never sent. A missing key falls back to strict journal writes.
+        // is never sent. Signing is optional recovery evidence.
         if(auto key=CampaignIdentity::InstallationSecret(root/"authority-witness")) recoveryKey=*key;
         else spdlog::warn("STM recovery signing unavailable; ordinary quest progress remains live");
         return true;
@@ -159,7 +162,7 @@ std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world
         if (!ValidSecret(secret)) return {};
         const bool blank=requested==Stamp{};
         if (!blank&&!Encode(requested)) return {};
-        if (campaignRoot.empty()&&!InitializeStorage()) return {};
+        const bool storageReady=!campaignRoot.empty()||InitializeStorage();
         const auto& root=campaignRoot;
         auto authorize=[&](CampaignReplication::Link& link,Admission& members)->std::optional<Stamp>
         {
@@ -189,16 +192,37 @@ std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world
                 !members.Claim(player.GetId(),{stamp.Character,std::string(secret)})) return {};
             return stamp;
         };
+        // Normal STR version, password, mod policy and script join checks
+        // have already succeeded. Live admission is not proof of old receipts.
+        auto authorizeLive=[&](CampaignReplication::Link& link,Admission& members,
+            bool mayRegister,bool unbound)->std::optional<Stamp>
+        {
+            if (blank!=unbound) return {};
+            if (!blank&&requested.Campaign!=link.Campaign) return {};
+            auto stamp=requested;
+            if (blank)
+            {
+                const auto existing=members.FindSecret(secret);
+                const auto character=existing?*existing:RandomId();
+                if (!character) return {};
+                // Session identity only, no fake durable genesis or ESS stamp.
+                stamp={link.Campaign,character,{}};
+            }
+            const Credential credential{stamp.Character,std::string(secret)};
+            const bool claimed=mayRegister?members.ClaimLive(player.GetId(),credential):
+                members.Claim(player.GetId(),credential);
+            return claimed?std::optional<Stamp>{stamp}:std::nullopt;
+        };
         if (campaignLink.Automatic())
         {
-            if (campaignLink.State()!=Mode::Ready) return {};
             std::vector<uint32_t> disconnected;
             for (const auto& entry:admission.Active())
                 if (!world.GetPlayerManager().GetById(entry.first)) disconnected.push_back(entry.first);
             for (const auto id:disconnected) admission.Release(id);
-            return authorize(campaignLink,admission);
+            if (campaignLink.State()==Mode::Ready) return authorize(campaignLink,admission);
+            return authorizeLive(campaignLink,admission,liveRegistration,unboundLiveSession);
         }
-        // Select the campaign on the first successful connection to this server.
+        // Select the campaign on the first successful connection.
         CampaignReplication::Link candidate;
         Admission members;
         uint64_t id=requested.Campaign;
@@ -207,19 +231,40 @@ std::optional<CampaignIdentity::Stamp> CampaignAccess::Authenticate(World& world
             for (unsigned attempt=0;attempt<16;++attempt)
             {
                 id=RandomId();
-                if (id&&!std::filesystem::exists(root/std::to_string(id))) break;
+                std::error_code ec;
+                if (id&&(!storageReady||!std::filesystem::exists(root/std::to_string(id),ec))) break;
                 id=0;
             }
         }
-        if (!id||!candidate.OpenAutomatic(root,true,id,blank)||!members.LoadAutomatic(root,id,blank)) return {};
-        const auto stamp=authorize(candidate,members);
-        if (!stamp) return {};
+        if (!id) return {};
+        const bool opened=storageReady&&candidate.OpenAutomatic(root,true,id,blank);
+        const bool registered=storageReady&&members.LoadAutomatic(root,id,blank);
+        std::optional<Stamp> stamp;
+        if (opened&&registered)
+        {
+            stamp=authorize(candidate,members);
+            // A verifiable existing history or credential conflict is not
+            // equivalent to unavailable history. Never bypass it.
+            if (!stamp&&!blank) return {};
+        }
+        if (!stamp)
+        {
+            const bool knownMembers=!blank&&registered;
+            if (!knownMembers&&GameServer::Get()->IsPublicServer()) return {};
+            if (!knownMembers) members=Admission{};
+            candidate=CampaignReplication::Link{};
+            if (!candidate.OpenLiveOnly(id)) return {};
+            stamp=authorizeLive(candidate,members,!knownMembers,blank);
+            if (!stamp) return {};
+            liveRegistration=!knownMembers;
+            unboundLiveSession=blank;
+            spdlog::warn("STM campaign {}: history unavailable; live session only, protected replay disabled",id);
+        }
         campaignLink=std::move(candidate);
         admission=std::move(members);
         admissionLoaded=true;
         HomeEstateConstruction::EnableAutomaticSharedMode();
-        const auto path=campaignLink.Root.u8string();
-        spdlog::info("STM campaign {} selected at {}",id,std::string(path.begin(),path.end()));
+        spdlog::info("STM campaign {} selected; history {}",id,campaignLink.State()==Mode::Ready?"available":"unavailable");
         return stamp;
     }
     catch (...) {spdlog::error("STM campaign authentication failed");return {};}

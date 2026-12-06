@@ -122,7 +122,7 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 // for quest stages, NPC interactions, item pickups or furniture leases.
 static bool LocalPhysicalWorld()
 {
-    return CampaignAccess::Mode()==CampaignReplication::Link::Mode::Ready;
+    return CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Disabled;
 }
 static bool LocalPhysicalActivation(const TESObjectREFR* object)
 {

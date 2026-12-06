@@ -29,7 +29,7 @@ struct AuthenticationResponse final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const AuthenticationResponse& achRhs) const noexcept { return GetOpcode() == achRhs.GetOpcode() && Type == achRhs.Type && UserMods == achRhs.UserMods && Settings == achRhs.Settings && PlayerId == achRhs.PlayerId && CampaignSave==achRhs.CampaignSave && DropStatus==achRhs.DropStatus; }
+    bool operator==(const AuthenticationResponse& achRhs) const noexcept { return GetOpcode() == achRhs.GetOpcode() && Type == achRhs.Type && UserMods == achRhs.UserMods && Settings == achRhs.Settings && PlayerId == achRhs.PlayerId && CampaignSave==achRhs.CampaignSave && DropStatus==achRhs.DropStatus && HistoryAvailable==achRhs.HistoryAvailable; }
 
     ResponseType Type{ResponseType::kAccepted};
     bool SKSEActive{false};
@@ -40,4 +40,5 @@ struct AuthenticationResponse final : ServerMessage
     uint32_t PlayerId{};
     CampaignIdentity::Stamp CampaignSave{};
     std::vector<LiveDropRegistry::Status> DropStatus{};
+    bool HistoryAvailable{};
 };

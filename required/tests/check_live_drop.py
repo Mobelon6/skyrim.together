@@ -379,8 +379,8 @@ print("PASS native live drop identity, partial/full pickup, exact ref, no ordina
 
 assert server.index("liveDrops.Remaining(message.DropToken)||dropSnapshots.contains(message.DropToken)") < server.index("inventoryComponent.Content.AddOrRemoveEntry(appliedItem);")
 assert inventory.index("LiveDropClient::Seen(acMessage.DropToken)) return;") < inventory.index("if (acMessage.OwnershipEpoch != 0)", inventory.index("void InventoryService::OnNotifyInventoryChanges"))
-assert 'BUILD_COMMIT "-stm-auto5"' in (root/"Code/server/GameServer.cpp").read_text()
-assert 'BUILD_COMMIT "-stm-auto5"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
+assert 'BUILD_COMMIT "-stm-auto6"' in (root/"Code/server/GameServer.cpp").read_text()
+assert 'BUILD_COMMIT "-stm-auto6"' in (root/"Code/client/Services/Generic/TransportService.cpp").read_text()
 print("PASS drop repeat guards, partial update retry and protocol version")
 
 auth=(root/"Code/client/Services/Generic/QuestJournal.cpp").read_text()
@@ -390,7 +390,11 @@ game=(root/"Code/server/GameServer.cpp").read_text()
 assert "InventoryService::ReconcileLiveDrops(*m_pWorld,*pPlayer," in game
 assert "acRequest->DropTokens,acRequest->DropOriginalTokens);" in game
 assert "if (acRequest->CampaignSave.Campaign==campaign->Campaign &&" in game
-print("PASS same-world reconnect known-token reconciliation (mock engine/static wiring)")
+assert 'serverResponse.HistoryAvailable=CampaignAccess::Authority().State()==CampaignReplication::Link::Mode::Ready;' in game
+assert 'if (!bEnableItemDrops || !CampaignAccess::Authority().Automatic()) return;' in server
+assert 'if (!automatic || !ownPlayer) return;' in server
+assert 'if (!link.Automatic() || !link.Campaign || link.Campaign == dropCampaign) return;' in server
+print("PASS same-world reconnect known-token reconciliation and live-only drop routes (mock engine/static wiring)")
 save=(root/"Code/client/Games/SaveLoad.cpp").read_text()
 assert save.index("write->Originals=LiveDropClient::CaptureEssOriginals();") < save.index("realSaveWorld(manager,data);")
 assert "if (queued) LiveDropClient::StoreEssOriginals(" in save
@@ -588,7 +592,7 @@ assert "ReadSettledMotion(snapshot,pose) && ApplyDropMotion(snapshot.Token,pose)
 assert "m_movingDrop==snapshot.Token || m_dropPlayback.contains(snapshot.Token)" in inventory
 assert "InventoryService::SendLiveDrops(m_world,*pPlayer)" in (root/"Code/server/Services/PlayerService.cpp").read_text()
 for message in ("AuthenticationRequest", "AuthenticationResponse"):
-    assert (root/f"Code/encoding/Messages/{message}.cpp").read_text().count('ends_with("-stm-auto5")')==2
+    assert (root/f"Code/encoding/Messages/{message}.cpp").read_text().count('ends_with("-stm-auto6")')==2
 print("PASS late projection: independent inventory path, stale location, partial/full pickup, reconnect and duplicate delivery")
 
 mod_manager=(root/"Code/client/Games/ModManager.cpp").read_text()

@@ -341,6 +341,11 @@ TEST_CASE("Packets", "[encoding.packets]")
         Buffer buff(1000);
 
         AuthenticationRequest sendMessage, recvMessage;
+        sendMessage.Version = "test-stm-auto6";
+        sendMessage.CampaignSave = {42,71,{12,83}};
+        sendMessage.CampaignSecret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        sendMessage.DropTokens = {5,6};
+        sendMessage.DropOriginalTokens = {5};
         sendMessage.Token = "TesSt";
         sendMessage.UserMods.ModList.push_back({"Hello", 42});
         sendMessage.UserMods.ModList.push_back({"Hi", 14});
@@ -365,6 +370,10 @@ TEST_CASE("Packets", "[encoding.packets]")
         Buffer buff(1000);
 
         AuthenticationResponse sendMessage, recvMessage;
+        sendMessage.Version = "test-stm-auto6";
+        sendMessage.CampaignSave = {42,71,{12,83}};
+        sendMessage.DropStatus = {{5,3}};
+        sendMessage.HistoryAvailable = true;
         sendMessage.Type = AuthenticationResponse::ResponseType::kAccepted;
         sendMessage.UserMods.ModList.push_back({"Hello", 42});
         sendMessage.UserMods.ModList.push_back({"Hi", 14});

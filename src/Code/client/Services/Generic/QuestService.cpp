@@ -297,6 +297,10 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
 void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcept
 {
     if (!m_world.GetPartyService().IsInParty()) return;
+    // Until live quest effects are separated from catch-up, a client with
+    // unavailable history cannot distinguish an old offer from a new stage.
+    // Never replay potentially protected effects from an unverifiable prefix.
+    if (CampaignAccess::Mode()==CampaignReplication::Link::Mode::Failed) return;
     if(!notice.RecoveryWitness.empty())
     {
         CampaignAccess::RememberRecoveryWitness(m_world,{notice.RecoveryWitness.data(),notice.RecoveryWitness.size()});

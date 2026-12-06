@@ -45,6 +45,15 @@ Result Receive(CampaignJournal::Journal& journal, const Pull& request, const Rep
         return Result::Invalid;
     return journal.ImportExpected(request.Base,reply.Target,reply.Row);
 }
+bool Link::OpenLiveOnly(uint64_t campaign)
+{
+    if (!campaign||m_automatic||Journal.Ready()) return false;
+    Campaign=campaign;
+    Profile=AutomaticProfile;
+    m_automatic=true;
+    m_mode=Mode::Failed;
+    return true;
+}
 bool Link::OpenAutomatic(const std::filesystem::path& root,bool authority,uint64_t campaign,bool create)
 {
     if (!root.is_absolute()||!campaign) return false;
