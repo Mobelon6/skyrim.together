@@ -112,6 +112,7 @@ bool matching=true;
 bool MatchesQuestTargets(TESQuest*,const NotifyQuestUpdate&){return matching;}
 struct QuestService {
     World m_world;std::vector<NotifyQuestUpdate> applied;
+    std::map<uint32_t,std::vector<NotifyQuestUpdate>> m_afterHeldStages;
     static bool IsNonSyncableQuest(TESQuest* q){return q->personal;}
     void OnQuestUpdate(const NotifyQuestUpdate& u){applied.push_back(u);}
     void ReceiveQuestProgress(const NotifyQuestUpdate&) noexcept;
@@ -143,20 +144,23 @@ int main(){
     assert(service.applied.size()==4&&service.applied.back().Delivery==NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory);
     quest.items=1;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5); // native handler orders, never forces scripts
     quest.items=0;quest.stopped=true;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
-    quest.stopped=false;notice.Status=NotifyQuestUpdate::Started;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
-    notice.Status=NotifyQuestUpdate::StageUpdate;notice.Stage=21;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
-    notice.Stage=20;notice.SharedRun=2;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
-    notice.SharedRun=1;quest.flags=0;service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
-    quest.flags=TESQuest::RunOnce;notice.Targets="different";service.ReceiveQuestProgress(notice);assert(service.applied.size()==5);
+    // The dispatcher may pass an explicit start, but never its source stage.
+    notice.Status=NotifyQuestUpdate::Started;service.ReceiveQuestProgress(notice);
+    assert(service.applied.size()==6&&service.applied.back().Stage==0);
+    quest.stopped=false;
+    notice.Status=NotifyQuestUpdate::StageUpdate;notice.Stage=21;service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
+    notice.Stage=20;notice.SharedRun=2;service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
+    notice.SharedRun=1;quest.flags=0;service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
+    quest.flags=TESQuest::RunOnce;notice.Targets="different";service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
     notice.Targets.clear();notice.Delivery=NotifyQuestUpdate::DeliveryKind::LocalOnly;
     CampaignAccess::mode=CampaignReplication::Link::Mode::Ready;
-    service.ReceiveQuestProgress(notice);assert(service.applied.size()==6&&service.applied.back().Delivery==NotifyQuestUpdate::DeliveryKind::LocalOnly);
+    service.ReceiveQuestProgress(notice);assert(service.applied.size()==7&&service.applied.back().Delivery==NotifyQuestUpdate::DeliveryKind::LocalOnly);
     notice.Delivery=NotifyQuestUpdate::DeliveryKind::Live;notice.RewardToken=88;notice.Speaker=7;
-    service.ReceiveQuestProgress(notice);assert(rewardPackets==1&&service.applied.size()==6);
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==1&&service.applied.size()==7);
     notice.Speaker=8;notice.RewardState="state";
-    service.ReceiveQuestProgress(notice);assert(rewardPackets==2&&service.applied.size()==6);
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==2&&service.applied.size()==7);
     notice.RewardState.clear();
-    service.ReceiveQuestProgress(notice);assert(rewardPackets==3&&service.applied.size()==7);
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==3&&service.applied.size()==8);
 }
 ''')
 bodies = (extract(qs,'static bool MatchesQuestTargets(', 'void QuestService::ReceiveQuestProgress(')
@@ -711,6 +715,31 @@ int main(int argc,char** argv){
     quest.reached.insert(110);quest.reached.insert(120);
     service.OnQuestUpdate(tail);assert((quest.actions==Vector<int>{130}));
     CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
+
+    // Explicit live native start: an isolated stage cannot start the
+    // quest. Promotion may assign a new instance while the first objective
+    // waits in the existing queue; no nonzero start stage is forced.
+    reset({});
+    quest.stopped=true;quest.pendingPromotion=true;
+    const auto startsBefore=quest.nativeStarts;
+    liveNotice(110,Delivery::LiveWithoutHistory);
+    assert(quest.actions.empty()&&service.m_afterHeldStages.empty());
+    NotifyQuestUpdate liveStart{2,0,NotifyQuestUpdate::Started,0,{},quest.currentInstanceID};
+    liveStart.SharedRun=1;liveStart.Delivery=Delivery::LiveWithoutHistory;
+    service.OnQuestUpdate(liveStart);
+    liveNotice(110,Delivery::LiveWithoutHistory);
+    assert(quest.nativeStarts==startsBefore&&service.m_afterHeldStages.at(2).size()==2);
+    ++quest.currentInstanceID;quest.pendingPromotion=false;quest.stopped=false;
+    retryLive();assert((quest.actions==Vector<int>{110})&&service.m_afterHeldStages.empty());
+    auto staleStart=liveStart;staleStart.Stage=100;
+    service.OnQuestUpdate(staleStart);assert((quest.actions==Vector<int>{110}));
+    reset({});quest.stopped=true;quest.flags=TESQuest::RunOnce|TESQuest::Completed;
+    service.OnQuestUpdate(liveStart);assert(quest.stopped&&quest.nativeStarts==startsBefore);
+    quest.flags=TESQuest::RunOnce;
+    liveStart.LocalInstance=quest.currentInstanceID;
+    service.OnQuestUpdate(liveStart);
+    assert(!quest.stopped&&quest.nativeStarts==startsBefore+1&&quest.actions.empty());
+    service.OnQuestUpdate(liveStart);assert(quest.nativeStarts==startsBefore+1);
 
     // A lost/stale stage ticket cannot authorize a delayed scripted replay.
     reset({});liveStageTicket=false;
@@ -4457,13 +4486,15 @@ int main(){
     const std::set<uint64_t> pair{101,202};
     using D=NotifyQuestUpdate::DeliveryKind;
     D delivery=D::History;
+    uint16_t deliveredStage{};
     std::vector<uint16_t> required;
     auto event=[&](uint16_t stage,uint8_t status,uint64_t who,bool physical=false,bool unconfirmed=false){
         RequestQuestUpdate m{};m.Stage=stage;m.Status=status;m.PhysicalStage=physical;m.UnconfirmedStage=unconfirmed;
         NotifyQuestUpdate n{stage,status};
-        const auto send=ObserveLiveOnlyStage(r,m,n,who,pair);delivery=n.Delivery;required=n.RequiredLocalStages;return send;
+        const auto send=ObserveLiveOnlyStage(r,m,n,who,pair);delivery=n.Delivery;deliveredStage=n.Stage;required=n.RequiredLocalStages;return send;
     };
-    assert(!event(0,RequestQuestUpdate::Started,101)&&r.Started);
+    assert(event(100,RequestQuestUpdate::Started,101)&&r.Started&&delivery==D::LiveWithoutHistory&&deliveredStage==0);
+    assert(!event(0,RequestQuestUpdate::Started,202));
     assert(event(10,RequestQuestUpdate::StageUpdate,101)&&delivery==D::LiveWithoutHistory&&required.empty());
     assert(!event(10,RequestQuestUpdate::StageUpdate,202));
     assert(event(20,RequestQuestUpdate::StageUpdate,101,true)&&delivery==D::LocalOnly);

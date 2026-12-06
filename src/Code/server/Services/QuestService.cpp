@@ -277,8 +277,12 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
     notice.Status=message.Status;
     if (message.Status==RequestQuestUpdate::Started)
     {
-        AdvanceQuestRun(run,notice);
-        return false;
+        if (!AdvanceQuestRun(run,notice)) return false;
+        // A fresh start is permission to use Skyrim's normal start, not
+        // permission to replay the sender's current stage or its effects.
+        notice.Stage=0;
+        notice.Delivery=NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
+        return participants.size()==2;
     }
     if (message.Status==RequestQuestUpdate::Stopped)
     {
@@ -1045,8 +1049,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                 authority.Fail();
                 run=std::move(next);
                 spdlog::warn("STM ordinary quest history unavailable; continuing live for {:X}",message.Id.LogFormat());
-                if (stage&&run.Generation==1)
+                if ((stage||start)&&run.Generation==1)
                 {
+                    if (start) notify.Stage=0;
                     notify.Delivery=NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
                     notify.Speaker=pPlayer->GetId();
                     notify.SharedRun=run.Generation;

@@ -37,6 +37,7 @@
 #include <InventoryEvidence.h>
 #include <TradeProperties.h>
 #include <map>
+#include <optional>
 
 static TESQuest* FindQuestByNameId(const String& name)
 {
@@ -294,18 +295,29 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
     catch (...) {return false;}
 }
 
-// Fresh one-shot stage events can use the native path independently of
-// history. Never invent a start or stop or change a different instance.
-static bool CanObserveLiveOnlyStage(TESQuest* quest,const NotifyQuestUpdate& notice)
+// A fresh unscoped one-shot start may use the native start, but never
+// replay a nonzero starting stage or start from an isolated stage notice.
+static bool CanObserveLiveOnlyStage(TESQuest* quest,const NotifyQuestUpdate& notice,bool waitingForStart=false)
 {
-    if (!quest||quest->IsStopped()||notice.Status!=NotifyQuestUpdate::StageUpdate||
-        notice.SharedRun!=1||notice.CheckInstance||!notice.Targets.empty()||!notice.Stage||
+    if (!quest||notice.SharedRun!=1||notice.CheckInstance||!notice.Targets.empty()||
         !(quest->flags&TESQuest::RunOnce)||
         (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))) return false;
+    if (notice.Status==NotifyQuestUpdate::Started)
+        return !notice.Stage&&notice.Delivery!=NotifyQuestUpdate::DeliveryKind::LocalOnly;
+    if (notice.Status!=NotifyQuestUpdate::StageUpdate||!notice.Stage||
+        (quest->IsStopped()&&!waitingForStart)) return false;
     for (auto* stage:quest->stages)
         if (stage&&stage->stageIndex==notice.Stage)
             return true;
     return false;
+}
+
+static bool IsFreshLiveStart(const NotifyQuestUpdate& notice)
+{
+    using Delivery=NotifyQuestUpdate::DeliveryKind;
+    return notice.Status==NotifyQuestUpdate::Started&&notice.Stage==0&&notice.SharedRun==1&&
+        !notice.CheckInstance&&notice.Targets.empty()&&
+        (notice.Delivery==Delivery::LiveWithoutHistory||notice.Delivery==Delivery::Live);
 }
 
 void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcept
@@ -329,7 +341,10 @@ void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcep
     if (!quest || IsNonSyncableQuest(quest)) return;
     if (liveOnly)
     {
-        if (!CanObserveLiveOnlyStage(quest,update)) return;
+        // A start emitted while the server still had history may carry a
+        // nonzero stage. Use only its explicit native start in live-only mode.
+        if (update.Status==NotifyQuestUpdate::Started&&update.Delivery!=Delivery::LocalOnly) update.Stage=0;
+        if (!CanObserveLiveOnlyStage(quest,update,m_afterHeldStages.find(form)!=m_afterHeldStages.end())) return;
         // Preserve the restriction if native scene processing queues this
         // packet and the campaign mode changes before it is applied.
         if (update.Delivery!=Delivery::LocalOnly) update.Delivery=Delivery::LiveWithoutHistory;
@@ -654,8 +669,22 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
         const auto retry = m_questRetryAt.find(formId);
         if (retry != m_questRetryAt.end())
             m_questRetryAt.erase(retry);
-        for (const auto& update : events)
+        std::optional<uint32_t> startInstance;
+        for (auto update : events)
+        {
+            // Only the explicit live start already in this same queue can
+            // bridge a promotion's change of local instance. Ordinary
+            // delayed stage packets keep their original instance check.
+            auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
+            if (IsFreshLiveStart(update)&&CanObserveLiveOnlyStage(quest,update))
+                startInstance=update.LocalInstance;
+            if (startInstance&&update.Status==NotifyQuestUpdate::StageUpdate&&
+                update.Delivery!=NotifyQuestUpdate::DeliveryKind::History&&
+                update.LocalInstance==*startInstance&&quest&&!quest->IsStopped()&&
+                CanObserveLiveOnlyStage(quest,update))
+                update.LocalInstance=quest->currentInstanceID;
             OnQuestUpdate(update);
+        }
     }
 }
 
@@ -1269,8 +1298,13 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     const bool guardedTail=!aUpdate.RequiredLocalStages.empty();
     const bool liveOnly=historyUnavailable||aUpdate.Delivery==Delivery::LiveWithoutHistory||
         aUpdate.Delivery==Delivery::LocalOnly||guardedTail;
-    if (liveOnly&&(pQuest->currentInstanceID!=aUpdate.LocalInstance||!CanObserveLiveOnlyStage(pQuest,aUpdate))) return;
     auto deferred = m_afterHeldStages.find(formId);
+    const bool waitingForStart=liveOnly&&pQuest->IsStopped()&&deferred!=m_afterHeldStages.end()&&
+        std::any_of(deferred.value().begin(),deferred.value().end(),[&](const auto& notice){
+            return IsFreshLiveStart(notice)&&CanObserveLiveOnlyStage(pQuest,notice);});
+    const bool freshStart=liveOnly&&IsFreshLiveStart(aUpdate);
+    if (liveOnly&&(!CanObserveLiveOnlyStage(pQuest,aUpdate,waitingForStart)||
+        (!freshStart&&!waitingForStart&&pQuest->currentInstanceID!=aUpdate.LocalInstance))) return;
     if (deferred != m_afterHeldStages.end())
     {
         deferred.value().push_back(aUpdate);
@@ -1322,7 +1356,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // stage, so the existing native reward/pickup protections can coordinate
     // its effects without a journal. Physical/unconfirmed stages still wait
     // for the local native result, as does a stage with no valid live ticket.
-    if (liveOnly&&(aUpdate.Delivery==Delivery::LocalOnly||
+    if (liveOnly&&aUpdate.Status==NotifyQuestUpdate::StageUpdate&&
+        (aUpdate.Delivery==Delivery::LocalOnly||
         (pQuest->GetStageItemCount(aUpdate.Stage)&&!HasLiveRewardStage(m_world,aUpdate))||
         QuestPhysicalStagePending(formId,pQuest->currentInstanceID,aUpdate.Stage)))
     {
