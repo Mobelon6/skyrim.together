@@ -1,0 +1,180 @@
+#include <TiltedOnlinePCH.h>
+
+#include "World.h"
+
+#include <Services/DiscoveryService.h>
+#include <Services/InputService.h>
+#include <Services/TransportService.h>
+#include <Services/RunnerService.h>
+#include <Services/ImguiService.h>
+#include <Services/PapyrusService.h>
+#include <Services/DiscordService.h>
+#include <Services/ObjectService.h>
+#include <Services/QuestService.h>
+#include <Services/ActorValueService.h>
+#include <Services/InventoryService.h>
+#include <Services/MagicService.h>
+#include <Services/CommandService.h>
+#include <Services/CalendarService.h>
+#include <Services/StringCacheService.h>
+#include <Services/PlayerService.h>
+#include <Services/CombatService.h>
+#include <Services/WeatherService.h>
+#include <Services/MapService.h>
+
+#include <Events/PreUpdateEvent.h>
+#include <Events/UpdateEvent.h>
+
+#include <ModCompat/BehaviorVar.h>  
+
+World::World()
+    : m_runner(m_dispatcher)
+    , m_transport(*this, m_dispatcher)
+    , m_modSystem(m_dispatcher)
+    , m_lastFrameTime{std::chrono::high_resolution_clock::now()}
+{
+    m_gameThreadId=GetCurrentThreadId();
+    m_runner.SuspendWorld();
+    ctx().emplace<ImguiService>();
+    ctx().emplace<DiscoveryService>(*this, m_dispatcher);
+    ctx().emplace<OverlayService>(*this, m_transport, m_dispatcher);
+    ctx().emplace<InputService>(ctx().at<OverlayService>());
+    ctx().emplace<CharacterService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<DebugService>(m_dispatcher, *this, m_transport, ctx().at<ImguiService>());
+    ctx().emplace<PapyrusService>(m_dispatcher);
+    ctx().emplace<DiscordService>(m_dispatcher);
+    ctx().emplace<ObjectService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<CalendarService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<QuestService>(*this, m_dispatcher);
+    ctx().emplace<PartyService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<ActorValueService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<InventoryService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<MagicService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<CommandService>(*this, m_transport, m_dispatcher);
+    ctx().emplace<PlayerService>(*this, m_dispatcher, m_transport);
+    ctx().emplace<StringCacheService>(m_dispatcher);
+    ctx().emplace<CombatService>(*this, m_transport, m_dispatcher);
+    ctx().emplace<WeatherService>(*this, m_transport, m_dispatcher);
+    ctx().emplace<MapService>(*this, m_dispatcher, m_transport);
+
+    BehaviorVar::Get()->Init();
+}
+
+World::~World() = default;
+
+bool World::Exists() noexcept
+{
+    return entt::locator<World>::has_value();
+}
+
+void World::BeginSaveLoad() noexcept
+{
+    if (m_loadDepth.fetch_add(1,std::memory_order_acq_rel)!=0)
+        return; // inner native loader uses the same boundary
+    m_transport.SuspendForSaveLoad();
+    std::unique_lock lock(m_frameMutex,std::try_to_lock);
+    // Never block a native load on a game frame or invoke engine teardown on
+    // a loader worker. If the old world is no longer safe, discard tracking
+    // after the load instead of resolving old FormIDs against the new ESS.
+    if (!lock.owns_lock() || m_inWorldFrame || GetCurrentThreadId()!=m_gameThreadId)
+    {
+        m_lateReset.store(true,std::memory_order_release);
+        return;
+    }
+    m_transport.CloseWorld();
+    ResetWorldTracking();
+}
+
+void World::EndSaveLoad() noexcept
+{
+    m_loadDepth.fetch_sub(1,std::memory_order_acq_rel);
+}
+
+void World::NoteWorldLoaded() noexcept
+{
+    // Fallback for loads not entering through the supported early hook.
+    // The engine event can run on a worker; no registry or actor operations here.
+    if (IsLoadingSave() || m_transport.AtTitle()) return;
+    m_lateReset.store(true,std::memory_order_release);
+    m_transport.SuspendForSaveLoad();
+}
+
+void World::ResetWorldTracking() noexcept
+{
+    m_trackingReset.store(false,std::memory_order_release);
+    m_dispatcher.clear();
+    clear<LocalComponent>();
+    clear(); // ECS only, not a request to delete native objects
+    ctx().at<DiscoveryService>().ResetWorldTracking();
+    m_dispatcher.clear();
+}
+
+void World::Update() noexcept
+{
+    std::unique_lock lock(m_frameMutex,std::try_to_lock);
+    if (!lock.owns_lock() || m_inWorldFrame || IsLoadingSave()) return;
+    m_inWorldFrame=true;
+    struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
+
+    if (m_lateReset.exchange(false,std::memory_order_acq_rel))
+    {
+        m_transport.SuspendForSaveLoad();
+        m_transport.CloseWorld(true);
+        ResetWorldTracking();
+    }
+    const bool wasSuspended=m_transport.AtTitle();
+    const bool ready=m_transport.PrepareWorldFrame();
+    if (m_trackingReset.load(std::memory_order_acquire) || (!wasSuspended && m_transport.AtTitle()))
+        ResetWorldTracking();
+    const auto cNow = std::chrono::high_resolution_clock::now();
+    const auto cDelta = cNow - m_lastFrameTime;
+    m_lastFrameTime = cNow;
+
+    const auto cDeltaSeconds = std::chrono::duration_cast<std::chrono::duration<double>>(cDelta).count();
+
+    if (!ready)
+    {
+        m_runner.OnUpdate(UpdateEvent(cDeltaSeconds)); // invalidated tasks are discarded
+        m_transport.Update(); // drain cancelled DNS without dispatching gameplay packets
+        return;
+    }
+    m_dispatcher.trigger(PreUpdateEvent(cDeltaSeconds));
+
+    // Force run this before so we get the tasks scheduled to run
+    m_runner.OnUpdate(UpdateEvent(cDeltaSeconds));
+    if (!m_transport.AtTitle() && !IsLoadingSave())
+        m_dispatcher.trigger(UpdateEvent(cDeltaSeconds));
+}
+
+RunnerService& World::GetRunner() noexcept
+{
+    return m_runner;
+}
+
+TransportService& World::GetTransport() noexcept
+{
+    return m_transport;
+}
+
+ModSystem& World::GetModSystem() noexcept
+{
+    return m_modSystem;
+}
+
+uint64_t World::GetTick() const noexcept
+{
+    return m_transport.GetClock().GetCurrentTick();
+}
+
+void World::Create() noexcept
+{
+    if (!entt::locator<World>::has_value())
+    {
+        entt::locator<World>::emplace();
+    }
+}
+
+World& World::Get() noexcept
+{
+    return entt::locator<World>::value();
+}

@@ -33,6 +33,18 @@ jobs:
           persist-credentials: false
       - name: Apply clean STM overlay
         run: cp -R src/. upstream/
+      - uses: actions/checkout@v4
+        with:
+          repository: tiltedphoques/TiltedConnect
+          ref: e6f5759364a64462e717db1153781a7eae26a13e
+          path: connect-upstream
+          persist-credentials: false
+      - name: Check connection and world lifecycle
+        run: |
+          cp -R src/Libraries/TiltedConnect/. connect-upstream/
+          python3 required/tests/check_connection_lifecycle.py connect-upstream upstream
+          python3 required/tests/check_world_epoch.py upstream
+          python3 required/tests/check_save_load_lifecycle.py upstream
       - name: Verify the retained server configuration route
         run: python3 required/tests/check_server_settings_path.py upstream
       - name: Verify compatibility plugin generation
