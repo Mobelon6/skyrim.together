@@ -58,23 +58,13 @@ print('Server settings path: clean directory, migration, existing settings and i
 normal=source[source.index('        // Create the normal INI'):source.index('    catch (const std::exception& e)')]
 assert normal.index('SaveSettingsToIni(m_console,m_SettingsPath);') < normal.index('LoadSettingsFromCommand(m_console, argc, argv);')
 assert normal.index('LoadSettingsFromCommand(m_console, argc, argv);') < normal.index('m_useIni=true;')
-server=(root/'Code/server/GameServer.cpp').read_text()
-journal=(root/'Code/server/Services/QuestJournal.cpp').read_text()
-assert 'if (!CampaignAccess::InitializeStorage())' in server
-assert 'std::filesystem::create_directories(root);' in journal
-assert 'const auto& root=campaignRoot;' in journal
-print('Server startup: configuration in CLI mode and campaign root wiring checked')
+print('Server startup: configuration in CLI mode and explicit generation checked')
 
-# Verify that all Windows STM-owned storage routes share the physical
-# process-image path, not USVFS's reverse-routed module-name API.
+# Configuration must use the physical executable directory, not USVFS's
+# reverse-routed module-name API. The old campaign assertions belong to the
+# donor revision, not this clean runtime.
 runtime=(root/'Code/common/RuntimeDirectory.h').read_text()
-launcher=(root/'Code/immersive_launcher/Launcher.cpp').read_text()
 assert 'QueryFullProcessImageNameW(GetCurrentProcess(),0,name.data(),&length)' in runtime
 assert 'GetModuleFileNameW(' not in runtime and 'current_path(' not in runtime
 assert 'RuntimeDirectory::PhysicalExecutableDirectory()/kConfigPathName/kSettingsFileName' in source
-assert 'RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns"' in journal
-assert 'LegacyJournalRoot' not in journal
-assert 'CampaignAccess::Authenticate(*m_pWorld,*pPlayer' in server
-assert 'CampaignAccess::SetRuntimeRoot(RuntimeDirectory::PhysicalExecutableDirectory()/L"Campaigns")' in launcher
-assert launcher.index('CampaignAccess::SetRuntimeRoot(')<launcher.index('loader::InstallPathRouting(')
-print('Windows path routing: physical executable path wired to client, server and configuration (static checks; no USVFS runtime)')
+print('Windows path routing: physical executable path wired to server configuration (static checks; no USVFS runtime)')

@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   campaign:
+    if: github.ref_name != 'stm' # Legacy donor checks, not the clean contract.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

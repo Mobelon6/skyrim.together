@@ -1,3 +1,11 @@
+# STM clean reconstruction — development only
+
+The active `stm` branch is being reconstructed against the pinned STR baseline. It is not a playable release and its intermediate artifacts must not be used to replace an installed mod or migrate existing saves. See [AGENTS.md](AGENTS.md), [architecture](docs/architecture/README.md), [status](docs/COOP-STATUS.md). The previous overlay and its installation instructions are preserved at [donor 34c8d4de](https://github.com/Mobelon6/skyrim.together/tree/34c8d4de5a261d7168897191f4c99e4c8e8edfed). Preserve existing saves and Campaigns files until D-02 is resolved.
+
+---
+
+Historical donor description follows (not current STM installation instructions):
+
 # STM — Skyrim Together для Skyrim SE 1.6.1170
 
 **06.12.2026 — архитектурное согласование завершено.** [Действующее соглашение по аспектам](docs/architecture/README.md), [обязательные инструкции](AGENTS.md), [план функций](docs/architecture/12-PLAN.md), [текущий статус](docs/COOP-STATUS.md), [журнал](docs/WORKLOG.md). Чистовая реконструкция на основе закреплённого STR ещё не начата: нынешний код — донор. Campaigns исключён из целевой архитектуры, но ещё присутствует в исходниках. Старые описания ниже — справка о доноре. При неопределённом аварийном расхождении инвентаря сохранность важнее исключения дублей.

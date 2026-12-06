@@ -16,7 +16,7 @@ namespace
 constexpr char kSettingsFileName[] = "STServer.ini";
 constexpr char kGenerateConfigArg[] = "--generate-config";
 
-// Windows: use the same physical executable directory as campaign storage.
+// Windows: resolve the physical server executable directory (also under MO2).
 // Non-Windows: preserve the existing libuv executable-path lookup.
 fs::path ExecutableSettingsPath()
 {

@@ -1,10 +1,7 @@
 #include <Services/CharacterService.h>
-#include <Services/CampaignAccess.h>
-#include <HomeRegistry.h>
 #include <Components.h>
 #include <GameServer.h>
 #include <World.h>
-#include <NpcTrace.h>
 
 #include <Events/CharacterSpawnedEvent.h>
 #include <Events/CharacterExteriorCellChangeEvent.h>
@@ -39,13 +36,11 @@
 #include <Messages/NotifySyncExperience.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
-#include <Structs/DialogueAnchor.h>
 #include <Messages/SubtitleRequest.h>
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
 
 #include <Setting.h>
-#include <optional>
 namespace
 {
 Console::Setting bEnableXpSync{"Gameplay:bEnableXpSync", "Syncs combat XP within the party", false};
@@ -135,7 +130,6 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     if (pCellIdComponent)
     {
         apSpawnRequest->CellId = pCellIdComponent->Cell;
-        apSpawnRequest->WorldSpaceId = pCellIdComponent->WorldSpaceId;
     }
 
     auto& animationComponent = aRegistry.get<AnimationComponent>(aEntity);
@@ -160,11 +154,14 @@ void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCell
         if (acEvent.Owner == pPlayer)
             continue;
 
-        const auto* location=m_world.try_get<CellIdComponent>(acEvent.Entity);
-        if (location&&location->WorldSpaceId&&location->IsInRange(pPlayer->GetCellComponent(),false))
-            pPlayer->Send(spawnMessage);
-        else
+        if (pPlayer->GetCellComponent().WorldSpaceId != acEvent.WorldSpaceId || pPlayer->GetCellComponent().WorldSpaceId == acEvent.WorldSpaceId && !GridCellCoords::IsCellInGridCell(acEvent.CurrentCoords, pPlayer->GetCellComponent().CenterCoords, false))
+        {
             pPlayer->Send(removeMessage);
+        }
+        else if (pPlayer->GetCellComponent().WorldSpaceId == acEvent.WorldSpaceId && GridCellCoords::IsCellInGridCell(acEvent.CurrentCoords, pPlayer->GetCellComponent().CenterCoords, false))
+        {
+            pPlayer->Send(spawnMessage);
+        }
     }
 }
 
@@ -181,8 +178,7 @@ void CharacterService::OnCharacterInteriorCellChange(const CharacterInteriorCell
         if (acEvent.Owner == pPlayer)
             continue;
 
-        const auto* location=m_world.try_get<CellIdComponent>(acEvent.Entity);
-        if (location&&!location->WorldSpaceId&&location->IsInRange(pPlayer->GetCellComponent(),false))
+        if (acEvent.NewCell == pPlayer->GetCellComponent().Cell)
             pPlayer->Send(spawnMessage);
         else
             pPlayer->Send(removeMessage);
@@ -196,18 +192,6 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
     const auto isPlayer = (refId.ModId == 0 && refId.BaseId == 0x14);
     const auto isCustom = isPlayer || refId.ModId == std::numeric_limits<uint32_t>::max();
-    if (!SpatialEpoch::Finite(message.Position.x, message.Position.y, message.Position.z)) return;
-    // The legacy assignment packet has no exterior estate/transition identity.
-    // Refuse rather than treat a private exterior as the ordinary world.
-    if (acMessage.pPlayer->GetCellComponent().HasExteriorEstate()) return;
-    if (!HomeScope::AdmittedCell(acMessage.pPlayer->GetCellComponent().Cell,message.CellId,message.WorldSpaceId)) return;
-    if (!isPlayer && HomeRegistry::Scoped(message.CellId.ModId))
-    {
-        auto& link=CampaignAccess::Authority();
-        if (link.State()!=CampaignReplication::Link::Mode::Ready ||
-            !HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*acMessage.pPlayer),
-                message.CellId.ModId,message.CellId.BaseId)) return;
-    }
 
     // Check if id is the player
     if (!isCustom)
@@ -217,26 +201,18 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
         const auto itor = std::find_if(
             std::begin(view), std::end(view),
-            [view, refId, cell=message.CellId,sender=acMessage.pPlayer](auto entity)
+            [view, refId](auto entity)
             {
                 const auto& formIdComponent = view.get<FormIdComponent>(entity);
-                const auto& location=view.get<CellIdComponent>(entity);
-                return sender->GetCellComponent().SamePresence(location)&&
-                    HomeScope::ReferenceMatches(formIdComponent.Id,location.Cell,refId,cell);
+
+                return formIdComponent.Id == refId;
             });
 
         if (itor != std::end(view))
         {
-            auto& ownerComponent = view.get<OwnerComponent>(*itor);
-            if (!ownerComponent.GetOwner())
-            {
-                if (!ResumeLeveledActor(*itor, *acMessage.pPlayer, message))
-                    CreateCharacter(acMessage);
-                return;
-            }
-
             spdlog::debug("FormId: {:x}:{:x} is already managed", refId.ModId, refId.BaseId);
 
+            auto& ownerComponent = view.get<OwnerComponent>(*itor);
             auto& characterComponent = view.get<CharacterComponent>(*itor);
             const bool isOwner = ownerComponent.GetOwner() == acMessage.pPlayer;
             const bool transferToLeader = !isOwner && CanClaimOwnership(acMessage.pPlayer, *itor, ownerComponent.OwnershipEpoch, OwnershipTransferReason::LeaderAssignment);
@@ -307,25 +283,18 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
         return;
     }
 
-    // Send the final pose to peers in the old area before granting a new
-    // simulator. The next simulator gets the updated snapshot on handoff.
-    if (message.Reason == OwnershipReleaseReason::Relinquish && (message.WorldSpaceId || message.CellId) &&
-        SpatialEpoch::Finite(message.Position.x, message.Position.y, message.Position.z) &&
-        !view.get<CellIdComponent>(*it).HasExteriorEstate() &&
-        !HomeScope::Private(view.get<CellIdComponent>(*it).Cell.ModId) && !HomeScope::Private(message.CellId.ModId))
+    if (message.Reason == OwnershipReleaseReason::Relinquish && (message.WorldSpaceId || message.CellId))
     {
         const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
         if (pFormIdComponent)
         {
             NotifyActorTeleport notify{};
-            notify.ServerId = message.ServerId;
-            notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
             notify.FormId = pFormIdComponent->Id;
             notify.WorldSpaceId = message.WorldSpaceId;
             notify.CellId = message.CellId;
             notify.Position = message.Position;
 
-            GameServer::Get()->SendToPlayersInRange(notify, cEntity, acMessage.pPlayer);
+            GameServer::Get()->SendToPlayers(notify, acMessage.pPlayer);
         }
 
         auto& cellIdComponent = view.get<CellIdComponent>(*it);
@@ -340,10 +309,7 @@ void CharacterService::OnOwnershipTransferRequest(const PacketEvent<RequestOwner
     // A normal release starts a fresh search. A declined grant continues the current
     // search, retaining failed candidates so unloaded clients cannot bounce ownership.
     if (message.Reason == OwnershipReleaseReason::Relinquish)
-    {
-        RememberLeveledSimulator(ownerComponent, characterComponent);
         ownerComponent.InvalidOwners.clear();
-    }
 
     ownerComponent.InvalidOwners.push_back(acMessage.pPlayer);
 
@@ -354,11 +320,10 @@ void CharacterService::OnOwnershipTransferEvent(const OwnershipTransferEvent& ac
 {
     // A disconnect starts a fresh search; previously unavailable clients may be ready now.
     const auto view = m_world.view<OwnerComponent>();
-    if (const auto it = view.find(acEvent.Entity); it != view.end() && view.get<OwnerComponent>(*it).GetOwner())
-    {
+    if (const auto it = view.find(acEvent.Entity); it != view.end())
         view.get<OwnerComponent>(*it).InvalidOwners.clear();
-        TransferToNextOwner(acEvent.Entity, OwnershipTransferReason::OwnerUnavailable);
-    }
+
+    TransferToNextOwner(acEvent.Entity, OwnershipTransferReason::OwnerUnavailable);
 }
 
 void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEvent) const noexcept
@@ -373,14 +338,8 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     NotifyRemoveCharacter response;
     response.ServerId = acEvent.ServerId;
 
-    const auto* character = m_world.try_get<CharacterComponent>(*it);
-    const auto epoch = view.get<OwnerComponent>(*it).OwnershipEpoch;
     for (auto pPlayer : m_world.GetPlayerManager())
-    {
         pPlayer->Send(response);
-        if (character && !character->IsPlayer())
-            NpcTrace::Record(response.ServerId, epoch, pPlayer->GetId(), "removal-dispatched", "server-retired-actor");
-    }
 
     m_world.destroy(*it);
     spdlog::debug("Character destroyed {:X}", acEvent.ServerId);
@@ -391,32 +350,6 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
     const auto& message = acMessage.Packet;
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
 
-    if (message.ExpectedOwnershipEpoch==RequestOwnershipClaim::ReplicaOnly)
-    {
-        const auto* owner=m_world.try_get<OwnerComponent>(cEntity);
-        const auto* character=m_world.try_get<CharacterComponent>(cEntity);
-        const auto* location=m_world.try_get<CellIdComponent>(cEntity);
-        const char* rejection = nullptr;
-        if (!owner || !owner->GetOwner() || !character || !location)
-            rejection = "actor-unavailable";
-        else if (owner->GetOwner() == acMessage.pPlayer)
-            rejection = "requester-is-simulator";
-        else if (!acMessage.pPlayer->GetCharacter())
-            rejection = "requester-character-unavailable";
-        else if (!location->IsInRange(acMessage.pPlayer->GetCellComponent(), character->IsDragon()))
-            rejection = "outside-actor-area";
-        if (rejection)
-        {
-            NpcTrace::Record(message.ServerId, owner ? owner->OwnershipEpoch : 0,
-                acMessage.pPlayer->GetId(), "snapshot-request-refused", rejection);
-            return;
-        }
-        CharacterSpawnRequest spawn{};
-        Serialize(m_world,cEntity,&spawn);
-        acMessage.pPlayer->Send(spawn);
-        return;
-    }
-
     if (!CanClaimOwnership(acMessage.pPlayer, cEntity, message.ExpectedOwnershipEpoch, OwnershipTransferReason::LeaderClaim))
     {
         // A claim from an older epoch means the leader missed a transfer and would keep claiming with it.
@@ -426,9 +359,6 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         if (it == view.end())
             return;
 
-        const auto* cell=m_world.try_get<CellIdComponent>(cEntity);
-        if (cell && !HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell)) return;
-        if (cell&&!acMessage.pPlayer->GetCellComponent().SamePresence(*cell)) return;
         const auto& ownerComponent = view.get<OwnerComponent>(*it);
         Player* const pOwner = ownerComponent.GetOwner();
         if (!pOwner || pOwner == acMessage.pPlayer || message.ExpectedOwnershipEpoch >= ownerComponent.OwnershipEpoch)
@@ -440,7 +370,6 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
         notify.CurrentActorData = BuildActorData(cEntity);
         notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
-        notify.FactionsContent = view.get<CharacterComponent>(*it).FactionsContent;
         acMessage.pPlayer->Send(notify);
         return;
     }
@@ -465,12 +394,10 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
     OwnerView<MovementComponent, CellIdComponent, CharacterComponent> view(m_world, acMessage.GetSender());
 
     auto& message = acMessage.Packet;
-    if (message.SpatialEpoch!=acMessage.pPlayer->LocationEpoch()) return;
 
     // Relayed as soon as it arrives, with the owner's capture tick, so receivers can schedule it on the owner's timeline.
     // Snapshots can arrive out of order, receivers sort them out.
     Map<Player*, ServerReferencesMoveRequest> messages;
-    Vector<uint32_t> reassign;
 
     for (auto& [id, movement] : message.Updates)
     {
@@ -486,75 +413,23 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         auto& movementComponent = view.get<MovementComponent>(*itor);
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
-        auto& owner=m_world.get<OwnerComponent>(*itor);
-        if (!owner.IsCurrentOwner(acMessage.pPlayer,movement.OwnershipEpoch)||
-            !SpatialEpoch::Finite(movement.Position.x,movement.Position.y,movement.Position.z)) continue;
 
-        const auto& senderLocation=acMessage.pPlayer->GetCellComponent();
-        if (senderLocation.HasExteriorEstate()||cellIdComponent.HasExteriorEstate()) continue;
-        const auto& senderCell=senderLocation.Cell;
-        const bool scoped=HomeScope::Private(senderCell.ModId) || HomeScope::Private(cellIdComponent.Cell.ModId) || HomeScope::Private(movement.CellId.ModId);
-        if (scoped)
-        {
-            if (!HomeScope::AdmittedCell(senderCell,movement.CellId,movement.WorldSpaceId)) continue;
-            if (characterComponent.IsPlayer())
-            {
-                // Reliable cell enter, not an old unreliable movement sample.
-                if (movement.CellId!=senderCell || cellIdComponent.Cell!=senderCell) continue;
-            }
-            else if (!HomeScope::Compatible(cellIdComponent.Cell,movement.CellId))
-            {
-                // Discover the actor again instead of moving the old instance ID.
-                reassign.push_back(id);
-                continue;
-            }
-        }
-        const auto order=movementComponent.LastMovement.Observe(movement.OwnershipEpoch,message.SpatialEpoch,message.Tick);
-        if (order==SpatialEpoch::Order::Duplicate) continue;
-        const auto previousLocation = cellIdComponent;
-        // Keep historical interpolation points only in the same physical cell;
-        // never let a delayed packet change the authoritative pose or routing.
-        if (order==SpatialEpoch::Order::Historical)
-        {
-            if (cellIdComponent.Cell!=movement.CellId||cellIdComponent.WorldSpaceId!=movement.WorldSpaceId) continue;
-        }
-        else
-        {
-            movementComponent.Tick = message.Tick;
-            movementComponent.Position = movement.Position;
-            movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
-            movementComponent.Variables = movement.Variables;
-            movementComponent.Direction = movement.Direction;
+        movementComponent.Tick = message.Tick;
+        movementComponent.Position = movement.Position;
+        movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
+        movementComponent.Variables = movement.Variables;
+        movementComponent.Direction = movement.Direction;
 
-            cellIdComponent.Cell = movement.CellId;
-            cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
-            cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
-            RememberLeveledSimulator(owner, characterComponent);
-        }
+        cellIdComponent.Cell = movement.CellId;
+        cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
+        cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
 
-        const bool npcChangedArea = order == SpatialEpoch::Order::Newest && !characterComponent.IsPlayer() &&
-            (previousLocation.Cell != cellIdComponent.Cell || previousLocation.WorldSpaceId != cellIdComponent.WorldSpaceId ||
-                previousLocation.CenterCoords != cellIdComponent.CenterCoords);
-        std::optional<CharacterSpawnRequest> enteredSnapshot;
         for (auto pPlayer : m_world.GetPlayerManager())
         {
-            const auto& viewerLocation = pPlayer->GetCellComponent();
-            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(viewerLocation, characterComponent.IsDragon()))
+            if (pPlayer == acMessage.pPlayer || !cellIdComponent.IsInRange(pPlayer->GetCellComponent(), characterComponent.IsDragon()))
                 continue;
 
-            // NPCs can enter a player's area without a player cell event. The
-            // first movement relay may reach a peer that has no replica yet.
-            if (npcChangedArea && !previousLocation.IsInRange(viewerLocation, characterComponent.IsDragon()))
-            {
-                if (!enteredSnapshot)
-                    Serialize(m_world, entity, &enteredSnapshot.emplace());
-                pPlayer->Send(*enteredSnapshot);
-                spdlog::debug("STM npc trace: actor {:X} entered player {} area in cell {:X} at ownership epoch {}",
-                    id, pPlayer->GetId(), cellIdComponent.Cell.LogFormat(), owner.OwnershipEpoch);
-            }
-
             auto& relay = messages[pPlayer];
-            relay.SpatialEpoch=pPlayer->LocationEpoch();
             relay.Tick = message.Tick;
             relay.Updates[id] = movement;
         }
@@ -563,8 +438,6 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
     // Sent right away, Nagle would hold every relay back by up to 5 ms waiting for more to share the packet with
     for (auto& [pPlayer, relay] : messages)
         pPlayer->Send(relay, TiltedPhoques::kUnreliableNoNagle);
-    for (auto id:reassign)
-        m_world.GetDispatcher().trigger(CharacterRemoveEvent(id));
 }
 
 void CharacterService::OnActionEventsRequest(const PacketEvent<RequestActionEvents>& acMessage) const noexcept
@@ -611,11 +484,11 @@ void CharacterService::OnFactionsChanges(const PacketEvent<RequestFactionsChange
     {
         auto it = view.find(static_cast<entt::entity>(id));
 
-        if (it == std::end(view) || !view.get<OwnerComponent>(*it).IsCurrentOwner(acMessage.pPlayer, factions.OwnershipEpoch))
+        if (it == std::end(view) || view.get<OwnerComponent>(*it).GetOwner() != acMessage.pPlayer)
             continue;
 
         auto& characterComponent = view.get<CharacterComponent>(*it);
-        characterComponent.FactionsContent = factions.Content;
+        characterComponent.FactionsContent = factions;
         characterComponent.SetDirtyFactions(true);
     }
 }
@@ -695,10 +568,6 @@ void CharacterService::OnRequestRespawn(const PacketEvent<RequestRespawn>& acMes
 
     auto& ownerComponent = view.get<OwnerComponent>(*it);
 
-    if (!ownerComponent.GetOwner()) return;
-    const auto* cell=m_world.try_get<CellIdComponent>(*it);
-    if (cell && !HomeScope::Compatible(acMessage.pPlayer->GetCellComponent().Cell,cell->Cell)) return;
-    if (cell&&!acMessage.pPlayer->GetCellComponent().SamePresence(*cell)) return;
     // Replay cache needs to be cleared when a character respawns
     if (auto* pAnimationComponent = m_world.try_get<AnimationComponent>(*it))
         pAnimationComponent->ActionsReplayCache.Clear();
@@ -795,11 +664,9 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
     auto* const pServer = GameServer::Get();
 
-    auto& owner = m_world.emplace<OwnerComponent>(cEntity, acMessage.pPlayer);
+    m_world.emplace<OwnerComponent>(cEntity, acMessage.pPlayer);
 
     auto& cellIdComponent = m_world.emplace<CellIdComponent>(cEntity, message.CellId);
-    if (HomeScope::Private(message.CellId.ModId)&&acMessage.pPlayer->GetCellComponent().Cell==message.CellId)
-        cellIdComponent.Estate=acMessage.pPlayer->GetCellComponent().Estate;
     if (message.WorldSpaceId != GameId{})
     {
         cellIdComponent.WorldSpaceId = message.WorldSpaceId;
@@ -824,8 +691,6 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.SetDragon(message.IsDragon);
     characterComponent.SetMount(message.IsMount);
     characterComponent.SetPlayerSummon(message.IsPlayerSummon);
-    if (!isCustom)
-        RememberLeveledSimulator(owner, characterComponent);
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
     inventoryComponent.Content = message.CurrentActorData.InitialInventory;
@@ -885,7 +750,6 @@ void CharacterService::PopulateAssignmentResponse(const entt::entity aEntity, As
         aResponse.IsDead = pCharacterComponent->IsDead();
         aResponse.IsWeaponDrawn = pCharacterComponent->IsWeaponDrawn();
         aResponse.LeveledNpcPickId = pCharacterComponent->LeveledNpcPickId.Id;
-        aResponse.FactionsContent = pCharacterComponent->FactionsContent;
 
         if (pCharacterComponent->LeveledNpcPickId)
         {
@@ -916,8 +780,6 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
 {
     switch (aReason)
     {
-    case OwnershipTransferReason::PartyInteraction:
-        return "party interaction";
     case OwnershipTransferReason::LeaderAssignment:
         return "party leader assignment";
     case OwnershipTransferReason::LeaderClaim:
@@ -928,40 +790,20 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
         return "owner relinquished control";
     case OwnershipTransferReason::OwnerUnavailable:
         return "owner became unavailable";
-    case OwnershipTransferReason::ResumeSimulation:
-        return "resuming simulation";
     }
 
     return "unknown reason";
-}
-
-static bool MatchesDialogueTarget(const DialogueAnchor& anchor, uint32_t serverId, const FormIdComponent* form) noexcept
-{
-    if (anchor.TargetEntity != UINT32_MAX && anchor.TargetEntity != serverId) return false;
-    if (anchor.TargetForm && (!form || anchor.TargetForm != form->Id)) return false;
-    return anchor.TargetEntity != UINT32_MAX || bool(anchor.TargetForm);
-}
-
-static bool CanDriveDialogue(World& world, entt::entity entity, Player& speaker,
-    const DialogueAnchor& anchor, const CellIdComponent& cell) noexcept
-{
-    if (anchor.Cell != cell.Cell || anchor.WorldSpace != cell.WorldSpaceId ||
-        !speaker.GetCharacter() || !cell.SamePresence(speaker.GetCellComponent())) return false;
-    const auto* actor = world.try_get<MovementComponent>(entity);
-    const auto* player = world.try_get<MovementComponent>(*speaker.GetCharacter());
-    return actor && player && glm::distance(actor->Position,player->Position)<=420.f &&
-        glm::distance(actor->Position,static_cast<const glm::vec3&>(anchor.Position))<=420.f;
 }
 
 bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aEntity, const uint32_t aExpectedOwnershipEpoch, const OwnershipTransferReason aReason) const noexcept
 {
     const uint32_t serverId = World::ToInteger(aEntity);
     const char* pReasonName = GetOwnershipTransferReasonName(aReason);
-    const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
+    const auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent, FormIdComponent>();
     const auto it = view.find(aEntity);
     if (it == view.end())
     {
-        spdlog::debug("Rejected {} from player {:X} because actor {:X} is unavailable", pReasonName, apPlayer->GetId(), serverId);
+        spdlog::debug("Rejected {} from player {:X} because actor {:X} is unavailable or temporary", pReasonName, apPlayer->GetId(), serverId);
         return false;
     }
 
@@ -992,98 +834,14 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
         return reject("the actor is out of range");
 
     auto& partyService = m_world.GetPartyService();
-    const auto* form = m_world.try_get<FormIdComponent>(*it);
-    const auto key = form ? form->Id.LogFormat() : 0;
-    if (!CampaignAccess::RestoreFollowers(m_world)) return false;
-    const auto& followers = partyService.Followers();
-    const auto follower = form ? followers.find(key) : followers.end();
-    if (follower != followers.end() &&
-        (follower->second.Confirmed || follower->second.Expires > std::chrono::steady_clock::now()))
-        return !follower->second.Detached && follower->second.Owner == apPlayer->GetId();
+    if (!partyService.IsPlayerInParty(apPlayer) || !partyService.IsPlayerLeader(apPlayer))
+        return reject("the player is not the party leader");
 
-    if (!partyService.IsPlayerInParty(apPlayer))
-        return reject("the player is not in a party");
     PartyService::Party* const pParty = partyService.GetPlayerParty(apPlayer);
     if (!pParty || std::find(pParty->Members.begin(), pParty->Members.end(), pCurrentOwner) == pParty->Members.end())
         return reject("the current owner is not in the party");
 
-    std::optional<uint32_t> preferredOwner;
-    if (form)
-        for (const auto& [challenger, fight] : pParty->Brawls)
-            if (fight.Anchor.TargetForm.LogFormat() == key && fight.Expires > std::chrono::steady_clock::now())
-                preferredOwner = challenger;
-    if (preferredOwner)
-        return *preferredOwner == apPlayer->GetId();
-
-    const auto dialogueOwner=[&](Player* speaker) {
-        if (characterComponent.IsDead()) return false;
-        const auto talk=pParty->Talks.find(speaker->GetId());
-        if (talk==pParty->Talks.end() || talk->second.Closed ||
-            talk->second.Expires<=std::chrono::steady_clock::now()) return false;
-        const auto& anchor=talk->second.Anchor;
-        return MatchesDialogueTarget(anchor,serverId,form) &&
-            CanDriveDialogue(m_world,aEntity,*speaker,anchor,cellIdComponent);
-    };
-    if (dialogueOwner(pCurrentOwner)) return false;
-    if (dialogueOwner(apPlayer)) return true;
-    if (ownerComponent.RetainAfterDialogue && !characterComponent.IsDead() &&
-        pCurrentOwner->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
-        return reject("the last speaker can still simulate the actor");
-    return (form || ownerComponent.RetainAfterDialogue) &&
-        aReason != OwnershipTransferReason::PartyInteraction && partyService.IsPlayerLeader(apPlayer);
-}
-
-void CharacterService::AssignInteractionOwner(Player* player, const GameId& npc) const noexcept
-{
-    if (!player || !npc)
-        return;
-    auto view = m_world.view<FormIdComponent, OwnerComponent, CellIdComponent>();
-    for (auto entity : view)
-    {
-        if (!HomeScope::ReferenceMatches(view.get<FormIdComponent>(entity).Id,
-            view.get<CellIdComponent>(entity).Cell,npc,player->GetCellComponent().Cell))
-            continue;
-        const auto& owner = view.get<OwnerComponent>(entity);
-        // A deliberately relinquished, unloaded actor must not bounce between clients.
-        if (owner.GetOwner() != player &&
-            std::find(owner.InvalidOwners.begin(), owner.InvalidOwners.end(), player) == owner.InvalidOwners.end() &&
-            CanClaimOwnership(player, entity, owner.OwnershipEpoch, OwnershipTransferReason::PartyInteraction))
-            TransferOwnership(player, entity, OwnershipTransferReason::PartyInteraction);
-        break;
-    }
-}
-
-void CharacterService::AssignDialogueOwner(Player* speaker, const DialogueAnchor& anchor) const noexcept
-{
-    if (!speaker || !speaker->GetCharacter()) return;
-    auto view = m_world.view<OwnerComponent, CharacterComponent, CellIdComponent>();
-    const auto assign = [&](entt::entity entity)
-    {
-        auto& owner = view.get<OwnerComponent>(entity);
-        const auto& character = view.get<CharacterComponent>(entity);
-        if (character.IsPlayer() || character.IsMount() || character.IsDead() ||
-            !MatchesDialogueTarget(anchor,World::ToInteger(entity),m_world.try_get<FormIdComponent>(entity)) ||
-            !CanDriveDialogue(m_world,entity,*speaker,anchor,view.get<CellIdComponent>(entity))) return;
-        if (owner.GetOwner()==speaker ||
-            (std::find(owner.InvalidOwners.begin(),owner.InvalidOwners.end(),speaker)==owner.InvalidOwners.end() &&
-                CanClaimOwnership(speaker,entity,owner.OwnershipEpoch,OwnershipTransferReason::PartyInteraction) &&
-                TransferOwnership(speaker,entity,OwnershipTransferReason::PartyInteraction)))
-            owner.RetainAfterDialogue = true;
-    };
-    if (anchor.TargetEntity != UINT32_MAX)
-    {
-        const auto target = static_cast<entt::entity>(anchor.TargetEntity);
-        if (view.contains(target)) assign(target);
-        return;
-    }
-    if (!anchor.TargetForm) return;
-    for (auto entity : m_world.view<FormIdComponent, OwnerComponent, CharacterComponent, CellIdComponent>())
-        if (MatchesDialogueTarget(anchor,World::ToInteger(entity),m_world.try_get<FormIdComponent>(entity)) &&
-            CanDriveDialogue(m_world,entity,*speaker,anchor,view.get<CellIdComponent>(entity)))
-        {
-            assign(entity);
-            break;
-        }
+    return true;
 }
 
 bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aEntity, const OwnershipTransferReason aReason, const bool aResetInvalidOwners) const noexcept
@@ -1097,34 +855,12 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
         return false;
     }
 
-    const auto& location = view.get<CellIdComponent>(*it);
-    const auto& cell = location.Cell;
-    const auto& character = view.get<CharacterComponent>(*it);
-    if (!apPlayer->GetCellComponent().SamePresence(location)) return false;
-    if (!character.IsPlayer() && HomeRegistry::Scoped(cell.ModId))
-    {
-        // A guest's ephemeral actor is not an authoritative incarnation.
-        auto& link=CampaignAccess::Authority();
-        if (link.State()!=CampaignReplication::Link::Mode::Ready ||
-            !HomeRegistry::OwnsCell(link.Journal,CampaignAccess::Character(*apPlayer),cell.ModId,cell.BaseId)) return false;
-    }
     auto& ownerComponent = view.get<OwnerComponent>(*it);
     Player* const pOldOwner = ownerComponent.GetOwner();
     if (pOldOwner == apPlayer)
         return true;
 
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
-    const bool previousSimulatorLeft = aReason == OwnershipTransferReason::Relinquish ||
-        aReason == OwnershipTransferReason::OwnerUnavailable;
-    if (previousSimulatorLeft && !character.IsPlayer())
-    {
-        // The next simulator can still be entering the cell. Send the actor
-        // description before giving it the new epoch on the reliable stream.
-        CharacterSpawnRequest snapshot{};
-        Serialize(m_world, aEntity, &snapshot);
-        apPlayer->Send(snapshot);
-    }
-
     const uint32_t oldEpoch = ownerComponent.OwnershipEpoch;
     uint32_t newEpoch = oldEpoch + 1;
     if (newEpoch == 0)
@@ -1135,19 +871,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     notify.OwnerPlayerId = apPlayer->GetId();
     notify.OwnershipEpoch = newEpoch;
     notify.CurrentActorData = BuildActorData(aEntity);
-    notify.LeveledNpcPickId = character.LeveledNpcPickId.Id;
-    notify.FactionsContent = character.FactionsContent;
-    if ((previousSimulatorLeft || aReason == OwnershipTransferReason::ResumeSimulation) &&
-        !character.IsPlayer() && !character.IsPlayerSummon() && (cell || location.WorldSpaceId))
-    {
-        if (const auto* movement = m_world.try_get<MovementComponent>(aEntity))
-        {
-            auto& finalPosition = notify.FinalPosition.emplace();
-            finalPosition.CellId = cell;
-            finalPosition.WorldSpaceId = location.WorldSpaceId;
-            finalPosition.Position = movement->Position;
-        }
-    }
+    notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
@@ -1161,89 +885,10 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     if (pOldOwner)
         pOldOwner->Send(notify);
 
-    if (!character.IsPlayer())
-        NpcTrace::Record(notify.ServerId, newEpoch, notify.OwnerPlayerId, "grant-issued", pReasonName);
-
     spdlog::debug(
         "Transferred ownership of actor {:X} from player {:X} to player {:X} for {} (epoch {} to {})",
         notify.ServerId, oldOwnerId, notify.OwnerPlayerId, pReasonName, oldEpoch, newEpoch);
 
-    return true;
-}
-
-void CharacterService::RememberLeveledSimulator(OwnerComponent& aOwner, const CharacterComponent& aCharacter) const noexcept
-{
-    const auto* simulator = aOwner.GetOwner();
-    if (!simulator || !aCharacter.LeveledNpcPickId || aOwner.LastSimulationEpoch == aOwner.OwnershipEpoch) return;
-    auto& link = CampaignAccess::Authority();
-    if (link.State() != CampaignReplication::Link::Mode::Ready) return;
-    const auto character = CampaignAccess::Character(*simulator);
-    if (!character) return;
-    aOwner.SimulationCampaign = link.Campaign;
-    aOwner.LastSimulator = character;
-    aOwner.LastSimulationEpoch = aOwner.OwnershipEpoch;
-}
-
-bool CharacterService::SuspendLeveledActor(entt::entity aEntity, OwnerComponent& aOwner,
-    const CharacterComponent& aCharacter, const CellIdComponent& aLocation) const noexcept
-{
-    const auto* form = m_world.try_get<FormIdComponent>(aEntity);
-    if (!form || !aCharacter.LeveledNpcPickId || aCharacter.IsPlayer() || aCharacter.IsPlayerSummon() ||
-        aCharacter.IsMount() || aCharacter.IsDragon() || !aLocation.Cell || aLocation.HasExteriorEstate() ||
-        HomeScope::Private(aLocation.Cell.ModId) || !aOwner.LastSimulator) return false;
-    auto& link = CampaignAccess::Authority();
-    if (link.State() != CampaignReplication::Link::Mode::Ready || link.Campaign != aOwner.SimulationCampaign) return false;
-    const auto& followers = m_world.GetPartyService().Followers();
-    if (followers.find(form->Id.LogFormat()) != followers.end()) return false;
-
-    aOwner.SetOwner(nullptr);
-    aOwner.InvalidOwners.clear();
-    NotifyRemoveCharacter retire{};
-    retire.ServerId = World::ToInteger(aEntity);
-    GameServer::Get()->SendToPlayers(retire);
-    spdlog::info("STM npc trace: suspended actor {:X}, reference {:X}, epoch {}", retire.ServerId,
-        form->Id.LogFormat(), aOwner.OwnershipEpoch);
-    return true;
-}
-
-bool CharacterService::ResumeLeveledActor(entt::entity aEntity, Player& aPlayer, const AssignCharacterRequest& aRequest) const noexcept
-{
-    const auto& owner = m_world.get<OwnerComponent>(aEntity);
-    const auto& character = m_world.get<CharacterComponent>(aEntity);
-    const auto& location = m_world.get<CellIdComponent>(aEntity);
-    const auto serverId = World::ToInteger(aEntity);
-    auto& link = CampaignAccess::Authority();
-    const auto participant = CampaignAccess::Character(aPlayer);
-    AssignCharacterResponse response{};
-    response.Cookie = aRequest.Cookie;
-    if (link.State() != CampaignReplication::Link::Mode::Ready || !participant ||
-        !location.IsInRange(aPlayer.GetCellComponent(), character.IsDragon()))
-    {
-        aPlayer.Send(response); // release the assignment cookie without binding an actor
-        return true;
-    }
-
-    const bool nativeReset = participant == owner.LastSimulator && aRequest.ResetServerId == serverId &&
-        aRequest.ResetOwnershipEpoch != 0 && aRequest.ResetOwnershipEpoch == owner.LastSimulationEpoch &&
-        aRequest.LeveledNpcPickId != GameId{} && !aRequest.CurrentActorData.IsDead;
-    if (owner.SimulationCampaign != link.Campaign || nativeReset)
-    {
-        if (nativeReset)
-            spdlog::info("STM npc trace: retiring suspended actor {:X} after a native reset from player {}",
-                serverId, aPlayer.GetId());
-        m_world.GetDispatcher().trigger(CharacterRemoveEvent(serverId));
-        return false;
-    }
-
-    // Install our saved state as a replica first. The ownership grant then
-    // adopts the same actor with a fresh epoch, even if the native reload rolled a different pick.
-    PopulateAssignmentResponse(aEntity, response);
-    aPlayer.Send(response);
-    CharacterSpawnRequest snapshot{};
-    Serialize(m_world, aEntity, &snapshot);
-    GameServer::Get()->SendToPlayersInRange(snapshot, aEntity, &aPlayer);
-    TransferOwnership(&aPlayer, aEntity, OwnershipTransferReason::ResumeSimulation);
-    spdlog::info("STM npc trace: resuming actor {:X} for player {}", serverId, aPlayer.GetId());
     return true;
 }
 
@@ -1262,38 +907,21 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     const auto& characterComponent = view.get<CharacterComponent>(*it);
     const auto& cellIdComponent = view.get<CellIdComponent>(*it);
 
-    // Reuse the confirmed follower assignment when selecting a simulator
-    // after a relinquish/disconnect. The normal handoff remains the fallback
-    // when the hirer is offline, out of range or has declined this grant.
-    const auto eligible = [&](Player* player)
-    {
-        return player && player != ownerComponent.GetOwner() &&
-            std::find(ownerComponent.InvalidOwners.begin(), ownerComponent.InvalidOwners.end(), player) == ownerComponent.InvalidOwners.end() &&
-            player->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon());
-    };
-    Player* preferred = nullptr;
-    if (!characterComponent.IsPlayer() && !characterComponent.IsMount())
-        if (const auto* form=m_world.try_get<FormIdComponent>(*it))
-        {
-            const auto& followers=m_world.GetPartyService().Followers();
-            const auto follower=followers.find(form->Id.LogFormat());
-            if (follower!=followers.end() && follower->second.Confirmed && !follower->second.Detached)
-                preferred=m_world.GetPlayerManager().GetById(follower->second.Owner);
-        }
-    if (eligible(preferred) && TransferOwnership(preferred,aEntity,aReason,false))
-        return;
-
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
-        if (pPlayer==preferred || !eligible(pPlayer))
+        if (pPlayer == ownerComponent.GetOwner())
+            continue;
+
+        if (std::find(ownerComponent.InvalidOwners.begin(), ownerComponent.InvalidOwners.end(), pPlayer) != ownerComponent.InvalidOwners.end())
+            continue;
+
+        if (!pPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
             continue;
 
         // Retain every owner that declined this handoff chain so the actor cannot bounce between unloaded clients.
         if (TransferOwnership(pPlayer, aEntity, aReason, false))
             return;
     }
-
-    if (SuspendLeveledActor(aEntity, ownerComponent, characterComponent, cellIdComponent)) return;
 
     spdlog::debug("Removing actor {:X} after {} because no eligible owner remains", World::ToInteger(aEntity), pReasonName);
     m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(aEntity)));
@@ -1348,7 +976,7 @@ void CharacterService::ProcessFactionsChanges() const noexcept
         auto& ownerComponent = characterView.get<OwnerComponent>(entity);
 
         // If we have nothing new to send skip this
-        if (!ownerComponent.GetOwner() || !characterComponent.IsDirtyFactions())
+        if (!characterComponent.IsDirtyFactions())
             continue;
 
         for (auto pPlayer : m_world.GetPlayerManager())
@@ -1360,14 +988,9 @@ void CharacterService::ProcessFactionsChanges() const noexcept
                 continue;
 
             auto& message = messages[pPlayer];
-            if (message.Changes.size() == 1023)
-            {
-                pPlayer->Send(message);
-                message.Changes.clear();
-            }
             auto& change = message.Changes[World::ToInteger(entity)];
 
-            change = {ownerComponent.OwnershipEpoch, characterComponent.FactionsContent};
+            change = characterComponent.FactionsContent;
         }
 
         characterComponent.SetDirtyFactions(false);
