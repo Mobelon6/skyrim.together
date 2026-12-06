@@ -52,6 +52,8 @@ private:
     bool RiseFromBleedout(PlayerCharacter&,float health) noexcept;
     bool InPlaceRescue(PlayerCharacter&) noexcept;
     void FinishRescue() noexcept;
+    void ShowRescueReturn(bool visible) noexcept;
+    bool CanReturnToEntrance(PlayerCharacter&) const noexcept;
     static float RescueMaxHealth(const PlayerCharacter&) noexcept;
     void RunPostDeathUpdates() noexcept;
     /**

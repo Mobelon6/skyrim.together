@@ -1,4 +1,5 @@
 #include <Services/PlayerService.h>
+#include <OverlayApp.hpp>
 #include <VersionDb.h>
 #include <cmath>
 #include <Components.h>
@@ -292,9 +293,29 @@ void PlayerService::ObserveNativeRescueHeal() noexcept
     if (m_rescueActive) m_rescueHeal=true;
 }
 
+void PlayerService::ShowRescueReturn(bool visible) noexcept
+{
+    if (auto* app=m_world.GetOverlayService().GetOverlayApp())
+    {
+        auto args=CefListValue::Create();
+        args->SetBool(0,visible);
+        app->ExecuteAsync("rescueReturn",args);
+        m_returnNotified=visible;
+    }
+}
+
+bool PlayerService::CanReturnToEntrance(PlayerCharacter& player) const noexcept
+{
+    if (player.GetWorldSpace()) return true; // original STR exterior fallback
+    const auto* cell=player.GetParentCellEx();
+    return cell && m_entryCell && cell->formID==m_entryCell;
+}
+
 void PlayerService::RequestRescueReturn() noexcept
 {
-    if (m_rescueActive && m_world.GetPartyService().GetPartyMembers().size()!=2)
+    auto* player=PlayerCharacter::Get();
+    if (m_transport.IsOnline() && m_rescueActive && player && player->actorState.IsBleedingOut() &&
+        m_world.GetPartyService().GetPartyMembers().size()!=2 && CanReturnToEntrance(*player))
         m_rescueReturn=true;
 }
 
@@ -386,6 +407,7 @@ void PlayerService::FinishRescue() noexcept
     request.InPlace=true;
     m_transport.Send(request);
     if (auto* player=PlayerCharacter::Get()) player->SetNoBleedoutRecovery(true);
+    ShowRescueReturn(false);
     m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=false;
     m_peaceSince={};
     m_respawnTimerStarted=false;
@@ -413,7 +435,14 @@ bool PlayerService::InPlaceRescue(PlayerCharacter& player) noexcept
         player.PayCrimeGoldToAllFactions(); // preserve upstream penalty
         Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
     }
-    if (m_rescueReturn && !party)
+    if (party) m_rescueReturn=false;
+    const bool offerReturn=!party && CanReturnToEntrance(player);
+    if (offerReturn!=m_returnNotified)
+    {
+        ShowRescueReturn(offerReturn);
+        if (offerReturn) Utils::ShowHudMessage("Напарник отключился. Возврат доступен в меню кооператива.");
+    }
+    if (m_rescueReturn && offerReturn)
     {
         auto* cell=player.GetParentCellEx();
         if (cell && !player.GetWorldSpace() && cell->formID==m_entryCell)
@@ -423,9 +452,12 @@ bool PlayerService::InPlaceRescue(PlayerCharacter& player) noexcept
             FinishRescue();
             return true;
         }
-        // Original STR exterior / fallback respawn when no observed entry exists.
+        // Only use the original STR exterior respawn where no interior
+        // entrance marker is required. Never guess a COC point.
+        if (!player.GetWorldSpace()) return true;
         player.RespawnPlayer();
         m_transport.Send(PlayerRespawnRequest());
+        ShowRescueReturn(false);
         m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=false;
         m_peaceSince={};
         return true;
