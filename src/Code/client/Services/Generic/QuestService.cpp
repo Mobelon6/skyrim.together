@@ -294,9 +294,8 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
     catch (...) {return false;}
 }
 
-// A conservative first slice of the live-only native path. Scripted stages
-// still need the independent protected-item/reward path before they can be
-// applied without verified history. Never invent a start or stop here.
+// Fresh one-shot stage events can use the native path independently of
+// history. Never invent a start or stop or change a different instance.
 static bool CanObserveLiveOnlyStage(TESQuest* quest,const NotifyQuestUpdate& notice)
 {
     if (!quest||quest->IsStopped()||notice.Status!=NotifyQuestUpdate::StageUpdate||
@@ -1120,6 +1119,23 @@ static bool StageExcludedByLocalBranch(TESQuest* quest,uint16_t stage) noexcept
     return false;
 }
 
+// The direct queue keeps the full packet (including its stage ticket).
+// It must also permit the exact native condition that is holding a scene,
+// just as the original STR held-stage path does.
+static bool SceneWaitingForLiveStage(TESQuest* quest,uint16_t stage) noexcept
+{
+    for (auto* scene:quest->scenes)
+    {
+        if (!scene||!scene->isPlaying) continue;
+        const auto phase=static_cast<uint32_t>(scene->currentPhaseIndex);
+        if (phase>=static_cast<uint32_t>(scene->phases.length)) continue;
+        auto* current=scene->phases[phase];
+        if (current&&IsCheckedByStage(current->completionConditions,quest,stage,false)&&
+            IsPhaseWaitingOnConditions(scene,phase)) return true;
+    }
+    return false;
+}
+
 static bool ApplyNextHeldStage(TESQuest* apQuest, HeldStages& aHeld) noexcept
 {
     ScopedQuestOverride _;
@@ -1248,7 +1264,10 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 
     if(CityHomeClient::ManagedPlotQuest(formId))return;
     using Delivery=NotifyQuestUpdate::DeliveryKind;
-    const bool liveOnly=aUpdate.Delivery==Delivery::LiveWithoutHistory||aUpdate.Delivery==Delivery::LocalOnly;
+    const bool historyUnavailable=CampaignAccess::Mode()==CampaignReplication::Link::Mode::Failed;
+    if (historyUnavailable&&aUpdate.Delivery==Delivery::History) return;
+    const bool liveOnly=historyUnavailable||aUpdate.Delivery==Delivery::LiveWithoutHistory||
+        aUpdate.Delivery==Delivery::LocalOnly;
     if (liveOnly&&(pQuest->currentInstanceID!=aUpdate.LocalInstance||!CanObserveLiveOnlyStage(pQuest,aUpdate))) return;
     auto deferred = m_afterHeldStages.find(formId);
     if (deferred != m_afterHeldStages.end())
@@ -1276,12 +1295,12 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         m_branchConflicts.erase(conflict);
     }
 
-    // Until protected rewards and scripted progress have their independent
-    // live route, do not force a fragment without verified history. Retain
-    // its actual event in the existing ordered native queue: a later stage
-    // cannot pass it, and local gameplay is not intercepted. Physical stages
-    // always wait for the local native result, even if they have no items.
-    if (liveOnly&&(aUpdate.Delivery==Delivery::LocalOnly||pQuest->GetStageItemCount(aUpdate.Stage)||
+    // A fresh shared scripted stage has a ticket for this exact pair and
+    // stage, so the existing native reward/pickup protections can coordinate
+    // its effects without a journal. Physical/unconfirmed stages still wait
+    // for the local native result, as does a stage with no valid live ticket.
+    if (liveOnly&&(aUpdate.Delivery==Delivery::LocalOnly||
+        (pQuest->GetStageItemCount(aUpdate.Stage)&&!HasLiveRewardStage(m_world,aUpdate))||
         QuestPhysicalStagePending(formId,pQuest->currentInstanceID,aUpdate.Stage)))
     {
         if (!pQuest->IsStageReached(aUpdate.Stage)&&StageExcludedByLocalBranch(pQuest,aUpdate.Stage))
@@ -1304,7 +1323,9 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // stage must wait behind its predecessor's pending fragments or a scene.
     const bool stageUpdate = aUpdate.Status == NotifyQuestUpdate::StageUpdate;
     HeldStages* pHeld = stageUpdate || aUpdate.Status == NotifyQuestUpdate::Stopped ? GetHeldStages(formId, pQuest) : nullptr;
-    if (stageUpdate && (pHeld || IsCheckedByPlayingScene(pQuest, aUpdate.Stage)))
+    const bool sceneBlocks=stageUpdate&&IsCheckedByPlayingScene(pQuest,aUpdate.Stage)&&
+        (!liveOnly||!SceneWaitingForLiveStage(pQuest,aUpdate.Stage));
+    if (stageUpdate && (pHeld || sceneBlocks))
     {
         if (liveOnly)
         {

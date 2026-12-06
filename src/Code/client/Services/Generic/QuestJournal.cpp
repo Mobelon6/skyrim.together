@@ -2040,6 +2040,20 @@ bool ReceiveLiveRewardNotice(World& world,const NotifyQuestUpdate& notice) noexc
     catch (...) {spdlog::warn("STM live reward notice rejected");}
     return consumed;
 }
+bool HasLiveRewardStage(World& world,const NotifyQuestUpdate& notice) noexcept
+{
+    try
+    {
+        if (!notice.RewardToken||!notice.RewardState.empty()||!RefreshLiveRewardSession(world)) return false;
+        const auto [self,peer]=liveRewardPair;
+        const auto quest=StablePickupKey(world.GetModSystem().GetGameId(notice.Id));
+        if (quest.empty()) return false;
+        const auto it=liveRewardStages.find(KR::StageKey(quest,notice.Stage));
+        return it!=liveRewardStages.end()&&it->second.Token==notice.RewardToken&&
+            it->second.Source==notice.Speaker&&it->second.Source!=self&&it->second.Pair(self,peer);
+    }
+    catch (...) {return false;}
+}
 void ResetLiveRewardClient() noexcept
 {
     ResetKeywordRewards();

@@ -192,7 +192,8 @@ template<class K,class V> using Map=std::map<K,V>;
 struct UpdateEvent{};struct DisconnectedEvent{};struct PartyLeftEvent{};
 struct ScopedQuestOverride{ScopedQuestOverride(){}};
 struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};GameId Id;uint16_t Stage;uint8_t Status;uint8_t ClientQuestType{};std::string Targets{};uint32_t LocalInstance{};bool CheckInstance{};uint32_t ExpectedInstance{},SharedRun{};
-    enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;};
+    enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
+    uint64_t RewardToken{};};
 struct TESForm{static TESForm* GetById(uint32_t);};
 template<class T> T* Cast(TESForm* p){return static_cast<T*>(p);}
 struct Conditions{uint16_t wants;};
@@ -264,6 +265,10 @@ BSTEventResult OnEvent(const TESQuestStageItemDoneEvent*,const EventDispatcher<T
 };
 void FlushPhysicalQuestStages(World&){}
 void ResetLiveRewardClient() noexcept {}
+namespace CampaignReplication{struct Link{enum class Mode{Ready,Failed};};}
+namespace CampaignAccess{auto mode=CampaignReplication::Link::Mode::Ready;auto Mode(){return mode;}}
+bool liveStageTicket=true;
+bool HasLiveRewardStage(World&,const NotifyQuestUpdate& n) noexcept{return liveStageTicket&&n.RewardToken==77;}
 unsigned physicalDone{},physicalEpochRefreshes{};
 bool livePhysicalPending{};
 bool QuestPhysicalStagePending(uint32_t,uint32_t,uint16_t) noexcept{return livePhysicalPending;}
@@ -630,9 +635,9 @@ int main(int argc,char** argv){
     quest.nativeFragment={};quest.stopped=false;quest.flags=TESQuest::RunOnce;
     TESQuest::Stage scripted{100,{}},plain{110,{}},physical{120,{}},after{130,{}};
     quest.stages={&scripted,&plain,&physical,&after};
-    auto liveNotice=[&](uint16_t stage,NotifyQuestUpdate::DeliveryKind delivery){
+    auto liveNotice=[&](uint16_t stage,NotifyQuestUpdate::DeliveryKind delivery,uint64_t token=0){
         NotifyQuestUpdate n{2,stage,NotifyQuestUpdate::StageUpdate,0,{},quest.currentInstanceID};
-        n.SharedRun=1;n.Delivery=delivery;service.OnQuestUpdate(n);
+        n.SharedRun=1;n.Delivery=delivery;n.RewardToken=token;service.OnQuestUpdate(n);
     };
     using Delivery=NotifyQuestUpdate::DeliveryKind;
     auto retryLive=[&]{service.m_questRetryAt[2]={};service.OnUpdate({});};
@@ -647,6 +652,39 @@ int main(int argc,char** argv){
     assert((quest.actions==Vector<int>{110}));
     quest.reached.insert(120);retryLive();assert((quest.actions==Vector<int>{110,130}));
     assert(service.m_afterHeldStages.empty());
+
+    // A new verified scripted event runs the real ScriptSetStage and native
+    // fragment barrier without a journal. The queued next stage must wait.
+    reset({});
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
+    liveNotice(100,Delivery::History,77);assert(quest.actions.empty());
+    liveNotice(100,Delivery::LiveWithoutHistory,77);
+    assert((quest.actions==Vector<int>{100}));
+    assert(service.m_heldStages.at(2).PendingItems==Vector<uint16_t>{100});
+    liveNotice(110,Delivery::LiveWithoutHistory,77);retryLive();
+    assert((quest.actions==Vector<int>{100}));
+    TESQuestStageItemDoneEvent liveDone{2,100};service.OnEvent(&liveDone,nullptr);
+    retryLive();assert((quest.actions==Vector<int>{100,110}));
+    liveNotice(120,Delivery::LocalOnly,77);liveNotice(130,Delivery::LiveWithoutHistory,77);
+    retryLive();assert((quest.actions==Vector<int>{100,110}));
+    quest.reached.insert(120);retryLive();assert((quest.actions==Vector<int>{100,110,130}));
+
+    // A running native scene may itself be waiting for this exact stage.
+    reset({});
+    BGSScenePhase livePhase{{100}};BGSScene liveScene;
+    liveScene.phases.phase=&livePhase;quest.scenes={&liveScene};
+    liveNotice(100,Delivery::LiveWithoutHistory,77);retryLive();
+    assert(quest.actions.empty());
+    liveScene.ready=true;retryLive();
+    assert((quest.actions==Vector<int>{100}));
+    quest.scenes.clear();
+
+    // A lost/stale stage ticket cannot authorize a delayed scripted replay.
+    reset({});liveStageTicket=false;
+    liveNotice(100,Delivery::LiveWithoutHistory,77);retryLive();
+    assert(quest.actions.empty());
+    liveStageTicket=true;
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Ready;
 }
 ''', ['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
 
@@ -2300,6 +2338,18 @@ int main(){
     ResetLiveRewardClient();p->count=1;w.transport.sent.clear();
     NotifyQuestUpdate notice;notice.Id=10;notice.Stage=55;notice.SharedRun=1;notice.Speaker=7;notice.RewardToken=token;
     assert(ReceiveLiveRewardNotice(w,notice));
+    assert(!HasLiveRewardStage(w,notice)); // source echo is never a replay
+    w.transport.own=8;
+    assert(RefreshLiveRewardSession(w)); // pair changed: old ticket no longer valid
+    assert(!HasLiveRewardStage(w,notice));
+    assert(!ReceiveLiveRewardNotice(w,notice)); // recipient registers new stage
+    assert(HasLiveRewardStage(w,notice));
+    auto wrong=notice;++wrong.RewardToken;assert(!HasLiveRewardStage(w,wrong));
+    wrong=notice;wrong.Stage++;assert(!HasLiveRewardStage(w,wrong));
+    wrong=notice;wrong.Speaker=8;assert(!HasLiveRewardStage(w,wrong));
+    wrong=notice;wrong.RewardState="not a stage";assert(!HasLiveRewardStage(w,wrong));
+    ResetLiveRewardClient();assert(!HasLiveRewardStage(w,notice));
+    w.transport.own=7;assert(ReceiveLiveRewardNotice(w,notice));
     KeywordObservation observation{};observation.Key=reward;observation.Quest=10;observation.Item=20;
     observation.Instance=17;observation.Epoch=dragonLoadEpoch;observation.Version=TrackRewardVersion(20);
     observation.Character=101;observation.Campaign=42;observation.FragmentDone=true;
@@ -4403,7 +4453,7 @@ print('PASS live quest delivery is separate from historical offers; actual scrip
 # native quest run reader is substituted; campaign journal and claims are real.
 quest_server='server/Services/QuestService.cpp'
 direct_claim=(extract(quest_server,'bool CanRecordQuestPickup(', '// A player who has independently accepted')
-    +extract(quest_server,'static QuestPickupPermit::TurnInLeases sharedTurnIns;', 'static void OpenLiveRewardStage(')
+    +extract(quest_server,'static QuestPickupPermit::TurnInLeases sharedTurnIns;', 'void ApplyUniqueRewardCommand(')
     +extract(quest_server,'bool CampaignAccess::RecordQuestItemChange(', 'QuestService::QuestService('))
 run('direct quest permits and real inventory evidence without a history flush',headers+'''
 #include <QuestPickupPermit.h>

@@ -363,7 +363,10 @@ assert "OfferRescueStock(ledger,*other,active,token,uuid,ledger.ConfirmedCursor(
 assert "OfferRescueStock(ledger,p,s,token,uuid,e.Cursor)" in poll
 
 assert "nextPull=now+std::chrono::milliseconds(500);" in journal
-assert "if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;" in journal
+assert "if (now<nextPull || (pending.Nonce && now<pendingDeadline)) return;" in journal
+# Quest permits now use the immediate action path rather than waking the history poll.
+assert "SendLiveQuestClaim(world,deferredQuestPickup->Claim.Encode()" in journal
+assert "request.PickupClaim" not in journal[journal.index("void QuestService::PollCampaign("):journal.index("void QuestService::OnCampaignRecord(")]
 assert "const auto retry=Clock::now()+250ms;" in client
 assert "if (pollAt>retry) pollAt=retry;" in client
 assert "pollAt=now+(!walletReady?250ms:" in client

@@ -7,6 +7,9 @@ struct World;
 struct NotifyQuestUpdate;
 // True for a reward-only packet or the source's stage echo.
 bool ReceiveLiveRewardNotice(World&,const NotifyQuestUpdate&) noexcept;
+// Check the current pair's accepted fresh-stage ticket before a native
+// scripted stage is applied without verified history.
+bool HasLiveRewardStage(World&,const NotifyQuestUpdate&) noexcept;
 void ResetLiveRewardClient() noexcept;
 
 // Observe, never suppress, a native direct player AddItem. The outer
