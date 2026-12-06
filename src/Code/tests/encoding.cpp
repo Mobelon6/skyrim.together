@@ -15,6 +15,10 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
+#include <Messages/NotifyOwnershipTransfer.h>
+#include <Messages/CharacterSpawnRequest.h>
+#include <Messages/NewPackageRequest.h>
+#include <Messages/NotifyRemoveCharacter.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -495,6 +499,8 @@ TEST_CASE("Packets", "[encoding.packets]")
         RequestActionEvents sendMessage, recvMessage;
         sendMessage.Actions[1] = {firstAction, secondAction};
         sendMessage.Actions[7] = {secondAction};
+        sendMessage.Epochs[1] = 4;
+        sendMessage.Epochs[7] = 19;
 
         Buffer buff(1000);
         Buffer::Writer writer(&buff);
@@ -519,6 +525,7 @@ TEST_CASE("Packets", "[encoding.packets]")
 
         NotifyActionEvents sendMessage;
         sendMessage.Actions[3] = {action, action};
+        sendMessage.Epochs[3] = 42;
 
         Buffer buff(1000);
         Buffer::Writer writer(&buff);
@@ -614,5 +621,73 @@ TEST_CASE("StringCache", "[encoding.string_cache]")
         recvUpdate.DeserializeRaw(reader);
 
         REQUIRE(update == recvUpdate);
+    }
+}
+
+TEST_CASE("STM actor handoff protocol", "[encoding.stm.npc]")
+{
+    SECTION("handoff includes factions and optional native location")
+    {
+        NotifyOwnershipTransfer sent, received;
+        sent.ServerId=41;
+        sent.OwnerPlayerId=2;
+        sent.OwnershipEpoch=9;
+        Faction faction{};
+        faction.Id.BaseId=0x5C84D;
+        faction.Rank=1;
+        sent.FactionsContent.NpcFactions.push_back(faction);
+        auto& location=sent.FinalPosition.emplace();
+        location.CellId.BaseId=0x1234;
+        location.WorldSpaceId.BaseId=0x3c;
+        location.Position.x=128.f;
+        location.Position.y=256.f;
+        location.Position.z=64.f;
+        Buffer buff(4096);
+        Buffer::Writer writer(&buff);
+        sent.SerializeRaw(writer);
+        Buffer::Reader reader(&buff);
+        received.DeserializeRaw(reader);
+        REQUIRE(sent==received);
+    }
+    SECTION("spawn retains worldspace")
+    {
+        CharacterSpawnRequest sent, received;
+        sent.ServerId=51;
+        sent.OwnershipEpoch=6;
+        sent.CellId.BaseId=0x1234;
+        sent.WorldSpaceId.BaseId=0x3c;
+        Buffer buff(4096);
+        Buffer::Writer writer(&buff);
+        sent.SerializeRaw(writer);
+        Buffer::Reader reader(&buff);
+        received.DeserializeRaw(reader);
+        REQUIRE(received.WorldSpaceId==sent.WorldSpaceId);
+        REQUIRE(received.CellId==sent.CellId);
+        REQUIRE(received.OwnershipEpoch==6);
+    }
+    SECTION("package only belongs to one generation")
+    {
+        NewPackageRequest sent, received;
+        sent.ActorId=32;
+        sent.OwnershipEpoch=17;
+        sent.PackageId.BaseId=0x1234;
+        Buffer buff(256);
+        Buffer::Writer writer(&buff);
+        sent.SerializeRaw(writer);
+        Buffer::Reader reader(&buff);
+        received.DeserializeRaw(reader);
+        REQUIRE(sent==received);
+    }
+    SECTION("area departure is not a canonical actor removal")
+    {
+        NotifyRemoveCharacter sent, received;
+        sent.ServerId=32;
+        sent.OutOfRange=true;
+        Buffer buff(256);
+        Buffer::Writer writer(&buff);
+        sent.SerializeRaw(writer);
+        Buffer::Reader reader(&buff);
+        received.DeserializeRaw(reader);
+        REQUIRE(sent==received);
     }
 }

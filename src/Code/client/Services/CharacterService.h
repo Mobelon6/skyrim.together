@@ -1,6 +1,9 @@
 #pragma once
 #include "Structs/Inventory.h"
 #include "Structs/ActorData.h"
+#include <Messages/CharacterSpawnRequest.h>
+#include <Messages/NotifyOwnershipTransfer.h>
+#include <map>
 
 struct ActorAddedEvent;
 struct ActorRemovedEvent;
@@ -107,6 +110,10 @@ private:
     void RunRemoteUpdates() noexcept;
     void RunFactionsUpdates() const noexcept;
     void RunSpawnUpdates() const noexcept;
+    void RunPendingCellSpawns() const noexcept;
+    void RunPendingOwnershipGrants() noexcept;
+    bool TryAdoptOwnership(const NotifyOwnershipTransfer&) noexcept;
+    void ApplyFactionSnapshot(entt::entity, Actor*, const Factions&) const noexcept;
     void RunExperienceUpdates() noexcept;
     void ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) noexcept;
 
@@ -114,6 +121,11 @@ private:
     entt::dispatcher& m_dispatcher;
     TransportService& m_transport;
 
+    struct PendingCellSpawn { CharacterSpawnRequest Request; uint64_t Expires{}; };
+    struct PendingGrant { NotifyOwnershipTransfer Message; uint64_t Expires{}; };
+    mutable std::map<uint32_t, PendingCellSpawn> m_pendingCellSpawns;
+    mutable std::map<uint32_t, PendingGrant> m_pendingOwnershipGrants;
+    mutable std::map<uint32_t,uint64_t> m_replicaRequests;
     float m_cachedExperience = 0.f;
 
     // TODO: revamp this, read the local anim var like vampire lord?

@@ -71,6 +71,35 @@
 #include <World.h>
 #include <Games/TES.h>
 
+namespace
+{
+// Only resolve cells the engine has already attached in the player's world.
+TESObjectCELL* ReplicaCell(World& world,const GameId& id,const GameId& space,const glm::vec3& position) noexcept
+{
+    auto* player=PlayerCharacter::Get();
+    auto* current=player?player->GetParentCellEx():nullptr;
+    if (!current) return nullptr;
+    if (!current->worldspace)
+    {
+        if (space || !id || world.GetModSystem().GetGameId(id)!=current->formID) return nullptr;
+        return current->IsAttached()?current:nullptr;
+    }
+    if (!space || world.GetModSystem().GetGameId(space)!=current->worldspace->formID) return nullptr;
+    auto* cell=id?Cast<TESObjectCELL>(TESForm::GetById(world.GetModSystem().GetGameId(id))):nullptr;
+    if (!cell)
+    {
+        const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
+        cell=ModManager::Get()->GetCellFromCoordinates(coords.X,coords.Y,current->worldspace,false);
+    }
+    return cell && cell->worldspace==current->worldspace && cell->IsAttached()?cell:nullptr;
+}
+Actor* ReadyPlacedReplica(World& world,const GameId& form) noexcept
+{
+    auto* actor=Cast<Actor>(TESForm::GetById(world.GetModSystem().GetGameId(form)));
+    return actor && !actor->IsStillLoading()?actor:nullptr;
+}
+}
+
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
     , m_dispatcher(aDispatcher)
@@ -303,7 +332,9 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
 
 void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
+    if (!m_transport.IsOnline()) return;
     RunSpawnUpdates();
+    RunPendingOwnershipGrants();
     RunLocalUpdates();
     RunFactionsUpdates();
     RunRemoteUpdates();
@@ -339,21 +370,23 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
 {
     m_cachedExperience=0.f;
     m_weaponDrawUpdates.clear();
+    m_pendingCellSpawns.clear();
+    m_pendingOwnershipGrants.clear();
+    m_replicaRequests.clear();
     if (acDisconnectedEvent.WorldReplaced)
     {
         m_pendingLeveledConforms.clear();
         return; // World clears ECS tracking, never the replacement world's native actors
     }
-    auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
+    auto remoteView = m_world.view<RemoteComponent>();
     for (auto entity : remoteView)
     {
-        auto& formIdComponent = remoteView.get<FormIdComponent>(entity);
-
-        auto pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
+        const auto& remote=remoteView.get<RemoteComponent>(entity);
+        auto pActor=Cast<Actor>(TESForm::GetById(remote.CachedRefId));
+        if (!pActor || !pActor->GetExtension()->IsRemote())
             continue;
 
-        if (pActor->GetExtension()->IsRemotePlayer())
+        if (pActor->IsTemporary())
             pActor->Delete();
         else
             pActor->GetExtension()->SetRemote(false);
@@ -502,7 +535,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         pActor->GetExtension()->SetRemote(true);
 
         m_world.remove<EarlyAnimationBufferComponent>(cEntity);
-        InterpolationSystem::Setup(m_world, cEntity);
+        InterpolationSystem::Setup(m_world, cEntity).Position=acMessage.Position;
         AnimationSystem::Setup(m_world, cEntity);
         AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(cEntity), acMessage.ActionsToReplay);
 
@@ -512,7 +545,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
 
-        MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
+        if (auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
+            cell && !pActor->IsStillLoading())
+            pActor->MoveTo(cell,acMessage.Position);
 
         // The owner's leveled pick rides the assignment response for actors we discovered ourselves
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
@@ -527,26 +562,52 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
+    if (const auto entity=Utils::FindEntityByServerId(acMessage.ServerId); entity && m_world.any_of<LocalComponent>(*entity)) return;
+    auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
+    if (!spawnCell || (acMessage.FormId && !ReadyPlacedReplica(m_world,acMessage.FormId)))
+    {
+        const auto it=m_pendingCellSpawns.find(acMessage.ServerId);
+        if (it!=m_pendingCellSpawns.end())
+        {
+            if (acMessage.OwnershipEpoch>=it->second.Request.OwnershipEpoch) it->second.Request=acMessage;
+        }
+        else if (m_pendingCellSpawns.size()<512)
+            m_pendingCellSpawns.emplace(acMessage.ServerId,PendingCellSpawn{acMessage,m_world.GetTick()+5000});
+        return;
+    }
+    m_pendingCellSpawns.erase(acMessage.ServerId);
+    m_replicaRequests.erase(acMessage.ServerId);
     auto remoteView = m_world.view<RemoteComponent>();
     const auto remoteItor = std::find_if(std::begin(remoteView), std::end(remoteView), [remoteView, Id = acMessage.ServerId](auto entity) { return remoteView.get<RemoteComponent>(entity).Id == Id; });
 
     if (remoteItor != std::end(remoteView))
     {
         auto& remoteComponent = remoteView.get<RemoteComponent>(*remoteItor);
-        if (acMessage.OwnershipEpoch <= remoteComponent.OwnershipEpoch)
+        if (acMessage.OwnershipEpoch < remoteComponent.OwnershipEpoch) return;
+        if (acMessage.OwnershipEpoch == remoteComponent.OwnershipEpoch)
         {
-            spdlog::warn("Character with remote id {:X} is already spawned.", acMessage.ServerId);
+            if (auto* waiting=m_world.try_get<WaitingFor3D>(*remoteItor))
+            {
+                waiting->SpawnRequest.CellId=acMessage.CellId;
+                waiting->SpawnRequest.WorldSpaceId=acMessage.WorldSpaceId;
+            }
             return;
         }
 
         // A transfer was missed, so the updates relayed since then were dropped as stale. Catch up from the spawn state.
         spdlog::info("Adopting ownership epoch {} for spawned actor {:X}, the transfer from epoch {} was missed", acMessage.OwnershipEpoch, acMessage.ServerId, remoteComponent.OwnershipEpoch);
         remoteComponent.OwnershipEpoch = acMessage.OwnershipEpoch;
+        InterpolationSystem::Setup(m_world,*remoteItor).Position=acMessage.Position;
+        AnimationSystem::Setup(m_world,*remoteItor);
+        AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(*remoteItor),acMessage.ActionsToReplay);
 
         InventoryService::ApplyRemoteInventory(m_world, *remoteItor, acMessage.InventoryContent);
 
         if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*remoteItor))
         {
+            pWaitingFor3D->SpawnRequest.CellId=acMessage.CellId;
+            pWaitingFor3D->SpawnRequest.WorldSpaceId=acMessage.WorldSpaceId;
+            pWaitingFor3D->SpawnRequest.FactionsContent=acMessage.FactionsContent;
             pWaitingFor3D->SpawnRequest.InitialActorValues = acMessage.InitialActorValues;
             pWaitingFor3D->SpawnRequest.IsDead = acMessage.IsDead;
             pWaitingFor3D->SpawnRequest.OwnershipEpoch = acMessage.OwnershipEpoch;
@@ -555,7 +616,9 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         {
             if (Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)))
             {
+                if (pActor->GetParentCellEx()!=spawnCell) pActor->MoveTo(spawnCell,acMessage.Position);
                 pActor->SetActorValues(acMessage.InitialActorValues);
+                pActor->SetFactions(acMessage.FactionsContent);
                 if (!acMessage.IsPlayer && pActor->IsDead() != acMessage.IsDead)
                     acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
             }
@@ -587,6 +650,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             if (!pNpc)
             {
                 spdlog::error("Failed to retrieve NPC, it will not be spawned, possibly missing mod, base: {:X}:{:X}, form: {:X}:{:X}", acMessage.BaseId.BaseId, acMessage.BaseId.ModId, acMessage.FormId.BaseId, acMessage.FormId.ModId);
+                m_world.destroy(*entity);
                 return;
             }
 
@@ -643,6 +707,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     if (!pActor)
     {
         spdlog::error("Actor object {:X} could not be created.", acMessage.ServerId);
+        if (!acMessage.FormId && entity) m_world.destroy(*entity);
         return;
     }
 
@@ -659,7 +724,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    pActor->MoveTo(PlayerCharacter::Get()->parentCell, acMessage.Position);
+    if (pActor->GetParentCellEx()!=spawnCell || glm::distance(static_cast<const glm::vec3&>(pActor->position),static_cast<const glm::vec3&>(acMessage.Position))>1.f)
+        pActor->MoveTo(spawnCell, acMessage.Position);
     pActor->SetActorValues(acMessage.InitialActorValues);
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
@@ -716,13 +782,48 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         auto itor = std::find_if(std::begin(view), std::end(view), [serverId = serverId, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == serverId; });
 
         if (itor == std::end(view))
+        {
+            const auto entity=Utils::FindEntityByServerId(serverId);
+            if (movement.OwnershipEpoch && (!entity || !m_world.any_of<LocalComponent>(*entity)) &&
+                !m_pendingCellSpawns.count(serverId) && !m_replicaRequests.count(serverId) &&
+                m_replicaRequests.size()<512 && ReplicaCell(m_world,movement.CellId,movement.WorldSpaceId,movement.Position))
+            {
+                RequestOwnershipClaim request{};
+                request.ServerId=serverId;
+                request.ExpectedOwnershipEpoch=RequestOwnershipClaim::ReplicaOnly;
+                if (m_transport.Send(request)) m_replicaRequests.emplace(serverId,m_world.GetTick()+1000);
+            }
             continue;
+        }
 
         const auto& remote = view.get<RemoteComponent>(*itor);
         if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
             continue;
 
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
+        if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
+            waiting && (interpolationComponent.TimePoints.empty() || acMessage.Tick>=interpolationComponent.TimePoints.back().Tick))
+        {
+            waiting->SpawnRequest.CellId=movement.CellId;
+            waiting->SpawnRequest.WorldSpaceId=movement.WorldSpaceId;
+        }
+        // Never project an actor's coordinates into an unrelated interior.
+        auto* target=ReplicaCell(m_world,movement.CellId,movement.WorldSpaceId,movement.Position);
+        if (!target) continue;
+        if (interpolationComponent.TimePoints.empty() || acMessage.Tick>interpolationComponent.TimePoints.back().Tick)
+        {
+            const auto* form=m_world.try_get<FormIdComponent>(*itor);
+            auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+            const auto* current=actor?actor->GetParentCellEx():nullptr;
+            // Exterior movement remains normal STR interpolation; a different
+            // interior/world requires the native cell transition before playback.
+            if (actor && actor->GetNiNode() && !actor->IsStillLoading() && current && current!=target &&
+                (!target->worldspace || current->worldspace!=target->worldspace))
+            {
+                actor->MoveTo(target,movement.Position);
+                InterpolationSystem::Setup(m_world,*itor).Position=movement.Position;
+            }
+        }
 
         InterpolationComponent::TimePoint point;
         point.Tick = acMessage.Tick;
@@ -733,7 +834,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         point.HasLookAt = movement.HasLookAt;
         point.LookOffset = movement.LookOffset;
 
-        InterpolationSystem::AddPoint(interpolationComponent, std::move(point), cArrivalTime);
+        InterpolationSystem::AddPoint(m_world.get<InterpolationComponent>(*itor), std::move(point), cArrivalTime);
     }
 }
 
@@ -748,6 +849,8 @@ void CharacterService::OnNotifyActionEvents(const NotifyActionEvents& acMessage)
         if (itor == std::end(view))
             continue;
 
+        const auto epoch=acMessage.Epochs.find(serverId);
+        if (epoch==acMessage.Epochs.end() || epoch->second!=view.get<RemoteComponent>(*itor).OwnershipEpoch) continue;
         auto& animationComponent = view.get<RemoteAnimationComponent>(*itor);
 
         // Played once the actor's playback clock reaches their tick, in step with its movement
@@ -820,6 +923,11 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         entity.reset();
 
     const uint32_t currentEpoch = entity ? OwnershipSystem::GetOwnershipEpoch(m_world, *entity) : 0;
+    if (const auto pending=m_pendingOwnershipGrants.find(acMessage.ServerId); pending!=m_pendingOwnershipGrants.end())
+    {
+        if (acMessage.OwnershipEpoch<=pending->second.Message.OwnershipEpoch) return;
+        m_pendingOwnershipGrants.erase(pending);
+    }
 
     if (currentEpoch != 0 && acMessage.OwnershipEpoch <= currentEpoch)
     {
@@ -828,66 +936,77 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     }
 
     const bool isLocalOwner = acMessage.OwnerPlayerId == m_transport.GetLocalPlayerId();
-    if (!entity)
-    {
-        // A transfer does not contain enough form data to recreate an unknown actor. Decline so the server can try another loaded client.
-        if (isLocalOwner)
-            DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
-        else
-            spdlog::debug("Ignored ownership update for unknown actor {:X} at epoch {}", acMessage.ServerId, acMessage.OwnershipEpoch);
-        return;
-    }
-
-    const entt::entity cEntity = *entity;
-    const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cEntity);
-    Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
-
-    // Preserve the accepted epoch's pick for actors that still need to be created.
-    if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(cEntity))
-        pWaitingFor3D->SpawnRequest.LeveledNpcPickId = acMessage.LeveledNpcPickId;
-
     if (isLocalOwner)
     {
-        if (!pFormIdComponent || !pActor || !pActor->GetNiNode())
+        if (TryAdoptOwnership(acMessage)) return;
+        // Only wait on the snapshot already sent by STR or on an existing replica.
+        // Never run AI on a missing or unfinished 3D reference.
+        if ((entity || m_pendingCellSpawns.count(acMessage.ServerId)) && m_pendingOwnershipGrants.size()<512)
         {
-            uint32_t cachedRefId = pFormIdComponent ? pFormIdComponent->Id : 0;
-            if (const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
-                cachedRefId = pRemoteComponent->CachedRefId;
-
-            if (pActor)
-                pActor->GetExtension()->SetRemote(true);
-
-            m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
-            if (m_world.all_of<RemoteComponent>(cEntity))
-                m_world.get<RemoteComponent>(cEntity).OwnershipEpoch = acMessage.OwnershipEpoch;
-            else if (cachedRefId != 0)
-                m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
-
-            spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
-            DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
+            auto updateSpawn=[&](CharacterSpawnRequest& spawn)
+            {
+                spawn.OwnershipEpoch=acMessage.OwnershipEpoch;
+                spawn.FactionsContent=acMessage.FactionsContent;
+                spawn.InitialActorValues=acMessage.CurrentActorData.InitialActorValues;
+                spawn.InventoryContent=acMessage.CurrentActorData.InitialInventory;
+                spawn.IsDead=acMessage.CurrentActorData.IsDead;
+                spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
+                spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+                spawn.ActionsToReplay={};
+                if (acMessage.FinalPosition)
+                {
+                    spawn.CellId=acMessage.FinalPosition->CellId;
+                    spawn.WorldSpaceId=acMessage.FinalPosition->WorldSpaceId;
+                    spawn.Position=acMessage.FinalPosition->Position;
+                }
+            };
+            if (auto pending=m_pendingCellSpawns.find(acMessage.ServerId);pending!=m_pendingCellSpawns.end())
+                updateSpawn(pending->second.Request);
+            if (entity)
+            {
+                if (auto* waiting=m_world.try_get<WaitingFor3D>(*entity))
+                {
+                    updateSpawn(waiting->SpawnRequest);
+                    waiting->PendingEquipmentChanges.clear();
+                }
+                if (auto* remote=m_world.try_get<RemoteComponent>(*entity))
+                    remote->OwnershipEpoch=acMessage.OwnershipEpoch;
+                if (auto* old=m_world.try_get<InterpolationComponent>(*entity))
+                {
+                    const glm::vec3 position=acMessage.FinalPosition?static_cast<const glm::vec3&>(acMessage.FinalPosition->Position):old->Position;
+                    InterpolationSystem::Setup(m_world,*entity).Position=position;
+                }
+                AnimationSystem::Setup(m_world,*entity);
+            }
+            m_pendingOwnershipGrants.emplace(acMessage.ServerId,PendingGrant{acMessage,m_world.GetTick()+5000});
             return;
         }
-
-        // Reconcile while hooks still treat the actor as remote/non-authoritative.
-        pActor->GetExtension()->SetRemote(true);
-        m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, pFormIdComponent->Id, acMessage.OwnershipEpoch);
-
-        ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, true, true);
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
-
-        DeleteRemoteEntityComponents(cEntity);
-        CacheSystem::Setup(m_world, cEntity, pActor);
-        m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
-        auto& localComponent = m_world.emplace_or_replace<LocalComponent>(cEntity, acMessage.ServerId, acMessage.OwnershipEpoch);
-        localComponent.IsDead = acMessage.CurrentActorData.IsDead;
-        localComponent.IsWeaponDrawn = acMessage.CurrentActorData.IsWeaponDrawn;
-
-        // LocalComponent is installed only after canonical reconciliation is complete.
-        pActor->GetExtension()->SetRemote(false);
-        spdlog::info("Gained ownership of actor {:X} at epoch {}", acMessage.ServerId, acMessage.OwnershipEpoch);
+        DeclineOwnership(acMessage.ServerId,acMessage.OwnershipEpoch);
         return;
     }
+    if (!entity)
+    {
+        if (const auto pending=m_pendingCellSpawns.find(acMessage.ServerId); pending!=m_pendingCellSpawns.end())
+        {
+            auto& spawn=pending->second.Request;
+            if (acMessage.OwnershipEpoch>spawn.OwnershipEpoch)
+            {
+                spawn.OwnershipEpoch=acMessage.OwnershipEpoch;
+                spawn.FactionsContent=acMessage.FactionsContent;
+                spawn.InitialActorValues=acMessage.CurrentActorData.InitialActorValues;
+                spawn.InventoryContent=acMessage.CurrentActorData.InitialInventory;
+                spawn.IsDead=acMessage.CurrentActorData.IsDead;
+                spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
+                spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+            }
+        }
+        return;
+    }
+    const entt::entity cEntity=*entity;
+    const auto* pFormIdComponent=m_world.try_get<FormIdComponent>(cEntity);
+    Actor* pActor=pFormIdComponent?Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)):nullptr;
+    if (auto* waiting=m_world.try_get<WaitingFor3D>(cEntity))
+        waiting->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
 
     if (pActor)
         pActor->GetExtension()->SetRemote(true);
@@ -904,28 +1023,107 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         const glm::vec3 cPosition = pActor ? pActor->position : (pOldInterpolationComponent ? pOldInterpolationComponent->Position : glm::vec3{});
         InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
 
-        if (!m_world.all_of<RemoteAnimationComponent>(cEntity))
-            AnimationSystem::Setup(m_world, cEntity);
+        AnimationSystem::Setup(m_world, cEntity);
     }
     else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
     {
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
+        if (auto* old=m_world.try_get<InterpolationComponent>(cEntity))
+        {
+            const auto position=old->Position;
+            InterpolationSystem::Setup(m_world,cEntity).Position=position;
+        }
+        AnimationSystem::Setup(m_world,cEntity);
     }
 
+    ApplyFactionSnapshot(cEntity,pActor,acMessage.FactionsContent);
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
     if (pActor)
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
 
     spdlog::info("Actor {:X} is now owned by player {:X} at epoch {}", acMessage.ServerId, acMessage.OwnerPlayerId, acMessage.OwnershipEpoch);
 
-    // The leader owns every actor it has loaded. It gets here when an actor went to someone else while the leader wasn't
-    // ready for it, or when a stale claim was answered with the current owner. Without 3D the grant would only be declined.
-    if (pFormIdComponent && pActor && pActor->GetNiNode() && !m_world.all_of<WaitingFor3D>(cEntity))
-        ProcessNewEntity(cEntity);
+    // Do not immediately reclaim an actor just granted to another simulator.
+    // Discovery and party join retain the normal STR claim path.
+}
+
+void CharacterService::ApplyFactionSnapshot(entt::entity entity,Actor* actor,const Factions& factions) const noexcept
+{
+    if (auto* waiting=m_world.try_get<WaitingFor3D>(entity))
+        waiting->SpawnRequest.FactionsContent=factions;
+    if (!actor || !actor->GetNiNode()) return;
+    actor->SetFactions(factions);
+    if (auto* cache=m_world.try_get<CacheComponent>(entity)) cache->FactionsContent=factions;
+}
+
+bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) noexcept
+{
+    const auto entity=Utils::FindEntityByServerId(grant.ServerId);
+    if (!entity || m_world.any_of<WaitingFor3D>(*entity)) return false;
+    const auto* form=m_world.try_get<FormIdComponent>(*entity);
+    auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+    if (!actor || !actor->GetNiNode() || actor->IsStillLoading()) return false;
+    if (const auto* remote=m_world.try_get<RemoteComponent>(*entity); !remote ||
+        remote->CachedRefId!=form->Id || remote->OwnershipEpoch>grant.OwnershipEpoch) return false;
+    if (grant.FinalPosition)
+    {
+        const auto& location=*grant.FinalPosition;
+        auto* target=ReplicaCell(m_world,location.CellId,location.WorldSpaceId,location.Position);
+        if (!target) return false;
+        if (actor->GetParentCellEx()!=target ||
+            glm::distance(static_cast<const glm::vec3&>(actor->position),static_cast<const glm::vec3&>(location.Position))>1.f)
+            actor->MoveTo(target,location.Position);
+        if (actor->GetParentCellEx()!=target || !actor->GetNiNode() || actor->IsStillLoading()) return false;
+    }
+    // Existing STR reconciliation executes while the actor is still remote.
+    actor->GetExtension()->SetRemote(true);
+    m_world.remove<LocalAnimationComponent,LocalComponent>(*entity);
+    m_world.emplace_or_replace<RemoteComponent>(*entity,grant.ServerId,form->Id,grant.OwnershipEpoch);
+    ApplyFactionSnapshot(*entity,actor,grant.FactionsContent);
+    ReconcileActorData(*entity,actor,grant.OwnershipEpoch,grant.CurrentActorData,true,true);
+    ApplyLeveledNpcPick(actor,grant.LeveledNpcPickId);
+    DeleteRemoteEntityComponents(*entity);
+    CacheSystem::Setup(m_world,*entity,actor);
+    m_world.emplace_or_replace<LocalAnimationComponent>(*entity);
+    auto& local=m_world.emplace_or_replace<LocalComponent>(*entity,grant.ServerId,grant.OwnershipEpoch);
+    local.IsDead=grant.CurrentActorData.IsDead;
+    local.IsWeaponDrawn=grant.CurrentActorData.IsWeaponDrawn;
+    actor->GetExtension()->SetRemote(false);
+    return true;
+}
+
+void CharacterService::RunPendingOwnershipGrants() noexcept
+{
+    const auto now=m_world.GetTick();
+    for (auto it=m_pendingOwnershipGrants.begin();it!=m_pendingOwnershipGrants.end();)
+    {
+        const auto id=it->first;
+        const auto epoch=it->second.Message.OwnershipEpoch;
+        const auto entity=Utils::FindEntityByServerId(id);
+        if (entity && OwnershipSystem::GetOwnershipEpoch(m_world,*entity)>epoch)
+        {
+            it=m_pendingOwnershipGrants.erase(it);
+            continue;
+        }
+        if (TryAdoptOwnership(it->second.Message))
+        {
+            it=m_pendingOwnershipGrants.erase(it);
+            continue;
+        }
+        if (now>=it->second.Expires)
+        {
+            it=m_pendingOwnershipGrants.erase(it);
+            DeclineOwnership(id,epoch);
+        }
+        else ++it;
+    }
 }
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    m_pendingCellSpawns.erase(acMessage.ServerId);
+    m_pendingOwnershipGrants.erase(acMessage.ServerId);
+    m_replicaRequests.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
         return;
@@ -955,7 +1153,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
     }
 
     // Nobody owns the actor on the server anymore, so if it is still loaded here, ask for it instead of running it unsynced.
-    if (pActor && pActor->GetNiNode() && !pActor->GetExtension()->IsPlayer())
+    if (!acMessage.OutOfRange && pActor && pActor->GetNiNode() && !pActor->GetExtension()->IsPlayer())
     {
         spdlog::info("Requesting assignment of actor {:X} after the server removed it, server id: {:X}", pActor->formID, acMessage.ServerId);
         ProcessNewEntity(cEntity);
@@ -1128,15 +1326,11 @@ void CharacterService::OnInitPackageEvent(const InitPackageEvent& acEvent) const
 
     const entt::entity cActorEntity = *actorIt;
 
-    std::optional<uint32_t> actorServerIdRes = Utils::GetServerId(cActorEntity);
-    if (!actorServerIdRes.has_value())
-    {
-        spdlog::error("{}: failed to find server id", __FUNCTION__);
-        return;
-    }
-
+    const auto ownership=OwnershipSystem::GetOutgoingOwnership(m_world,cActorEntity,false);
+    if (!ownership) return;
     NewPackageRequest request;
-    request.ActorId = actorServerIdRes.value();
+    request.ActorId=ownership->ServerId;
+    request.OwnershipEpoch=ownership->OwnershipEpoch;
     if (!m_world.GetModSystem().GetServerModId(acEvent.PackageId, request.PackageId.ModId, request.PackageId.BaseId))
         return;
 
@@ -1154,6 +1348,7 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
         return;
     }
 
+    if (!acMessage.OwnershipEpoch || remoteView.get<RemoteComponent>(*remoteIt).OwnershipEpoch!=acMessage.OwnershipEpoch) return;
     auto formIdComponent = remoteView.get<FormIdComponent>(*remoteIt);
 
     const TESForm* pForm = TESForm::GetById(formIdComponent.Id);
@@ -1169,7 +1364,7 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
 
     TESPackage* pPackage = Cast<TESPackage>(pPackageForm);
 
-    pActor->SetPackage(pPackage);
+    if (pActor && pActor->GetNiNode() && pPackage && !pActor->IsDead()) pActor->SetPackage(pPackage);
 }
 
 void CharacterService::OnAddExperienceEvent(const AddExperienceEvent& acEvent) noexcept
@@ -1321,19 +1516,17 @@ void CharacterService::OnNotifySubtitle(const NotifySubtitle& acMessage) noexcep
 
 void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessage) noexcept
 {
-    auto& modSystem = m_world.GetModSystem();
-
-    const uint32_t cActorId = World::Get().GetModSystem().GetGameId(acMessage.FormId);
-    Actor* pActor = Cast<Actor>(TESForm::GetById(cActorId));
-    if (!pActor)
-    {
-        spdlog::error(__FUNCTION__ ": failed to retrieve actor to teleport.");
-        return;
-    }
-
-    MoveActor(pActor, acMessage.WorldSpaceId, acMessage.CellId, acMessage.Position);
-
-    spdlog::info("Successfully teleported actor, form id: {:X}, world space: {:X}, cell: {:X}, position: ({}, {}, {})", pActor->formID, acMessage.WorldSpaceId.BaseId, acMessage.CellId.BaseId, acMessage.Position.x, acMessage.Position.y, acMessage.Position.z);
+    const auto entity=Utils::FindEntityByServerId(acMessage.ServerId);
+    if (!entity || m_world.any_of<LocalComponent>(*entity)) return;
+    const auto* replica=m_world.try_get<RemoteComponent>(*entity);
+    const auto* form=m_world.try_get<FormIdComponent>(*entity);
+    if (!replica || !acMessage.OwnershipEpoch || replica->OwnershipEpoch!=acMessage.OwnershipEpoch ||
+        !form || form->Id!=replica->CachedRefId || form->Id!=m_world.GetModSystem().GetGameId(acMessage.FormId)) return;
+    auto* actor=Cast<Actor>(TESForm::GetById(form->Id));
+    auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
+    if (!actor || !cell || actor->IsStillLoading()) return;
+    if (actor->GetParentCellEx()!=cell || glm::distance(static_cast<const glm::vec3&>(actor->position),static_cast<const glm::vec3&>(acMessage.Position))>1.f)
+        actor->MoveTo(cell,acMessage.Position);
 }
 
 void CharacterService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
@@ -1394,6 +1587,7 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
 
     if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(aEntity); pRemoteComponent)
     {
+        if (m_pendingOwnershipGrants.count(pRemoteComponent->Id) || m_world.all_of<WaitingFor3D>(aEntity)) return;
         // TODO(cosideci): don't just take all actors (i.e. from other parties),
         // maybe check it server side, add a variable to the request.
         if (m_world.GetPartyService().IsLeader() && !pActor->IsTemporary() && !pActor->IsMount())
@@ -1658,6 +1852,8 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     }
 
     auto& acMessage = pWaitingFor3D->SpawnRequest;
+    auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,pInterpolationComponent->Position);
+    if (!spawnCell) return nullptr;
 
     Actor* pActor = nullptr;
 
@@ -1703,7 +1899,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     pActor->GetExtension()->SetRemote(true);
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    pActor->MoveTo(PlayerCharacter::Get()->parentCell, pInterpolationComponent->Position);
+    pActor->MoveTo(spawnCell,pInterpolationComponent->Position);
     pActor->SetActorValues(acMessage.InitialActorValues);
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
@@ -1972,7 +2168,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor = Cast<Actor>(pForm);
         }
 
-        InterpolationSystem::Update(pActor, interpolationComponent, cNow);
+        InterpolationSystem::Update(pActor && pActor->GetNiNode() && !pActor->IsStillLoading()?pActor:nullptr, interpolationComponent, cNow);
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
@@ -1984,7 +2180,7 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         auto* pForm = TESForm::GetById(formIdComponent.Id);
         auto* pActor = Cast<Actor>(pForm);
-        if (!pActor)
+        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || m_world.any_of<WaitingFor3D>(entity))
             continue;
 
         // Actions run on the clock the interpolation pass above just advanced, so the body and its animations stay in step
@@ -2104,40 +2300,54 @@ void CharacterService::RunFactionsUpdates() const noexcept
         m_transport.Send(message);
 }
 
+void CharacterService::RunPendingCellSpawns() const noexcept
+{
+    const auto now=m_world.GetTick();
+    Vector<CharacterSpawnRequest> ready;
+    for (auto it=m_pendingCellSpawns.begin();it!=m_pendingCellSpawns.end();)
+    {
+        const auto& pending=it->second;
+        if (now>=pending.Expires)
+        {
+            it=m_pendingCellSpawns.erase(it);
+            continue;
+        }
+        const auto& spawn=pending.Request;
+        if (!ReplicaCell(m_world,spawn.CellId,spawn.WorldSpaceId,spawn.Position) ||
+            (spawn.FormId && !ReadyPlacedReplica(m_world,spawn.FormId)))
+        {
+            ++it;
+            continue;
+        }
+        ready.push_back(spawn);
+        it=m_pendingCellSpawns.erase(it);
+    }
+    for (const auto& spawn:ready) OnCharacterSpawn(spawn);
+}
+
 void CharacterService::RunSpawnUpdates() const noexcept
 {
-    auto invisibleView = m_world.view<RemoteComponent, InterpolationComponent, RemoteAnimationComponent, WaitingFor3D>(entt::exclude<FormIdComponent>);
-    Vector<entt::entity> entities(invisibleView.begin(), invisibleView.end());
-
-    for (const auto entity : entities)
+    const auto now=m_world.GetTick();
+    std::erase_if(m_replicaRequests,[now](const auto& entry){return now>=entry.second;});
+    RunPendingCellSpawns();
+    auto invisibleView=m_world.view<RemoteComponent,InterpolationComponent,RemoteAnimationComponent,WaitingFor3D>(entt::exclude<FormIdComponent>);
+    Vector<entt::entity> entities(invisibleView.begin(),invisibleView.end());
+    for (const auto entity:entities)
     {
-        auto& remoteComponent = m_world.get<RemoteComponent>(entity);
-        auto& interpolationComponent = m_world.get<InterpolationComponent>(entity);
-
-        if (const auto pWorldSpace = PlayerCharacter::Get()->GetWorldSpace())
+        auto& remote=m_world.get<RemoteComponent>(entity);
+        auto& interpolation=m_world.get<InterpolationComponent>(entity);
+        const auto& spawn=m_world.get<WaitingFor3D>(entity).SpawnRequest;
+        auto* cell=ReplicaCell(m_world,spawn.CellId,spawn.WorldSpaceId,interpolation.Position);
+        if (!cell) continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(remote.CachedRefId));
+        if (!actor)
         {
-            float characterX = interpolationComponent.Position.x;
-            float characterY = interpolationComponent.Position.y;
-            const auto characterCoords = GridCellCoords::CalculateGridCellCoords(characterX, characterY);
-            const TES* pTES = TES::Get();
-            const auto playerCoords = GridCellCoords(pTES->centerGridX, pTES->centerGridY);
-
-            // TODO(cosideci): IsDragon probably shouldn't be straight up false here.
-            if (GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, false))
-            {
-                auto* pActor = Cast<Actor>(TESForm::GetById(remoteComponent.CachedRefId));
-                if (!pActor)
-                {
-                    pActor = CreateCharacterForEntity(entity);
-                    if (!pActor)
-                        continue;
-
-                    remoteComponent.CachedRefId = pActor->formID;
-                }
-
-                pActor->MoveTo(PlayerCharacter::Get()->parentCell, interpolationComponent.Position);
-            }
+            actor=CreateCharacterForEntity(entity);
+            if (!actor) continue;
+            remote.CachedRefId=actor->formID;
         }
+        if (actor->GetParentCellEx()!=cell && !actor->IsStillLoading())
+            actor->MoveTo(cell,interpolation.Position);
     }
 }
 
