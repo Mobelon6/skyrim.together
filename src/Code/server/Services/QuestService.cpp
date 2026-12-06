@@ -261,6 +261,33 @@ void OfferKnownStages(Player& player, const PartyService::Party& party,
     }
 }
 
+// A native event in the current connection is not a historical offer.
+// Use STR's existing party run to deduplicate; forward local-only
+// observations as local barriers, not as instructions to set a stage.
+bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
+    NotifyQuestUpdate& notice,uint64_t character,const std::set<uint64_t>& participants)
+{
+    if (!character||!participants.contains(character)||message.BindInstance||
+        message.ExpectedRun||!message.Targets.empty()||run.Generation!=1||
+        !run.Targets.empty()||!run.Members.empty()||run.Stopped||run.CompletedRunOnce) return false;
+    notice.Status=message.Status;
+    if (message.Status==RequestQuestUpdate::Started)
+    {
+        AdvanceQuestRun(run,notice);
+        return false;
+    }
+    if (message.Status==RequestQuestUpdate::Stopped)
+    {
+        AdvanceQuestRun(run,notice,message.CompletedRunOnce&&(run.Started||!run.OrderedStages.empty()));
+        return false;
+    }
+    if (message.Status!=RequestQuestUpdate::StageUpdate||!message.Stage) return false;
+    if (!AdvanceQuestRun(run,notice)) return false;
+    notice.Delivery=message.PhysicalStage||message.UnconfirmedStage?
+        NotifyQuestUpdate::DeliveryKind::LocalOnly:NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
+    return participants.size()==2;
+}
+
 }
 
 static QuestPickupPermit::TurnInLeases sharedTurnIns;
@@ -613,7 +640,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             bool known = false;
             if (authority.State() == Mode::Ready && CampaignAccess::Character(*pPlayer))
                 known = RestoreQuestRun(authority.Journal, QuestKey(m_world, message.Id), run,targets);
-            else if (authority.State() == Mode::Disabled)
+            else if (authority.State() != Mode::Ready)
             {
                 if (targets.empty())
                 {
@@ -631,6 +658,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                 !(run.Stopped&&message.Status==RequestQuestUpdate::Started)&&run.Targets!=targets) return;
             if (known && run.CompletedRunOnce)
             {
+                if (authority.State()==Mode::Failed) return;
                 // Late acceptance may happen while the rest of the party is
                 // elsewhere. Offer the recorded stages, never open a new run
                 // or force Stop on a client that has not finished the fragments.
@@ -681,7 +709,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         const bool witnessedObjective=notify.ClientQuestType==6 && message.JournalObjective &&
             (message.Status==RequestQuestUpdate::Started ||
                 (message.Status==RequestQuestUpdate::StageUpdate && message.Stage));
-        const bool sharedOneShot=CampaignAccess::Authority().State()==CampaignReplication::Link::Mode::Ready &&
+        const bool sharedOneShot=CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Disabled &&
             !message.BindInstance && targets.empty() && (knownSharedQuest || witnessedObjective);
         if ((inTalk || inFight) && !sharedOneShot) {rejected("unconfirmed miscellaneous quest during encounter");return;}
         if (!sharedOneShot && !bEnableMiscQuestSync &&
@@ -747,6 +775,21 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         auto& authority = CampaignAccess::Authority();
         using Mode = CampaignReplication::Link::Mode;
         const bool durable = authority.State() == Mode::Ready;
+        if (authority.State()==Mode::Failed)
+        {
+            // The server coordinates new native events, not the lost ESS
+            // prefix. Recipients independently verify native safe stages.
+            std::set<uint64_t> liveMembers;
+            for (auto* peer:pParty->Members)
+                if (const auto id=CampaignAccess::Character(*peer)) liveMembers.insert(id);
+            if (authority.Journal.Ready()&&HasPhysicalStages(authority.Journal,formKey,run.Generation)) return;
+            if (!ObserveLiveOnlyStage(run,message,notify,CampaignAccess::Character(*pPlayer),liveMembers)) return;
+            notify.Speaker=pPlayer->GetId();
+            notify.SharedRun=run.Generation;
+            for (auto* peer:pParty->Members)
+                if (peer!=pPlayer&&CampaignAccess::Character(*peer)) peer->Send(notify);
+            return;
+        }
         const auto character = durable ? CampaignAccess::Character(*pPlayer) : uint64_t{};
         std::string key;
         if (durable)
@@ -830,6 +873,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // applying any later stage or Stop. Never bypass it with live offers.
         if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;
         notify.Speaker = pPlayer->GetId();
+        notify.Delivery=NotifyQuestUpdate::DeliveryKind::Live;
         if(deferred&&!recoveryPrior.empty())
             notify.RecoveryWitness=CampaignAccess::MakeRecoveryWitness(recoveryPrior).c_str();
         // An accepted ordinary row is already part of the server's live

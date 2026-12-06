@@ -294,13 +294,30 @@ static bool MatchesQuestTargets(TESQuest* quest,const NotifyQuestUpdate& update)
     catch (...) {return false;}
 }
 
+// A conservative first slice of the live-only native path. Scripted stages
+// still need the independent protected-item/reward path before they can be
+// applied without verified history. Never invent a start or stop here.
+static bool CanObserveLiveOnlyStage(TESQuest* quest,const NotifyQuestUpdate& notice)
+{
+    if (!quest||quest->IsStopped()||notice.Status!=NotifyQuestUpdate::StageUpdate||
+        notice.SharedRun!=1||notice.CheckInstance||!notice.Targets.empty()||!notice.Stage||
+        !(quest->flags&TESQuest::RunOnce)||
+        (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))) return false;
+    for (auto* stage:quest->stages)
+        if (stage&&stage->stageIndex==notice.Stage)
+            return true;
+    return false;
+}
+
 void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcept
 {
     if (!m_world.GetPartyService().IsInParty()) return;
-    // Until live quest effects are separated from catch-up, a client with
-    // unavailable history cannot distinguish an old offer from a new stage.
-    // Never replay potentially protected effects from an unverifiable prefix.
-    if (CampaignAccess::Mode()==CampaignReplication::Link::Mode::Failed) return;
+    using Delivery=NotifyQuestUpdate::DeliveryKind;
+    if (notice.Delivery!=Delivery::History&&notice.Delivery!=Delivery::Live&&
+        notice.Delivery!=Delivery::LiveWithoutHistory&&notice.Delivery!=Delivery::LocalOnly) return;
+    const bool liveOnly=CampaignAccess::Mode()==CampaignReplication::Link::Mode::Failed||
+        notice.Delivery==Delivery::LiveWithoutHistory||notice.Delivery==Delivery::LocalOnly;
+    if (liveOnly&&notice.Delivery==Delivery::History) return;
     if(!notice.RecoveryWitness.empty())
     {
         CampaignAccess::RememberRecoveryWitness(m_world,{notice.RecoveryWitness.data(),notice.RecoveryWitness.size()});
@@ -310,6 +327,13 @@ void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcep
     auto form = m_world.GetModSystem().GetGameId(update.Id);
     auto* quest = Cast<TESQuest>(TESForm::GetById(form));
     if (!quest || IsNonSyncableQuest(quest)) return;
+    if (liveOnly)
+    {
+        if (!CanObserveLiveOnlyStage(quest,update)) return;
+        // Preserve the restriction if native scene processing queues this
+        // packet and the campaign mode changes before it is applied.
+        if (update.Delivery!=Delivery::LocalOnly) update.Delivery=Delivery::LiveWithoutHistory;
+    }
     update.LocalInstance=quest->currentInstanceID;
     if (!MatchesQuestTargets(quest,update)) return;
     // The accepted party quest is already shared. Use STR's existing native
@@ -396,7 +420,7 @@ void RefreshPhysicalEpoch()
     if(physicalEpoch!=epoch){physicalEpoch=epoch;ClearPhysicalQuestStages();}
 }
 bool UsesPhysicalStages()
-{return CampaignAccess::Mode()==CampaignReplication::Link::Mode::Ready;}
+{return CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Disabled;}
 void FlushPhysicalQuestStages(World& world)
 {
     RefreshPhysicalEpoch();
@@ -1220,6 +1244,9 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     }
 
     if(CityHomeClient::ManagedPlotQuest(formId))return;
+    using Delivery=NotifyQuestUpdate::DeliveryKind;
+    const bool liveOnly=aUpdate.Delivery==Delivery::LiveWithoutHistory||aUpdate.Delivery==Delivery::LocalOnly;
+    if (liveOnly&&(pQuest->currentInstanceID!=aUpdate.LocalInstance||!CanObserveLiveOnlyStage(pQuest,aUpdate))) return;
     auto deferred = m_afterHeldStages.find(formId);
     if (deferred != m_afterHeldStages.end())
     {
@@ -1227,7 +1254,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
-    if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage))
+    if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage)&&
+        (!liveOnly||!QuestPhysicalStagePending(formId,pQuest->currentInstanceID,aUpdate.Stage)))
     {
         spdlog::info("Remote quest {:X} already reached stage {}, current stage: {}", formId, aUpdate.Stage, pQuest->currentStage);
         return;
@@ -1245,6 +1273,24 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         m_branchConflicts.erase(conflict);
     }
 
+    // Until protected rewards and scripted progress have their independent
+    // live route, do not force a fragment without verified history. Retain
+    // its actual event in the existing ordered native queue: a later stage
+    // cannot pass it, and local gameplay is not intercepted. Physical stages
+    // always wait for the local native result, even if they have no items.
+    if (liveOnly&&(aUpdate.Delivery==Delivery::LocalOnly||pQuest->GetStageItemCount(aUpdate.Stage)||
+        QuestPhysicalStagePending(formId,pQuest->currentInstanceID,aUpdate.Stage)))
+    {
+        if (!pQuest->IsStageReached(aUpdate.Stage)&&StageExcludedByLocalBranch(pQuest,aUpdate.Stage))
+        {
+            m_branchConflicts[formId]=pQuest->currentInstanceID;
+            return;
+        }
+        m_afterHeldStages[formId].push_back(aUpdate);
+        m_questRetryAt[formId]=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+        return;
+    }
+
     // A replay must not restart a completed one-shot quest, even when an old
     // stage packet arrives rather than an explicit start.
     if (pQuest->IsStopped() && (pQuest->flags & TESQuest::RunOnce) && (pQuest->flags & TESQuest::Completed) &&
@@ -1257,6 +1303,14 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     HeldStages* pHeld = stageUpdate || aUpdate.Status == NotifyQuestUpdate::Stopped ? GetHeldStages(formId, pQuest) : nullptr;
     if (stageUpdate && (pHeld || IsCheckedByPlayingScene(pQuest, aUpdate.Stage)))
     {
+        if (liveOnly)
+        {
+            // A HeldStages number alone loses the live-only restriction.
+            // Retain the full packet through the existing deferred path.
+            m_afterHeldStages[formId].push_back(aUpdate);
+            m_questRetryAt[formId]=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+            return;
+        }
         auto& held=m_heldStages[formId];
         held.Targets.assign(aUpdate.Targets.data(),aUpdate.Targets.size());
         held.LocalInstance=pQuest->currentInstanceID;

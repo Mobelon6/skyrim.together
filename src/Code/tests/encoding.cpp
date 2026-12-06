@@ -15,6 +15,7 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
+#include <Messages/NotifyQuestUpdate.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -391,6 +392,30 @@ TEST_CASE("Packets", "[encoding.packets]")
         recvMessage.DeserializeRaw(reader);
 
         REQUIRE(sendMessage == recvMessage);
+    }
+
+    SECTION("NotifyQuestUpdate delivery")
+    {
+        for (auto delivery:{NotifyQuestUpdate::DeliveryKind::History,NotifyQuestUpdate::DeliveryKind::Live,
+                           NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory,NotifyQuestUpdate::DeliveryKind::LocalOnly})
+        {
+            Buffer buff(1000);
+            NotifyQuestUpdate sent,received;
+            sent.Id={1,42};
+            sent.Stage=20;
+            sent.Status=NotifyQuestUpdate::StageUpdate;
+            sent.ClientQuestType=6;
+            sent.Speaker=7;
+            sent.SharedRun=1;
+            sent.Delivery=delivery;
+            Buffer::Writer writer(&buff);
+            sent.Serialize(writer);
+            Buffer::Reader reader(&buff);
+            uint64_t opcode;
+            reader.ReadBits(opcode,8);
+            received.DeserializeRaw(reader);
+            REQUIRE(sent==received);
+        }
     }
 
     SECTION("AssignCharacterRequest")
