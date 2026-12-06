@@ -2514,7 +2514,7 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
         CancelNativeHire();
         Utils::ShowHudMessage("Запрос найма не завершён. Повторите выбор реплики.");
     }
-    const auto* local=PlayerCharacter::Get();
+    auto* local=PlayerCharacter::Get();
     if (!local || !local->parentCell || !local->GetNiNode() || m_world.IsLoadingSave()) return;
     if (auto* ui=UI::Get(); ui && ui->GetMenuOpen(BSFixedString("Loading Menu"))) return;
     auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));

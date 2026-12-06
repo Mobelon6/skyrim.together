@@ -1,0 +1,45 @@
+
+#include <Messages/NotifyQuestUpdate.h>
+#include <TiltedCore/Serialization.hpp>
+
+void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    Id.Serialize(aWriter);
+    aWriter.WriteBits(Stage, 16);
+    aWriter.WriteBits(Status, 8);
+    aWriter.WriteBits(ClientQuestType, 8);
+    aWriter.WriteBits(JournalQuest,1);
+    aWriter.WriteBits(Repeat,1);
+    if (Repeat)
+    {
+        TiltedPhoques::Serialization::WriteVarInt(aWriter,Instance);
+        TiltedPhoques::Serialization::WriteString(aWriter,Targets);
+    }
+}
+
+void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    ServerMessage::DeserializeRaw(aReader);
+    Id.Deserialize(aReader);
+
+    uint64_t tmp;
+    aReader.ReadBits(tmp, 16);
+    Stage = tmp & 0xFFFF;
+
+    aReader.ReadBits(tmp, 8);
+    Status = tmp & 0xFF;
+
+    aReader.ReadBits(tmp, 8);
+    ClientQuestType = tmp & 0xFF;
+    aReader.ReadBits(tmp,1);
+    JournalQuest=tmp!=0;
+    aReader.ReadBits(tmp,1);
+    Repeat=tmp!=0;
+    Instance=0;
+    Targets.clear();
+    if (Repeat)
+    {
+        Instance=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
+        Targets=TiltedPhoques::Serialization::ReadString(aReader);
+    }
+}

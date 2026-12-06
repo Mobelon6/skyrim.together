@@ -16,6 +16,9 @@
 #include <Forms/TESQuest.h>
 #include <Games/TES.h>
 #include <Games/Overrides.h>
+#include <Services/PapyrusService.h>
+#include <map>
+#include <string_view>
 
 #include <Events/EventDispatcher.h>
 
@@ -28,6 +31,89 @@ static TESQuest* FindQuestByNameId(const String& name)
     auto it = std::find_if(questRegistry.begin(), questRegistry.end(), [name](auto* it) { return std::strcmp(it->idName.AsAscii(), name.c_str()); });
 
     return it != questRegistry.end() ? *it : nullptr;
+}
+
+// Read-only native alias layout used by the donor for Skyrim 1.6.1170.
+// Do not fill or replace aliases to make an independently started quest match.
+struct NativeQuestAlias
+{
+    virtual ~NativeQuestAlias() = default;
+    virtual bool Load(void*) = 0;
+    virtual void InitItem(TESForm*) = 0;
+    virtual const BSFixedString& QType() const = 0;
+    BSFixedString Name;
+    TESQuest* Owner;
+    uint32_t Id, Flags;
+    uint16_t FillType, Pad22;
+    uint32_t Pad24;
+};
+static_assert(offsetof(NativeQuestAlias, Id)==0x18);
+static_assert(sizeof(NativeQuestAlias)==0x28);
+
+static bool InPlayerJournal(uint32_t form)
+{
+    if (auto* player=PlayerCharacter::Get())
+        for (const auto& entry:player->objectives)
+            if (entry.instance && entry.instance->quest && entry.instance->quest->formID==form)
+                return true;
+    return false;
+}
+
+// An empty result is deliberately not a cross-player identity. Only
+// nonempty, fully resolved native target tuples can pair repeatable runs.
+static String CaptureRepeatTargets(World& world,TESQuest* quest)
+{
+    if (!quest || quest->IsStopped()) return {};
+    const auto& aliases=quest->aliases;
+    if (!aliases.data || aliases.length>aliases.capacity || aliases.length>128) return {};
+    std::map<uint32_t,std::string> targets;
+    for (auto* raw:aliases)
+    {
+        auto* alias=static_cast<NativeQuestAlias*>(raw);
+        if (!alias || alias->Owner!=quest) return {};
+        const auto* type=alias->QType().AsAscii();
+        if (!type) return {};
+        TESForm* form=nullptr;
+        char kind{};
+        if (std::string_view(type)=="Ref")
+        {
+            if (alias->FillType==1) continue; // same fixed reference definition
+            kind='r';
+            form=quest->GetAliasedRef(alias->Id);
+        }
+        else if (std::string_view(type)=="Loc")
+        {
+            kind='l';
+            const auto* method=world.ctx().at<PapyrusService>().Get("LocationAlias","GetLocation");
+            auto* vm=GameVM::Get();
+            if (!method || !vm || !vm->virtualMachine) return {};
+            form=PapyrusFunction<TESForm*,NativeQuestAlias>(method)(alias);
+        }
+        else return {};
+        if (!form)
+        {
+            if (!(alias->Flags&2u)) return {};
+            continue;
+        }
+        if (kind=='r' && form->formID==0x14) continue;
+        GameId id{};
+        if (form->formID>=0xff000000 || !world.GetModSystem().GetServerModId(form->formID,id) || !id)
+            return {};
+        if (!targets.emplace(alias->Id,std::string(1,kind)+":"+std::to_string(id.LogFormat())).second)
+            return {};
+    }
+    std::string result;
+    for (const auto& [id,value]:targets)
+    {
+        result+=std::to_string(id)+":"+value+";";
+        if (result.size()>2048) return {};
+    }
+    return result.c_str();
+}
+
+static bool IsRepeatQuest(const TESQuest* quest)
+{
+    return !(quest->flags & TESQuest::RunOnce);
 }
 
 using HeldStages = QuestService::HeldStages;
@@ -147,8 +233,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         }
         
         m_world.GetRunner().Queue(
-            [&, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = pQuest->IsStopped(), type = pQuest->type]()
+            [this, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type, instance=pQuest->currentInstanceID]()
             {
+                if (!m_world.GetPartyService().IsInParty()) return;
+                auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
+                if (!quest || quest->currentInstanceID!=instance) return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -157,8 +246,12 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
                     update.Id = Id;
                     update.Stage = stageId;
                     update.Status = stopped ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started;
-                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type); 
-
+                    update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
+                    update.JournalQuest=InPlayerJournal(formId);
+                    update.Repeat=IsRepeatQuest(quest);
+                    update.Instance=update.Repeat?instance:0;
+                    if (update.Repeat && !stopped)
+                        update.Targets=CaptureRepeatTargets(m_world,quest);
                     m_world.GetTransport().Send(update);
                 }
             });
@@ -203,8 +296,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
         }
 
         m_world.GetRunner().Queue(
-            [&, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type]()
+            [this, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, instance=pQuest->currentInstanceID]()
             {
+                if (!m_world.GetPartyService().IsInParty()) return;
+                auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
+                if (!quest || quest->currentInstanceID!=instance) return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -214,7 +310,15 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                     update.Stage = stageId;
                     update.Status = RequestQuestUpdate::StageUpdate;
                     update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
-
+                    if (!quest->IsStageReached(stageId)) return;
+                    update.JournalQuest=InPlayerJournal(formId);
+                    update.Repeat=IsRepeatQuest(quest);
+                    update.Instance=update.Repeat?instance:0;
+                    if (update.Repeat)
+                    {
+                        update.Targets=CaptureRepeatTargets(m_world,quest);
+                        if (update.Targets.empty()) return;
+                    }
                     m_world.GetTransport().Send(update);
                 }
             });
@@ -402,7 +506,13 @@ static bool IsCheckedByPlayingScene(TESQuest* apQuest, uint16_t aStage) noexcept
 
 void QuestService::HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept
 {
-    Vector<uint16_t>& stages = m_heldStages[apQuest->formID].Stages;
+    auto& held=m_heldStages[apQuest->formID];
+    if (held.Instance!=apQuest->currentInstanceID)
+        held={};
+    held.Instance=apQuest->currentInstanceID;
+    if (IsRepeatQuest(apQuest))
+        held.Targets=CaptureRepeatTargets(m_world,apQuest);
+    Vector<uint16_t>& stages = held.Stages;
     auto it = std::lower_bound(stages.begin(), stages.end(), aStage);
     if (it == stages.end() || *it != aStage)
         stages.insert(it, aStage);
@@ -476,7 +586,8 @@ HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest
 
     // Setting a stage on a stopped quest starts it again, and scenes also end because their quest stopped
     HeldStages& held = it.value();
-    if (!apQuest || apQuest->IsStopped())
+    if (!apQuest || apQuest->IsStopped() || apQuest->currentInstanceID!=held.Instance ||
+        (!held.Targets.empty() && CaptureRepeatTargets(m_world,apQuest)!=held.Targets))
     {
         if (!held.Stages.empty())
             spdlog::info("Dropping held member quest stages for {:X}, quest stopped or missing", aQuestFormId);
@@ -517,7 +628,17 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
-    if (IsNonSyncableQuest(pQuest)) return;
+    if (!m_world.GetPartyService().IsInParty() || IsNonSyncableQuest(pQuest)) return;
+    if (aUpdate.Repeat!=IsRepeatQuest(pQuest)) return;
+    if (aUpdate.Repeat && (aUpdate.Status!=NotifyQuestUpdate::StageUpdate ||
+        pQuest->IsStopped() || pQuest->currentInstanceID!=aUpdate.Instance ||
+        aUpdate.Targets.empty() || CaptureRepeatTargets(m_world,pQuest)!=aUpdate.Targets))
+        return;
+
+    // A native stop is not proof that the other client's completion fragment
+    // has run. Leave that client's quest and any pending scene work intact.
+    if (aUpdate.Status==NotifyQuestUpdate::Stopped) return;
+    if (!aUpdate.Repeat && (pQuest->flags & TESQuest::Completed)) return;
 
     if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage))
     {
@@ -527,19 +648,12 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 
     // A member stage the leader's playing scene checks can push it past its own scripts (a phase ending before its lines
     // and scripts ran), so hold it, and the stages after it, until the scene gets there or reaches it itself.
-    const bool cIsLeaderStage = aUpdate.Status == NotifyQuestUpdate::StageUpdate && m_world.GetPartyService().IsLeader();
-    HeldStages* pHeld = cIsLeaderStage || aUpdate.Status == NotifyQuestUpdate::Stopped ? GetHeldStages(formId, pQuest) : nullptr;
+    const bool cIsLeaderStage = aUpdate.Status == NotifyQuestUpdate::StageUpdate && (aUpdate.Repeat || m_world.GetPartyService().IsLeader());
+    HeldStages* pHeld = cIsLeaderStage ? GetHeldStages(formId, pQuest) : nullptr;
     if (cIsLeaderStage && (pHeld || IsCheckedByPlayingScene(pQuest, aUpdate.Stage)))
     {
         HoldStage(pQuest, aUpdate.Stage);
         return;
-    }
-
-    // The member reached the held stages before stopping the quest, and once it's stopped here they're dropped
-    if (pHeld && !pHeld->Stages.empty())
-    {
-        spdlog::info("Applying {} held member quest stages for {:X} before it stops", pHeld->Stages.size(), formId);
-        ApplyHeldStages(pQuest, *pHeld, pHeld->Stages.size());
     }
 
     if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
@@ -557,21 +671,27 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     {
     case NotifyQuestUpdate::Started:
     {
-        pQuest->ScriptSetStage(aUpdate.Stage);
-        pQuest->SetActive(true);
-        bResult = true;
+        // Stage zero can already be reported as reached on an unstarted quest.
+        // Start through the native API, without force, before selecting it.
+        if (pQuest->IsStopped())
+        {
+            if (pQuest->alreadyRun) break;
+            bool started=false;
+            pQuest->EnsureQuestStarted(started,false);
+            if (!started || pQuest->IsStopped()) break;
+        }
+        bResult=pQuest->IsStageReached(aUpdate.Stage) || pQuest->ScriptSetStage(aUpdate.Stage);
+        if (bResult) pQuest->SetActive(true);
         spdlog::info("Remote quest started: {:X}, stage: {}", formId, aUpdate.Stage);
         break;
     }
     case NotifyQuestUpdate::StageUpdate:
-        pQuest->ScriptSetStage(aUpdate.Stage);
-        bResult = true;
-        spdlog::info("Remote quest updated: {:X}, stage: {}", formId, aUpdate.Stage);
+        if (pQuest->IsStopped() && pQuest->alreadyRun) break;
+        bResult=pQuest->IsStageReached(aUpdate.Stage) || pQuest->ScriptSetStage(aUpdate.Stage);
+        spdlog::info("Remote quest stage requested: {:X}, stage: {}, reached: {}", formId, aUpdate.Stage,bResult);
         break;
     case NotifyQuestUpdate::Stopped:
-        bResult = StopQuest(formId);
-        spdlog::info("Remote quest stopped: {:X}, stage: {}", formId, aUpdate.Stage);
-        break;
+        break; // native completion/stop stays local
     default: break;
     }
 

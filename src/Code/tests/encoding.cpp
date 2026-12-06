@@ -22,6 +22,8 @@
 #include <Messages/RequestOwnershipClaim.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
+#include <Messages/RequestQuestUpdate.h>
+#include <Messages/NotifyQuestUpdate.h>
 #include <Messages/RequestFollowerState.h>
 #include <Messages/NotifyFollowerState.h>
 #include <Messages/CharacterSpawnRequest.h>
@@ -882,4 +884,32 @@ TEST_CASE("STM follower report and native hire reservation encoding","[encoding.
     notice.Kind=NotifyFollowerState::Granted; notice.Npc=send.Npc; notice.Token=send.Token;
     Buffer nb(256); Buffer::Writer nw(&nb); notice.SerializeRaw(nw); Buffer::Reader nr(&nb); read.DeserializeRaw(nr);
     REQUIRE(read.Kind==notice.Kind); REQUIRE(read.Npc==notice.Npc); REQUIRE(read.Token==notice.Token);
+}
+
+TEST_CASE("STM quest updates preserve receiver-local run and canonical targets","[encoding.stm.quest]")
+{
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(1,0x1234);
+    request.Stage=30;
+    request.Status=RequestQuestUpdate::StageUpdate;
+    request.ClientQuestType=6;
+    request.JournalQuest=true;
+    request.Repeat=true;
+    request.Instance=19;
+    request.Targets="2:r:1234;4:l:5678;";
+    Buffer buff(1024);
+    Buffer::Writer w(&buff); request.SerializeRaw(w);
+    Buffer::Reader r(&buff); received.DeserializeRaw(r);
+    REQUIRE(received==request);
+    NotifyQuestUpdate notice{},read{};
+    notice.Id=request.Id; notice.Stage=request.Stage;
+    notice.Status=NotifyQuestUpdate::StageUpdate;
+    notice.ClientQuestType=request.ClientQuestType;
+    notice.JournalQuest=true; notice.Repeat=true;
+    notice.Instance=73; notice.Targets=request.Targets;
+    Buffer nb(1024);
+    Buffer::Writer nw(&nb); notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr);
+    REQUIRE(read==notice);
+    REQUIRE(read.Instance!=request.Instance);
 }
