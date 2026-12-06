@@ -806,7 +806,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         const bool eligible=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
             !message.PhysicalStage&&!message.UnconfirmedStage&&!HasPhysicalStages(authority.Journal,scopedKey,next.Generation);
         const auto recoveryPrior=eligible?CampaignAccess::RecoveryPrefix():std::string{};
-        const bool deferred=!recoveryPrior.empty();
+        // Ordinary progress is accepted in memory regardless of whether a
+        // recovery witness can be signed. Signing is recovery, not admission.
+        const bool deferred=eligible;
         if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred,message.UnconfirmedStage))
         {
             spdlog::error("STM could not persist quest progress {:X}", message.Id.LogFormat());
@@ -828,11 +830,11 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // applying any later stage or Stop. Never bypass it with live offers.
         if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;
         notify.Speaker = pPlayer->GetId();
-        if(deferred)
-        {
+        if(deferred&&!recoveryPrior.empty())
             notify.RecoveryWitness=CampaignAccess::MakeRecoveryWitness(recoveryPrior).c_str();
-            if(notify.RecoveryWitness.empty()&&!authority.Journal.FlushPending()) return;
-        }
+        // An accepted ordinary row is already part of the server's live
+        // sequence. Never wait for disk or suppress the live notification
+        // because the optional witness could not be produced.
         if (durable || notify.Speaker == pParty->LeaderPlayerId)
             notify.SharedRun = run.Generation;
         // Both participants retain the same accepted evidence. The sender

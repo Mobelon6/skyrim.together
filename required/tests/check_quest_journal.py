@@ -47,4 +47,13 @@ assert "void QuestService::PollJournal(" not in client
 assert "void QuestService::OnJournalRequest(" not in server
 assert "CampaignReplication::Serve(" in server
 assert "campaignRoot=root;" in server
-print("PASS durable rows, retries, competing writers, gaps and automatic campaign routing")
+# The real quest handler must not make accepted ordinary progress wait
+# for a signing key or a flush. Protected/physical paths retain their guards.
+quest = (common.parent/"server/Services/QuestService.cpp").read_text(encoding="utf-8")
+publication = quest[quest.index("const bool eligible=durable&&!bind"):quest.index("// Both participants retain the same accepted evidence.")]
+assert "const bool deferred=eligible;" in publication
+assert "if(deferred&&!recoveryPrior.empty())" in publication
+assert "FlushPending()" not in publication
+assert "StoreQuestRun(authority.Journal, key, character, next" in publication
+assert "if(durable&&HasPhysicalStages" in publication
+print("PASS durable rows, retries, competing writers, gaps, automatic campaign routing and nonblocking witness publication")

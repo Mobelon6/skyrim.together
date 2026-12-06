@@ -117,7 +117,7 @@ bool CampaignAccess::InitializeStorage() noexcept
         // Reuse the existing persistent-secret helper. This server-only key
         // is never sent. A missing key falls back to strict journal writes.
         if(auto key=CampaignIdentity::InstallationSecret(root/"authority-witness")) recoveryKey=*key;
-        else spdlog::warn("STM recovery signing unavailable; quest writes remain synchronous");
+        else spdlog::warn("STM recovery signing unavailable; ordinary quest progress remains live");
         return true;
     }
     catch (const std::exception& e) {spdlog::error("STM server campaign storage initialization failed: {}",e.what());return false;}
