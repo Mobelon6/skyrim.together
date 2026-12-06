@@ -71,7 +71,7 @@ int main(){
 ''', ['-I'+str(code/'encoding')])
 
 qs='client/Services/Generic/QuestService.cpp'
-receive=extract(qs,'static bool CanObserveLiveOnlyStage(', 'QuestService::QuestService')
+receive=extract(qs,'static bool IsFreshLiveStart(', 'QuestService::QuestService')
 run('automatic accepted party quest dispatch',headers+'''
 struct NotifyQuestUpdate {
     uint32_t Id{},LocalInstance{},SharedRun{},Encounter{},Speaker{};std::string RecoveryWitness{};
@@ -147,6 +147,9 @@ int main(){
     // The dispatcher may pass an explicit start, but never its source stage.
     notice.Status=NotifyQuestUpdate::Started;service.ReceiveQuestProgress(notice);
     assert(service.applied.size()==6&&service.applied.back().Stage==0);
+    notice.Delivery=NotifyQuestUpdate::DeliveryKind::LocalOnly;
+    service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
+    notice.Delivery=NotifyQuestUpdate::DeliveryKind::Live;
     quest.stopped=false;
     notice.Status=NotifyQuestUpdate::StageUpdate;notice.Stage=21;service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
     notice.Stage=20;notice.SharedRun=2;service.ReceiveQuestProgress(notice);assert(service.applied.size()==6);
@@ -727,6 +730,10 @@ int main(int argc,char** argv){
     NotifyQuestUpdate liveStart{2,0,NotifyQuestUpdate::Started,0,{},quest.currentInstanceID};
     liveStart.SharedRun=1;liveStart.Delivery=Delivery::LiveWithoutHistory;
     service.OnQuestUpdate(liveStart);
+    auto wrongInstance=liveStart;wrongInstance.Status=NotifyQuestUpdate::StageUpdate;
+    wrongInstance.Stage=110;wrongInstance.LocalInstance+=17;
+    service.OnQuestUpdate(wrongInstance);
+    assert(service.m_afterHeldStages.at(2).size()==1);
     liveNotice(110,Delivery::LiveWithoutHistory);
     assert(quest.nativeStarts==startsBefore&&service.m_afterHeldStages.at(2).size()==2);
     ++quest.currentInstanceID;quest.pendingPromotion=false;quest.stopped=false;
@@ -736,6 +743,9 @@ int main(int argc,char** argv){
     reset({});quest.stopped=true;quest.flags=TESQuest::RunOnce|TESQuest::Completed;
     service.OnQuestUpdate(liveStart);assert(quest.stopped&&quest.nativeStarts==startsBefore);
     quest.flags=TESQuest::RunOnce;
+    // An obsolete start cannot start a different stopped local instance.
+    service.OnQuestUpdate(liveStart);
+    assert(quest.stopped&&quest.nativeStarts==startsBefore&&service.m_afterHeldStages.empty());
     liveStart.LocalInstance=quest.currentInstanceID;
     service.OnQuestUpdate(liveStart);
     assert(!quest.stopped&&quest.nativeStarts==startsBefore+1&&quest.actions.empty());
