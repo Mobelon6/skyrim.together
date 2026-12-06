@@ -100,7 +100,7 @@ TESObjectCELL* ReplicaCell(World& world,const GameId& id,const GameId& space,con
 Actor* ReadyPlacedReplica(World& world,const GameId& form) noexcept
 {
     auto* actor=Cast<Actor>(TESForm::GetById(world.GetModSystem().GetGameId(form)));
-    return actor && !actor->IsStillLoading()?actor:nullptr;
+    return actor && !actor->IsDeleted() && !actor->IsDisabled() && !actor->IsStillLoading()?actor:nullptr;
 }
 }
 
@@ -543,14 +543,31 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         m_world.emplace_or_replace<ReplayedActionsDebugComponent>(cEntity, acMessage.ActionsToReplay);
 #endif
 
-        ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
+        ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
+        if (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end())
+        {
+            CharacterSpawnRequest spawn{};
+            spawn.ServerId=acMessage.ServerId;
+            spawn.OwnershipEpoch=acMessage.OwnershipEpoch;
+            spawn.CellId=acMessage.CellId;
+            spawn.WorldSpaceId=acMessage.WorldSpaceId;
+            spawn.Position=acMessage.Position;
+            spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+            spawn.FactionsContent=pActor->GetFactions();
+            spawn.InitialActorValues=acMessage.AllActorValues;
+            spawn.InventoryContent=acMessage.CurrentInventory;
+            spawn.IsDead=acMessage.IsDead;
+            spawn.IsWeaponDrawn=acMessage.IsWeaponDrawn;
+            spawn.ActionsToReplay=acMessage.ActionsToReplay;
+            m_world.emplace_or_replace<WaitingFor3D>(cEntity,spawn);
+        }
+        else ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
 
         if (auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
             cell && !pActor->IsStillLoading())
             pActor->MoveTo(cell,acMessage.Position);
 
-        // The owner's leveled pick rides the assignment response for actors we discovered ourselves
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+
     }
 }
 
@@ -615,16 +632,25 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             pWaitingFor3D->SpawnRequest.InitialActorValues = acMessage.InitialActorValues;
             pWaitingFor3D->SpawnRequest.IsDead = acMessage.IsDead;
             pWaitingFor3D->SpawnRequest.OwnershipEpoch = acMessage.OwnershipEpoch;
+            pWaitingFor3D->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+            if (const auto* form=m_world.try_get<FormIdComponent>(*remoteItor))
+                if (auto* actor=Cast<Actor>(TESForm::GetById(form->Id))) ApplyLeveledNpcPick(actor,acMessage.LeveledNpcPickId);
         }
         else if (const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*remoteItor))
         {
             if (Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)))
             {
                 if (pActor->GetParentCellEx()!=spawnCell) pActor->MoveTo(spawnCell,acMessage.Position);
-                pActor->SetActorValues(acMessage.InitialActorValues);
-                pActor->SetFactions(acMessage.FactionsContent);
-                if (!acMessage.IsPlayer && pActor->IsDead() != acMessage.IsDead)
-                    acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
+                if (acMessage.FormId) ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
+                if (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end())
+                    m_world.emplace_or_replace<WaitingFor3D>(*remoteItor,acMessage);
+                else
+                {
+                    pActor->SetActorValues(acMessage.InitialActorValues);
+                    pActor->SetFactions(acMessage.FactionsContent);
+                    if (!acMessage.IsPlayer && pActor->IsDead() != acMessage.IsDead)
+                        acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
+                }
             }
         }
 
@@ -717,12 +743,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     spdlog::info("CharacterSpawnRequest, server id: {:X}, form id: {:X}, dead: {}", acMessage.ServerId, pActor->formID, acMessage.IsDead);
 
-    // Pending reconciliation re-enables the actor after applying the owner's pick.
-    if (pActor->IsDisabled() && pActor->GetExtension()->Reconciliation != ActorExtension::ReconciliationStage::WaitingForDisable)
-    {
-        spdlog::warn("Disabled actor is being re-enabled: {:X}", pActor->formID);
-        pActor->EnableImpl();
-    }
+    // A native quest may deliberately disable a placed reference.
+    // Wait for the native enable instead of overriding its state.
 
     pActor->GetExtension()->SetRemote(true);
 
@@ -1085,9 +1107,21 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     if (!entity || m_world.any_of<WaitingFor3D>(*entity)) return false;
     const auto* form=m_world.try_get<FormIdComponent>(*entity);
     auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
-    if (!actor || !actor->GetNiNode() || actor->IsStillLoading()) return false;
+    if (!actor || actor->IsDeleted() || actor->IsDisabled() || !actor->GetNiNode() || actor->IsStillLoading()) return false;
     if (const auto* remote=m_world.try_get<RemoteComponent>(*entity); !remote ||
         remote->CachedRefId!=form->Id || remote->OwnershipEpoch>grant.OwnershipEpoch) return false;
+    // Wait for the existing STR asynchronous leveled rebuild before taking AI ownership.
+    if (!actor->IsTemporary() && grant.LeveledNpcPickId)
+    {
+        if (actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None || m_pendingLeveledConforms.find(actor->formID)!=m_pendingLeveledConforms.end()) return false;
+        const auto pickId=m_world.GetModSystem().GetGameId(grant.LeveledNpcPickId);
+        const auto* pick=Cast<TESNPC>(TESForm::GetById(pickId));
+        if (pick && LeveledNpcSystem::GetOriginalBase(actor) && actor->GetLeveledPick()!=pick)
+        {
+            ApplyLeveledNpcPick(actor,grant.LeveledNpcPickId);
+            return false;
+        }
+    }
     if (grant.FinalPosition)
     {
         const auto& location=*grant.FinalPosition;
@@ -1104,7 +1138,6 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     m_world.emplace_or_replace<RemoteComponent>(*entity,grant.ServerId,form->Id,grant.OwnershipEpoch);
     ApplyFactionSnapshot(*entity,actor,grant.FactionsContent);
     ReconcileActorData(*entity,actor,grant.OwnershipEpoch,grant.CurrentActorData,true,true);
-    ApplyLeveledNpcPick(actor,grant.LeveledNpcPickId);
     DeleteRemoteEntityComponents(*entity);
     CacheSystem::Setup(m_world,*entity,actor);
     m_world.emplace_or_replace<LocalAnimationComponent>(*entity);
@@ -1610,7 +1643,9 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
 
     if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(aEntity); pRemoteComponent)
     {
-        if (m_pendingOwnershipGrants.count(pRemoteComponent->Id) || m_world.all_of<WaitingFor3D>(aEntity)) return;
+        if (m_pendingOwnershipGrants.count(pRemoteComponent->Id) || m_world.all_of<WaitingFor3D>(aEntity) ||
+            !pActor->GetNiNode() || pActor->IsDisabled() || pActor->IsStillLoading() ||
+            m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None) return;
         // TODO(cosideci): don't just take all actors (i.e. from other parties),
         // maybe check it server side, add a variable to the request.
         if (m_world.GetPartyService().IsLeader() && !pActor->IsTemporary() && !pActor->IsMount())
@@ -1954,8 +1989,8 @@ ActorData CharacterService::BuildActorData(Actor* apActor) const noexcept
 
 void CharacterService::ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept
 {
-    if (acPickId == GameId{})
-        return;
+    if (!apActor || acPickId == GameId{} || apActor->IsDeleted() ||
+        (apActor->IsDisabled() && apActor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None)) return;
 
     TESNPC* pBase = Cast<TESNPC>(apActor->baseForm);
     if (!pBase)
@@ -2098,6 +2133,12 @@ void CharacterService::ProcessLeveledConforms() noexcept
             continue;
         }
 
+        if (pActor->IsDisabled())
+        {
+            // No STM disable is in progress; the engine/quest owns this state.
+            it=m_pendingLeveledConforms.erase(it);
+            continue;
+        }
         // DisableImpl() is asynchronous: it only queues a request to disable this actor.
         // Wait for the disabled flag and old 3D removal before changing the base.
         pActor->DisableImpl();
@@ -2201,7 +2242,8 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor = Cast<Actor>(pForm);
         }
 
-        InterpolationSystem::Update(pActor && pActor->GetNiNode() && !pActor->IsStillLoading()?pActor:nullptr, interpolationComponent, cNow);
+        const bool rebuilding=pActor && (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None);
+        InterpolationSystem::Update(pActor && !rebuilding && pActor->GetNiNode() && !pActor->IsStillLoading()?pActor:nullptr, interpolationComponent, cNow);
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
@@ -2214,7 +2256,8 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         auto* pForm = TESForm::GetById(formIdComponent.Id);
         auto* pActor = Cast<Actor>(pForm);
-        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || m_world.any_of<WaitingFor3D>(entity))
+        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || m_world.any_of<WaitingFor3D>(entity) ||
+            m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
         // A confirmed native bleedout transition is independent of death and of
@@ -2259,7 +2302,8 @@ void CharacterService::RunRemoteUpdates() noexcept
         auto& waitingFor3D = waitingView.get<WaitingFor3D>(entity);
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor || !pActor->GetNiNode())
+        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || pActor->IsDisabled() ||
+            m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
         // By now, the actor has materialized in the world and is ready for further setup
