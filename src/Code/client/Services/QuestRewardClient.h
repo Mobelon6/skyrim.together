@@ -3,6 +3,11 @@
 struct TESObjectREFR;
 struct TESBoundObject;
 struct ExtraDataList;
+struct World;
+struct NotifyQuestUpdate;
+// True for a reward-only packet or the source's stage echo.
+bool ReceiveLiveRewardNotice(World&,const NotifyQuestUpdate&) noexcept;
+void ResetLiveRewardClient() noexcept;
 
 // Observe, never suppress, a native direct player AddItem. The outer
 // Actor/REFR hook owns the observation when the engine nests them.
@@ -18,7 +23,7 @@ private:
     uint32_t Quest{},Instance{};
     uint16_t Stage{};
     uint64_t Epoch{},Version{};
-    bool Local{};
+    bool Local{},LegacyEligible{};
 };
 void QuestRewardInventoryTouched(TESObjectREFR*,uint32_t) noexcept;
 void QuestRewardStageDone(uint32_t,uint16_t) noexcept;

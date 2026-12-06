@@ -367,6 +367,64 @@ void ApplyUniqueRewardCommand(World& world,Player& player,std::string_view value
         spdlog::error("STM unique quest reward choice could not be committed");
 }
 
+// Bind a new native stage to the two current authenticated connections.
+// This is not a second persistent reward ledger. Old journal records never
+// mint a ticket, and a participant change invalidates every pending ticket.
+static void OpenLiveRewardStage(World& world,PartyService::Party& party,Player& source,
+    const RequestQuestUpdate& message,NotifyQuestUpdate& notice) noexcept
+{
+    namespace KR=KeywordQuestReward;
+    try
+    {
+        if (message.Status!=RequestQuestUpdate::StageUpdate||!message.Stage||
+            message.PhysicalStage||message.UnconfirmedStage||message.BindInstance||
+            message.ExpectedRun||!message.Targets.empty()||notice.SharedRun!=1||
+            party.Members.size()!=2||!CampaignAccess::Character(source)) return;
+        uint32_t peer{};
+        for (auto* member:party.Members)
+            if (member&&member!=&source&&CampaignAccess::Character(*member)) peer=member->GetId();
+        if (!peer||peer==source.GetId()) return;
+        const auto quest=QuestKey(world,message.Id);
+        if (quest.empty()) return;
+        const auto key=KR::StageKey(quest,message.Stage);
+        if (party.LiveRewardStages.contains(key)) return;
+        const auto token=CampaignIdentity::RandomId();
+        if (!token) return;
+        party.LiveRewardStages.emplace(key,KR::LiveStage{token,source.GetId(),peer,{}});
+        notice.RewardToken=token;
+    }
+    catch (...) {spdlog::warn("STM could not open live reward ticket");}
+}
+
+static void ApplyLiveKeywordCommand(World& world,Player& player,const RequestQuestUpdate& message) noexcept
+{
+    namespace KR=KeywordQuestReward;
+    try
+    {
+        if (!message.RewardToken||message.RewardCommand.empty()||!CampaignAccess::Character(player)) return;
+        const auto command=KR::Decode({message.RewardCommand.data(),message.RewardCommand.size()});
+        auto* party=world.GetPartyService().GetPlayerParty(&player);
+        if (!command||!party||party->Members.size()!=2||command->Reward.Stage!=message.Stage||
+            command->Reward.Quest!=QuestKey(world,message.Id)) return;
+        const auto it=party->LiveRewardStages.find(KR::StageKey(command->Reward.Quest,command->Reward.Stage));
+        if (it==party->LiveRewardStages.end()||it->second.Token!=message.RewardToken) return;
+        uint32_t peer{};
+        for (auto* member:party->Members)
+            if (member&&member!=&player&&CampaignAccess::Character(*member)) peer=member->GetId();
+        auto& ticket=it->second;
+        if (!ticket.Pair(player.GetId(),peer)) return;
+        const auto* state=ticket.Apply(*command,player.GetId());
+        if (!state) return;
+        NotifyQuestUpdate reply{};
+        reply.Id=message.Id;reply.Stage=message.Stage;reply.Status=NotifyQuestUpdate::StageUpdate;
+        reply.SharedRun=1;reply.Speaker=ticket.Source;reply.Delivery=NotifyQuestUpdate::DeliveryKind::Live;
+        reply.RewardToken=ticket.Token;reply.RewardState=KR::EncodeLiveState(command->Reward,ticket,*state).c_str();
+        for (auto* member:party->Members)
+            if (member) member->Send(reply);
+    }
+    catch (...) {spdlog::warn("STM live reward command failed");}
+}
+
 void ApplyKeywordRewardCommand(World& world,Player& player,std::string_view value)
 {
     namespace KR=KeywordQuestReward;
@@ -376,6 +434,9 @@ void ApplyKeywordRewardCommand(World& world,Player& player,std::string_view valu
     const auto who=CampaignAccess::Character(player);
     auto* party=world.GetPartyService().GetPlayerParty(&player);
     if (!who||!party||authority.State()!=CampaignReplication::Link::Mode::Ready) return;
+    // A live ticket owns this new reward; do not authorize a competing
+    // journal choice/debit while the direct session coordinates it.
+    if (party->LiveRewardStages.contains(KR::StageKey(cmd->Reward.Quest,cmd->Reward.Stage))) return;
     std::map<uint32_t,uint64_t> peers{{player.GetId(),who}};
     for (auto* member:party->Members)
         if (member)
@@ -523,6 +584,11 @@ bool HasPhysicalStages(const CampaignJournal::Journal& journal,const std::string
 void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessage) noexcept
 {
     const auto& message = acMessage.Packet;
+    if (message.RewardToken)
+    {
+        ApplyLiveKeywordCommand(m_world,*acMessage.pPlayer,message);
+        return;
+    }
 
     // Do not admit a city's paid HousePurchase stage into the ordinary
     // campaign quest journal, including messages from an older client.
@@ -790,6 +856,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             if (!ObserveLiveOnlyStage(run,message,notify,CampaignAccess::Character(*pPlayer),liveMembers)) return;
             notify.Speaker=pPlayer->GetId();
             notify.SharedRun=run.Generation;
+            OpenLiveRewardStage(m_world,*pParty,*pPlayer,message,notify);
+            if (notify.RewardToken) pPlayer->Send(notify);
             for (auto* peer:pParty->Members)
                 if (peer!=pPlayer&&CampaignAccess::Character(*peer)) peer->Send(notify);
             return;
@@ -873,6 +941,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                     notify.Delivery=NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
                     notify.Speaker=pPlayer->GetId();
                     notify.SharedRun=run.Generation;
+                    OpenLiveRewardStage(m_world,*pParty,*pPlayer,message,notify);
+                    if (notify.RewardToken) pPlayer->Send(notify);
                     for (auto* peer:pParty->Members)
                         if (peer!=pPlayer&&CampaignAccess::Character(*peer)) peer->Send(notify);
                 }
@@ -905,9 +975,11 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // because the optional witness could not be produced.
         if (durable || notify.Speaker == pParty->LeaderPlayerId)
             notify.SharedRun = run.Generation;
-        // Both participants retain the same accepted evidence. The sender
-        // only stores the witness; it never replays its own native action.
-        if(!notify.RecoveryWitness.empty()) pPlayer->Send(notify);
+        // The source is notified of a fresh reward ticket even if signing
+        // failed; both clients independently observe their native copies.
+        if (durable) OpenLiveRewardStage(m_world,*pParty,*pPlayer,message,notify);
+        // The sender stores evidence/ticket; it never replays its own action.
+        if(notify.RewardToken||!notify.RecoveryWitness.empty()) pPlayer->Send(notify);
         for (auto* guest : pParty->Members)
             if (guest != pPlayer &&
                 (durable || (PartyService::WithinSyncRange(m_world, *pPlayer, *guest) &&

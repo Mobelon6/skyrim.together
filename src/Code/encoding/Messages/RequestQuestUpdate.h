@@ -22,7 +22,8 @@ struct RequestQuestUpdate final : ClientMessage
             JournalObjective == acRhs.JournalObjective && CompletedRunOnce == acRhs.CompletedRunOnce &&
             Targets == acRhs.Targets && BindInstance == acRhs.BindInstance && Instance == acRhs.Instance &&
             ExpectedRun == acRhs.ExpectedRun && PhysicalStage == acRhs.PhysicalStage &&
-            UnconfirmedStage == acRhs.UnconfirmedStage;
+            UnconfirmedStage == acRhs.UnconfirmedStage && RewardToken == acRhs.RewardToken &&
+            RewardCommand == acRhs.RewardCommand;
     }
 
     enum StatusCode : uint8_t
@@ -33,6 +34,9 @@ struct RequestQuestUpdate final : ClientMessage
         LocalStageReached
     };
 
+    // Direct native reward coordination, separate from quest history pulls.
+    uint64_t RewardToken{};
+    String RewardCommand{};
     bool JournalObjective{};
     bool CompletedRunOnce{};
     bool PhysicalStage{}; // actual local fragment observed a geometry effect

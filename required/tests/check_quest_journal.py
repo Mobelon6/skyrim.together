@@ -50,7 +50,7 @@ assert "campaignRoot=root;" in server
 # The real quest handler must not make accepted ordinary progress wait
 # for a signing key or a flush. Protected/physical paths retain their guards.
 quest = (common.parent/"server/Services/QuestService.cpp").read_text(encoding="utf-8")
-publication = quest[quest.index("const bool eligible=durable&&!bind"):quest.index("// Both participants retain the same accepted evidence.")]
+publication = quest[quest.index("const bool eligible=durable&&!bind"):quest.index("// The sender stores evidence/ticket; it never replays its own action.")]
 assert "const bool deferred=eligible;" in publication
 assert "if(deferred&&!recoveryPrior.empty())" in publication
 assert "FlushPending()" not in publication

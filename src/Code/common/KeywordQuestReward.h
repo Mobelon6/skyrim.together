@@ -138,6 +138,60 @@ inline std::optional<Command> Decode(std::string_view text)
     if (!key||(a==Action::Choice&&(!(in>>peer)||!peer))||in>>extra) return {};
     return Command{a,std::move(*key),peer};
 }
+// A newly accepted native stage can coordinate its exact native copies
+// directly in a two-player session. No record here is a saved receipt.
+inline std::string StageKey(std::string_view quest,uint16_t stage)
+{return std::string(quest)+" "+std::to_string(stage);}
+struct LiveStage
+{
+    uint64_t Token{};
+    uint32_t Source{},Peer{};
+    std::map<std::string,State> Items;
+    bool Pair(uint32_t a,uint32_t b) const
+    {return Token&&Source&&Peer&&Source!=Peer&&((a==Source&&b==Peer)||(a==Peer&&b==Source));}
+    const State* Apply(const Command& cmd,uint32_t who)
+    {
+        if (!Pair(Source,Peer)||(who!=Source&&who!=Peer)) return nullptr;
+        const auto key=cmd.Reward.Encode();
+        auto it=Items.find(key);
+        if (it==Items.end())
+        {
+            if (cmd.Type!=Action::Ready||cmd.Peer||Items.size()>=32) return nullptr;
+            State state;state.Source=Source;
+            it=Items.emplace(key,std::move(state)).first;
+        }
+        // Every live choice belongs to this ticket, never to an ESS revision.
+        // Return current state for idempotent retry; Advance rejects illegal
+        // transitions, including removals before the selected copy is kept.
+        Advance(it->second,cmd.Type,who,cmd.Peer,1);
+        return &it->second;
+    }
+};
+inline std::string EncodeLiveState(const Key& key,const LiveStage& stage,const State& state)
+{
+    const unsigned ready=unsigned(state.Ready.contains(stage.Source))|unsigned(state.Ready.contains(stage.Peer))*2;
+    return key.Encode()+" "+std::to_string(stage.Source)+" "+std::to_string(stage.Peer)+" "+
+        std::to_string(ready)+" "+std::to_string(state.Recipient)+" "+
+        std::to_string(state.Kept)+" "+std::to_string(state.Removed);
+}
+struct LiveState {Key Reward;uint32_t Source{},Peer{};State Value;};
+inline std::optional<LiveState> DecodeLiveState(std::string_view value)
+{
+    if (value.size()>800) return {};
+    std::istringstream in{std::string(value)};
+    auto key=ReadKey(in);LiveState out;unsigned ready{},kept{},removed{};std::string extra;
+    if (!key||!(in>>out.Source>>out.Peer>>ready>>out.Value.Recipient>>kept>>removed)||in>>extra||
+        !out.Source||!out.Peer||out.Source==out.Peer||ready>3||kept>1||removed>1||
+        (out.Value.Recipient&&ready!=3)||
+        (out.Value.Recipient&&out.Value.Recipient!=out.Source&&out.Value.Recipient!=out.Peer)||
+        (kept&&!out.Value.Recipient)||(removed&&!kept)) return {};
+    out.Reward=std::move(*key);out.Value.Source=out.Source;
+    if (ready&1) out.Value.Ready.insert(out.Source);
+    if (ready&2) out.Value.Ready.insert(out.Peer);
+    out.Value.Kept=kept!=0;out.Value.Removed=removed!=0;
+    out.Value.ChoiceRevision=out.Value.Recipient?1:0;
+    return out;
+}
 // A prior save's choice is not proof that this newly observed native grant
 // should be removed. Never replay a destructive debit from old history.
 inline bool LiveChoice(const State& s,uint32_t observedRevision)

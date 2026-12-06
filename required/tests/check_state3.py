@@ -78,6 +78,7 @@ struct NotifyQuestUpdate {
     enum {StageUpdate,Started,Stopped};uint8_t Status=StageUpdate;uint16_t Stage=20;
     enum class DeliveryKind {History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
     bool CheckInstance{};std::string Targets{};
+    uint64_t RewardToken{};std::string RewardState{};
 };
 struct TESForm { static TESForm* GetById(uint32_t); };
 struct TESQuest:TESForm {
@@ -104,6 +105,9 @@ namespace CampaignAccess {
     auto Mode(){return mode;}
     unsigned retained{};void RememberRecoveryWitness(World&,std::string_view){++retained;}
 }
+unsigned rewardPackets{};
+bool ReceiveLiveRewardNotice(World& w,const NotifyQuestUpdate& n) noexcept
+{++rewardPackets;return !n.RewardState.empty()||n.Speaker==w.GetTransport().GetLocalPlayerId();}
 bool matching=true;
 bool MatchesQuestTargets(TESQuest*,const NotifyQuestUpdate&){return matching;}
 struct QuestService {
@@ -147,6 +151,12 @@ int main(){
     notice.Targets.clear();notice.Delivery=NotifyQuestUpdate::DeliveryKind::LocalOnly;
     CampaignAccess::mode=CampaignReplication::Link::Mode::Ready;
     service.ReceiveQuestProgress(notice);assert(service.applied.size()==6&&service.applied.back().Delivery==NotifyQuestUpdate::DeliveryKind::LocalOnly);
+    notice.Delivery=NotifyQuestUpdate::DeliveryKind::Live;notice.RewardToken=88;notice.Speaker=7;
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==1&&service.applied.size()==6);
+    notice.Speaker=8;notice.RewardState="state";
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==2&&service.applied.size()==6);
+    notice.RewardState.clear();
+    service.ReceiveQuestProgress(notice);assert(rewardPackets==3&&service.applied.size()==7);
 }
 ''')
 bodies = (extract(qs,'static bool MatchesQuestTargets(', 'void QuestService::ReceiveQuestProgress(')
@@ -253,6 +263,7 @@ void OnQuestUpdate(const NotifyQuestUpdate&) noexcept;static bool StopQuest(uint
 BSTEventResult OnEvent(const TESQuestStageItemDoneEvent*,const EventDispatcher<TESQuestStageItemDoneEvent>*);
 };
 void FlushPhysicalQuestStages(World&){}
+void ResetLiveRewardClient() noexcept {}
 unsigned physicalDone{},physicalEpochRefreshes{};
 bool livePhysicalPending{};
 bool QuestPhysicalStagePending(uint32_t,uint32_t,uint16_t) noexcept{return livePhysicalPending;}
@@ -2077,21 +2088,36 @@ print('PASS superseded named reward capture stays disabled',flush=True)
 
 # Dynamic keyword selection with arbitrary plugin forms and authoritative
 # stage source. Compile the actual server handler with the real journal.
-reward_handler=extract('server/Services/QuestService.cpp','void ApplyKeywordRewardCommand(', 'void CampaignAccess::ReplayQuestReceipt(')
+reward_handler=extract('server/Services/QuestService.cpp','static void OpenLiveRewardStage(', 'void CampaignAccess::ReplayQuestReceipt(')
 run('Q-13 keyword policy and authenticated native-copy choice',headers+'''
 #include <KeywordQuestReward.h>
 #include <filesystem>
-struct Player{uint32_t Id;uint64_t Character;uint32_t GetId()const{return Id;}};
-struct Party{std::vector<Player*> Members;};
+struct RequestQuestUpdate{
+ enum {StageUpdate,Started,Stopped};uint32_t Id{},Stage{},Status{},ExpectedRun{};
+ bool PhysicalStage{},UnconfirmedStage{},BindInstance{};
+ std::string Targets,RewardCommand;uint64_t RewardToken{};
+};
+struct NotifyQuestUpdate{
+ enum {StageUpdate,Started,Stopped};enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};
+ uint32_t Id{},Stage{},Status{},SharedRun{},Speaker{};DeliveryKind Delivery=DeliveryKind::History;
+ uint64_t RewardToken{};std::string RewardState;
+};
+struct Player{uint32_t Id;uint64_t Character;std::vector<NotifyQuestUpdate> sent;uint32_t GetId()const{return Id;}
+ void Send(const NotifyQuestUpdate& n){sent.push_back(n);}
+};
+struct PartyService{struct Party{std::vector<Player*> Members;std::map<std::string,KeywordQuestReward::LiveStage> LiveRewardStages;};};
+using Party=PartyService::Party;
 struct World{Party party;World& GetPartyService(){return *this;}
  Party* GetPlayerParty(Player* p){return std::find(party.Members.begin(),party.Members.end(),p)!=party.Members.end()?&party:nullptr;}
 };
-namespace CampaignReplication{struct Link{enum class Mode{Ready,Disabled};Mode mode=Mode::Ready;CampaignJournal::Journal Journal;Mode State()const{return mode;}};}
+std::string QuestKey(World&,uint32_t id){return id==0x999?TradeProperties::FormKey{"testquest.esm",id}.Encode():std::string{};}
+namespace CampaignIdentity{uint64_t RandomId(){static uint64_t n=900;return ++n;}}
+namespace CampaignReplication{struct Link{enum class Mode{Ready,Disabled,Failed};Mode mode=Mode::Ready;CampaignJournal::Journal Journal;Mode State()const{return mode;}};}
 namespace CampaignAccess{
  CampaignReplication::Link link;
  auto& Authority(){return link;}uint64_t Character(Player& p){return p.Character;}
 }
-namespace spdlog{template<class...T>void error(T&&...){}}
+namespace spdlog{template<class...T>void error(T&&...){}template<class...T>void warn(T&&...){}}
 '''+reward_handler+'''
 int main(){
  namespace R=KeywordQuestReward;using namespace CampaignJournal;
@@ -2107,7 +2133,7 @@ int main(){
  assert(!std::filesystem::exists(root));
  auto& j=CampaignAccess::link.Journal;
  assert(j.Open(root,42,"test",true));
- Player a{1,101},b{2,202},outside{3,303};World w{{{&a,&b}}};
+ Player a{1,101,{}},b{2,202,{}},outside{3,303,{}};World w{{{&a,&b},{}}};
  auto key=k.Encode();
  auto ready="reward-keyword-ready "+key,choice="reward-keyword-choice "+key+" 2",
       keep="reward-keyword-keep "+key,removed="reward-keyword-removed "+key;
@@ -2138,6 +2164,45 @@ int main(){
  assert(!R::Read(ops,k));
  assert(!R::Decode("reward-keyword-choice "+key+" 0"));
  assert(!R::Decode("reward-keyword-ready "+key+" extra"));
+ // Exercise the real direct server route independently of storage mode.
+ RequestQuestUpdate msg{};msg.Id=0x999;msg.Stage=55;
+ NotifyQuestUpdate accepted{};accepted.SharedRun=1;
+ OpenLiveRewardStage(w,w.party,a,msg,accepted);assert(accepted.RewardToken);
+ const auto token=accepted.RewardToken;
+ NotifyQuestUpdate duplicate{};duplicate.SharedRun=1;
+ OpenLiveRewardStage(w,w.party,a,msg,duplicate);assert(!duplicate.RewardToken);
+ before=j.Current();ApplyKeywordRewardCommand(w,a,ready);assert(j.Current()==before);
+ CampaignAccess::link.mode=CampaignReplication::Link::Mode::Failed;
+ msg.RewardToken=token;
+ auto send=[&](Player& who,const std::string& command){msg.RewardCommand=command;ApplyLiveKeywordCommand(w,who,msg);};
+ auto current=[&](){assert(!a.sent.empty()&&!b.sent.empty());
+   auto snapshot=R::DecodeLiveState(a.sent.back().RewardState);
+   assert(snapshot&&a.sent.back().RewardToken==token&&b.sent.back().RewardState==a.sent.back().RewardState);
+   return snapshot->Value;
+ };
+ send(outside,ready);assert(a.sent.empty());
+ msg.RewardToken=token+1;send(a,ready);assert(a.sent.empty());msg.RewardToken=token;
+ send(a,choice);assert(a.sent.empty());
+ send(a,ready);assert(current().Ready.contains(1)&&!current().BothReady());
+ send(a,choice);assert(!current().Recipient);
+ send(b,ready);assert(current().BothReady());
+ send(b,choice);assert(!current().Recipient);
+ send(a,choice);assert(current().Recipient==2&&!current().Kept);
+ send(a,removed);assert(!current().Removed);
+ send(a,keep);assert(!current().Kept);
+ send(b,keep);assert(current().Kept&&R::CanRemove(current(),1,0,true));
+ send(a,removed);assert(current().Removed&&!R::CanRemove(current(),1,0,true));
+ send(a,removed);assert(current().Removed&&j.Current()==before);
+ // The old ticket cannot be exercised by a replacement connection.
+ const auto count=a.sent.size();w.party.Members={&a,&outside};
+ send(a,ready);assert(a.sent.size()==count);
+ w.party.Members={&a,&b};w.party.LiveRewardStages.clear();
+ send(a,ready);assert(a.sent.size()==count);
+ msg.Stage=56;msg.RewardToken=0;msg.PhysicalStage=true;accepted.RewardToken=0;
+ OpenLiveRewardStage(w,w.party,a,msg,accepted);assert(!accepted.RewardToken);
+ assert(!R::DecodeLiveState(key+" 1 2 1 2 1 0"));
+ assert(!R::DecodeLiveState(key+" 1 2 3 3 1 0"));
+ assert(!R::DecodeLiveState(key+" 1 2 3 2 0 1"));
  std::filesystem::remove_all(root);
 }
 ''',['-I'+str(code/'common'),str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])
@@ -2151,7 +2216,120 @@ assert 'QuestRewardStageDone(questFormId,stage);' in (code/'client/Services/Gene
 assert 'e->IsQuestObject()' in extract('client/Services/Generic/QuestJournal.cpp','bool CleanReward(', 'bool LiveReward(')
 assert 'p->RemoveItem(item,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);' in extract('client/Services/Generic/QuestJournal.cpp','void UpdateKeywordRewards(', 'struct PendingQuestReceipt')
 assert 'AddObjectToContainer' not in extract('client/Services/Generic/QuestJournal.cpp','void UpdateKeywordRewards(', 'struct PendingQuestReceipt')
-print('PASS keyword reward native observation, stage barrier, protected/modified copy exclusion and no artificial grant',flush=True)
+assert 'if (!r.LegacyEligible||LiveRewardTicket(r.Key)) continue;' in client
+assert 'try {PumpLiveKeywordRewards(m_world);}' in client
+assert 'r.ReadyToken!=ticket->Token' in client
+assert 'party.LiveRewardStages.clear();' in (code/'server/Services/PartyService.cpp').read_text()
+print('PASS keyword reward native observation, direct live state without journal, stage barrier, protected/modified exclusion and no artificial grant',flush=True)
+
+# Compile the shipping client session, direct sender and receiver.
+# Only the game, UI and transport are substituted.
+qr='client/Services/Generic/QuestJournal.cpp'
+live_client=(extract(qr,'namespace KR=KeywordQuestReward;','bool HasRewardKeyword(')
+    +extract(qr,'bool LiveReward(', 'void RememberKeywordReward(')
+    +extract(qr,'void ResetKeywordRewards()\n{','void SendKeywordRewards(')
+    +extract(qr,'void PumpLiveKeywordRewards(', 'struct PendingQuestReceipt')
+    +extract(qr,'bool ReceiveLiveRewardNotice(', 'void QuestRewardInventoryTouched('))
+run('live native reward client removes only the exact confirmed losing copy',headers+'''
+#include <KeywordQuestReward.h>
+#include <CampaignIdentity.h>
+#include <mutex>
+#include <atomic>
+#include <tuple>
+struct RequestQuestUpdate{uint32_t Id{};uint16_t Stage{};uint64_t RewardToken{};std::string RewardCommand;};
+struct NotifyQuestUpdate{
+ enum {StageUpdate,Started,Stopped};enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};
+ uint32_t Id{},SharedRun{},Speaker{};uint16_t Stage{};uint8_t Status=StageUpdate;
+ DeliveryKind Delivery=DeliveryKind::Live;uint64_t RewardToken{};std::string RewardState;
+};
+struct TESForm{static TESForm* GetById(uint32_t);const char* GetName(){return "native";}};
+struct TESQuest:TESForm{enum Flags{Completed=1,Failed=2};unsigned flags=Completed,currentInstanceID=17;
+ bool IsStageReached(uint16_t s){return s==55;}} quest;
+struct TESBoundObject:TESForm{} item;
+TESForm* TESForm::GetById(uint32_t id){return id==10?static_cast<TESForm*>(&quest):id==20?static_cast<TESForm*>(&item):nullptr;}
+template<class T>T* Cast(TESForm* f){return static_cast<T*>(f);}
+enum class ITEM_REMOVE_REASON{kRemove};
+struct PlayerCharacter{
+ TESForm name;TESForm* baseForm=&name;int count=1,removed=0;
+ static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}
+ int GetItemCountInInventory(TESBoundObject*){return count;}
+ void RemoveItem(TESBoundObject*,int n,ITEM_REMOVE_REASON,void*,void*){assert(n==1&&count==1);--count;++removed;}
+};
+bool HasRewardKeyword(TESForm* f){return f==&item;}
+bool CleanReward(PlayerCharacter& p,TESBoundObject* f){return f==&item&&p.count==1;}
+struct World{
+ struct Transport{bool online=true;uint32_t own=7;std::vector<RequestQuestUpdate> sent;
+ bool IsOnline(){return online;}uint32_t GetLocalPlayerId(){return own;}
+ bool Send(const RequestQuestUpdate& r){sent.push_back(r);return true;}} transport;
+ struct Party{bool joined=true;std::vector<uint32_t> members{7,8};
+ bool IsInParty(){return joined;}const auto& GetPartyMembers(){return members;}} party;
+ struct Mods{uint32_t GetGameId(uint32_t id){return id;}
+ bool GetServerModId(uint32_t id,uint32_t& out){out=id;return id!=0;}} mods;
+ struct Overlay{
+ std::function<void(bool)> answer;std::function<bool()> needed;
+ void QueueRewardChoice(uint32_t,const char*,std::string,std::string,std::function<void(bool)> a,std::function<bool()> n)
+ {answer=std::move(a);needed=std::move(n);}
+ } overlay;
+ static World& Get(){static World w;return w;}static bool Exists(){return true;}
+ Transport& GetTransport(){return transport;}Party& GetPartyService(){return party;}
+ Mods& GetModSystem(){return mods;}Overlay& GetOverlayService(){return overlay;}
+ bool IsLoadingSave(){return false;}
+};
+std::atomic<uint64_t> dragonLoadEpoch{1},uniqueRewardEpoch{};
+CampaignIdentity::Stamp authRequested{42,101,{}};
+namespace CampaignAccess{bool Automatic(){return true;}}
+namespace spdlog{template<class...T>void warn(T&&...){}}
+bool SaveWorldReady(){return true;}
+std::string RewardPeerName(World&,uint32_t){return "peer";}
+const auto questKey=TradeProperties::FormKey{"testquest.esm",10}.Encode();
+const auto itemKey=TradeProperties::FormKey{"reward.esl",20}.Encode();
+std::string StablePickupKey(uint32_t id){return id==10?questKey:id==20?itemKey:"";}
+'''+live_client+'''
+int main(){
+ auto& w=World::Get();auto* p=PlayerCharacter::Get();
+ KR::Key reward{questKey,itemKey,55};const auto key=reward.Encode();
+ auto setup=[&](uint64_t token){
+    ResetLiveRewardClient();p->count=1;w.transport.sent.clear();
+    NotifyQuestUpdate notice;notice.Id=10;notice.Stage=55;notice.SharedRun=1;notice.Speaker=7;notice.RewardToken=token;
+    assert(ReceiveLiveRewardNotice(w,notice));
+    KeywordObservation observation{};observation.Key=reward;observation.Quest=10;observation.Item=20;
+    observation.Instance=17;observation.Epoch=dragonLoadEpoch;observation.Version=TrackRewardVersion(20);
+    observation.Character=101;observation.Campaign=42;observation.FragmentDone=true;
+    keywordObservations.emplace(key,observation);return notice;
+ };
+ for(bool exact:{true,false}){
+    auto notice=setup(exact?901:902);KR::LiveStage server{notice.RewardToken,7,8,{}};
+    auto publish=[&](uint32_t who,const std::string& command){
+        auto cmd=KR::Decode(command);assert(cmd);const auto* state=server.Apply(*cmd,who);assert(state);
+        auto reply=notice;reply.RewardState=KR::EncodeLiveState(reward,server,*state);
+        assert(ReceiveLiveRewardNotice(w,reply));return reply;
+    };
+    auto pump=[&]{keywordObservations.at(key).NextLiveSend={};PumpLiveKeywordRewards(w);};
+    pump();assert(w.transport.sent.size()==1&&w.transport.sent.back().RewardToken==notice.RewardToken);
+    assert(keywordObservations.at(key).ReadyToken==notice.RewardToken);
+    auto stale=publish(7,w.transport.sent.back().RewardCommand);
+    publish(8,"reward-keyword-ready "+key);
+    pump();assert(w.overlay.needed&&w.overlay.needed());
+    w.overlay.answer(false);pump();
+    assert(w.transport.sent.back().RewardCommand=="reward-keyword-choice "+key+" 8");
+    publish(7,w.transport.sent.back().RewardCommand);
+    assert(ReceiveLiveRewardNotice(w,stale));
+    assert(LiveRewardTicket(reward)->Items.at(key).Recipient==8);
+    pump();assert(p->count==1);
+    auto kept=publish(8,"reward-keyword-keep "+key);
+    if (!exact) TrackRewardVersion(20);
+    pump();
+    if (exact){
+        assert(p->count==0&&p->removed==1);
+        assert(w.transport.sent.back().RewardCommand=="reward-keyword-removed "+key);
+        publish(7,w.transport.sent.back().RewardCommand);pump();assert(p->removed==1);
+    }else assert(p->count==1&&p->removed==1);
+    ResetLiveRewardClient();assert(ReceiveLiveRewardNotice(w,kept));
+    assert(!LiveRewardTicket(reward)&&p->removed==1);
+ }
+}
+''',['-I'+str(code/'common')])
+
 
 
 # Actor insertion owns a nested REFR insertion and publishes the actual

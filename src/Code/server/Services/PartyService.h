@@ -2,6 +2,7 @@
 
 #include <Events/PacketEvent.h>
 #include <QuestRunMember.h>
+#include <KeywordQuestReward.h>
 
 #include <Structs/DialogueAnchor.h>
 #include <chrono>
@@ -42,6 +43,7 @@ struct PartyService
             std::string Targets;
             QuestRunMember::Members Members;
         };
+        std::map<std::string,KeywordQuestReward::LiveStage> LiveRewardStages;
         std::map<std::string,QuestRun> TargetQuestRuns; // same QUST, different actual targets
 
         struct Conversation

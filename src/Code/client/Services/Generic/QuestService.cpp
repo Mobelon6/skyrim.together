@@ -321,8 +321,9 @@ void QuestService::ReceiveQuestProgress(const NotifyQuestUpdate& notice) noexcep
     if(!notice.RecoveryWitness.empty())
     {
         CampaignAccess::RememberRecoveryWitness(m_world,{notice.RecoveryWitness.data(),notice.RecoveryWitness.size()});
-        if(notice.Speaker==m_world.GetTransport().GetLocalPlayerId()) return;
     }
+    if (notice.RewardToken&&ReceiveLiveRewardNotice(m_world,notice)) return;
+    if(!notice.RecoveryWitness.empty()&&notice.Speaker==m_world.GetTransport().GetLocalPlayerId()) return;
     auto update=notice;
     auto form = m_world.GetModSystem().GetGameId(update.Id);
     auto* quest = Cast<TESQuest>(TESForm::GetById(form));
@@ -661,6 +662,7 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
 
 void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    ResetLiveRewardClient();
     m_afterHeldStages.clear();
     m_heldStages.clear();
     m_questRetryAt.clear();
@@ -671,6 +673,7 @@ void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
 
 void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 {
+    ResetLiveRewardClient();
     ClearPhysicalQuestStages();
     m_afterHeldStages.clear();
     m_heldStages.clear();

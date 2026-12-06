@@ -15,7 +15,7 @@ struct NotifyQuestUpdate final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const NotifyQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && SharedRun == acRhs.SharedRun && Speaker == acRhs.Speaker && Encounter == acRhs.Encounter && Subject == acRhs.Subject && Targets == acRhs.Targets && CheckInstance == acRhs.CheckInstance && ExpectedInstance == acRhs.ExpectedInstance && RecoveryWitness == acRhs.RecoveryWitness && Delivery == acRhs.Delivery; }
+    bool operator==(const NotifyQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && SharedRun == acRhs.SharedRun && Speaker == acRhs.Speaker && Encounter == acRhs.Encounter && Subject == acRhs.Subject && Targets == acRhs.Targets && CheckInstance == acRhs.CheckInstance && ExpectedInstance == acRhs.ExpectedInstance && RecoveryWitness == acRhs.RecoveryWitness && Delivery == acRhs.Delivery && RewardToken == acRhs.RewardToken && RewardState == acRhs.RewardState; }
 
     enum StatusCode : uint8_t
     {
@@ -28,6 +28,8 @@ struct NotifyQuestUpdate final : ServerMessage
     // Only the server's direct native-event path may mark a notice live.
     // A catch-up offer is not interchangeable with a new observed event.
     DeliveryKind Delivery{DeliveryKind::History};
+    uint64_t RewardToken{}; // live accepted stage, never a recovery ticket
+    String RewardState{}; // nonempty only on a reward state reply
     uint32_t SharedRun{}, Speaker{}, Encounter{};
     GameId Subject{};
     String Targets{};

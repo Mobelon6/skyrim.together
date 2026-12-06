@@ -16,6 +16,7 @@
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifyQuestUpdate.h>
+#include <Messages/RequestQuestUpdate.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -408,6 +409,30 @@ TEST_CASE("Packets", "[encoding.packets]")
             sent.Speaker=7;
             sent.SharedRun=1;
             sent.Delivery=delivery;
+            if (delivery==NotifyQuestUpdate::DeliveryKind::Live)
+            {
+                sent.RewardToken=9123456789ULL;
+                sent.RewardState="reward-state";
+            }
+            Buffer::Writer writer(&buff);
+            sent.Serialize(writer);
+            Buffer::Reader reader(&buff);
+            uint64_t opcode;
+            reader.ReadBits(opcode,8);
+            received.DeserializeRaw(reader);
+            REQUIRE(sent==received);
+        }
+    }
+
+    SECTION("RequestQuestUpdate live reward")
+    {
+        for (auto token:{0ULL,9123456789ULL})
+        {
+            Buffer buff(1000);
+            RequestQuestUpdate sent,received;
+            sent.Id={1,42};sent.Stage=20;sent.Status=RequestQuestUpdate::StageUpdate;
+            sent.ClientQuestType=6;sent.RewardToken=token;
+            if (token) sent.RewardCommand="reward-keyword-ready";
             Buffer::Writer writer(&buff);
             sent.Serialize(writer);
             Buffer::Reader reader(&buff);

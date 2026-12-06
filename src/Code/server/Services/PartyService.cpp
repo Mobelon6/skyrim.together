@@ -422,6 +422,8 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
 
         Party& party = m_parties[id];
         party.Downed.erase(apPlayer->GetId());
+        // A reward ticket never survives a change of live participants.
+        party.LiveRewardStages.clear();
         auto& members = party.Members;
 
         const auto departing = apPlayer->GetId();

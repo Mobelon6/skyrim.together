@@ -745,9 +745,48 @@ struct KeywordObservation
     KR::Key Key;
     uint32_t Quest{},Item{},Instance{},ObservedRevision{},Selection{};
     uint64_t Epoch{},Version{},Character{},Campaign{};
-    bool FragmentDone{},Debited{};
+    bool FragmentDone{},Debited{},LegacyEligible{};
+    uint64_t ReadyToken{};
+    std::chrono::steady_clock::time_point NextLiveSend{};
 };
 std::map<std::string,KeywordObservation> keywordObservations;
+std::map<std::string,KR::LiveStage> liveRewardStages;
+std::set<std::tuple<uint32_t,uint32_t,uint16_t>> completedRewardStages;
+std::pair<uint32_t,uint32_t> liveRewardPair{};
+std::atomic<uint64_t> liveRewardEpoch{};
+void ResetKeywordRewards();
+std::optional<CampaignIdentity::Stamp> RefreshLiveRewardSession(World& world)
+{
+    uint32_t own{},peer{};
+    if (CampaignAccess::Automatic()&&world.GetTransport().IsOnline()&&
+        world.GetPartyService().IsInParty()&&!world.IsLoadingSave()&&SaveWorldReady())
+    {
+        own=world.GetTransport().GetLocalPlayerId();
+        for (auto id:world.GetPartyService().GetPartyMembers())
+            if (id&&id!=own) {if (peer&&peer!=id) {peer=0;break;}peer=id;}
+    }
+    const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
+    const auto pair=std::pair{own,peer};
+    if (!own||!peer||!authRequested.Campaign||!authRequested.Character)
+    {
+        if (liveRewardPair.first||liveRewardEpoch.load(std::memory_order_acquire)) ResetKeywordRewards();
+        return {};
+    }
+    if (pair!=liveRewardPair||liveRewardEpoch.load(std::memory_order_acquire)!=epoch)
+    {
+        ResetKeywordRewards();
+        liveRewardPair=pair;
+        liveRewardEpoch.store(epoch,std::memory_order_release);
+    }
+    // Authentication supplied this current-world identity, even with no
+    // history and no durable stamp for a newly started game.
+    return authRequested;
+}
+KR::LiveStage* LiveRewardTicket(const KR::Key& key)
+{
+    const auto it=liveRewardStages.find(KR::StageKey(key.Quest,key.Stage));
+    return it==liveRewardStages.end()?nullptr:&it->second;
+}
 std::mutex rewardVersionMutex;
 std::map<uint32_t,uint64_t> rewardVersions;
 uint64_t rewardVersionCounter{};
@@ -826,16 +865,16 @@ bool LiveReward(World& world,const KeywordObservation& r,const CampaignIdentity:
         HasRewardKeyword(item)&&CleanReward(*player,item);
 }
 void RememberKeywordReward(uint32_t questId,uint16_t stage,uint32_t instance,uint32_t itemId,
-                           uint64_t epoch,uint64_t version)
+                           uint64_t epoch,uint64_t version,bool legacyEligible)
 {
     auto& world=World::Get();
     if (epoch!=dragonLoadEpoch.load(std::memory_order_acquire)||!CurrentRewardVersion(itemId,version)||
         world.IsLoadingSave()||!world.GetPartyService().IsInParty()||!SaveWorldReady()) return;
-    auto identity=CampaignAccess::Current(world);
+    const auto stamp=RefreshLiveRewardSession(world);
     auto* q=Cast<TESQuest>(TESForm::GetById(questId));
     auto* item=Cast<TESBoundObject>(TESForm::GetById(itemId));
     auto* player=PlayerCharacter::Get();
-    if (!identity||!q||!item||!player||q->currentInstanceID!=instance||
+    if (!stamp||!CurrentRewardVersion(itemId,version)||!q||!item||!player||q->currentInstanceID!=instance||
         !(q->flags&TESQuest::RunOnce)||(q->flags&TESQuest::AllowRepeatStages)||
         q->GetStageItemCount(stage)!=1||QuestService::IsNonSyncableQuest(q)||
         !HasRewardKeyword(item)||!CleanReward(*player,item)) return;
@@ -844,13 +883,19 @@ void RememberKeywordReward(uint32_t questId,uint16_t stage,uint32_t instance,uin
     const auto encoded=key.Encode();
     // Two additions of the same item from one stage are ambiguous.
     if (keywordObservations.contains(encoded)) {keywordObservations.erase(encoded);return;}
+    const auto revision=campaignLink.Journal.Ready()?campaignLink.Journal.Current().Revision:0u;
     keywordObservations.emplace(encoded,KeywordObservation{key,questId,itemId,instance,
-        campaignLink.Journal.Current().Revision,0,epoch,version,identity->Save.Character,identity->Save.Campaign,false,false});
+        revision,0,epoch,version,stamp->Character,stamp->Campaign,
+        completedRewardStages.contains({questId,instance,stage}),false,legacyEligible});
     nextPull={};
 }
 void ResetKeywordRewards()
 {
+    liveRewardEpoch.store(0,std::memory_order_release);
+    liveRewardPair={};
     keywordObservations.clear();
+    liveRewardStages.clear();
+    completedRewardStages.clear();
     std::lock_guard lock(rewardVersionMutex);
     rewardVersions.clear();
 }
@@ -859,6 +904,7 @@ void SendKeywordRewards(World& world,const CampaignIdentity::Stamp& stamp,Reques
     if (!request.QuestReceipt.empty()||!world.GetPartyService().IsInParty()) return;
     for (auto& [encoded,r]:keywordObservations)
     {
+        if (!r.LegacyEligible||LiveRewardTicket(r.Key)) continue;
         auto state=KR::Read(campaignLink.Journal.Operations(),r.Key);
         if (!state||r.Character!=stamp.Character||r.Campaign!=stamp.Campaign) continue;
         std::string verb,tail;
@@ -890,6 +936,7 @@ void UpdateKeywordRewards(World& world,const CampaignIdentity::Stamp& stamp)
     if (!own||!peer) return;
     for (auto& [encoded,r]:keywordObservations)
     {
+        if (!r.LegacyEligible||LiveRewardTicket(r.Key)) continue;
         auto state=KR::Read(campaignLink.Journal.Operations(),r.Key);
         if (!state||!LiveReward(world,r,stamp)) continue;
         if (KR::CanRemove(*state,stamp.Character,r.ObservedRevision,true))
@@ -916,7 +963,8 @@ void UpdateKeywordRewards(World& world,const CampaignIdentity::Stamp& stamp)
             if (!World::Exists()) return false;
             auto& w=World::Get();
             auto it=keywordObservations.find(key);
-            if (it==keywordObservations.end()||it->second.Selection||!LiveReward(w,it->second,saved)) return false;
+            if (it==keywordObservations.end()||it->second.Selection||!it->second.LegacyEligible||
+                LiveRewardTicket(it->second.Key)||!LiveReward(w,it->second,saved)) return false;
             auto s=KR::Read(campaignLink.Journal.Operations(),it->second.Key);
             return s&&s->BothReady()&&!s->Recipient&&s->Source==saved.Character;
         };
@@ -926,6 +974,96 @@ void UpdateKeywordRewards(World& world,const CampaignIdentity::Stamp& stamp)
                 if (!needed()) return;
                 keywordObservations.at(key).Selection=chooseSelf?own:peer;nextPull={};
             },needed);
+    }
+}
+
+// The same native observation and UI as the old path, but a fresh
+// accepted stage's Ready/Choice/Keep/Removed messages travel immediately
+// through QuestService. Nothing here consults disk or creates a receipt.
+void PumpLiveKeywordRewards(World& world)
+{
+    const auto stamp=RefreshLiveRewardSession(world);
+    if (!stamp) return;
+    const auto [own,peer]=liveRewardPair;
+    const auto now=std::chrono::steady_clock::now();
+    for (auto& [encoded,r]:keywordObservations)
+    {
+        auto* ticket=LiveRewardTicket(r.Key);
+        if (!ticket||!ticket->Pair(own,peer)||r.Campaign!=stamp->Campaign||
+            r.Character!=stamp->Character||r.Epoch!=dragonLoadEpoch.load(std::memory_order_acquire)) continue;
+        if (now<r.NextLiveSend) continue;
+        const auto it=ticket->Items.find(encoded);
+        KR::State state;
+        state.Source=ticket->Source;
+        if (it!=ticket->Items.end()) state=it->second;
+        std::string verb,tail;
+        if (r.Debited)
+        {
+            if (r.ReadyToken==ticket->Token&&state.Kept&&!state.Removed&&state.Recipient!=own)
+                verb="reward-keyword-removed";
+        }
+        else if (!LiveReward(world,r,*stamp)) continue;
+        else if (!state.Recipient&&!state.Ready.contains(own))
+            verb="reward-keyword-ready";
+        else if (r.ReadyToken!=ticket->Token) continue; // no proof of this exact native copy
+        else if (KR::CanRemove(state,own,0,true))
+        {
+            auto* p=PlayerCharacter::Get();
+            auto* item=Cast<TESBoundObject>(TESForm::GetById(r.Item));
+            if (p&&item&&LiveReward(world,r,*stamp))
+            {
+                p->RemoveItem(item,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+                if (p->GetItemCountInInventory(item)==0)
+                {r.Debited=true;verb="reward-keyword-removed";}
+            }
+        }
+        else if (state.Recipient==own&&!state.Kept)
+            verb="reward-keyword-keep";
+        else if (!state.Recipient&&state.BothReady()&&state.Source==own)
+        {
+            if (r.Selection==own||r.Selection==peer)
+            {verb="reward-keyword-choice";tail=" "+std::to_string(r.Selection);}
+            else
+            {
+                auto* p=PlayerCharacter::Get();
+                auto* item=TESForm::GetById(r.Item);
+                if (!p||!item) continue;
+                const auto token=ticket->Token;
+                const auto key=encoded;
+                const auto saved=*stamp;
+                const auto needed=[key,token,own,peer,saved]{
+                    if (!World::Exists()) return false;
+                    auto& w=World::Get();
+                    if (liveRewardPair!=std::pair{own,peer}) return false;
+                    const auto it=keywordObservations.find(key);
+                    if (it==keywordObservations.end()||it->second.Selection||
+                        it->second.ReadyToken!=token||!LiveReward(w,it->second,saved)) return false;
+                    const auto* t=LiveRewardTicket(it->second.Key);
+                    if (!t||t->Token!=token||!t->Pair(own,peer)) return false;
+                    const auto state=t->Items.find(key);
+                    return state!=t->Items.end()&&state->second.BothReady()&&
+                        !state->second.Recipient&&state->second.Source==own;
+                };
+                const auto* self=p->baseForm?p->baseForm->GetName():nullptr;
+                world.GetOverlayService().QueueRewardChoice(r.Item,item->GetName(),
+                    self&&*self?self:"Ваш персонаж",RewardPeerName(world,peer),
+                    [key,own,peer,needed](bool chooseSelf){
+                        if (!needed()) return;
+                        auto& r=keywordObservations.at(key);
+                        r.Selection=chooseSelf?own:peer;r.NextLiveSend={};
+                    },needed);
+                r.NextLiveSend=now+std::chrono::milliseconds(250);
+            }
+        }
+        if (verb.empty()) continue;
+        RequestQuestUpdate request{};
+        if (!world.GetModSystem().GetServerModId(r.Quest,request.Id)) continue;
+        request.Stage=r.Key.Stage;
+        request.RewardToken=ticket->Token;
+        request.RewardCommand=(verb+" "+encoded+tail).c_str();
+        if (world.GetTransport().Send(request)&&verb=="reward-keyword-ready")
+            r.ReadyToken=ticket->Token;
+        r.NextLiveSend=now+std::chrono::milliseconds(250); // retry only unconfirmed live transitions
     }
 }
 
@@ -1786,6 +1924,55 @@ void QueueQuestItemReceipt(World& world,const RequestInventoryChanges& message) 
     catch (...) {spdlog::warn("STM could not queue quest item receipt");}
 }
 
+bool ReceiveLiveRewardNotice(World& world,const NotifyQuestUpdate& notice) noexcept
+{
+    const auto own=world.GetTransport().GetLocalPlayerId();
+    const bool consumed=!notice.RewardState.empty()||notice.Speaker==own;
+    try
+    {
+        if (!notice.RewardToken||!notice.Stage||notice.SharedRun!=1||
+            notice.Status!=NotifyQuestUpdate::StageUpdate||
+            (notice.Delivery!=NotifyQuestUpdate::DeliveryKind::Live&&
+             notice.Delivery!=NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory)||
+            !RefreshLiveRewardSession(world)) return consumed;
+        const auto [self,peer]=liveRewardPair;
+        if (notice.Speaker!=self&&notice.Speaker!=peer) return consumed;
+        const auto form=world.GetModSystem().GetGameId(notice.Id);
+        const auto quest=StablePickupKey(form);
+        if (quest.empty()) return consumed;
+        const auto key=KR::StageKey(quest,notice.Stage);
+        if (notice.RewardState.empty())
+        {
+            liveRewardStages.try_emplace(key,KR::LiveStage{notice.RewardToken,notice.Speaker,
+                notice.Speaker==self?peer:self,{}});
+            return consumed; // only the source echo is not a native stage
+        }
+        const auto found=liveRewardStages.find(key);
+        if (found==liveRewardStages.end()) return true;
+        auto& ticket=found->second;
+        const auto state=KR::DecodeLiveState({notice.RewardState.data(),notice.RewardState.size()});
+        if (!state||ticket.Token!=notice.RewardToken||!ticket.Pair(self,peer)||
+            state->Source!=ticket.Source||state->Peer!=ticket.Peer||
+            state->Reward.Quest!=quest||state->Reward.Stage!=notice.Stage) return true;
+        const auto encoded=state->Reward.Encode();
+        auto& target=ticket.Items[encoded];
+        if ((target.Recipient&&target.Recipient!=state->Value.Recipient)||
+            (target.Kept&&!state->Value.Kept)||(target.Removed&&!state->Value.Removed)||
+            !std::includes(state->Value.Ready.begin(),state->Value.Ready.end(),
+                target.Ready.begin(),target.Ready.end())) return true;
+        target=state->Value;
+        if (const auto it=keywordObservations.find(encoded);it!=keywordObservations.end())
+            it->second.NextLiveSend={};
+    }
+    catch (...) {spdlog::warn("STM live reward notice rejected");}
+    return consumed;
+}
+void ResetLiveRewardClient() noexcept
+{
+    ResetKeywordRewards();
+    uniqueRewardEpoch.store(0,std::memory_order_release);
+}
+
 void QuestRewardInventoryTouched(TESObjectREFR* owner,uint32_t id) noexcept
 {
     if (!owner||owner!=PlayerCharacter::Get()||!id) return;
@@ -1809,9 +1996,10 @@ QuestRewardAddObservation::QuestRewardAddObservation(TESObjectREFR* owner,TESBou
         const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
         const auto quest=NativeUniqueRewardQuest();
         if (!quest||!NativeUniqueRewardStage()||count!=1||oldOwner||extra||
-            ScopedInventoryOverride::IsOverriden()||uniqueRewardEpoch.load(std::memory_order_acquire)!=epoch||
+            ScopedInventoryOverride::IsOverriden()||liveRewardEpoch.load(std::memory_order_acquire)!=epoch||
             !World::Exists()||World::Get().IsLoadingSave()||!HasRewardKeyword(item)||
             owner->GetItemCountInInventory(item)!=0) return;
+        LegacyEligible=uniqueRewardEpoch.load(std::memory_order_acquire)==epoch;
         Version=TrackRewardVersion(item->formID);
         Owner=owner;Item=item;Quest=quest;Stage=NativeUniqueRewardStage();
         Instance=NativeUniqueRewardInstance();Epoch=epoch;
@@ -1828,17 +2016,27 @@ QuestRewardAddObservation::~QuestRewardAddObservation() noexcept
         if (Epoch!=dragonLoadEpoch.load(std::memory_order_acquire)||!CurrentRewardVersion(Item->formID,Version)||
             !World::Exists()||World::Get().IsLoadingSave()||Owner!=PlayerCharacter::Get()||
             !CleanReward(*PlayerCharacter::Get(),Item)) return;
-        World::Get().GetRunner().Queue([quest=Quest,stage=Stage,instance=Instance,item=Item->formID,epoch=Epoch,version=Version]{
-            RememberKeywordReward(quest,stage,instance,item,epoch,version);
+        World::Get().GetRunner().Queue([quest=Quest,stage=Stage,instance=Instance,item=Item->formID,epoch=Epoch,version=Version,legacy=LegacyEligible]{
+            RememberKeywordReward(quest,stage,instance,item,epoch,version,legacy);
         });
     }
     catch (...) {}
 }
 void QuestRewardStageDone(uint32_t quest,uint16_t stage) noexcept
 {
-    for (auto& [key,r]:keywordObservations)
-        if (r.Quest==quest&&r.Key.Stage==stage&&r.Epoch==dragonLoadEpoch.load(std::memory_order_acquire))
-            r.FragmentDone=true;
+    try
+    {
+        const auto epoch=dragonLoadEpoch.load(std::memory_order_acquire);
+        if (liveRewardEpoch.load(std::memory_order_acquire)!=epoch) return;
+        auto* q=Cast<TESQuest>(TESForm::GetById(quest));
+        if (!q||!(q->flags&TESQuest::RunOnce)||(q->flags&TESQuest::AllowRepeatStages)||
+            q->GetStageItemCount(stage)!=1) return;
+        completedRewardStages.emplace(quest,q->currentInstanceID,stage);
+        for (auto& [key,r]:keywordObservations)
+            if (r.Quest==quest&&r.Key.Stage==stage&&r.Instance==q->currentInstanceID&&r.Epoch==epoch)
+                r.FragmentDone=true;
+    }
+    catch (...) {}
 }
 
 bool CaptureUniqueQuestAward(uint32_t) noexcept
@@ -1899,6 +2097,9 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
 {
     ResetQuestReplayForLoad();
     questDialogueThread=true;
+    // The live reward route is independent of nextPull, pending and Ready.
+    try {PumpLiveKeywordRewards(m_world);}
+    catch (...) {spdlog::warn("STM live reward update failed");}
     if (!m_world.GetTransport().IsOnline()||!m_world.GetPartyService().IsInParty())
     {
         uniqueRewardEpoch.store(0,std::memory_order_release);uniqueRewardChoices.clear();
