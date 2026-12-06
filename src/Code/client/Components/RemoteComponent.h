@@ -20,6 +20,8 @@ struct RemoteComponent
     uint32_t CachedRefId;
     uint32_t OwnershipEpoch;
     std::optional<float> LastHealth{};
+    // A failed native rebuild must not start again on every grant/snapshot.
+    uint32_t FailedLeveledPick{};
     uint64_t LastCombatTick{}, LastCombatArrival{};
     uint8_t CombatMode{};
     bool BleedingOut{}, AppliedBleedout{}, HasLifeSample{};

@@ -4,6 +4,7 @@
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <map>
+#include <chrono>
 
 struct ActorAddedEvent;
 struct ActorRemovedEvent;
@@ -109,6 +110,7 @@ private:
     ActorData BuildActorData(Actor* apActor) const noexcept;
     void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;
     void ProcessLeveledConforms() noexcept;
+    void FinishLeveledConform(uint32_t formId, bool failed) const noexcept;
 
     void RunLocalUpdates() const noexcept;
     void RunRemoteUpdates() noexcept;
@@ -148,9 +150,9 @@ private:
 
     Map<uint32_t, WeaponDrawData> m_weaponDrawUpdates{};
 
-    // Actor form ID -> pick form ID. The active stage lives in ActorExtension.
-    // Written from const message handlers, drained by ProcessLeveledConforms.
-    mutable Map<uint32_t, uint32_t> m_pendingLeveledConforms{};
+    // Only the existing native rebuild operation; one fixed deadline per attempt.
+    struct PendingLeveledConform { uint32_t Pick{}; std::chrono::steady_clock::time_point Deadline{}; bool Cancelling{}; };
+    mutable std::map<uint32_t, PendingLeveledConform> m_pendingLeveledConforms{};
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;
