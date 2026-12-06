@@ -307,13 +307,22 @@ static bool IsFreshLiveStart(const NotifyQuestUpdate& notice)
 // replay a nonzero starting stage or start from an isolated stage notice.
 static bool CanObserveLiveOnlyStage(TESQuest* quest,const NotifyQuestUpdate& notice,bool waitingForStart=false)
 {
-    if (!quest||notice.SharedRun!=1||notice.CheckInstance||!notice.Targets.empty()||
-        !(quest->flags&TESQuest::RunOnce)||
+    if (!quest||!notice.SharedRun||
         (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))) return false;
-    if (notice.Status==NotifyQuestUpdate::Started)
-        return IsFreshLiveStart(notice);
-    if (notice.Status!=NotifyQuestUpdate::StageUpdate||!notice.Stage||
-        (quest->IsStopped()&&!waitingForStart)) return false;
+    if (notice.CheckInstance)
+    {
+        // MatchesQuestTargets also checks the actual native alias tuple.
+        if ((quest->flags&TESQuest::RunOnce)||quest->IsStopped()||
+            quest->currentInstanceID!=notice.ExpectedInstance||
+            notice.Status!=NotifyQuestUpdate::StageUpdate) return false;
+    }
+    else
+    {
+        if (notice.SharedRun!=1||!notice.Targets.empty()||!(quest->flags&TESQuest::RunOnce)) return false;
+        if (notice.Status==NotifyQuestUpdate::Started) return IsFreshLiveStart(notice);
+        if (quest->IsStopped()&&!waitingForStart) return false;
+    }
+    if (notice.Status!=NotifyQuestUpdate::StageUpdate||!notice.Stage) return false;
     for (auto* stage:quest->stages)
         if (stage&&stage->stageIndex==notice.Stage)
             return true;

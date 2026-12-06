@@ -271,10 +271,33 @@ void OfferKnownStages(Player& player, const PartyService::Party& party,
 bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
     NotifyQuestUpdate& notice,uint64_t character,const std::set<uint64_t>& participants)
 {
-    if (!character||!participants.contains(character)||message.BindInstance||
-        message.ExpectedRun||!message.Targets.empty()||run.Generation!=1||
-        !run.Targets.empty()||!run.Members.empty()||run.Stopped||run.CompletedRunOnce) return false;
+    if (!character||!participants.contains(character)||run.CompletedRunOnce) return false;
     notice.Status=message.Status;
+    const bool repeat=message.BindInstance;
+    if (repeat)
+    {
+        const std::string targets(message.Targets.data(),message.Targets.size());
+        if (message.CompletedRunOnce||!ValidQuestTargets(targets)||
+            (run.Members.empty()&&(run.Started||run.Stopped||!run.OrderedStages.empty()))||
+            (!run.Members.empty()&&run.Targets!=targets)) return false;
+        if (message.Status==RequestQuestUpdate::Started)
+        {
+            // Bind an observed local start, never choose aliases remotely.
+            if (message.ExpectedRun||!QuestRunMember::Admit(run.Members,character,run.Generation,
+                message.Instance,run.Stopped,true,false,false,!targets.empty())) return false;
+            auto next=run;
+            if ((!next.Started||next.Stopped)&&!AdvanceQuestRun(next,notice)) return false;
+            if (!QuestRunMember::Remember(next.Members,character,next.Generation,message.Instance)) return false;
+            if (next.Generation!=run.Generation) next.LiveLocalStages.clear();
+            run=std::move(next);
+            return false;
+        }
+        if (run.Stopped||!run.Started||
+            (message.ExpectedRun&&message.ExpectedRun!=run.Generation)||
+            !QuestRunMember::Bound(run.Members,character,run.Generation,message.Instance)) return false;
+    }
+    else if (message.ExpectedRun||!message.Targets.empty()||run.Generation!=1||
+        !run.Targets.empty()||!run.Members.empty()||run.Stopped) return false;
     if (message.Status==RequestQuestUpdate::Started)
     {
         if (!AdvanceQuestRun(run,notice)) return false;
@@ -286,7 +309,8 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
     }
     if (message.Status==RequestQuestUpdate::Stopped)
     {
-        AdvanceQuestRun(run,notice,message.CompletedRunOnce&&(run.Started||!run.OrderedStages.empty()));
+        if (AdvanceQuestRun(run,notice,!repeat&&message.CompletedRunOnce&&(run.Started||!run.OrderedStages.empty()))&&repeat)
+            run.LiveLocalStages.clear();
         return false;
     }
     if (message.Status!=RequestQuestUpdate::StageUpdate||!message.Stage) return false;
@@ -298,7 +322,7 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
         // even when there is no readable campaign history. Merge rather
         // than replace any prerequisites supplied by the readable prefix.
         for (auto stage:run.OrderedStages)
-            if (run.LiveLocalStages.contains(stage)&&
+            if ((repeat||run.LiveLocalStages.contains(stage))&&
                 std::find(notice.RequiredLocalStages.begin(),notice.RequiredLocalStages.end(),stage)==notice.RequiredLocalStages.end())
             {
                 if (notice.RequiredLocalStages.size()>=255) return false;
@@ -309,7 +333,9 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
     if (localOnly) run.LiveLocalStages.insert(message.Stage);
     notice.Delivery=message.PhysicalStage||message.UnconfirmedStage?
         NotifyQuestUpdate::DeliveryKind::LocalOnly:NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
-    return participants.size()==2;
+    return participants.size()==2&&(!repeat||
+        std::all_of(participants.begin(),participants.end(),[&](uint64_t who){
+            return QuestRunMember::Instance(run.Members,who,run.Generation).has_value();}));
 }
 
 }
@@ -783,11 +809,11 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         catch (...) {spdlog::warn("STM repeat quest attachment failed");}
         return;
     }
-    bool knownSharedQuest = false, knownRepeatStart=false;
+    bool knownSharedQuest = false, knownRepeatStart=false, knownLiveRepeat=false;
     if (pParty && (message.JournalObjective || message.CompletedRunOnce ||
         message.Status == RequestQuestUpdate::Stopped ||
         (!message.BindInstance&&targets.empty()&&message.Status==RequestQuestUpdate::StageUpdate) ||
-        (message.BindInstance&&message.Status==RequestQuestUpdate::Started)))
+        message.BindInstance))
     {
         try
         {
@@ -834,6 +860,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             knownSharedQuest = known && !run.Stopped && (run.Started || !run.OrderedStages.empty());
             knownRepeatStart=known&&message.BindInstance&&message.Status==RequestQuestUpdate::Started&&
                 (run.Started||run.Stopped||!run.OrderedStages.empty());
+            knownLiveRepeat=authority.State()==Mode::Failed&&knownSharedQuest&&message.BindInstance&&
+                QuestRunMember::Bound(run.Members,CampaignAccess::Character(*pPlayer),run.Generation,message.Instance);
             if (knownSharedQuest && authority.State()==Mode::Disabled && run.Generation==1 &&
                 (message.Status == RequestQuestUpdate::Started || run.Stages.contains(message.Stage)))
                 OfferKnownStages(*pPlayer, *pParty, run, notify);
@@ -868,8 +896,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                 (message.Status==RequestQuestUpdate::StageUpdate && message.Stage));
         const bool sharedOneShot=CampaignAccess::Authority().State()!=CampaignReplication::Link::Mode::Disabled &&
             !message.BindInstance && targets.empty() && (knownSharedQuest || witnessedObjective);
-        if ((inTalk || inFight) && !sharedOneShot) {rejected("unconfirmed miscellaneous quest during encounter");return;}
-        if (!sharedOneShot && !bEnableMiscQuestSync &&
+        if ((inTalk || inFight) && !sharedOneShot && !knownLiveRepeat) {rejected("unconfirmed miscellaneous quest during encounter");return;}
+        if (!sharedOneShot && !knownLiveRepeat && !bEnableMiscQuestSync &&
             !(message.JournalObjective && progression) && !knownRepeatStart &&
             !(knownSharedQuest && message.Status == RequestQuestUpdate::Stopped))
         {rejected("no evidence of a shared miscellaneous objective");return;}
@@ -939,18 +967,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             std::set<uint64_t> liveMembers;
             for (auto* peer:pParty->Members)
                 if (const auto id=CampaignAccess::Character(*peer)) liveMembers.insert(id);
-            if (authority.Journal.Ready()&&HasPhysicalStages(authority.Journal,formKey,run.Generation))
+            const auto liveScope=QuestRunMember::ScopeKey(formKey,targets);
+            if (authority.Journal.Ready()&&!run.Started&&!run.Stopped&&run.OrderedStages.empty()&&
+                (message.BindInstance||HasPhysicalStages(authority.Journal,liveScope,run.Generation))&&
+                !RestoreQuestRun(authority.Journal,formKey,run,targets)) return;
+            if (authority.Journal.Ready()&&HasPhysicalStages(authority.Journal,liveScope,run.Generation))
             {
-                // A failed writer may still have a readable prefix. Use it
-                // only to identify previous barriers and deduplicate, not
-                // to publish old stage offers.
-                if (!run.Started&&!run.Stopped&&run.OrderedStages.empty()&&
-                    !RestoreQuestRun(authority.Journal,formKey,run)) return;
+                // A readable prefix restricts new events, not historical replay.
                 const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
                 if (!physical) return;
                 if (message.Status==RequestQuestUpdate::StageUpdate&&
                     !message.PhysicalStage&&!message.UnconfirmedStage&&
-                    !QuestPhysicalStage::DirectTail(*physical,formKey,run.Generation,
+                    !QuestPhysicalStage::DirectTail(*physical,liveScope,run.Generation,
                         run.OrderedStages,liveMembers,notify.RequiredLocalStages)) return;
             }
             if (!ObserveLiveOnlyStage(run,message,notify,CampaignAccess::Character(*pPlayer),liveMembers)) return;
@@ -959,7 +987,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             OpenLiveRewardStage(m_world,*pParty,*pPlayer,message,notify);
             if (notify.RewardToken) pPlayer->Send(notify);
             for (auto* peer:pParty->Members)
-                if (peer!=pPlayer&&CampaignAccess::Character(*peer)) peer->Send(notify);
+                if (peer!=pPlayer&&CampaignAccess::Character(*peer))
+                {
+                    auto outgoing=notify;
+                    if (message.BindInstance)
+                    {
+                        const auto instance=QuestRunMember::Instance(run.Members,CampaignAccess::Character(*peer),run.Generation);
+                        if (!instance) continue;
+                        outgoing.CheckInstance=true;
+                        outgoing.ExpectedInstance=*instance;
+                    }
+                    peer->Send(outgoing);
+                }
             return;
         }
         const auto character = durable ? CampaignAccess::Character(*pPlayer) : uint64_t{};

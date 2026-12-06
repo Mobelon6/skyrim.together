@@ -59,7 +59,9 @@ assert "StoreQuestRun(authority.Journal, key, character, next" in publication
 assert "if(durable&&(hasBarrier||message.PhysicalStage||message.UnconfirmedStage)&&!directTail) return;" in publication
 assert "(!hasBarrier||directTail)" in publication
 assert "QuestPhysicalStage::DirectTail(*physical,scopedKey,next.Generation," in quest
-assert "QuestPhysicalStage::DirectTail(*physical,formKey,run.Generation," in quest
+assert "QuestPhysicalStage::DirectTail(*physical,liveScope,run.Generation," in quest
+assert "outgoing.ExpectedInstance=*instance;" in quest
+assert "RestoreQuestRun(authority.Journal,formKey,run,targets)" in quest
 # Refuse to skip a missing prefix, but retain the accepted live run when
 # storage is the cause. Invalid/conflicting events cannot take this route.
 assert "if (eligible && storageResult==CampaignJournal::Result::StorageError)" in publication

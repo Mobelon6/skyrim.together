@@ -79,6 +79,7 @@ struct NotifyQuestUpdate {
     enum class DeliveryKind {History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
     bool CheckInstance{};std::string Targets{};
     uint64_t RewardToken{};std::string RewardState{};
+    uint32_t ExpectedInstance{};
 };
 struct TESForm { static TESForm* GetById(uint32_t); };
 struct TESQuest:TESForm {
@@ -164,6 +165,14 @@ int main(){
     service.ReceiveQuestProgress(notice);assert(rewardPackets==2&&service.applied.size()==7);
     notice.RewardState.clear();
     service.ReceiveQuestProgress(notice);assert(rewardPackets==3&&service.applied.size()==8);
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
+    notice.RewardToken=0;notice.SharedRun=2;notice.CheckInstance=true;
+    notice.ExpectedInstance=17;notice.Targets="2:r:616263.1;";quest.flags=0;
+    service.ReceiveQuestProgress(notice);assert(service.applied.size()==9);
+    notice.ExpectedInstance=18;service.ReceiveQuestProgress(notice);assert(service.applied.size()==9);
+    notice.ExpectedInstance=17;matching=false;
+    service.ReceiveQuestProgress(notice);assert(service.applied.size()==9);
+    matching=true;quest.stopped=true;service.ReceiveQuestProgress(notice);assert(service.applied.size()==9);
 }
 ''')
 bodies = (extract(qs,'static bool MatchesQuestTargets(', 'void QuestService::ReceiveQuestProgress(')
@@ -750,6 +759,23 @@ int main(int argc,char** argv){
     service.OnQuestUpdate(liveStart);
     assert(!quest.stopped&&quest.nativeStarts==startsBefore+1&&quest.actions.empty());
     service.OnQuestUpdate(liveStart);assert(quest.nativeStarts==startsBefore+1);
+
+    // Exact running repeat instance and target; scripted effects still wait.
+    reset({});quest.flags=0;quest.targets="2:r:616263.1;";
+    NotifyQuestUpdate repeat{2,110,NotifyQuestUpdate::StageUpdate,0,quest.targets,quest.currentInstanceID};
+    repeat.SharedRun=2;repeat.CheckInstance=true;repeat.ExpectedInstance=quest.currentInstanceID;
+    repeat.Delivery=Delivery::LiveWithoutHistory;
+    auto wrong=repeat;wrong.Targets="2:r:616263.2;";
+    service.OnQuestUpdate(wrong);assert(quest.actions.empty());
+    wrong=repeat;++wrong.ExpectedInstance;
+    service.OnQuestUpdate(wrong);assert(quest.actions.empty());
+    quest.stopped=true;service.OnQuestUpdate(repeat);assert(quest.actions.empty());
+    quest.stopped=false;service.OnQuestUpdate(repeat);assert((quest.actions==Vector<int>{110}));
+    service.OnQuestUpdate(repeat);assert((quest.actions==Vector<int>{110}));
+    repeat.Stage=100;service.OnQuestUpdate(repeat);retryLive();
+    assert((quest.actions==Vector<int>{110})&&service.m_afterHeldStages.contains(2));
+    ++quest.currentInstanceID;retryLive();assert(service.m_afterHeldStages.empty());
+    quest.targets.clear();quest.flags=TESQuest::RunOnce;
 
     // A lost/stale stage ticket cannot authorize a delayed scripted replay.
     reset({});liveStageTicket=false;
@@ -4476,20 +4502,21 @@ int main(){
 
 # Compile the production live-event decision beside the existing STR run transition.
 live=extract('server/Services/QuestService.cpp','bool ObserveLiveOnlyStage(', '\n}\n\nstatic QuestPickupPermit::TurnInLeases')
-run('fresh one-shot stages without campaign history preserve barriers and deduplication',headers+'''
+run('fresh one-shot and bound repeat stages without campaign history preserve barriers and deduplication',headers+'''
 #include <map>
 #include <set>
+#include <QuestRunMember.h>
 struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};uint16_t Stage{};uint8_t Status{};std::string Targets{};
     enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
     std::vector<uint16_t> RequiredLocalStages;};
-struct RequestQuestUpdate{enum {StageUpdate,Started,Stopped,LocalStageReached};uint16_t Stage{};uint8_t Status{};std::string Targets{};bool BindInstance{},CompletedRunOnce{},PhysicalStage{},UnconfirmedStage{};uint32_t ExpectedRun{};};
+struct RequestQuestUpdate{enum {StageUpdate,Started,Stopped,LocalStageReached};uint16_t Stage{};uint8_t Status{};std::string Targets{};bool BindInstance{},CompletedRunOnce{},PhysicalStage{},UnconfirmedStage{};uint32_t ExpectedRun{},Instance{};};
 struct QuestRun{
     unsigned Generation{1};std::set<uint16_t> Stages;std::vector<uint16_t> OrderedStages;
     bool Stopped=false,Started=false,CompletedRunOnce=false;std::string Targets;
     std::map<uint64_t,std::map<uint32_t,uint32_t>> Members;
     std::set<uint16_t> LiveLocalStages;
 };
-bool ValidQuestTargets(std::string_view value){return value.empty();}
+bool ValidQuestTargets(std::string_view value){return value.empty()||value=="2:r:616263.1;"||value=="2:r:616263.2;";}
 '''+server+live+'''
 int main(){
     QuestRun r;
@@ -4532,8 +4559,37 @@ int main(){
     assert(!ObserveLiveOnlyStage(r,scoped,n,101,pair));
     assert(!event(50,RequestQuestUpdate::Stopped,101));
     assert(!event(60,RequestQuestUpdate::StageUpdate,202));
+    QuestRun repeat,other;
+    auto bound=[&](QuestRun& run,uint64_t who,uint32_t instance,uint16_t stage,uint8_t status,
+        std::string targets="2:r:616263.1;",bool physical=false,uint32_t expected=0){
+        RequestQuestUpdate m{};m.BindInstance=true;m.Instance=instance;m.Stage=stage;m.Status=status;
+        m.Targets=targets;m.PhysicalStage=physical;m.ExpectedRun=expected;
+        NotifyQuestUpdate n{stage,status,targets};
+        const auto send=ObserveLiveOnlyStage(run,m,n,who,pair);required=n.RequiredLocalStages;return send;
+    };
+    using R=RequestQuestUpdate;
+    assert(!bound(repeat,101,17,10,R::StageUpdate)&&repeat.Stages.empty());
+    assert(!bound(repeat,101,17,0,R::Started)&&repeat.Started);
+    assert(!bound(repeat,101,17,10,R::StageUpdate)&&repeat.Stages.contains(10));
+    assert(!bound(other,202,83,0,R::Started,"2:r:616263.2;")&&other.Started);
+    assert(!bound(repeat,202,83,0,R::Started,"2:r:616263.2;"));
+    assert(!QuestRunMember::Instance(repeat.Members,202,1));
+    assert(!bound(repeat,202,84,0,R::Started)&&QuestRunMember::Bound(repeat.Members,202,1,84));
+    assert(bound(repeat,101,17,20,R::StageUpdate)&&required==std::vector<uint16_t>{10});
+    assert(!bound(repeat,202,83,30,R::StageUpdate)&&!repeat.Stages.contains(30));
+    assert(!bound(repeat,202,84,20,R::StageUpdate));
+    assert(bound(repeat,202,84,30,R::StageUpdate,"2:r:616263.1;",true));
+    assert(!bound(repeat,101,17,30,R::Stopped)&&repeat.Stopped);
+    assert(!bound(repeat,101,17,0,R::Started)&&repeat.Stopped);
+    assert(!bound(repeat,101,18,0,R::Started)&&repeat.Generation==2&&!repeat.Stopped);
+    assert(repeat.LiveLocalStages.empty()&&repeat.Stages.empty());
+    assert(!bound(repeat,202,84,0,R::Started)&&!QuestRunMember::Instance(repeat.Members,202,2));
+    assert(!bound(repeat,202,85,0,R::Started)&&QuestRunMember::Bound(repeat.Members,202,2,85));
+    assert(!bound(repeat,202,85,40,R::StageUpdate,"2:r:616263.1;",false,1));
+    assert(bound(repeat,202,85,40,R::StageUpdate)&&required.empty());
+    assert(other.Generation==1&&!other.Stopped&&other.Stages.empty());
 }
-''')
+''', ['-I'+str(code/'common')])
 assert 'NotifyQuestUpdate::DeliveryKind::LocalOnly:NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;' in physical_server
 assert 'notify.Delivery=NotifyQuestUpdate::DeliveryKind::Live;' in physical_server
 print('PASS live quest delivery is separate from historical offers; actual script-free receiver and local barrier guards',flush=True)
