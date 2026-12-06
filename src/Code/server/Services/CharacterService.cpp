@@ -414,15 +414,33 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
 
-        movementComponent.Tick = message.Tick;
-        movementComponent.Position = movement.Position;
-        movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
-        movementComponent.Variables = movement.Variables;
-        movementComponent.Direction = movement.Direction;
+        const auto& owner = m_world.get<OwnerComponent>(*itor);
+        if (!owner.IsCurrentOwner(acMessage.pPlayer, movement.OwnershipEpoch))
+            continue;
 
-        cellIdComponent.Cell = movement.CellId;
-        cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
-        cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
+        // Delayed frames must not rewind the canonical cell or position. Old
+        // frames in the same cell may still feed STR's interpolation buffer.
+        const bool sameEpoch = movementComponent.LastMovementEpoch == movement.OwnershipEpoch;
+        if (sameEpoch && message.Tick == movementComponent.LastMovementTick)
+            continue;
+        const bool historical = sameEpoch && message.Tick < movementComponent.LastMovementTick;
+        if (historical && (cellIdComponent.Cell != movement.CellId || cellIdComponent.WorldSpaceId != movement.WorldSpaceId))
+            continue;
+
+        if (!historical)
+        {
+            movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
+            movementComponent.LastMovementTick = message.Tick;
+            movementComponent.Tick = message.Tick;
+            movementComponent.Position = movement.Position;
+            movementComponent.Rotation = glm::vec3(movement.Rotation.x, 0.f, movement.Rotation.y);
+            movementComponent.Variables = movement.Variables;
+            movementComponent.Direction = movement.Direction;
+
+            cellIdComponent.Cell = movement.CellId;
+            cellIdComponent.WorldSpaceId = movement.WorldSpaceId;
+            cellIdComponent.CenterCoords = GridCellCoords::CalculateGridCellCoords(movement.Position.x, movement.Position.y);
+        }
 
         for (auto pPlayer : m_world.GetPlayerManager())
         {

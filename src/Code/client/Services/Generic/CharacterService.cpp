@@ -718,6 +718,10 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         if (itor == std::end(view))
             continue;
 
+        const auto& remote = view.get<RemoteComponent>(*itor);
+        if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
+            continue;
+
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
 
         InterpolationComponent::TimePoint point;
@@ -1934,7 +1938,9 @@ void CharacterService::RunLocalUpdates() const noexcept
             movementMessage.Updates.clear();
         }
 
-        AnimationSystem::SerializeMovement(m_world, pActor, movementMessage.Updates[localComponent.Id]);
+        auto& movement = movementMessage.Updates[localComponent.Id];
+        movement.OwnershipEpoch = localComponent.OwnershipEpoch;
+        AnimationSystem::SerializeMovement(m_world, pActor, movement);
     }
 
     if (!actionsMessage.Actions.empty())
