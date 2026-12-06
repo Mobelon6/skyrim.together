@@ -598,6 +598,9 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         spdlog::info("Adopting ownership epoch {} for spawned actor {:X}, the transfer from epoch {} was missed", acMessage.OwnershipEpoch, acMessage.ServerId, remoteComponent.OwnershipEpoch);
         remoteComponent.OwnershipEpoch = acMessage.OwnershipEpoch;
         remoteComponent.LastHealth.reset();
+        remoteComponent.HasLifeSample=false;
+        remoteComponent.LastCombatTick=remoteComponent.LastCombatArrival=0;
+        remoteComponent.CombatMode=0;
         InterpolationSystem::Setup(m_world,*remoteItor).Position=acMessage.Position;
         AnimationSystem::Setup(m_world,*remoteItor);
         AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(*remoteItor),acMessage.ActionsToReplay);
@@ -797,10 +800,19 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             continue;
         }
 
-        const auto& remote = view.get<RemoteComponent>(*itor);
+        auto& remote = view.get<RemoteComponent>(*itor);
         if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
             continue;
 
+        if (!remote.HasLifeSample || acMessage.Tick>remote.LastCombatTick)
+        {
+            remote.LastCombatTick=acMessage.Tick;
+            remote.LastCombatArrival=m_world.GetTick();
+            // Targetless combat can be a temporary state during a fight.
+            if (movement.CombatMode!=3 || remote.CombatMode!=2) remote.CombatMode=movement.CombatMode;
+            remote.BleedingOut=movement.BleedingOut;
+            remote.HasLifeSample=true;
+        }
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
         if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
             waiting && (interpolationComponent.TimePoints.empty() || acMessage.Tick>=interpolationComponent.TimePoints.back().Tick))
@@ -974,6 +986,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 {
                     remote->OwnershipEpoch=acMessage.OwnershipEpoch;
                     remote->LastHealth.reset();
+                    remote->HasLifeSample=false;
+                    remote->LastCombatTick=remote->LastCombatArrival=0;
+                    remote->CombatMode=0;
                 }
                 if (auto* old=m_world.try_get<InterpolationComponent>(*entity))
                 {
@@ -1033,6 +1048,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     {
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
         pRemoteComponent->LastHealth.reset();
+        pRemoteComponent->HasLifeSample=false;
+        pRemoteComponent->LastCombatTick=pRemoteComponent->LastCombatArrival=0;
+        pRemoteComponent->CombatMode=0;
         if (auto* old=m_world.try_get<InterpolationComponent>(cEntity))
         {
             const auto position=old->Position;
@@ -2142,6 +2160,16 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto& movement = movementMessage.Updates[localComponent.Id];
         movement.OwnershipEpoch = localComponent.OwnershipEpoch;
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
+        movement.BleedingOut=pActor->actorState.IsBleedingOut();
+        if (pActor==pPlayer)
+            movement.CombatMode=pActor->IsInCombat()&&!movement.BleedingOut?2:1;
+        else if (!pActor->IsDead())
+        {
+            auto* target=pActor->GetCombatTarget();
+            movement.CombatMode=!pActor->IsInCombat()?1:
+                (target && (target==pPlayer || (target->GetExtension() && target->GetExtension()->IsPlayer())))?2:3;
+        }
+        else movement.CombatMode=1;
     }
 
     if (!actionsMessage.Actions.empty())
@@ -2180,6 +2208,7 @@ void CharacterService::RunRemoteUpdates() noexcept
 
     for (auto entity : animatedView)
     {
+        auto& replica = animatedView.get<RemoteComponent>(entity);
         auto& animationComponent = animatedView.get<RemoteAnimationComponent>(entity);
         auto& formIdComponent = animatedView.get<FormIdComponent>(entity);
 
@@ -2188,6 +2217,18 @@ void CharacterService::RunRemoteUpdates() noexcept
         if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || m_world.any_of<WaitingFor3D>(entity))
             continue;
 
+        // A confirmed native bleedout transition is independent of death and of
+        // the transient action queue. Only correct the replica after 3D is ready.
+        if (replica.HasLifeSample && (replica.BleedingOut!=replica.AppliedBleedout || replica.BleedingOut!=pActor->actorState.IsBleedingOut()) && !pActor->IsDead() && pActor->animationGraphHolder.IsReady())
+        {
+            if (pActor->ApplyReplicaBleedout(replica.BleedingOut))
+            {
+                replica.AppliedBleedout=replica.BleedingOut;
+                animationComponent.TimePoints.clear();
+                animationComponent.ReplayCount=0;
+                animationComponent.ResetAnimationGraphForReplay=false;
+            }
+        }
         // Actions run on the clock the interpolation pass above just advanced, so the body and its animations stay in step
         const auto cTick = InterpolationSystem::GetPlaybackTick(animatedView.get<InterpolationComponent>(entity));
 

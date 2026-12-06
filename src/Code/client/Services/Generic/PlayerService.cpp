@@ -1,4 +1,9 @@
 #include <Services/PlayerService.h>
+#include <VersionDb.h>
+#include <cmath>
+#include <Components.h>
+#include <Forms/ActorValueInfo.h>
+#include <misc/ActorValueOwner.h>
 
 #include <World.h>
 
@@ -26,6 +31,7 @@
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESGlobal.h>
+#include <Forms/TESQuest.h>
 #include <Games/Overrides.h>
 #include <Games/References.h>
 #include <AI/AIProcess.h>
@@ -88,6 +94,9 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
     if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=150.f;
     m_isDeathSystemEnabled=false;
     m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
+    m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=m_nativeBrawl=false;
+    m_peaceSince={};
+    m_entryCell=0;
     m_cachedMainSpellId=m_cachedSecondarySpellId=m_cachedPowerId=0;
     m_serverDifficulty=m_previousDifficulty=6;
 }
@@ -132,8 +141,14 @@ void PlayerService::OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) co
     }
 }
 
-void PlayerService::OnCellChangeEvent(const CellChangeEvent& acEvent) const noexcept
+void PlayerService::OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept
 {
+    if (const auto* player=PlayerCharacter::Get(); player && !player->GetWorldSpace() && !player->actorState.IsBleedingOut())
+        if (const auto* cell=player->GetParentCellEx())
+        {
+            m_entryCell=cell->formID;
+            m_entryX=player->position.x; m_entryY=player->position.y; m_entryZ=player->position.z;
+        }
     if (acEvent.WorldSpaceId)
     {
         EnterExteriorCellRequest message;
@@ -204,6 +219,24 @@ void PlayerService::RunRespawnUpdates() noexcept
         return;
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    if (!pPlayer) return;
+    // Vanilla DGIntimidateQuest owns the defeat and get-up of a brawl.
+    if (const auto* brawl=Cast<TESQuest>(TESForm::GetById(0x47AE6)); brawl && !brawl->IsStopped())
+    {
+        if (!m_nativeBrawl)
+        {
+            m_nativeBrawl=true;
+            pPlayer->SetNoBleedoutRecovery(false);
+        }
+        return;
+    }
+    if (m_nativeBrawl)
+    {
+        if (pPlayer->actorState.IsBleedingOut()) return;
+        pPlayer->SetNoBleedoutRecovery(true);
+        m_nativeBrawl=false;
+    }
+    if (InPlaceRescue(*pPlayer)) return;
     if (!pPlayer->actorState.IsBleedingOut())
     {
         m_cachedMainSpellId = pPlayer->magicItems[0] ? pPlayer->magicItems[0]->formID : 0;
@@ -254,6 +287,172 @@ void PlayerService::RunRespawnUpdates() noexcept
 }
 
 // Doesn't seem to respawn quite yet
+void PlayerService::ObserveNativeRescueHeal() noexcept
+{
+    if (m_rescueActive) m_rescueHeal=true;
+}
+
+void PlayerService::RequestRescueReturn() noexcept
+{
+    if (m_rescueActive && m_world.GetPartyService().GetPartyMembers().size()!=2)
+        m_rescueReturn=true;
+}
+
+bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
+{
+    if (player.IsInCombat()) return true;
+    const auto& party=m_world.GetPartyService().GetPartyMembers();
+    if (party.size()!=2) return false;
+    const auto* cell=player.GetParentCellEx();
+    if (!cell) return false;
+    auto* space=player.GetWorldSpace();
+    const auto now=m_world.GetTick();
+    auto view=m_world.view<RemoteComponent,FormIdComponent>();
+    for (auto entity:view)
+    {
+        const auto& remote=view.get<RemoteComponent>(entity);
+        if (!remote.HasLifeSample || remote.CombatMode!=2 || remote.BleedingOut ||
+            (now>remote.LastCombatArrival && now-remote.LastCombatArrival>3000)) continue;
+        const auto* peer=m_world.try_get<PlayerComponent>(entity);
+        if (peer && std::find(party.begin(),party.end(),peer->Id)==party.end()) continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
+        if (!actor || actor->IsDead() || actor->IsDisabled() || !actor->GetNiNode()) continue;
+        if (actor->GetParentCellEx()==cell) return true;
+        if (!space || actor->GetWorldSpace()!=space) continue;
+        const auto delta=glm::vec3(actor->position)-glm::vec3(player.position);
+        if (glm::dot(delta,delta)<=4096.f*4096.f) return true;
+    }
+    // Local simulator's hostile NPCs also count even when the downed
+    // player's own combat flag has already been cleared.
+    auto locals=m_world.view<LocalComponent,FormIdComponent>();
+    for (auto entity:locals)
+    {
+        auto* actor=Cast<Actor>(TESForm::GetById(locals.get<FormIdComponent>(entity).Id));
+        if (!actor || actor==&player || actor->IsDead() || !actor->GetNiNode() || !actor->IsInCombat()) continue;
+        const auto* target=actor->GetCombatTarget();
+        if (!target || !target->GetExtension() || !target->GetExtension()->IsPlayer()) continue;
+        if (actor->GetParentCellEx()==cell) return true;
+        if (!space || actor->GetWorldSpace()!=space) continue;
+        const auto delta=glm::vec3(actor->position)-glm::vec3(player.position);
+        if (glm::dot(delta,delta)<=4096.f*4096.f) return true;
+    }
+    return false;
+}
+
+float PlayerService::RescueMaxHealth(const PlayerCharacter& player) noexcept
+{
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return 0.f;
+    // Preserve native temporary modifiers to the health maximum.
+    using Modifier=float(const Actor*,ActorValueOwner::ForceMode,uint32_t);
+    auto* modifier=reinterpret_cast<Modifier*>(VersionDb::Get().FindAddressById(38469));
+    if (!modifier) return 0.f;
+    const auto max=player.GetActorPermanentValue(ActorValueInfo::kHealth)+
+        modifier(&player,ActorValueOwner::ForceMode::TEMPORARY,ActorValueInfo::kHealth);
+    return std::isfinite(max)&&max>0.f?max:0.f;
+}
+
+bool PlayerService::RiseFromBleedout(PlayerCharacter& player,float health) noexcept
+{
+    if (player.IsDead() || !player.currentProcess || !player.GetNiNode() ||
+        !player.animationGraphHolder.IsReady() || !std::isfinite(health) || health<=0.f) return false;
+    const uint32_t previous=(player.actorState.flags1>>21)&0xFu;
+    const float before=player.GetActorValue(ActorValueInfo::kHealth);
+    if (player.SetNativeLifeState(0))
+    {
+        player.SetNoBleedoutRecovery(false);
+        player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,health);
+        if (!player.actorState.IsBleedingOut() && !player.IsDead() &&
+            std::abs(player.GetActorValue(ActorValueInfo::kHealth)-health)<0.01f)
+        {
+            if (player.IsInRagdollState()) player.PotentiallyFixRagdollState();
+            static BSFixedString event("bleedOutStop");
+            player.SendAnimationEvent(&event);
+            player.InitiateGetUpPackage();
+            player.SetNoBleedoutRecovery(true);
+            return true;
+        }
+    }
+    player.SetNativeLifeState(previous);
+    player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,before);
+    player.SetNoBleedoutRecovery(true);
+    return false;
+}
+
+void PlayerService::FinishRescue() noexcept
+{
+    // Keep STR's configured gold penalty; do not reconstruct the remote
+    // player model or teleport the revived character.
+    PlayerRespawnRequest request;
+    request.InPlace=true;
+    m_transport.Send(request);
+    if (auto* player=PlayerCharacter::Get()) player->SetNoBleedoutRecovery(true);
+    m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=false;
+    m_peaceSince={};
+    m_respawnTimerStarted=false;
+}
+
+bool PlayerService::InPlaceRescue(PlayerCharacter& player) noexcept
+{
+    const bool party=m_world.GetPartyService().GetPartyMembers().size()==2;
+    if (!player.actorState.IsBleedingOut())
+    {
+        if (m_rescueActive) FinishRescue();
+        return false;
+    }
+    if (!party && !m_rescueActive) return false; // original STR solo path
+    if (!m_rescueActive)
+    {
+        m_rescueActive=true;
+        m_rescueHeal=m_rescueReturn=m_returnNotified=false;
+        m_peaceSince={};
+        m_respawnTimerStarted=false;
+        const float health=player.GetActorValue(ActorValueInfo::kHealth);
+        if (std::isfinite(health) && health!=0.f)
+            player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,0.f);
+        player.SetNoBleedoutRecovery(true);
+        player.PayCrimeGoldToAllFactions(); // preserve upstream penalty
+        Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
+    }
+    if (m_rescueReturn && !party)
+    {
+        auto* cell=player.GetParentCellEx();
+        if (cell && !player.GetWorldSpace() && cell->formID==m_entryCell)
+        {
+            if (!RiseFromBleedout(player,RescueMaxHealth(player))) return true;
+            player.MoveTo(cell,NiPoint3(glm::vec3(m_entryX,m_entryY,m_entryZ)));
+            FinishRescue();
+            return true;
+        }
+        // Original STR exterior / fallback respawn when no observed entry exists.
+        player.RespawnPlayer();
+        m_transport.Send(PlayerRespawnRequest());
+        m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=false;
+        m_peaceSince={};
+        return true;
+    }
+    if (m_rescueHeal)
+    {
+        const float health=player.GetActorValue(ActorValueInfo::kHealth);
+        if (health>0.f && RiseFromBleedout(player,health))
+        {
+            FinishRescue();
+            return true;
+        }
+    }
+    const auto now=std::chrono::steady_clock::now();
+    if (InRescueCombat(player)) m_peaceSince={};
+    else
+    {
+        if (m_peaceSince==decltype(m_peaceSince){}) m_peaceSince=now;
+        if (now-m_peaceSince>=10s)
+        {
+            const float target=RescueMaxHealth(player)*0.20f;
+            if (target>0.f && RiseFromBleedout(player,target)) FinishRescue();
+        }
+    }
+    return true;
+}
+
 void PlayerService::RunPostDeathUpdates() noexcept
 {
     if (!m_isDeathSystemEnabled)
@@ -270,7 +469,7 @@ void PlayerService::RunPostDeathUpdates() noexcept
         PlayerCharacter::SetGodMode(true);
         m_godmodeStart = true;
 
-        pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
+        if (pPlayer->currentProcess) pPlayer->currentProcess->KnockExplosion(pPlayer, &pPlayer->position, 0.f);
 
         FadeOutGame(false, true, 0.5f, true, 2.f);
 

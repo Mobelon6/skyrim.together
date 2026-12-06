@@ -1,6 +1,7 @@
 #pragma once
 
 struct World;
+struct PlayerCharacter;
 struct TransportService;
 
 struct UpdateEvent;
@@ -25,6 +26,9 @@ struct PlayerService
     ~PlayerService() noexcept = default;
 
     TP_NOCOPYMOVE(PlayerService);
+    // Invoked only after a real native health effect via the game-thread runner.
+    void ObserveNativeRescueHeal() noexcept;
+    void RequestRescueReturn() noexcept;
 
 protected:
     void OnUpdate(const UpdateEvent& acEvent) noexcept;
@@ -33,7 +37,7 @@ protected:
     void OnServerSettingsReceived(const ServerSettings& acSettings) noexcept;
     void OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept;
     void OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) const noexcept;
-    void OnCellChangeEvent(const CellChangeEvent& acEvent) const noexcept;
+    void OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept;
     void OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) const noexcept;
     void OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const noexcept;
     void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
@@ -44,6 +48,11 @@ private:
      * @brief Run the respawn timer, and if it hits 0, respawn the player.
      */
     void RunRespawnUpdates() noexcept;
+    bool InRescueCombat(PlayerCharacter&) const noexcept;
+    bool RiseFromBleedout(PlayerCharacter&,float health) noexcept;
+    bool InPlaceRescue(PlayerCharacter&) noexcept;
+    void FinishRescue() noexcept;
+    static float RescueMaxHealth(const PlayerCharacter&) noexcept;
     void RunPostDeathUpdates() noexcept;
     /**
      * @brief Make sure difficulty doesn't get changed while connected
@@ -64,6 +73,10 @@ private:
 
     bool m_isDeathSystemEnabled = false;
     bool m_respawnTimerStarted=false;
+    bool m_rescueActive{},m_rescueHeal{},m_rescueReturn{},m_returnNotified{},m_nativeBrawl{};
+    std::chrono::steady_clock::time_point m_peaceSince{};
+    uint32_t m_entryCell{};
+    float m_entryX{},m_entryY{},m_entryZ{};
 
     bool m_knockdownStart = false;
     std::chrono::steady_clock::time_point m_knockdownDeadline;

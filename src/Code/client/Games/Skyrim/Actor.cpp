@@ -1,4 +1,5 @@
 #include <cmath>
+#include <VersionDb.h>
 #include <Games/References.h>
 #include <Games/Skyrim/EquipManager.h>
 #include <AI/AIProcess.h>
@@ -861,6 +862,37 @@ void Actor::Respawn() noexcept
     Reset();
 }
 
+bool Actor::SetNativeLifeState(uint32_t state) noexcept
+{
+    // Donor's version-specific AE native SetLifeState (no direct flag writes).
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return false;
+    using SetLifeState=void(Actor*,uint32_t);
+    auto* fn=reinterpret_cast<SetLifeState*>(VersionDb::Get().FindAddressById(37612));
+    if (!fn) return false;
+    fn(this,state);
+    return ((actorState.flags1>>21)&0xFu)==state;
+}
+
+bool Actor::IsInRagdollState() const noexcept
+{
+    TP_THIS_FUNCTION(TIsRagdoll,bool,const Actor);
+    POINTER_SKYRIMSE(TIsRagdoll,query,37491);
+    return TiltedPhoques::ThisCall(query.Get(),this);
+}
+
+bool Actor::ApplyReplicaBleedout(bool down) noexcept
+{
+    if (!GetExtension() || !GetExtension()->IsRemote() || IsDead() ||
+        !GetNiNode() || !animationGraphHolder.IsReady() || !currentProcess) return false;
+    // Do not resurrect or reset a reference to make it kneel.
+    if (actorState.IsBleedingOut()!=down && !SetNativeLifeState(down?7u:0u)) return false;
+    static BSFixedString start("bleedOutStart"),stop("bleedOutStop");
+    if (IsInRagdollState()) PotentiallyFixRagdollState();
+    SendAnimationEvent(down?&start:&stop);
+    if (!down) InitiateGetUpPackage();
+    return true;
+}
+
 void Actor::RestoreRemoteLife() noexcept
 {
     // A confirmed life transition is not a native cell/reference reset.
@@ -1030,8 +1062,14 @@ void TP_MAKE_THISCALL(HookApplyActorEffect, ActiveEffect, Actor* apTarget, float
                 const auto pExTarget = apTarget->GetExtension();
                 if (pExTarget->IsLocal())
                 {
-                    World::Get().GetRunner().Trigger(HealthChangeEvent(apTarget->formID, aEffectValue));
-                    return TiltedPhoques::ThisCall(RealApplyActorEffect, apThis, apTarget, aEffectValue, unk1);
+                    const bool localPlayer=apTarget==PlayerCharacter::Get();
+                    const float before=apTarget->GetActorValue(ActorValueInfo::kHealth);
+                    TiltedPhoques::ThisCall(RealApplyActorEffect, apThis, apTarget, aEffectValue, unk1);
+                    const float restored=apTarget->GetActorValue(ActorValueInfo::kHealth)-before;
+                    if (localPlayer)
+                        World::Get().GetRunner().Trigger(HealthChangeEvent(apTarget->formID,restored,false,false,restored>0.f));
+                    else World::Get().GetRunner().Trigger(HealthChangeEvent(apTarget->formID,0.f,true));
+                    return;
                 }
                 return;
             }

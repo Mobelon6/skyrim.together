@@ -2,6 +2,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/ActorValueService.h>
+#include <Services/PlayerService.h>
 #include <World.h>
 #include <Forms/ActorValueInfo.h>
 #include <Games/References.h>
@@ -170,6 +171,8 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     if (!m_transport.IsConnected())
         return;
 
+    if (acEvent.RestoredPlayer && acEvent.HitteeId==0x14)
+        m_world.ctx().at<PlayerService>().ObserveNativeRescueHeal();
     auto view = m_world.view<FormIdComponent>();
 
     const auto hitteeIt = std::find_if(std::begin(view), std::end(view), [id = acEvent.HitteeId, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == id; });

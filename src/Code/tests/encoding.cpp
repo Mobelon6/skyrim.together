@@ -21,6 +21,7 @@
 #include <Messages/NotifyRemoveCharacter.h>
 #include <Messages/RequestHealthChangeBroadcast.h>
 #include <Messages/NotifyHealthChangeBroadcast.h>
+#include <Messages/PlayerRespawnRequest.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -719,4 +720,32 @@ TEST_CASE("STM health relay keeps ownership and native nonlethal outcome", "[enc
     Buffer::Reader nr(&nb);
     readNotify.DeserializeRaw(nr);
     REQUIRE(notify==readNotify);
+}
+
+TEST_CASE("STM native combat observation and in-place recovery", "[encoding.stm.npc]")
+{
+    SECTION("Movement carries native bleedout and combat without changing death")
+    {
+        Movement sent, received;
+        sent.OwnershipEpoch=17;
+        sent.CombatMode=2;
+        sent.BleedingOut=true;
+        Buffer buff(4096);
+        Buffer::Writer writer(&buff);
+        sent.Serialize(writer);
+        Buffer::Reader reader(&buff);
+        received.Deserialize(reader);
+        REQUIRE(sent==received);
+    }
+    SECTION("In-place recovery retains the penalty but is not a respawn")
+    {
+        PlayerRespawnRequest sent, received;
+        sent.InPlace=true;
+        Buffer buff(256);
+        Buffer::Writer writer(&buff);
+        sent.SerializeRaw(writer);
+        Buffer::Reader reader(&buff);
+        received.DeserializeRaw(reader);
+        REQUIRE(sent==received);
+    }
 }

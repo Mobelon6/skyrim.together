@@ -97,7 +97,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
         return;
 
     apActor->ForcePosition(aInterpolationComponent.Position);
-    apActor->LoadAnimationVariables(second.Variables);
+    if (!apActor->actorState.IsBleedingOut()) apActor->LoadAnimationVariables(second.Variables);
 
     if (apActor->currentProcess && apActor->currentProcess->middleProcess)
     {

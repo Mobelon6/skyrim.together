@@ -10,11 +10,12 @@ struct TESObjectREFR;
  */
 struct HealthChangeEvent
 {
-    HealthChangeEvent(uint32_t aHitteeId, float aDeltaHealth, bool aSampleOwnerHealth = false, bool aKeepAlive = false)
+    HealthChangeEvent(uint32_t aHitteeId, float aDeltaHealth, bool aSampleOwnerHealth = false, bool aKeepAlive = false, bool aRestoredPlayer = false)
         : HitteeId(aHitteeId)
         , DeltaHealth(aDeltaHealth)
         , SampleOwnerHealth(aSampleOwnerHealth)
         , KeepAlive(aKeepAlive)
+        , RestoredPlayer(aRestoredPlayer)
     {
     }
 
@@ -22,4 +23,5 @@ struct HealthChangeEvent
     float DeltaHealth;
     bool SampleOwnerHealth;
     bool KeepAlive;
+    bool RestoredPlayer;
 };

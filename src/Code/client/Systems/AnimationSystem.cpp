@@ -25,7 +25,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 {
     auto& actions = aAnimationComponent.TimePoints;
     if (!apActor) return;
-    if (apActor->GetExtension()->IsRemote() && !apActor->GetExtension()->IsPlayer() && apActor->IsDead())
+    if (apActor->GetExtension()->IsRemote() && ((!apActor->GetExtension()->IsPlayer() && apActor->IsDead()) || apActor->actorState.IsBleedingOut()))
     {
         actions.clear();
         aAnimationComponent.ReplayCount=0;
@@ -57,11 +57,11 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 
         // Life bits belong to native life transitions, never to old action history.
         constexpr uint32_t lifeMask=0xFu<<21;
-        apActor->actorState.flags1 = apActor->GetExtension()->IsRemote() && !apActor->GetExtension()->IsPlayer()
+        apActor->actorState.flags1 = apActor->GetExtension()->IsRemote() && (!apActor->GetExtension()->IsPlayer() || apActor->actorState.IsBleedingOut())
             ? (apActor->actorState.flags1&lifeMask)|(first.State1&~lifeMask) : first.State1;
         apActor->actorState.flags2 = first.State2;
 
-        apActor->LoadAnimationVariables(first.Variables);
+        if (!apActor->actorState.IsBleedingOut()) apActor->LoadAnimationVariables(first.Variables);
 
         aAnimationComponent.LastRanAction = first;
 

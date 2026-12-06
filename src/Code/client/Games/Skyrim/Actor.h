@@ -53,7 +53,7 @@ struct Actor : TESObjectREFR
     virtual void sub_AD();
     virtual void sub_AE();
     virtual void sub_AF();
-    virtual void sub_B0();
+    virtual void PotentiallyFixRagdollState();
     virtual void sub_B1();
     virtual void sub_B2();
     virtual void sub_B3();
@@ -99,7 +99,7 @@ struct Actor : TESObjectREFR
     virtual void sub_DB();
     virtual void sub_DC();
     virtual void sub_DD();
-    virtual void sub_DE();
+    virtual void InitiateGetUpPackage();
     virtual void PutCreatedPackage(struct TESPackage*, bool = false, bool = true, bool = true); // 14069BBF0
     virtual void UpdateAlpha();
     virtual void sub_E1();
@@ -241,6 +241,9 @@ struct Actor : TESObjectREFR
     void Reset() noexcept;
     void Kill() noexcept;
     void RestoreRemoteLife() noexcept;
+    bool ApplyReplicaBleedout(bool down) noexcept;
+    bool SetNativeLifeState(uint32_t state) noexcept;
+    bool IsInRagdollState() const noexcept;
     void Respawn() noexcept;
     void PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2) noexcept;
     void DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept;

@@ -27,6 +27,9 @@ struct Movement
     Rotator2_NetQuantize Rotation{};
     AnimationVariables Variables{};
     float Direction{};
+    // Native combat observation: unknown, idle, fighting a player, other combat.
+    uint8_t CombatMode{};
+    bool BleedingOut{};
     bool HasLookAt{};
     Vector3_NetQuantize LookOffset{}; // From the head to the look-at target
 };

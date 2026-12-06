@@ -5,7 +5,7 @@ using TiltedPhoques::Serialization;
 
 bool Movement::operator==(const Movement& acRhs) const noexcept
 {
-    return OwnershipEpoch == acRhs.OwnershipEpoch && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
+    return OwnershipEpoch == acRhs.OwnershipEpoch && CombatMode == acRhs.CombatMode && BleedingOut == acRhs.BleedingOut && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
 }
 
 bool Movement::operator!=(const Movement& acRhs) const noexcept
@@ -23,6 +23,8 @@ void Movement::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
     Variables.GenerateDiff(AnimationVariables{}, aWriter);
     aWriter.WriteBits(*reinterpret_cast<const uint32_t*>(&Direction), 32);
 
+    aWriter.WriteBits(CombatMode,2);
+    Serialization::WriteBool(aWriter,BleedingOut);
     Serialization::WriteBool(aWriter, HasLookAt);
     if (HasLookAt)
         LookOffset.Serialize(aWriter);
@@ -44,6 +46,9 @@ void Movement::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
     uint32_t tmp32 = tmp & 0xFFFFFFFF;
     Direction = *reinterpret_cast<float*>(&tmp32);
 
+    aReader.ReadBits(tmp,2);
+    CombatMode=static_cast<uint8_t>(tmp&3);
+    BleedingOut=Serialization::ReadBool(aReader);
     HasLookAt = Serialization::ReadBool(aReader);
     LookOffset = glm::vec3{};
     if (HasLookAt)
