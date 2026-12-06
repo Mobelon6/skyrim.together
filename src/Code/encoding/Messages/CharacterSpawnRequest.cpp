@@ -23,6 +23,7 @@ void CharacterSpawnRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
     Serialization::WriteBool(aWriter, IsWeaponDrawn);
     Serialization::WriteBool(aWriter, IsPlayerSummon);
     LeveledNpcPickId.Serialize(aWriter);
+    Serialization::WriteVarInt(aWriter,LeveledGeneration);
 }
 
 void CharacterSpawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -61,4 +62,6 @@ void CharacterSpawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     IsWeaponDrawn = Serialization::ReadBool(aReader);
     IsPlayerSummon = Serialization::ReadBool(aReader);
     LeveledNpcPickId.Deserialize(aReader);
+    const auto generation=Serialization::ReadVarInt(aReader);
+    LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
 }

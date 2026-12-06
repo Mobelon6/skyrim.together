@@ -94,6 +94,7 @@ struct CharacterService
     void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
 
     void ProcessNewEntity(entt::entity aEntity) const noexcept;
+    void ObserveNativeReset(uint32_t formId) noexcept;
     void UpdatePendingActorValues(const NotifyActorValueChanges&) noexcept;
     void UpdatePendingDeathState(const NotifyDeathStateChange&) noexcept;
 
@@ -111,6 +112,7 @@ private:
     void ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept;
     void ProcessLeveledConforms() noexcept;
     void FinishLeveledConform(uint32_t formId, bool failed) const noexcept;
+    void RememberLeveledGeneration(uint32_t formId,uint32_t generation) const noexcept;
 
     void RunLocalUpdates() const noexcept;
     void RunRemoteUpdates() noexcept;
@@ -153,6 +155,9 @@ private:
     // Only the existing native rebuild operation; one fixed deadline per attempt.
     struct PendingLeveledConform { uint32_t Pick{}; std::chrono::steady_clock::time_point Deadline{}; bool Cancelling{}; };
     mutable std::map<uint32_t, PendingLeveledConform> m_pendingLeveledConforms{};
+    // Native reset evidence for previously seen placed encounters, scoped to this connection.
+    struct SeenLeveled { uint32_t Generation{}; bool Reset{},AttemptedWhileLocal{}; };
+    mutable std::map<uint32_t,SeenLeveled> m_seenLeveled;
 
     entt::scoped_connection m_referenceAddedConnection;
     entt::scoped_connection m_referenceRemovedConnection;

@@ -24,7 +24,7 @@ struct NotifyOwnershipTransfer final : ServerMessage
     {
         return ServerId == achRhs.ServerId && OwnerPlayerId == achRhs.OwnerPlayerId &&
             OwnershipEpoch == achRhs.OwnershipEpoch && CurrentActorData == achRhs.CurrentActorData &&
-            LeveledNpcPickId == achRhs.LeveledNpcPickId && FactionsContent == achRhs.FactionsContent &&
+            LeveledNpcPickId == achRhs.LeveledNpcPickId && LeveledGeneration == achRhs.LeveledGeneration && FactionsContent == achRhs.FactionsContent &&
             FinalPosition == achRhs.FinalPosition && GetOpcode() == achRhs.GetOpcode();
     }
 
@@ -40,6 +40,7 @@ struct NotifyOwnershipTransfer final : ServerMessage
     uint32_t OwnershipEpoch{};
     ActorData CurrentActorData{};
     GameId LeveledNpcPickId{};
+    uint32_t LeveledGeneration{};
     Factions FactionsContent{};
     std::optional<HandoffLocation> FinalPosition;
 };

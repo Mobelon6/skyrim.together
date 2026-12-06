@@ -39,6 +39,8 @@ struct RunnerService
     bool SuspendWorld() noexcept {return m_epoch.Suspend();}
     bool ResumeWorld() noexcept {return m_epoch.Resume();}
     void InvalidateWorld() noexcept {m_epoch.Invalidate();}
+    uint64_t WorldTicket() const noexcept {return m_epoch.Ticket();}
+    bool AllowsWorldTicket(uint64_t ticket) const noexcept {return m_epoch.Allows(ticket);}
 
 private:
     entt::dispatcher& m_dispatcher;

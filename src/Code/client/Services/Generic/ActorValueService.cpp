@@ -117,8 +117,7 @@ void ActorValueService::BroadcastActorValues() noexcept
         auto* pForm = TESForm::GetById(formIdComponent.Id);
         auto* pActor = Cast<Actor>(pForm);
 
-        if (!pActor)
-            continue;
+        if (!pActor || pActor->GetExtension()->IsRemote()) continue;
 
         auto& localComponent = view.get<LocalComponent>(entity);
         auto& actorValuesComponent = view.get<ActorValuesComponent>(entity);
@@ -195,6 +194,7 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     if (const auto* pLocal = m_world.try_get<LocalComponent>(*hitteeIt))
     {
         Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.HitteeId));
+        if (pActor && pActor->GetExtension()->IsRemote()) return; // native rebuild of a newly assigned simulator
         if (pActor && pActor->GetExtension() && !pActor->GetExtension()->IsPlayer())
         {
             PublishNpcLife(*pActor,pLocal->Id,pLocal->OwnershipEpoch);
@@ -295,8 +295,7 @@ void ActorValueService::RunDeathStateUpdates() noexcept
     {
         const auto& formIdComponent = localView.get<FormIdComponent>(entity);
         Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
-            continue;
+        if (!pActor || pActor->GetExtension()->IsRemote()) continue;
 
         auto& localComponent = localView.get<LocalComponent>(entity);
 

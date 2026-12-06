@@ -370,11 +370,14 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
     m_replicaRequests.clear();
+    m_seenLeveled.clear();
     if (acDisconnectedEvent.WorldReplaced)
     {
         m_pendingLeveledConforms.clear();
         return; // World clears ECS tracking, never the replacement world's native actors
     }
+    while (!m_pendingLeveledConforms.empty())
+        FinishLeveledConform(m_pendingLeveledConforms.begin()->first,true);
     auto remoteView = m_world.view<RemoteComponent>();
     for (auto entity : remoteView)
     {
@@ -390,9 +393,6 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     }
 
     m_world.clear<WaitingForAssignmentComponent, LocalComponent, RemoteComponent>();
-
-    while (!m_pendingLeveledConforms.empty())
-        FinishLeveledConform(m_pendingLeveledConforms.begin()->first,true);
 }
 
 void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessage) noexcept
@@ -457,6 +457,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         return;
     }
 
+    RememberLeveledGeneration(pActor->formID,acMessage.LeveledGeneration);
     // TODO: how could this possibly trigger?
     // it's kinda interfering with my WaitingFor3D code
     if (acMessage.PlayerId != 0)
@@ -495,7 +496,13 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         auto& localComponent = m_world.emplace_or_replace<LocalComponent>(cEntity, acMessage.ServerId, acMessage.OwnershipEpoch);
         localComponent.IsDead = acMessage.IsDead;
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
-        pActor->GetExtension()->SetRemote(false);
+        if (!pActor->IsTemporary() && acMessage.LeveledGeneration)
+            ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
+        const bool rebuilding=m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end();
+        // A reactivated encounter can receive the earlier pick rather than
+        // an echo of its new local roll. Use the same native bounded rebuild.
+        pActor->GetExtension()->SetRemote(rebuilding);
+        if (rebuilding) return;
 
         // The hooks can't send inventory changes without a LocalComponent, so anything that changed while the request was
         // in flight (e.g. the outfit being equipped as the actor loads) is missing on the server. Send the whole inventory.
@@ -538,6 +545,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             spawn.WorldSpaceId=acMessage.WorldSpaceId;
             spawn.Position=acMessage.Position;
             spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+            spawn.LeveledGeneration=acMessage.LeveledGeneration;
             spawn.FactionsContent=pActor->GetFactions();
             spawn.InitialActorValues=acMessage.AllActorValues;
             spawn.InventoryContent=acMessage.CurrentInventory;
@@ -586,6 +594,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     {
         auto& remoteComponent = remoteView.get<RemoteComponent>(*remoteItor);
         if (acMessage.OwnershipEpoch < remoteComponent.OwnershipEpoch) return;
+        if (acMessage.FormId) RememberLeveledGeneration(remoteComponent.CachedRefId,acMessage.LeveledGeneration);
         if (acMessage.OwnershipEpoch == remoteComponent.OwnershipEpoch)
         {
             if (auto* waiting=m_world.try_get<WaitingFor3D>(*remoteItor))
@@ -618,6 +627,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             pWaitingFor3D->SpawnRequest.IsDead = acMessage.IsDead;
             pWaitingFor3D->SpawnRequest.OwnershipEpoch = acMessage.OwnershipEpoch;
             pWaitingFor3D->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+            pWaitingFor3D->SpawnRequest.LeveledGeneration=acMessage.LeveledGeneration;
             if (const auto* form=m_world.try_get<FormIdComponent>(*remoteItor))
                 if (auto* actor=Cast<Actor>(TESForm::GetById(form->Id))) ApplyLeveledNpcPick(actor,acMessage.LeveledNpcPickId);
         }
@@ -760,7 +770,10 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     // Static references arrive with their own locally rolled leveled pick; conform to the owner's.
     if (acMessage.FormId != GameId{})
+    {
+        RememberLeveledGeneration(pActor->formID,acMessage.LeveledGeneration);
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
+    }
 
     m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
 
@@ -973,6 +986,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 spawn.IsDead=acMessage.CurrentActorData.IsDead;
                 spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
                 spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+                spawn.LeveledGeneration=acMessage.LeveledGeneration;
                 spawn.ActionsToReplay={};
                 if (acMessage.FinalPosition)
                 {
@@ -1025,6 +1039,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 spawn.IsDead=acMessage.CurrentActorData.IsDead;
                 spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
                 spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+                spawn.LeveledGeneration=acMessage.LeveledGeneration;
             }
         }
         return;
@@ -1033,7 +1048,11 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     const auto* pFormIdComponent=m_world.try_get<FormIdComponent>(cEntity);
     Actor* pActor=pFormIdComponent?Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)):nullptr;
     if (auto* waiting=m_world.try_get<WaitingFor3D>(cEntity))
+    {
         waiting->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
+        waiting->SpawnRequest.LeveledGeneration=acMessage.LeveledGeneration;
+    }
+    if (pFormIdComponent) RememberLeveledGeneration(pFormIdComponent->Id,acMessage.LeveledGeneration);
 
     if (pActor)
         pActor->GetExtension()->SetRemote(true);
@@ -1122,6 +1141,7 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
             actor->MoveTo(target,location.Position);
         if (actor->GetParentCellEx()!=target || !actor->GetNiNode() || actor->IsStillLoading()) return false;
     }
+    RememberLeveledGeneration(form->Id,grant.LeveledGeneration);
     // Existing STR reconciliation executes while the actor is still remote.
     actor->GetExtension()->SetRemote(true);
     m_world.remove<LocalAnimationComponent,LocalComponent>(*entity);
@@ -1682,6 +1702,8 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     AssignCharacterRequest message{};
 
     message.Cookie = sCookieSeed;
+    if (const auto seen=m_seenLeveled.find(formIdComponent.Id);seen!=m_seenLeveled.end() && seen->second.Reset)
+        message.ResetLeveledGeneration=seen->second.Generation;
 
     if (!m_world.GetModSystem().GetServerModId(formIdComponent.Id, message.ReferenceId))
     {
@@ -1981,6 +2003,30 @@ ActorData CharacterService::BuildActorData(Actor* apActor) const noexcept
     return actorData;
 }
 
+void CharacterService::RememberLeveledGeneration(uint32_t formId,uint32_t generation) const noexcept
+{
+    if (generation && formId && formId!=0x14 && formId<0xff000000)
+    {
+        auto& seen=m_seenLeveled[formId];
+        if (generation>=seen.Generation) seen={generation,false,false};
+    }
+}
+
+void CharacterService::ObserveNativeReset(uint32_t formId) noexcept
+{
+    if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    const auto seen=m_seenLeveled.find(formId);
+    if (seen==m_seenLeveled.end()) return; // absence is not evidence of a shared reset
+    if (auto* actor=Cast<Actor>(TESForm::GetById(formId)))
+    {
+        if (actor->IsDeleted() || actor->GetExtension()->IsRemote() ||
+            actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None) return;
+    }
+    seen->second.Reset=true;
+    seen->second.AttemptedWhileLocal=false;
+    spdlog::info("Native reset observed for placed leveled actor {:X}, life generation {}",formId,seen->second.Generation);
+}
+
 void CharacterService::ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept
 {
     if (!apActor || acPickId == GameId{} || apActor->IsDeleted() ||
@@ -2080,6 +2126,25 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
         }
         break;
     }
+    // When the first simulator re-enters an unloaded encounter, it may
+    // also have needed the same rebuild. Return native AI on every exit.
+    if (actor && !actor->IsDeleted())
+        for (auto entity:m_world.view<LocalComponent,FormIdComponent>())
+        {
+            if (m_world.get<FormIdComponent>(entity).Id!=formId) continue;
+            actor->GetExtension()->SetRemote(false);
+            if (auto* anim=m_world.try_get<LocalAnimationComponent>(entity)) anim->Actions.clear();
+            if (!failed && m_transport.IsOnline() && actor->GetNiNode() && !actor->IsStillLoading())
+            {
+                const auto& local=m_world.get<LocalComponent>(entity);
+                RequestInventorySnapshot request{};
+                request.ServerId=local.Id;
+                request.OwnershipEpoch=local.OwnershipEpoch;
+                request.CurrentInventory=actor->GetActorInventory();
+                m_transport.Send(request);
+            }
+            break;
+        }
     m_pendingLeveledConforms.erase(pending);
     if (failed) spdlog::warn("Cancelled leveled conform: actor {:X}, requested pick {:X}; native enable requested if needed",formId,pick);
 }
@@ -2197,6 +2262,7 @@ void CharacterService::RunLocalUpdates() const noexcept
 
     const auto* pPlayer = PlayerCharacter::Get();
     auto animatedLocalView = m_world.view<LocalComponent, LocalAnimationComponent, FormIdComponent>();
+    Vector<entt::entity> nativeResets;
 
     for (auto entity : animatedLocalView)
     {
@@ -2205,8 +2271,13 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto& formIdComponent = animatedLocalView.get<FormIdComponent>(entity);
 
         auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
+        if (!pActor || m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
+        if (const auto seen=m_seenLeveled.find(formIdComponent.Id);seen!=m_seenLeveled.end() && seen->second.Reset && !seen->second.AttemptedWhileLocal &&
+            pActor->GetNiNode() && !pActor->IsStillLoading() && pActor->parentCell && !pActor->IsDead() && pActor->GetLeveledPick())
+        {
+            nativeResets.push_back(entity);
             continue;
+        }
 
         // Remote clients play actions on the same timeline as movement, by the time playback reaches an action it waits
         // for the snapshot after it anyway, so sending actions along with that snapshot doesn't delay them
@@ -2234,6 +2305,19 @@ void CharacterService::RunLocalUpdates() const noexcept
                 (target && (target==pPlayer || (target->GetExtension() && target->GetExtension()->IsPlayer())))?2:3;
         }
         else movement.CombatMode=1;
+    }
+
+    // For a reset while still managed locally, send the new native snapshot
+    // through ordinary assignment. Stop sending the old entity only once
+    // that request was actually accepted for transmission.
+    for (auto entity:nativeResets)
+    {
+        if (m_world.any_of<WaitingForAssignmentComponent>(entity)) continue;
+        const auto formId=m_world.get<FormIdComponent>(entity).Id;
+        if (auto seen=m_seenLeveled.find(formId);seen!=m_seenLeveled.end()) seen->second.AttemptedWhileLocal=true;
+        RequestServerAssignment(entity);
+        if (m_world.any_of<WaitingForAssignmentComponent>(entity))
+            m_world.remove<LocalAnimationComponent,LocalComponent>(entity);
     }
 
     if (!actionsMessage.Actions.empty())
@@ -2398,6 +2482,7 @@ void CharacterService::RunFactionsUpdates() const noexcept
         auto& localComponent = factionedActors.get<LocalComponent>(entity);
         auto& cacheComponent = factionedActors.get<CacheComponent>(entity);
 
+        if (m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
         const auto* pForm = TESForm::GetById(formIdComponent.Id);
         const auto* pActor = Cast<Actor>(pForm);
         if (!pActor)

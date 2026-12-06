@@ -4,6 +4,9 @@
 #include <Games/Events.h>
 
 #include <Structs/GridCellCoords.h>
+#include <mutex>
+#include <vector>
+#include <utility>
 
 struct World;
 
@@ -19,7 +22,7 @@ struct TESWorldSpace;
  * Responsible for discovering loaded actors, dispatching cell changes,
  * and notifying the rest of the client about newly discovered actors.
  */
-struct DiscoveryService final : BSTEventSink<TESLoadGameEvent>
+struct DiscoveryService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<TESResetEvent>
 {
     DiscoveryService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;
     ~DiscoveryService() noexcept = default;
@@ -63,6 +66,7 @@ protected:
      * TODO(cosideci): this system is incomplete.
      */
     BSTEventResult OnEvent(const TESLoadGameEvent*, const EventDispatcher<TESLoadGameEvent>*) override;
+    BSTEventResult OnEvent(const TESResetEvent*, const EventDispatcher<TESResetEvent>*) override;
 
 private:
     /**
@@ -83,6 +87,8 @@ private:
      */
     void VisitInteriorCell(bool aForceTrigger) noexcept;
 
+    std::mutex m_resetMutex;
+    std::vector<std::pair<uint32_t,uint64_t>> m_nativeResets;
     World& m_world;
     entt::dispatcher& m_dispatcher;
 

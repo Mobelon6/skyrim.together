@@ -7,6 +7,7 @@ void NotifyOwnershipTransfer::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     Serialization::WriteVarInt(aWriter, OwnershipEpoch);
     CurrentActorData.Serialize(aWriter);
     LeveledNpcPickId.Serialize(aWriter);
+    Serialization::WriteVarInt(aWriter,LeveledGeneration);
     FactionsContent.Serialize(aWriter);
     Serialization::WriteBool(aWriter, FinalPosition.has_value());
     if (FinalPosition)
@@ -26,6 +27,8 @@ void NotifyOwnershipTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     CurrentActorData.Deserialize(aReader);
     LeveledNpcPickId.Deserialize(aReader);
+    const auto generation=Serialization::ReadVarInt(aReader);
+    LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
     FactionsContent.Deserialize(aReader);
     if (Serialization::ReadBool(aReader))
     {

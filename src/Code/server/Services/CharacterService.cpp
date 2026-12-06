@@ -41,6 +41,7 @@
 #include <Messages/NotifyActorTeleport.h>
 
 #include <Setting.h>
+#include <LeveledGeneration.h>
 #include <optional>
 namespace
 {
@@ -117,6 +118,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
     if (characterComponent.LeveledNpcPickId)
     {
         apSpawnRequest->LeveledNpcPickId = characterComponent.LeveledNpcPickId.Id;
+        apSpawnRequest->LeveledGeneration=characterComponent.LeveledGeneration;
     }
 
     const auto* pMovementComponent = aRegistry.try_get<MovementComponent>(aEntity);
@@ -141,6 +143,8 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
 void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
 {
     ProcessFactionsChanges();
+    // ESS is authoritative when a new session starts after all players left.
+    if (!m_world.GetPlayerManager().Count()) m_retiredLeveledPicks.clear();
 }
 
 void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCellChangeEvent& acEvent) const noexcept
@@ -227,9 +231,22 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             const bool isOwner = ownerComponent.GetOwner() == acMessage.pPlayer;
             const bool transferToLeader = !isOwner && CanClaimOwnership(acMessage.pPlayer, *itor, ownerComponent.OwnershipEpoch, OwnershipTransferReason::LeaderAssignment);
 
+            // A live instance is never invalidated by a different client's
+            // local reset. Only its present simulator can report that reset.
+            if (isOwner && !characterComponent.IsPlayerSummon() &&
+                CanAcceptLeveledReset(characterComponent.LeveledGeneration,message.ResetLeveledGeneration,
+                    static_cast<bool>(message.LeveledNpcPickId),message.CurrentActorData.IsDead))
+            {
+                const auto next=NextLeveledGeneration(characterComponent.LeveledGeneration);
+                m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(*itor)));
+                m_retiredLeveledPicks[refId.LogFormat()]={message.LeveledNpcPickId,next};
+                CreateCharacter(acMessage);
+                return;
+            }
             if (!characterComponent.LeveledNpcPickId && message.LeveledNpcPickId != GameId{})
             {
                 characterComponent.LeveledNpcPickId = FormIdComponent(message.LeveledNpcPickId);
+                if (!characterComponent.IsPlayerSummon()) characterComponent.LeveledGeneration=1;
                 spdlog::debug(
                     "Stored previously unknown leveled NPC pick {:x}:{:x} for FormId {:x}:{:x}",
                     message.LeveledNpcPickId.ModId,
@@ -345,6 +362,13 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     if (it == view.end())
         return;
 
+    // Native unload is not a native reset. Keep only the first selected
+    // pick and its life generation after the final simulator leaves.
+    const auto* form=m_world.try_get<FormIdComponent>(*it);
+    const auto* character=m_world.try_get<CharacterComponent>(*it);
+    if (form && character && character->LeveledNpcPickId && character->LeveledGeneration &&
+        !character->IsPlayer() && !character->IsPlayerSummon())
+        m_retiredLeveledPicks[form->Id.LogFormat()]={character->LeveledNpcPickId.Id,character->LeveledGeneration};
     GameServer::Get()->GetWorld().GetScriptService().HandleCharacterDestoy(*it);
 
     NotifyRemoveCharacter response;
@@ -396,6 +420,7 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
         notify.CurrentActorData = BuildActorData(cEntity);
         notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
+        notify.LeveledGeneration=view.get<CharacterComponent>(*it).LeveledGeneration;
         notify.FactionsContent = view.get<CharacterComponent>(*it).FactionsContent;
         acMessage.pPlayer->Send(notify);
         return;
@@ -760,9 +785,21 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.ChangeFlags = message.ChangeFlags;
     characterComponent.SaveBuffer = std::move(message.AppearanceBuffer);
     characterComponent.BaseId = FormIdComponent(message.FormId);
-    // Client-authoritative like BaseId; worst case a forged id changes which NPC identity renders.
-    if (message.LeveledNpcPickId != GameId{})
-        characterComponent.LeveledNpcPickId = FormIdComponent(message.LeveledNpcPickId);
+    GameId selectedPick=message.LeveledNpcPickId;
+    if (!isCustom && !message.IsPlayerSummon)
+    {
+        if (const auto retired=m_retiredLeveledPicks.find(gameId.LogFormat()); retired!=m_retiredLeveledPicks.end())
+        {
+            characterComponent.LeveledGeneration=retired->second.Generation;
+            if (CanAcceptLeveledReset(retired->second.Generation,message.ResetLeveledGeneration,
+                static_cast<bool>(selectedPick),message.CurrentActorData.IsDead))
+                characterComponent.LeveledGeneration=NextLeveledGeneration(retired->second.Generation);
+            else selectedPick=retired->second.Pick;
+            m_retiredLeveledPicks.erase(retired);
+        }
+        else if (selectedPick) characterComponent.LeveledGeneration=1;
+    }
+    if (selectedPick) characterComponent.LeveledNpcPickId=FormIdComponent(selectedPick);
 
     if (characterComponent.LeveledNpcPickId)
         spdlog::debug("Stored leveled NPC pick {:x}:{:x} for FormId {:x}:{:x}", message.LeveledNpcPickId.ModId, message.LeveledNpcPickId.BaseId, gameId.ModId, gameId.BaseId);
@@ -833,6 +870,7 @@ void CharacterService::PopulateAssignmentResponse(const entt::entity aEntity, As
         aResponse.IsDead = pCharacterComponent->IsDead();
         aResponse.IsWeaponDrawn = pCharacterComponent->IsWeaponDrawn();
         aResponse.LeveledNpcPickId = pCharacterComponent->LeveledNpcPickId.Id;
+        aResponse.LeveledGeneration=pCharacterComponent->LeveledGeneration;
 
         if (pCharacterComponent->LeveledNpcPickId)
         {
@@ -964,6 +1002,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     notify.OwnershipEpoch = newEpoch;
     notify.CurrentActorData = BuildActorData(aEntity);
     notify.LeveledNpcPickId = character.LeveledNpcPickId.Id;
+    notify.LeveledGeneration=character.LeveledGeneration;
     notify.FactionsContent = character.FactionsContent;
     if (leaving && !character.IsPlayer() && !character.IsPlayerSummon() && (location.Cell || location.WorldSpaceId))
         if (const auto* movement = m_world.try_get<MovementComponent>(aEntity))

@@ -56,6 +56,9 @@ DiscoveryService::DiscoveryService(World& aWorld, entt::dispatcher& aDispatcher)
     m_connectedConnection = m_dispatcher.sink<ConnectedEvent>().connect<&DiscoveryService::OnConnected>(this);
 
     EventDispatcherManager::Get()->loadGameEvent.RegisterSink(this);
+#ifdef TP_SKYRIM_1_6_1170
+    EventDispatcherManager::Get()->resetEvent.RegisterSink(this);
+#endif
 }
 
 void DiscoveryService::VisitCell(bool aForceTrigger) noexcept
@@ -273,6 +276,14 @@ void DiscoveryService::VisitForms() noexcept
 void DiscoveryService::OnUpdate(const PreUpdateEvent& acUpdateEvent) noexcept
 {
     TP_UNUSED(acUpdateEvent);
+    // Drain before discovery may transmit a new assignment for the actor.
+    std::vector<std::pair<uint32_t,uint64_t>> resets;
+    {
+        std::lock_guard lock(m_resetMutex);
+        resets.swap(m_nativeResets);
+    }
+    for (const auto& [form,ticket]:resets)
+        if (m_world.GetRunner().AllowsWorldTicket(ticket)) m_world.GetCharacterService().ObserveNativeReset(form);
 
     VisitCell();
     VisitForms();
@@ -299,8 +310,24 @@ BSTEventResult DiscoveryService::OnEvent(const TESLoadGameEvent*, const EventDis
     return BSTEventResult::kOk;
 }
 
+BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventDispatcher<TESResetEvent>*)
+{
+    const auto ticket=m_world.GetRunner().WorldTicket();
+    const auto* ref=event?event->Object:nullptr;
+    if (!ref || ref->formType!=FormType::Character || ref->formID==0x14 || ref->formID>=0xff000000 ||
+        m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;
+    std::lock_guard lock(m_resetMutex);
+    if (!m_world.IsLoadingSave() && m_world.GetRunner().AllowsWorldTicket(ticket))
+        m_nativeResets.emplace_back(ref->formID,ticket);
+    return BSTEventResult::kOk;
+}
+
 void DiscoveryService::ResetWorldTracking() noexcept
 {
+    {
+        std::lock_guard lock(m_resetMutex);
+        m_nativeResets.clear();
+    }
     m_forms.clear();
     ResetCachedCellData();
     m_interiorCellId=0;

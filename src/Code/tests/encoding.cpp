@@ -1,9 +1,12 @@
+#include <Messages/AssignCharacterResponse.h>
+#include <Messages/AssignCharacterRequest.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
 #include <TiltedCore/Serialization.hpp>
 
 #include <optional>
+#include <LeveledGeneration.h>
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -748,4 +751,72 @@ TEST_CASE("STM native combat observation and in-place recovery", "[encoding.stm.
         received.DeserializeRaw(reader);
         REQUIRE(sent==received);
     }
+}
+
+TEST_CASE("STM AssignCharacterRequest native leveled life generation", "[encoding.stm.npc]")
+{
+    AssignCharacterRequest sent{},received{};
+    sent.ResetLeveledGeneration=19;
+    sent.LeveledNpcPickId=GameId(2,0x1234);
+    Buffer buff(16384);
+    Buffer::Writer writer(&buff);
+    sent.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    received.DeserializeRaw(reader);
+    REQUIRE(received.ResetLeveledGeneration==19);
+    REQUIRE(received.LeveledNpcPickId==sent.LeveledNpcPickId);
+}
+
+TEST_CASE("STM AssignCharacterResponse native leveled life generation", "[encoding.stm.npc]")
+{
+    AssignCharacterResponse sent{},received{};
+    sent.LeveledGeneration=19;
+    sent.LeveledNpcPickId=GameId(2,0x1234);
+    Buffer buff(16384);
+    Buffer::Writer writer(&buff);
+    sent.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    received.DeserializeRaw(reader);
+    REQUIRE(received.LeveledGeneration==19);
+    REQUIRE(received.LeveledNpcPickId==sent.LeveledNpcPickId);
+}
+
+TEST_CASE("STM CharacterSpawnRequest native leveled life generation", "[encoding.stm.npc]")
+{
+    CharacterSpawnRequest sent{},received{};
+    sent.LeveledGeneration=19;
+    sent.LeveledNpcPickId=GameId(2,0x1234);
+    Buffer buff(16384);
+    Buffer::Writer writer(&buff);
+    sent.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    received.DeserializeRaw(reader);
+    REQUIRE(received.LeveledGeneration==19);
+    REQUIRE(received.LeveledNpcPickId==sent.LeveledNpcPickId);
+}
+
+TEST_CASE("STM NotifyOwnershipTransfer native leveled life generation", "[encoding.stm.npc]")
+{
+    NotifyOwnershipTransfer sent{},received{};
+    sent.LeveledGeneration=19;
+    sent.LeveledNpcPickId=GameId(2,0x1234);
+    Buffer buff(16384);
+    Buffer::Writer writer(&buff);
+    sent.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    received.DeserializeRaw(reader);
+    REQUIRE(received.LeveledGeneration==19);
+    REQUIRE(received.LeveledNpcPickId==sent.LeveledNpcPickId);
+}
+
+TEST_CASE("STM placed encounter reset is generation scoped", "[encoding.stm.npc]")
+{
+    REQUIRE(CanAcceptLeveledReset(7,7,true,false));
+    const auto next=NextLeveledGeneration(7);
+    REQUIRE(next==8);
+    REQUIRE_FALSE(CanAcceptLeveledReset(next,7,true,false));
+    REQUIRE_FALSE(CanAcceptLeveledReset(0,0,true,false));
+    REQUIRE_FALSE(CanAcceptLeveledReset(7,7,false,false));
+    REQUIRE_FALSE(CanAcceptLeveledReset(7,7,true,true));
+    REQUIRE(NextLeveledGeneration(0xffffffffu)==1);
 }
