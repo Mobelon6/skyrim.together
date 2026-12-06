@@ -9,6 +9,8 @@ dns=section(connect,"    bool Client::Connect(const std::string&","    bool Clie
 close=section(connect,"    void Client::Close()","    void Client::Update()")
 status=section(connect,"    void Client::OnSteamNetConnectionStatusChanged(","    void Client::HandleMessage(")
 disconnect=section(transport,"void TransportService::OnDisconnected(","void TransportService::OnUpdate()")
+server=Path(sys.argv[2],"Code/server/GameServer.cpp").read_text()
+initialize=section(server,"void GameServer::Initialize()","void GameServer::Kill()")
 harness=r"""
 #include <string>
 #include <atomic>
@@ -71,6 +73,30 @@ struct Overlay{int calls{};void ExecuteAsync(const char*){++calls;}};
 struct OverlayService{Overlay overlay;Overlay* GetOverlayApp(){return &overlay;}};
 struct World {Runner runner;OverlayService ui;Runner& GetRunner(){return runner;}OverlayService& GetOverlayService(){return ui;}};
 namespace spdlog {template<class... T>void warn(const char*,T...){}}
+namespace CampaignAccess {
+ bool storageOk=true;
+ int storageCalls{};
+ bool InitializeStorage(){++storageCalls;return storageOk;}
+}
+constexpr const char* kCalendarSyncWarning="calendar";
+struct ScriptService {
+ int calls{};
+ void Initialize(int&){++calls;}
+};
+struct ServerWorld {
+ ScriptService scripts;
+ ScriptService& GetScriptService(){return scripts;}
+};
+struct GameServer {
+ bool mopoOk=true,bSyncPlayerCalendar=false;
+ int binds{},kills{},resources{};
+ int* m_pResources=&resources;
+ ServerWorld world; ServerWorld* m_pWorld=&world;
+ bool CheckMoPo(){return mopoOk;}
+ void Kill(){++kills;}
+ void BindServerCommands(){++binds;}
+ void Initialize();
+};
 struct TransportService {
  using EDisconnectReason=Client::EDisconnectReason;
  static constexpr auto kAborted=Client::kAborted;
@@ -110,11 +136,22 @@ int main(){
  assert(t.m_spatialEpoch.Value()==0 && t.m_publishedSpatialEpoch.load()==0);
  assert(t.m_dispatcher.game==1&&t.m_dispatcher.errors==1);
  t.OnDisconnected(Client::kAborted);assert(t.m_dispatcher.game==1);
+ // Exercise the real server startup body with deterministic storage outcomes.
+ GameServer healthy;
+ healthy.Initialize();
+ assert(CampaignAccess::storageCalls==1&&healthy.binds==1&&healthy.world.scripts.calls==1&&!healthy.kills);
+ CampaignAccess::storageOk=false;
+ GameServer unavailable;
+ unavailable.Initialize();
+ assert(CampaignAccess::storageCalls==2&&unavailable.binds==1&&unavailable.world.scripts.calls==1&&!unavailable.kills);
+ GameServer rejected;rejected.mopoOk=false;
+ rejected.Initialize();
+ assert(CampaignAccess::storageCalls==2&&!rejected.binds&&!rejected.world.scripts.calls);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
-    src=Path(tmp,"test.cpp");src.write_text(harness+dns+close+status+disconnect+main)
+    src=Path(tmp,"test.cpp");src.write_text(harness+dns+close+status+disconnect+initialize+main)
     exe=Path(tmp,"test")
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(Path(sys.argv[2],"Code/common").resolve()),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print("PASS cancelled DNS completion, duplicate request, submission failure, stale connection status and unauthenticated disconnect")
+print("PASS cancelled DNS completion, duplicate request, submission failure, stale connection status, unauthenticated disconnect and nonfatal campaign storage startup")

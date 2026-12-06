@@ -229,12 +229,10 @@ void GameServer::Initialize()
     if (!CheckMoPo())
         return;
 
-    // Create the root at startup, even before the first player registers.
+    // History storage is auxiliary. Preserve STR server startup when it
+    // cannot be initialized; admission/recovery must handle this separately.
     if (!CampaignAccess::InitializeStorage())
-    {
-        Kill();
-        return;
-    }
+        spdlog::warn("STM campaign storage unavailable; server startup continues");
 
     if (bSyncPlayerCalendar)
         spdlog::warn(kCalendarSyncWarning);
