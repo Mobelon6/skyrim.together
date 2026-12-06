@@ -62,6 +62,7 @@ struct CharacterService
     TP_NOCOPYMOVE(CharacterService);
 
     static void DeleteTempActor(const uint32_t aFormId) noexcept;
+    static bool IsNativeBrawlOpponent(uint32_t formId) noexcept;
 
     bool RequestOwnership(uint32_t aFormId, uint32_t aServerId, entt::entity aEntity) const noexcept;
 
@@ -115,6 +116,7 @@ private:
     void RememberLeveledGeneration(uint32_t formId,uint32_t generation) const noexcept;
 
     void RunLocalUpdates() const noexcept;
+    void RunNativeBrawlUpdates() noexcept;
     void RunRemoteUpdates() noexcept;
     void RunFactionsUpdates() const noexcept;
     void RunSpawnUpdates() const noexcept;
@@ -135,6 +137,7 @@ private:
     mutable std::map<uint32_t, PendingGrant> m_pendingOwnershipGrants;
     mutable std::map<uint32_t,uint64_t> m_replicaRequests;
     float m_cachedExperience = 0.f;
+    uint32_t m_brawlClaimId{},m_brawlClaimEpoch{};
 
     // TODO: revamp this, read the local anim var like vampire lord?
     struct WeaponDrawData

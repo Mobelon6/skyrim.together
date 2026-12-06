@@ -829,7 +829,8 @@ void Actor::Kill() noexcept
     const auto* extension=GetExtension();
     const auto* npc=Cast<TESNPC>(baseForm);
     // Replication must not turn a native essential actor's bleedout into death.
-    if (!extension || extension->IsPlayer() || IsEssential() || (npc && npc->actorData.IsEssential())) return;
+    if (!extension || extension->IsPlayer() || IsEssential() || (npc && npc->actorData.IsEssential()) ||
+        CharacterService::IsNativeBrawlOpponent(formID)) return;
 
     // TODO: these args are kind of bogus of course
     KillImpl(nullptr, 100.f, true, true);
@@ -1036,6 +1037,17 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
     }
     if (apHitter && apHitter->GetExtension()->IsLocalPlayer())
     {
+        const bool nativeBrawl=CharacterService::IsNativeBrawlOpponent(apThis->formID);
+        // A projected lethal hit on a remote copy cannot determine its death.
+        // The current simulator applies the hit; the native brawl participant
+        // gets the actual engine defeat after the normal ownership handoff.
+        if (wouldKill || nativeBrawl)
+        {
+            if (std::isfinite(realDamage) && realDamage>0.f)
+                World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,-realDamage,false,
+                    nativeBrawl || apThis->IsEssential() || apThis->actorState.IsBleedingOut()));
+            return false;
+        }
         const bool result=TiltedPhoques::ThisCall(RealDamageActor,apThis,aDamage,apHitter,aKillMove);
         const float after=apThis->GetActorValue(ActorValueInfo::kHealth);
         const bool keepAlive=apThis->actorState.IsBleedingOut() || apThis->IsEssential() || (!result && after>0.f);

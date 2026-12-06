@@ -41,7 +41,7 @@
 #include <Messages/NotifyActorTeleport.h>
 
 #include <Setting.h>
-#include <LeveledGeneration.h>
+#include "../../common/LeveledGeneration.h"
 #include <optional>
 namespace
 {
@@ -388,6 +388,7 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
 
     if (message.ExpectedOwnershipEpoch==RequestOwnershipClaim::ReplicaOnly)
     {
+        if (message.NativeBrawl) return;
         const auto* owner=m_world.try_get<OwnerComponent>(cEntity);
         const auto* character=m_world.try_get<CharacterComponent>(cEntity);
         const auto* location=m_world.try_get<CellIdComponent>(cEntity);
@@ -400,7 +401,8 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         return;
     }
 
-    if (!CanClaimOwnership(acMessage.pPlayer, cEntity, message.ExpectedOwnershipEpoch, OwnershipTransferReason::LeaderClaim))
+    const auto reason=message.NativeBrawl?OwnershipTransferReason::NativeBrawl:OwnershipTransferReason::LeaderClaim;
+    if (!CanClaimOwnership(acMessage.pPlayer, cEntity, message.ExpectedOwnershipEpoch, reason))
     {
         // A claim from an older epoch means the leader missed a transfer and would keep claiming with it.
         // Send it the current owner so it catches up and can claim again.
@@ -426,7 +428,7 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         return;
     }
 
-    TransferOwnership(acMessage.pPlayer, cEntity, OwnershipTransferReason::LeaderClaim);
+    TransferOwnership(acMessage.pPlayer, cEntity, reason);
 }
 
 void CharacterService::OnCharacterSpawned(const CharacterSpawnedEvent& acEvent) const noexcept
@@ -466,7 +468,7 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         auto& cellIdComponent = view.get<CellIdComponent>(*itor);
         const auto& characterComponent = view.get<CharacterComponent>(*itor);
 
-        const auto& owner = m_world.get<OwnerComponent>(*itor);
+        auto& owner = m_world.get<OwnerComponent>(*itor);
         if (!owner.IsCurrentOwner(acMessage.pPlayer, movement.OwnershipEpoch))
             continue;
 
@@ -489,6 +491,9 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
         const auto previousLocation = cellIdComponent;
         if (!historical)
         {
+            // No separate lock timeout: the current simulator's latest
+            // native state ends the priority as soon as the brawl stops.
+            owner.NativeBrawl=movement.NativeBrawl && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
             movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
             movementComponent.LastMovementTick = message.Tick;
             movementComponent.Tick = message.Tick;
@@ -905,6 +910,8 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
         return "party leader assignment";
     case OwnershipTransferReason::LeaderClaim:
         return "party leader claim";
+    case OwnershipTransferReason::NativeBrawl:
+        return "native brawl participant";
     case OwnershipTransferReason::Mount:
         return "mounting";
     case OwnershipTransferReason::Relinquish:
@@ -948,15 +955,18 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     if (!pCurrentOwner || pCurrentOwner == apPlayer)
         return reject("the player already owns the actor");
 
-    if (characterComponent.IsMount() || characterComponent.IsPlayer())
+    if (characterComponent.IsMount() || characterComponent.IsPlayer() || characterComponent.IsPlayerSummon())
         return reject("the actor cannot be claimed");
+    if (ownerComponent.NativeBrawl)
+        return reject("the current simulator is the active native brawl participant");
 
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
         return reject("the actor is out of range");
 
     auto& partyService = m_world.GetPartyService();
-    if (!partyService.IsPlayerInParty(apPlayer) || !partyService.IsPlayerLeader(apPlayer))
-        return reject("the player is not the party leader");
+    if (!partyService.IsPlayerInParty(apPlayer) ||
+        (aReason!=OwnershipTransferReason::NativeBrawl && !partyService.IsPlayerLeader(apPlayer)))
+        return reject("the player is not the party leader or native brawl participant");
 
     PartyService::Party* const pParty = partyService.GetPlayerParty(apPlayer);
     if (!pParty || std::find(pParty->Members.begin(), pParty->Members.end(), pCurrentOwner) == pParty->Members.end())
@@ -983,7 +993,8 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     const auto& character = view.get<CharacterComponent>(*it);
     const auto& location = view.get<CellIdComponent>(*it);
-    const bool leaving = aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable;
+    const bool leaving = aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable ||
+        aReason == OwnershipTransferReason::NativeBrawl;
     if (leaving && !character.IsPlayer())
     {
         CharacterSpawnRequest snapshot{};
@@ -1015,6 +1026,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
+    ownerComponent.NativeBrawl=aReason==OwnershipTransferReason::NativeBrawl;
     if (auto* animation = m_world.try_get<AnimationComponent>(aEntity))
         animation->ActionsReplayCache.Clear();
     if (aResetInvalidOwners)

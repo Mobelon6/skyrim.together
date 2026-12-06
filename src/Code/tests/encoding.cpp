@@ -1,12 +1,10 @@
-#include <Messages/AssignCharacterResponse.h>
-#include <Messages/AssignCharacterRequest.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
 #include <TiltedCore/Serialization.hpp>
 
 #include <optional>
-#include <LeveledGeneration.h>
+#include "../common/LeveledGeneration.h"
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -17,8 +15,11 @@
 #include <catch2/catch.hpp>
 
 #include <Messages/ClientMessageFactory.h>
+#include <Messages/AssignCharacterRequest.h>
+#include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifyOwnershipTransfer.h>
+#include <Messages/RequestOwnershipClaim.h>
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NewPackageRequest.h>
 #include <Messages/NotifyRemoveCharacter.h>
@@ -733,6 +734,7 @@ TEST_CASE("STM native combat observation and in-place recovery", "[encoding.stm.
         sent.OwnershipEpoch=17;
         sent.CombatMode=2;
         sent.BleedingOut=true;
+        sent.NativeBrawl=true;
         Buffer buff(4096);
         Buffer::Writer writer(&buff);
         sent.Serialize(writer);
@@ -819,4 +821,18 @@ TEST_CASE("STM placed encounter reset is generation scoped", "[encoding.stm.npc]
     REQUIRE_FALSE(CanAcceptLeveledReset(7,7,false,false));
     REQUIRE_FALSE(CanAcceptLeveledReset(7,7,true,true));
     REQUIRE(NextLeveledGeneration(0xffffffffu)==1);
+}
+
+TEST_CASE("STM native brawl claim reuses ownership epoch", "[encoding.stm.npc]")
+{
+    RequestOwnershipClaim sent{},received{};
+    sent.ServerId=42;
+    sent.ExpectedOwnershipEpoch=11;
+    sent.NativeBrawl=true;
+    Buffer buff(256);
+    Buffer::Writer writer(&buff);
+    sent.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    received.DeserializeRaw(reader);
+    REQUIRE(sent==received);
 }

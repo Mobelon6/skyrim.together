@@ -46,6 +46,7 @@ protected:
     {
         LeaderAssignment,
         LeaderClaim,
+        NativeBrawl,
         Mount,
         Relinquish,
         OwnerUnavailable

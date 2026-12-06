@@ -30,6 +30,7 @@ struct Movement
     // Native combat observation: unknown, idle, fighting a player, other combat.
     uint8_t CombatMode{};
     bool BleedingOut{};
+    bool NativeBrawl{};
     bool HasLookAt{};
     Vector3_NetQuantize LookOffset{}; // From the head to the look-at target
 };

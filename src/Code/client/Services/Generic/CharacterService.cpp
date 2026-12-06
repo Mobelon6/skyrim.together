@@ -71,12 +71,49 @@
 #include <Messages/NotifyDeathStateChange.h>
 #include <Forms/ActorValueInfo.h>
 #include <cmath>
+#include <atomic>
+#include <string_view>
 
 #include <World.h>
 #include <Games/TES.h>
 
 namespace
 {
+std::atomic_uint32_t s_nativeBrawlOpponent{};
+
+// Native alias layout already verified by the donor for 1.6.1170. Resolve
+// the actual running quest's Opponent alias, not a catalog of brawl NPCs.
+struct NativeBrawlAlias
+{
+    virtual ~NativeBrawlAlias()=default;
+    virtual bool Load(void*)=0;
+    virtual void InitItem(TESForm*)=0;
+    virtual const BSFixedString& QType() const=0;
+    BSFixedString Name;
+    TESQuest* Owner;
+    uint32_t Id,Flags;
+    uint16_t FillType,Pad22;
+    uint32_t Pad24;
+};
+static_assert(sizeof(NativeBrawlAlias)==0x28);
+static_assert(offsetof(NativeBrawlAlias,Id)==0x18);
+Actor* ResolveNativeBrawlOpponent() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* quest=Cast<TESQuest>(TESForm::GetById(0x47AE6)); // DGIntimidateQuest
+    if (!quest || quest->IsStopped() || !quest->aliases.data || quest->aliases.length>quest->aliases.capacity || quest->aliases.length>128) return nullptr;
+    for (auto* raw:quest->aliases)
+    {
+        const auto* alias=static_cast<NativeBrawlAlias*>(raw);
+        const auto* name=alias && alias->Owner==quest?alias->Name.AsAscii():nullptr;
+        if (!name || _stricmp(name,"Opponent")!=0) continue;
+        const auto* type=alias->QType().AsAscii();
+        if (type && std::string_view(type)=="Ref") return Cast<Actor>(quest->GetAliasedRef(alias->Id));
+    }
+#endif
+    return nullptr;
+}
+
 // Only resolve cells the engine has already attached in the player's world.
 TESObjectCELL* ReplicaCell(World& world,const GameId& id,const GameId& space,const glm::vec3& position) noexcept
 {
@@ -331,6 +368,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     if (!m_transport.IsOnline()) return;
     RunSpawnUpdates();
+    RunNativeBrawlUpdates();
     RunPendingOwnershipGrants();
     RunLocalUpdates();
     RunFactionsUpdates();
@@ -366,6 +404,8 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) noexcept
 {
     m_cachedExperience=0.f;
+    s_nativeBrawlOpponent.store(0,std::memory_order_release);
+    m_brawlClaimId=m_brawlClaimEpoch=0;
     m_weaponDrawUpdates.clear();
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
@@ -2235,6 +2275,39 @@ void CharacterService::ProcessLeveledConforms() noexcept
     }
 }
 
+bool CharacterService::IsNativeBrawlOpponent(uint32_t formId) noexcept
+{
+    return formId && s_nativeBrawlOpponent.load(std::memory_order_acquire)==formId;
+}
+
+void CharacterService::RunNativeBrawlUpdates() noexcept
+{
+    auto* opponent=ResolveNativeBrawlOpponent();
+    const uint32_t form=opponent?opponent->formID:0;
+    if (s_nativeBrawlOpponent.exchange(form,std::memory_order_acq_rel)!=form)
+        m_brawlClaimId=m_brawlClaimEpoch=0;
+    if (!opponent || opponent->IsDeleted() || opponent->IsDead() || opponent->IsDisabled() ||
+        !opponent->GetNiNode() || opponent->IsStillLoading() || !m_world.GetPartyService().IsInParty()) return;
+    for (auto entity:m_world.view<FormIdComponent,RemoteComponent>())
+    {
+        if (m_world.get<FormIdComponent>(entity).Id!=form) continue;
+        const auto& remote=m_world.get<RemoteComponent>(entity);
+        if (!remote.OwnershipEpoch || remote.FailedLeveledPick ||
+            m_world.any_of<WaitingFor3D>(entity) || m_pendingLeveledConforms.count(form)) return;
+        if (remote.Id==m_brawlClaimId && remote.OwnershipEpoch==m_brawlClaimEpoch) return;
+        // One claim per native encounter/owner generation. Never continually
+        // compete with the other participant or with an unavailable grant.
+        m_brawlClaimId=remote.Id;
+        m_brawlClaimEpoch=remote.OwnershipEpoch;
+        RequestOwnershipClaim request{};
+        request.ServerId=remote.Id;
+        request.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
+        request.NativeBrawl=true;
+        m_transport.Send(request);
+        return;
+    }
+}
+
 void CharacterService::RunLocalUpdates() const noexcept
 {
     // Remote clients show actors about one snapshot interval late, so players, mounts and actors in combat get every snapshot
@@ -2296,6 +2369,7 @@ void CharacterService::RunLocalUpdates() const noexcept
         movement.OwnershipEpoch = localComponent.OwnershipEpoch;
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
         movement.BleedingOut=pActor->actorState.IsBleedingOut();
+        movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
         if (pActor==pPlayer)
             movement.CombatMode=pActor->IsInCombat()&&!movement.BleedingOut?2:1;
         else if (!pActor->IsDead())

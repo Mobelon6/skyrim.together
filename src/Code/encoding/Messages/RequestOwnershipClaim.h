@@ -17,8 +17,9 @@ struct RequestOwnershipClaim final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const RequestOwnershipClaim& achRhs) const noexcept { return ServerId == achRhs.ServerId && ExpectedOwnershipEpoch == achRhs.ExpectedOwnershipEpoch && GetOpcode() == achRhs.GetOpcode(); }
+    bool operator==(const RequestOwnershipClaim& achRhs) const noexcept { return ServerId == achRhs.ServerId && ExpectedOwnershipEpoch == achRhs.ExpectedOwnershipEpoch && NativeBrawl == achRhs.NativeBrawl && GetOpcode() == achRhs.GetOpcode(); }
 
     uint32_t ServerId{};
     uint32_t ExpectedOwnershipEpoch{};
+    bool NativeBrawl{};
 };

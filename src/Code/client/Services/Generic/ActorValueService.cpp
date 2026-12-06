@@ -355,7 +355,8 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         PublishNpcLife(*actor,acMessage.Id,acMessage.OwnershipEpoch);
         return;
     }
-    const bool keepAlive=acMessage.KeepAlive || actor->IsEssential() || actor->actorState.IsBleedingOut();
+    const bool keepAlive=acMessage.KeepAlive || actor->IsEssential() || actor->actorState.IsBleedingOut() ||
+        CharacterService::IsNativeBrawlOpponent(actor->formID);
     if (keepAlive)
         next=std::max(std::min(current,1.f),next);
     actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,next);
