@@ -1207,6 +1207,14 @@ int main(){
     assert(!leases.Acquire(d,202,now));
     d=c;d.Alias=4;assert(!leases.Acquire(d,202,now));
     assert(leases.Acquire(c,202,now+std::chrono::seconds(31)));
+    LiveOriginals live;
+    assert(live.Reserve(c,101,now)&&live.Reserved(c,101,now));
+    assert(!live.Find(c)&&!live.Reserved(c,202,now));
+    assert(!live.Hold(c,202,now)&&live.Hold(c,101,now));
+    assert(live.Find(c)->Holder==101&&!live.Reserve(c,202,now+std::chrono::seconds(60)));
+    assert(!live.Hold(d,202,now)&&!live.Consume(c,202));
+    assert(live.Consume(c,101)&&live.Consume(c,101));
+    assert(!live.Hold(c,101,now)&&!live.Reserve(c,101,now));
     TurnInLeases turnIns;
     assert(turnIns.Acquire(c,101,1,7,now));
     assert(turnIns.Acquire(c,101,1,7,now));
@@ -4389,3 +4397,101 @@ int main(){
 assert 'NotifyQuestUpdate::DeliveryKind::LocalOnly:NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;' in physical_server
 assert 'notify.Delivery=NotifyQuestUpdate::DeliveryKind::Live;' in physical_server
 print('PASS live quest delivery is separate from historical offers; actual script-free receiver and local barrier guards',flush=True)
+
+
+# Compile the production direct permit and observed inventory result. The
+# native quest run reader is substituted; campaign journal and claims are real.
+quest_server='server/Services/QuestService.cpp'
+direct_claim=(extract(quest_server,'bool CanRecordQuestPickup(', '// A player who has independently accepted')
+    +extract(quest_server,'static QuestPickupPermit::TurnInLeases sharedTurnIns;', 'static void OpenLiveRewardStage(')
+    +extract(quest_server,'bool CampaignAccess::RecordQuestItemChange(', 'QuestService::QuestService('))
+run('direct quest permits and real inventory evidence without a history flush',headers+'''
+#include <QuestPickupPermit.h>
+#include <CampaignReplication.h>
+#include <fstream>
+#include <filesystem>
+struct GameId {uint32_t Value{};explicit operator bool()const{return Value!=0;}uint32_t LogFormat()const{return Value;}};
+struct QuestRun {uint32_t Generation=1;bool Stopped{},CompletedRunOnce{},Started=true;std::vector<uint16_t> OrderedStages;};
+bool RestoreQuestRun(const CampaignJournal::Journal& j,const std::string&,QuestRun& r){assert(j.Ready());r=QuestRun{};return true;}
+struct ModsComponent {
+ std::map<std::string,int> standard{{"Skyrim.esm",1}},lite;
+ const auto& GetStandardMods()const{return standard;}
+ const auto& GetLiteMods()const{return lite;}
+};
+struct Player{uint32_t Id;uint64_t Character;uint32_t GetId()const{return Id;}};
+struct World{
+ ModsComponent mods;std::set<uint32_t> members{1,2};
+ World& ctx(){return *this;}template<class T> T& at(){return mods;}
+ World& GetPartyService(){return *this;}
+ World* GetPlayerParty(Player* p){return members.contains(p->Id)?this:nullptr;}
+};
+std::string QuestKey(World&,GameId id){return id?TradeProperties::FormKey{"skyrim.esm",id.Value}.Encode():std::string{};}
+struct RequestInventoryChanges{
+ GameId QuestId{},QuestRef{};uint32_t QuestAlias{};bool Drop{},QuestInitialEvidence{};
+ struct Entry{GameId BaseId{};int32_t Count{};bool IsQuestItem{};} Item;
+};
+namespace CampaignAccess{
+ CampaignReplication::Link link;
+ auto& Authority(){return link;}uint64_t Character(const Player& p){return p.Character;}
+ bool ReserveQuestPickup(World&,Player&,std::string_view,uint64_t) noexcept;
+ bool RecordQuestItemChange(World&,Player&,const RequestInventoryChanges&,bool=true) noexcept;
+}
+namespace spdlog{template<class...T>void warn(T&&...){}template<class...T>void error(T&&...){}}
+'''+direct_claim+'''
+int main(){
+ namespace C=CampaignAccess;namespace P=QuestPickupPermit;
+ World w;Player a{1,101},b{2,202},outside{3,303};
+ auto msg=[](uint32_t reference,uint32_t alias,int32_t count){
+    RequestInventoryChanges m{};m.QuestId={0x123};m.QuestRef={reference};m.QuestAlias=alias;
+    m.Item={{0x789},count,true};m.QuestInitialEvidence=count==1;return m;
+ };
+ auto key=[&](uint32_t reference,uint32_t alias){
+    return P::Claim{QuestKey(w,{0x123}),QuestKey(w,{reference}),QuestKey(w,{0x789}),alias};
+ };
+ assert(C::link.OpenLiveOnly(42));
+ auto c=key(0x456,3);auto m=msg(0x456,3,1);
+ assert(!C::ReserveQuestPickup(w,outside,c.Encode(),1));
+ assert(C::ReserveQuestPickup(w,a,c.Encode(),1));
+ assert(!C::ReserveQuestPickup(w,b,c.Encode(),2));
+ assert(!C::RecordQuestItemChange(w,b,m));
+ assert(!C::RecordQuestItemChange(w,a,m,false)); // no replay into live facts
+ assert(!liveQuestOriginals.Find(c));
+ assert(C::RecordQuestItemChange(w,a,m));
+ assert(C::RecordQuestItemChange(w,a,m)&&!C::ReserveQuestPickup(w,b,c.Encode(),3));
+ assert(!C::ReserveQuestPickup(w,b,"turnin "+c.Encode(),4));
+ assert(C::ReserveQuestPickup(w,a,"turnin "+c.Encode(),5));
+ assert(!C::RecordQuestItemChange(w,b,msg(0x456,3,-1)));
+ assert(C::RecordQuestItemChange(w,a,msg(0x456,3,-1)));
+ assert(!C::ReserveQuestPickup(w,a,"turnin "+c.Encode(),6));
+ assert(!C::ReserveQuestPickup(w,b,c.Encode(),7));
+ // A surviving exact native holder may turn in an old item without a
+ // journal acquisition; it is only a present-session claim.
+ auto old=key(0x457,4);
+ assert(C::ReserveQuestPickup(w,b,"turnin "+old.Encode(),8));
+ assert(C::RecordQuestItemChange(w,b,msg(0x457,4,-1)));
+ assert(!C::link.Journal.Ready());
+ // Healthy history: stop disk publication, but continue the accepted live
+ // permit and native observation. The durable head is never fabricated.
+ namespace fs=std::filesystem;
+ const auto root=fs::temp_directory_path()/("stm-direct-claim-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+ C::link=CampaignReplication::Link{};assert(C::link.OpenAutomatic(root,true,43,true));
+ auto& journal=C::link.Journal;
+ const auto genesis=journal.DurableCurrent();
+ const auto blocked=root/"43"/"authority"/"43"/"2.tsv";
+ {std::ofstream out(blocked);out<<"conflict";}
+ assert(C::ReserveQuestPickup(w,a,c.Encode(),9));
+ assert(C::RecordQuestItemChange(w,a,m));
+ assert(journal.Current().Revision==1&&journal.DurableCurrent()==genesis);
+ assert(!C::ReserveQuestPickup(w,b,c.Encode(),10));
+ assert(C::ReserveQuestPickup(w,a,"turnin "+c.Encode(),11));
+ assert(C::RecordQuestItemChange(w,a,msg(0x456,3,-1)));
+ assert(journal.Current().Revision==2&&journal.DurableCurrent()==genesis);
+ assert(!C::ReserveQuestPickup(w,a,"turnin "+c.Encode(),12));
+ fs::remove(blocked);
+ assert(journal.FlushPending()&&journal.DurableCurrent()==journal.Current());
+ assert(P::Acknowledged(journal.Operations(),{c,-1,false},101));
+ C::link=CampaignReplication::Link{};
+ fs::remove_all(root);
+}
+''',['-I'+str(code/'common'),'-pthread',str(code/'common/CampaignReplication.cpp'),
+     str(code/'common/CampaignJournal.cpp'),str(code/'common/QuestJournalDisk.cpp')])

@@ -65,3 +65,21 @@ assert "reply.State=CampaignReplication::Status::LiveOnly;" in server
 assert "reply.State==CampaignReplication::Status::LiveOnly" in client
 assert "STM server history suspended; live session continues" in client
 print("PASS durable rows, retries, competing writers, gaps, automatic campaign routing and nonblocking witness publication")
+
+# Verify the actual direct action path precedes the replication/admission
+# branch and is not polled or interpreted as a journal row.
+reserve=quest[quest.index("bool CampaignAccess::ReserveQuestPickup("):quest.index("static void OpenLiveRewardStage(")]
+assert "FlushPending()" not in reserve
+assert "liveQuestOriginals.Reserve(" in reserve
+assert "liveQuestOriginals.Hold(" in reserve
+assert server.index("if (!p.PickupClaim.empty())")<server.index("const bool admitted=CampaignAccess::Admit(")
+assert "Status::PickupDecision" in server
+poll=client[client.index("void QuestService::PollCampaign("):client.index("void QuestService::OnCampaignRecord(")]
+assert "request.PickupClaim" not in poll
+assert "SendLiveQuestClaim(world,deferredQuestPickup->Claim.Encode()" in client
+assert 'SendLiveQuestClaim(world,"turnin "+deferredQuestTurnIn->Claim.Encode()' in client
+receive=client[client.index("void QuestService::OnCampaignRecord("):]
+assert receive.index("Status::PickupDecision")<receive.index("campaignLink.State()!=CampaignReplication::Link::Mode::Ready")
+assert "FindNativeTurnIn(" in client and "FindSpentQuestStack(*player,base,evidence.QuestId,evidence.QuestRef,evidence.QuestAlias)" in client
+assert "pending.Epoch!=dragonLoadEpoch.load" in client and "pickup.Epoch!=dragonLoadEpoch.load" in client
+print("PASS direct native pickup and physical-holder turn-in separate from history replication")

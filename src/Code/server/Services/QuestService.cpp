@@ -295,6 +295,15 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
 }
 
 static QuestPickupPermit::TurnInLeases sharedTurnIns;
+static QuestPickupPermit::LiveOriginals liveQuestOriginals;
+static uint64_t liveQuestCampaign{};
+static void RefreshLiveQuestOriginals(uint64_t campaign)
+{
+    if (liveQuestCampaign==campaign) return;
+    liveQuestCampaign=campaign;
+    liveQuestOriginals={};
+    sharedTurnIns={};
+}
 
 bool CampaignAccess::ReserveQuestPickup(World& world,Player& player,std::string_view value,uint64_t nonce) noexcept
 {
@@ -302,10 +311,11 @@ bool CampaignAccess::ReserveQuestPickup(World& world,Player& player,std::string_
     {
         auto& authority=Authority();
         const auto character=Character(player);
-        if (!character||authority.State()!=CampaignReplication::Link::Mode::Ready||
+        if (!character||!authority.Automatic()||!nonce||
             !world.GetPartyService().GetPlayerParty(&player)) return false;
-        // Never authorize a protected item operation against an unflushed live prefix.
-        if(!authority.Journal.FlushPending()) return false;
+        RefreshLiveQuestOriginals(authority.Campaign);
+        // Current native evidence and the existing short exclusive lease
+        // coordinate this action. History is optional evidence, not a flush gate.
         const bool turnIn=value.starts_with("turnin ");
         if (turnIn) value.remove_prefix(7);
         const auto claim=QuestPickupPermit::Decode(std::string(value));
@@ -325,16 +335,26 @@ bool CampaignAccess::ReserveQuestPickup(World& world,Player& player,std::string_
                 }
             if (!found) return false;
         }
-        QuestRun run;
-        if (!RestoreQuestRun(authority.Journal,claim->Quest,run)||!CanRecordQuestPickup(run,true,1)) return false;
+        const auto now=QuestPickupPermit::Leases::Clock::now();
+        if (authority.Journal.Ready())
+        {
+            QuestRun run;
+            if (RestoreQuestRun(authority.Journal,claim->Quest,run)&&!CanRecordQuestPickup(run,true,1)) return false;
+        }
+        const bool historicallyTaken=authority.Journal.Ready()&&
+            QuestPickupPermit::AlreadyTaken(authority.Journal.Operations(),*claim);
         if (turnIn)
         {
-            if (!QuestPickupPermit::HasAvailableHolder(authority.Journal.Operations(),*claim,character)) return false;
-            return sharedTurnIns.Acquire(*claim,character,player.GetId(),nonce,QuestPickupPermit::Leases::Clock::now());
+            // The requester has just revalidated the exact alias-bearing
+            // native stack. An existing original/consumption is binding;
+            // otherwise this is only a live holder observation, not an
+            // invented historical acquisition.
+            if (historicallyTaken&&!QuestPickupPermit::HasAvailableHolder(authority.Journal.Operations(),*claim,character)) return false;
+            return liveQuestOriginals.Hold(*claim,character,now)&&
+                sharedTurnIns.Acquire(*claim,character,player.GetId(),nonce,now);
         }
-        if (QuestPickupPermit::AlreadyTaken(authority.Journal.Operations(),*claim)) return false;
-        static QuestPickupPermit::Leases leases;
-        return leases.Acquire(*claim,character,QuestPickupPermit::Leases::Clock::now());
+        if (historicallyTaken) return false;
+        return liveQuestOriginals.Reserve(*claim,character,now);
     }
     catch (...) {return false;}
 }
@@ -498,18 +518,21 @@ void CampaignAccess::ReplayQuestReceipt(World& world,Player& player,std::string_
         message.Item.Count=receipt->Count;
         message.Item.IsQuestItem=true;
         message.QuestInitialEvidence=receipt->Initial;
-        RecordQuestItemChange(world,player,message);
+        // A recovered receipt is evidence for history, not a fresh native
+        // observation in the current connection.
+        RecordQuestItemChange(world,player,message,false);
     }
     catch (...) {spdlog::warn("STM quest receipt replay failed");}
 }
 
-bool CampaignAccess::RecordQuestItemChange(World& world,Player& player,const RequestInventoryChanges& message) noexcept
+bool CampaignAccess::RecordQuestItemChange(World& world,Player& player,const RequestInventoryChanges& message,bool liveObservation) noexcept
 {
     try
     {
         auto& authority=Authority();
-        if (authority.State()!=CampaignReplication::Link::Mode::Ready||
+        if (!authority.Automatic()||
             !world.GetPartyService().GetPlayerParty(&player)) return false;
+        RefreshLiveQuestOriginals(authority.Campaign);
         const auto character=Character(player);
         if (!character||!message.QuestId||!message.QuestRef||!message.Item.IsQuestItem||
             (message.Item.Count<=0&&message.Item.Count!=-1)||message.Drop) return false;
@@ -517,10 +540,48 @@ bool CampaignAccess::RecordQuestItemChange(World& world,Player& player,const Req
         const auto reference=QuestKey(world,message.QuestRef);
         const auto item=QuestKey(world,message.Item.BaseId);
         if (key.empty()||reference.empty()||item.empty()) return false;
-        QuestRun run;
-        if (!RestoreQuestRun(authority.Journal,key,run)||run.Generation!=1) return false;
         const bool consumed=message.Item.Count<0;
         if (!consumed&&message.Item.Count!=1) return false;
+        const QuestPickupPermit::Claim claim{key,reference,item,message.QuestAlias};
+        const auto now=QuestPickupPermit::Leases::Clock::now();
+        const bool taken=authority.Journal.Ready()&&QuestPickupPermit::AlreadyTaken(authority.Journal.Operations(),claim);
+        const bool historicalHolder=taken&&QuestPickupPermit::HasAvailableHolder(authority.Journal.Operations(),claim,character);
+        // Do not infer a new owner from an old conflicting prefix. Confirm
+        // only actual native observations from the authenticated owner.
+        if (taken&&!historicalHolder)
+        {
+            // An acknowledged replay of a previously spent native receipt
+            // is harmless, but cannot create or authorize another original.
+            if (authority.State()==CampaignReplication::Link::Mode::Ready&&
+                QuestPickupPermit::Acknowledged(authority.Journal.Operations(),
+                    {claim,message.Item.Count,message.QuestInitialEvidence&&message.Item.Count==1},character)) return true;
+            return false;
+        }
+        if (liveObservation)
+        {
+            bool observed=false;
+            if (consumed)
+            {
+                if (historicalHolder&&!liveQuestOriginals.Find(claim))
+                    liveQuestOriginals.Hold(claim,character,now);
+                observed=liveQuestOriginals.Consume(claim,character);
+            }
+            else if (message.QuestInitialEvidence||historicalHolder||liveQuestOriginals.Reserved(claim,character,now))
+                observed=liveQuestOriginals.Hold(claim,character,now);
+            if (!observed) return false;
+        }
+        else
+        {
+            if (authority.State()!=CampaignReplication::Link::Mode::Ready) return false;
+            if (const auto* live=liveQuestOriginals.Find(claim))
+                if (live->Holder!=character||live->Object.Encode()!=claim.Encode()||
+                    (live->Consumed&&!consumed))
+                    return QuestPickupPermit::Acknowledged(authority.Journal.Operations(),
+                        {claim,message.Item.Count,message.QuestInitialEvidence&&message.Item.Count==1},character);
+        }
+        if (authority.State()!=CampaignReplication::Link::Mode::Ready) return liveObservation;
+        QuestRun run;
+        if (!RestoreQuestRun(authority.Journal,key,run)||run.Generation!=1) return liveObservation;
         const auto prefix=key+" "+std::to_string(run.Generation)+" "+std::to_string(message.QuestAlias)+" ";
         const auto payload=prefix+reference+" "+item+" "+
             std::to_string(consumed?1:message.Item.Count)+" "+std::to_string(character);
@@ -529,24 +590,30 @@ bool CampaignAccess::RecordQuestItemChange(World& world,Player& player,const Req
         if (decision==QuestItemDecision::Record && !consumed &&
             (!CanRecordQuestPickup(run,message.QuestInitialEvidence,message.Item.Count)||
              QuestPickupPermit::AlreadyTaken(authority.Journal.Operations(),
-                 {key,reference,item,message.QuestAlias}))) return false;
+                 {key,reference,item,message.QuestAlias}))) return liveObservation;
         // A later pickup is never a new shared item. Record only an actual
         // displayed RunOnce quest pickup, not an ambiguous background alias.
-        if (decision==QuestItemDecision::Copy && !message.QuestInitialEvidence) return false;
+        // A newly observed different holder is never another shared original.
+        // Old copy records remain readable, but new copies are not recorded.
+        if (decision==QuestItemDecision::Copy) return liveObservation;
         if (decision==QuestItemDecision::Reject)
         {
-            spdlog::warn("Unmatched quest item change for {:X}, alias {}",message.QuestId.LogFormat(),message.QuestAlias);
-            return false;
+            spdlog::warn("Unmatched quest item history for {:X}, alias {}",message.QuestId.LogFormat(),message.QuestAlias);
+            return liveObservation;
         }
         const auto head=authority.Journal.Current();
         const char* kind=decision==QuestItemDecision::Copy?"quest-copy-v1":
             decision==QuestItemDecision::ConsumeCopy?"quest-consumed-v2":
             consumed?"quest-consumed-v1":"quest-pickup-v1";
-        if (authority.Journal.Append(head,{std::string("quest-item-")+std::to_string(head.Revision+1),
-            kind,payload})!=CampaignJournal::Result::Committed)
+        const auto stored=authority.Journal.AppendDeferred(head,{std::string("quest-item-")+std::to_string(head.Revision+1),
+            kind,payload});
+        if (stored!=CampaignJournal::Result::Accepted&&stored!=CampaignJournal::Result::Duplicate)
         {
-            spdlog::error("STM could not persist quest item change");
-            return false;
+            // Native action already happened. Never block its live result or
+            // expose a fictitious later durable prefix.
+            authority.Fail();
+            spdlog::warn("STM could not retain quest item history; live original retained");
+            return liveObservation;
         }
         return true;
     }

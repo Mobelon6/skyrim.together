@@ -43,6 +43,8 @@ int main(int argc,char** argv)
     auto stopped=r;stopped.State=Status::LiveOnly;
     assert(Receive(g,p,stopped)==Result::StorageError&&g.Current()==p.Base);
     stopped.Nonce++;assert(Receive(g,p,stopped)==Result::Conflict);
+    auto decision=r;decision.State=Status::PickupDecision;
+    assert(Receive(g,p,decision)==Result::Invalid&&g.Current()==p.Base);
     p.Base.Tag++;assert(Serve(h,71,"profile",p).State==Status::Conflict);
     p.Base=g.Current();p.Profile="wrong";assert(Serve(h,71,"profile",p).State==Status::Unavailable);
     p.Profile="profile";p.Campaign=72;assert(Serve(h,71,"profile",p).State==Status::Unavailable);

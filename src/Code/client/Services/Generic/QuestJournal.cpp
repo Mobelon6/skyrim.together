@@ -713,7 +713,8 @@ struct DeferredQuestPickup
 {
     QuestPickupPermit::Claim Claim;
     uint32_t Form{},QuestForm{},Instance{},Cell{};
-    uint64_t Character{},Nonce{};
+    uint64_t Character{},Nonce{},Epoch{};
+    uint32_t Connection{};
     uint8_t Unk{};
     char DefaultProcessing{};
     std::chrono::steady_clock::time_point Deadline{};
@@ -1103,6 +1104,27 @@ void SendQuestReceipt(const CampaignIdentity::Stamp& stamp,RequestCampaignPull& 
     // Do not let one unresolved receipt prevent retry of other actual events.
     std::rotate(pendingQuestReceipts.begin(),pendingQuestReceipts.begin()+1,pendingQuestReceipts.end());
 }
+// The current authenticated identity is available even when history is
+// missing and a fresh ESS does not yet have a durable stamp.
+std::optional<CampaignIdentity::Stamp> LiveQuestIdentity(World& world)
+{
+    if (!CampaignAccess::Automatic()||!world.GetTransport().IsOnline()||
+        !world.GetPartyService().IsInParty()||world.IsLoadingSave()||
+        !SaveWorldReady()||!authRequested.Campaign||!authRequested.Character) return {};
+    return authRequested;
+}
+bool SendLiveQuestClaim(World& world,std::string claim,uint64_t& requestNonce)
+{
+    const auto stamp=LiveQuestIdentity(world);
+    const auto credential=ActiveCredential();
+    if (!stamp||!credential||claim.empty()) return false;
+    RequestCampaignPull request{};
+    request.Campaign=stamp->Campaign;request.Character=stamp->Character;
+    request.Profile=campaignLink.Profile.c_str();request.Credential=credential->Secret.c_str();
+    if (!++nonce) ++nonce;
+    requestNonce=nonce;request.Nonce=requestNonce;request.PickupClaim=claim.c_str();
+    return world.GetTransport().Send(request);
+}
 std::optional<DeferredQuestPickup> DescribeQuestPickup(World& world,TESObjectREFR* ref)
 {
     if (!ref||!ref->baseForm||ref->IsTemporary()||ref->IsDisabled()||ref->IsDeleted()||!ref->GetNiNode()) return {};
@@ -1123,13 +1145,15 @@ std::optional<DeferredQuestPickup> DescribeQuestPickup(World& world,TESObjectREF
     for (const auto& entry:player->objectives)
         if (entry.instance&&entry.instance->quest==quest) {objective=true;break;}
     if (!objective) return {};
-    const auto identity=CampaignAccess::Current(world);
+    const auto identity=LiveQuestIdentity(world);
     if (!identity) return {};
     DeferredQuestPickup result;
     result.Claim={StablePickupKey(questId),StablePickupKey(ref->formID),StablePickupKey(ref->baseForm->formID),evidence.QuestAlias};
     if (!result.Claim.Valid()) return {};
     result.Form=ref->formID;result.QuestForm=questId;result.Instance=quest->currentInstanceID;
-    result.Cell=cell->formID;result.Character=identity->Save.Character;
+    result.Cell=cell->formID;result.Character=identity->Character;
+    result.Epoch=dragonLoadEpoch.load(std::memory_order_acquire);
+    result.Connection=world.GetTransport().GetLocalPlayerId();
     return result;
 }
 void ResolveQuestPickup(World& world,uint64_t nonce,bool permitted,uint64_t character)
@@ -1139,9 +1163,12 @@ void ResolveQuestPickup(World& world,uint64_t nonce,bool permitted,uint64_t char
     if (!permitted)
     {
         spdlog::info("STM quest pickup refused: already acquired or reserved");
+        Utils::ShowHudMessage("Общий квестовый предмет уже подобран или занят.");
         return;
     }
-    if (pickup.Character!=character||pickup.Deadline<=std::chrono::steady_clock::now()||
+    if (pickup.Character!=character||pickup.Epoch!=dragonLoadEpoch.load(std::memory_order_acquire)||
+        pickup.Connection!=world.GetTransport().GetLocalPlayerId()||
+        pickup.Deadline<=std::chrono::steady_clock::now()||
         !world.GetPartyService().IsInParty()||world.IsLoadingSave()||!SaveWorldReady()) return;
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(pickup.Form));
     auto current=DescribeQuestPickup(world,ref);
@@ -1503,6 +1530,8 @@ struct DeferredQuestTurnIn
     uint32_t QuestForm{},BaseForm{},Npc{},Info{},Instance{};
     uint64_t Campaign{},Character{},Nonce{};
     std::chrono::steady_clock::time_point Deadline{};
+    uint64_t Epoch{};
+    uint32_t Connection{};
 };
 std::optional<DeferredQuestTurnIn> deferredQuestTurnIn;
 thread_local bool questDialogueThread{};
@@ -1521,6 +1550,48 @@ std::optional<QuestPickup> FindSharedTurnIn(uint32_t questId,uint32_t baseId)
             match=item;
         }
     return match;
+}
+// If history has no usable record, derive the candidate from the exact
+// native inventory stack and assigned reference. Do not grant a copy,
+// synthesize an alias, or infer ownership from a base form alone.
+std::optional<QuestPickup> FindNativeTurnIn(World& world,uint32_t questId,uint32_t baseId,uint64_t character)
+{
+    auto* player=PlayerCharacter::Get();
+    auto* quest=Cast<TESQuest>(TESForm::GetById(questId));
+    auto* base=Cast<TESBoundObject>(TESForm::GetById(baseId));
+    if (!character||!player||!quest||!base||player->GetItemCountInInventory(base)!=1||
+        quest->IsStopped()||!(quest->flags&TESQuest::RunOnce)||
+        (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))) return {};
+    const auto* changes=player->GetContainerChanges();
+    if (!changes||!changes->entries) return {};
+    std::optional<QuestPickup> found;
+    for (auto* entry:*changes->entries)
+    {
+        if (!entry||entry->form!=base||entry->count<=0||!entry->dataList) continue;
+        for (auto* extra:*entry->dataList)
+        {
+            if (!extra) continue;
+            InventoryChangeEvent evidence(player->formID,Inventory::Entry{});
+            CaptureQuestItem(extra,nullptr,base,evidence);
+            if (!evidence.QuestId||!evidence.QuestRef||
+                world.GetModSystem().GetGameId(evidence.QuestId)!=questId) continue;
+            const auto ref=world.GetModSystem().GetGameId(evidence.QuestRef);
+            const auto* assigned=quest->GetAliasedRef(evidence.QuestAlias);
+            if (!assigned||assigned->formID!=ref||assigned->baseForm!=base) continue;
+            if (found||!FindSpentQuestStack(*player,base,evidence.QuestId,evidence.QuestRef,evidence.QuestAlias)) return {};
+            QuestPickup item{StablePickupKey(questId),StablePickupKey(ref),StablePickupKey(baseId),
+                1,evidence.QuestAlias,1,character,false,{}};
+            if (!QuestPickupPermit::Claim{item.Quest,item.Reference,item.Item,item.Alias}.Valid()) return {};
+            found=std::move(item);
+        }
+    }
+    return found;
+}
+std::optional<QuestPickup> FindLiveTurnIn(World& world,uint32_t questId,uint32_t baseId,uint64_t character)
+{
+    if (CampaignAccess::Mode()==CampaignReplication::Link::Mode::Ready)
+        if (auto known=FindSharedTurnIn(questId,baseId)) return known;
+    return FindNativeTurnIn(world,questId,baseId,character);
 }
 bool CanUseSharedTurnIn(World& world,const QuestPickup& item,uint32_t questId,uint32_t baseId,uint64_t character)
 {
@@ -1548,10 +1619,12 @@ void ResolveQuestTurnIn(World& world,uint64_t nonce,bool permitted,uint64_t char
     if (!permitted)
     {Utils::ShowHudMessage("Общий предмет уже сдан или сдача занята.");return;}
     if (pending.Character!=character||pending.Campaign!=campaignLink.Campaign||
+        pending.Epoch!=dragonLoadEpoch.load(std::memory_order_acquire)||
+        pending.Connection!=world.GetTransport().GetLocalPlayerId()||
         pending.Deadline<=std::chrono::steady_clock::now()||
         !world.GetPartyService().IsInParty()||world.IsLoadingSave()||!SaveWorldReady()) return;
     auto* quest=Cast<TESQuest>(TESForm::GetById(pending.QuestForm));
-    const auto item=FindSharedTurnIn(pending.QuestForm,pending.BaseForm);
+    const auto item=FindLiveTurnIn(world,pending.QuestForm,pending.BaseForm,character);
     if (!quest||quest->currentInstanceID!=pending.Instance||!item||item->Consumed||
         QuestPickupPermit::Claim{item->Quest,item->Reference,item->Item,item->Alias}.Encode()!=pending.Claim.Encode()||
         !CanUseSharedTurnIn(world,*item,pending.QuestForm,pending.BaseForm,character)) return;
@@ -2054,22 +2127,27 @@ bool DeferSharedQuestTurnIn(uint32_t questId,uint32_t baseId,uint32_t npc,uint32
         auto& world=World::Get();
         if (!questDialogueThread||!world.GetTransport().IsOnline()||!world.GetPartyService().IsInParty()||
             world.IsLoadingSave()||!SaveWorldReady()) return false;
-        const auto identity=CampaignAccess::Current(world);
+        const auto identity=LiveQuestIdentity(world);
         if (!identity) return false;
         auto* quest=Cast<TESQuest>(TESForm::GetById(questId));
         if (!quest||!(quest->flags&TESQuest::RunOnce)||QuestService::IsNonSyncableQuest(quest)) return false;
-        const auto item=FindSharedTurnIn(questId,baseId);
+        const auto item=FindLiveTurnIn(world,questId,baseId,identity->Character);
         if (!item) return false; // unrelated, personal or ambiguous native condition
         if (item->Consumed)
         {Utils::ShowHudMessage("Общий квестовый предмет уже сдан.");return true;}
-        const auto character=identity->Save.Character;
+        const auto character=identity->Character;
         if (!CanUseSharedTurnIn(world,*item,questId,baseId,character))
         {Utils::ShowHudMessage("Не подтверждён исходный квестовый предмет.");return true;}
         const auto now=std::chrono::steady_clock::now();
         if (deferredQuestTurnIn&&deferredQuestTurnIn->Deadline>now) return true;
         deferredQuestTurnIn=DeferredQuestTurnIn{{item->Quest,item->Reference,item->Item,item->Alias},
-            questId,baseId,npc,info,quest->currentInstanceID,identity->Save.Campaign,character,0,now+std::chrono::seconds(8)};
-        nextPull={};
+            questId,baseId,npc,info,quest->currentInstanceID,identity->Campaign,character,0,now+std::chrono::seconds(8),
+            dragonLoadEpoch.load(std::memory_order_acquire),world.GetTransport().GetLocalPlayerId()};
+        if (!SendLiveQuestClaim(world,"turnin "+deferredQuestTurnIn->Claim.Encode(),deferredQuestTurnIn->Nonce))
+        {
+            deferredQuestTurnIn.reset();
+            Utils::ShowHudMessage("Не удалось связаться с сервером. Повторите сдачу.");
+        }
         return true;
     }
     catch (...) {return false;}
@@ -2087,7 +2165,12 @@ bool DeferSharedQuestPickup(TESObjectREFR* ref,uint8_t unk,char processing) noex
         const auto now=std::chrono::steady_clock::now();
         if (deferredQuestPickup&&deferredQuestPickup->Deadline>now) return true;
         pickup->Unk=unk;pickup->DefaultProcessing=processing;pickup->Deadline=now+std::chrono::seconds(4);
-        deferredQuestPickup=std::move(*pickup);nextPull={};
+        deferredQuestPickup=std::move(*pickup);
+        if (!SendLiveQuestClaim(world,deferredQuestPickup->Claim.Encode(),deferredQuestPickup->Nonce))
+        {
+            deferredQuestPickup.reset();
+            Utils::ShowHudMessage("Не удалось связаться с сервером. Повторите подбор.");
+        }
         return true;
     }
     catch (...) {return false;}
@@ -2100,6 +2183,11 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
     // The live reward route is independent of nextPull, pending and Ready.
     try {PumpLiveKeywordRewards(m_world);}
     catch (...) {spdlog::warn("STM live reward update failed");}
+    const auto actionNow=std::chrono::steady_clock::now();
+    if (deferredQuestPickup&&deferredQuestPickup->Deadline<=actionNow)
+    {deferredQuestPickup.reset();Utils::ShowHudMessage("Сервер не подтвердил подбор. Повторите действие.");}
+    if (deferredQuestTurnIn&&deferredQuestTurnIn->Deadline<=actionNow)
+    {deferredQuestTurnIn.reset();Utils::ShowHudMessage("Сервер не подтвердил сдачу. Повторите действие.");}
     if (!m_world.GetTransport().IsOnline()||!m_world.GetPartyService().IsInParty())
     {
         uniqueRewardEpoch.store(0,std::memory_order_release);uniqueRewardChoices.clear();
@@ -2124,9 +2212,7 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
     {
         if (CampaignAccess::Mode()!=CampaignReplication::Link::Mode::Ready) return;
         const auto now=std::chrono::steady_clock::now();
-        const bool newClaim=(deferredQuestPickup && !deferredQuestPickup->Nonce) ||
-            (deferredQuestTurnIn && !deferredQuestTurnIn->Nonce);
-        if (now<nextPull || (!newClaim && pending.Nonce && now<pendingDeadline)) return;
+        if (now<nextPull || (pending.Nonce && now<pendingDeadline)) return;
         // For two players, a bounded 500ms idle refresh avoids multi-second
         // visibility lag on the receiving client. Catch-up stays immediate.
         nextPull=now+std::chrono::milliseconds(500);
@@ -2153,33 +2239,26 @@ void QuestService::PollCampaign(const UpdateEvent&) noexcept
         SendKeywordRewards(m_world,*stamp,request);
         SendUniqueReward(m_world,*stamp,request);
         SendRecoveryWitness(*stamp,request); // never displace a protected receipt
-        if (deferredQuestPickup)
-        {
-            if (deferredQuestPickup->Deadline<=std::chrono::steady_clock::now()||deferredQuestPickup->Character!=stamp->Character)
-                deferredQuestPickup.reset();
-            else
-            {
-                request.PickupClaim=deferredQuestPickup->Claim.Encode().c_str();
-                deferredQuestPickup->Nonce=request.Nonce;
-            }
-        }
-        else if (deferredQuestTurnIn)
-        {
-            if (deferredQuestTurnIn->Deadline<=std::chrono::steady_clock::now()||
-                deferredQuestTurnIn->Character!=stamp->Character||deferredQuestTurnIn->Campaign!=stamp->Campaign)
-                deferredQuestTurnIn.reset();
-            else
-            {
-                request.PickupClaim=("turnin "+deferredQuestTurnIn->Claim.Encode()).c_str();
-                deferredQuestTurnIn->Nonce=request.Nonce;
-            }
-        }
         if (!m_world.GetTransport().Send(request)) pending={};
     }
     catch (...) { campaignLink.Fail();spdlog::error("Campaign replica initialization/poll failed"); }
 }
 void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
 {
+    if (packet.State==static_cast<uint32_t>(CampaignReplication::Status::PickupDecision))
+    {
+        // This response belongs to a single pending native action. It is
+        // never imported as a journal row or tied to a replication nonce.
+        try
+        {
+            const auto identity=LiveQuestIdentity(m_world);
+            if (!identity||!packet.Nonce||packet.Campaign!=identity->Campaign||!packet.Row.empty()) return;
+            ResolveQuestPickup(m_world,packet.Nonce,packet.PickupPermit,identity->Character);
+            ResolveQuestTurnIn(m_world,packet.Nonce,packet.PickupPermit,identity->Character);
+        }
+        catch (...) {spdlog::warn("STM live quest decision rejected");}
+        return;
+    }
     if (!m_world.GetTransport().IsOnline() || campaignLink.State()!=CampaignReplication::Link::Mode::Ready ||
         !pending.Nonce || packet.Nonce!=pending.Nonce || packet.Campaign!=pending.Campaign) return;
     if (m_world.IsLoadingSave()||pendingLoadEpoch!=dragonLoadEpoch.load(std::memory_order_acquire))
@@ -2208,7 +2287,6 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
             campaignLink.Fail();
             pending={};nextPull={};
             uniqueRewardEpoch.store(0,std::memory_order_release);
-            deferredQuestPickup.reset();deferredQuestTurnIn.reset();
             spdlog::warn("STM server history suspended; live session continues");
             return;
         }
@@ -2233,11 +2311,6 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
         {
             campaignLink.Fail();
             spdlog::error("Campaign replica refused server history; restart after resolving configuration/history");
-        }
-        if (result==CampaignJournal::Result::Committed||result==CampaignJournal::Result::Duplicate)
-        {
-            ResolveQuestPickup(m_world,packet.Nonce,packet.PickupPermit,stamp->Character);
-            ResolveQuestTurnIn(m_world,packet.Nonce,packet.PickupPermit,stamp->Character);
         }
         if ((result==CampaignJournal::Result::Committed||result==CampaignJournal::Result::Duplicate)&&
             campaignLink.Journal.Current().Revision==reply.Total)

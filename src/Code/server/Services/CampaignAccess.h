@@ -17,7 +17,7 @@ uint64_t Character(const Player&);
 bool RestoreFollowers(World&);
 bool RecordFollower(GameId,uint64_t character,bool hire,bool reserved=false);
 void Disconnect(uint32_t connection);
-bool RecordQuestItemChange(World&,Player&,const RequestInventoryChanges&) noexcept;
+bool RecordQuestItemChange(World&,Player&,const RequestInventoryChanges&,bool liveObservation=true) noexcept;
 void ReplayQuestReceipt(World&,Player&,std::string_view) noexcept;
 bool ReserveQuestPickup(World&,Player&,std::string_view,uint64_t nonce) noexcept;
 }

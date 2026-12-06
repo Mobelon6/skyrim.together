@@ -8,7 +8,7 @@ namespace CampaignReplication
 using CampaignJournal::Head;
 // LiveOnly: authority stopped accepting history; unlike Unavailable this
 // is not a transient request/admission failure. No rows may be applied.
-enum class Status : uint8_t { Current, Record, Conflict, Unavailable, LiveOnly };
+enum class Status : uint8_t { Current, Record, Conflict, Unavailable, LiveOnly, PickupDecision };
 struct Pull
 {
     uint64_t Campaign{}, Nonce{};

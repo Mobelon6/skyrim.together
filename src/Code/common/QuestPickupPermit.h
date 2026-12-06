@@ -144,6 +144,47 @@ struct Leases
         return true;
     }
 };
+// Current-session facts, not a reconstruction of a missing history.
+// The same exact reference or alias may have only one native holder.
+// A reservation by itself is never proof that Skyrim picked anything up.
+struct LiveOriginals
+{
+    struct Original {Claim Object;uint64_t Holder{};bool Consumed{};};
+    Leases Pickups;
+    std::map<std::string,Original> Confirmed;
+    const Original* Find(const Claim& claim) const
+    {
+        for (const auto& [ref,item]:Confirmed)
+            if (ref==claim.Reference||(item.Object.Quest==claim.Quest&&item.Object.Alias==claim.Alias)) return &item;
+        return nullptr;
+    }
+    bool Reserve(const Claim& claim,uint64_t who,Leases::Clock::time_point now)
+    {return !Find(claim)&&Pickups.Acquire(claim,who,now);}
+    bool Reserved(const Claim& claim,uint64_t who,Leases::Clock::time_point now) const
+    {
+        const auto it=Pickups.Active.find(claim.Reference);
+        return who&&it!=Pickups.Active.end()&&it->second.Character==who&&
+            it->second.Until>now&&it->second.ClaimKey==claim.Encode();
+    }
+    bool Hold(const Claim& claim,uint64_t who,Leases::Clock::time_point now)
+    {
+        if (!who||!claim.Valid()) return false;
+        if (const auto* existing=Find(claim))
+            return existing->Holder==who&&!existing->Consumed&&existing->Object.Encode()==claim.Encode();
+        if (!Pickups.Acquire(claim,who,now)) return false;
+        Confirmed.emplace(claim.Reference,Original{claim,who,false});
+        Pickups.Active.erase(claim.Reference);
+        return true;
+    }
+    bool Consume(const Claim& claim,uint64_t who)
+    {
+        auto it=Confirmed.find(claim.Reference);
+        if (!who||it==Confirmed.end()||it->second.Holder!=who||
+            it->second.Object.Encode()!=claim.Encode()) return false;
+        it->second.Consumed=true;
+        return true;
+    }
+};
 struct TurnInLeases
 {
     using Clock=Leases::Clock;

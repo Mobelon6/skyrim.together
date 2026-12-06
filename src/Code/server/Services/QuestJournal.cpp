@@ -299,9 +299,23 @@ void QuestService::OnCampaignPull(const PacketEvent<RequestCampaignPull>& event)
     {
         const auto& p=event.Packet;
         if (!p.Nonce || p.Profile.size()>128 || p.Credential.size()!=64 || p.Checkpoint.size()>1024 || p.LearnedWord.size()>1024 || p.AbsorbedDragon.size()>224 || p.PickupClaim.size()>800 || p.QuestReceipt.size()>800) return;
+        // A pickup/turn-in decision is a direct authenticated action, not
+        // part of periodic history replication. No journal readback is needed.
+        if (!p.PickupClaim.empty())
+        {
+            NotifyCampaignRecord out;
+            out.Campaign=p.Campaign;out.Nonce=p.Nonce;
+            out.State=static_cast<uint32_t>(CampaignReplication::Status::PickupDecision);
+            if (p.Campaign==campaignLink.Campaign&&p.Profile==campaignLink.Profile.c_str()&&
+                p.Character&&p.Character==CampaignAccess::Character(*event.pPlayer)&&
+                p.Checkpoint.empty()&&p.QuestReceipt.empty())
+                out.PickupPermit=CampaignAccess::ReserveQuestPickup(m_world,*event.pPlayer,
+                    {p.PickupClaim.data(),p.PickupClaim.size()},p.Nonce);
+            event.pPlayer->Send(out);
+            return;
+        }
         CampaignReplication::Pull pull{p.Campaign,p.Nonce,std::string(p.Profile.data(),p.Profile.size()),{p.Revision,p.Tag}};
         CampaignReplication::Reply reply;
-        bool pickupPermit=false;
         reply.Campaign=p.Campaign;reply.Nonce=p.Nonce;reply.Base=pull.Base;
         const CampaignIdentity::Stamp stamp{p.Campaign,p.Character,{p.SaveRevision,p.SaveTag}};
         const bool admitted=CampaignAccess::Admit(m_world,*event.pPlayer,stamp,pull.Profile,
@@ -340,11 +354,9 @@ void QuestService::OnCampaignPull(const PacketEvent<RequestCampaignPull>& event)
                 }
             }
             reply=CampaignReplication::Serve(campaignLink.Journal,campaignLink.Campaign,campaignLink.Profile,pull);
-            if (!p.PickupClaim.empty()&&(reply.State==CampaignReplication::Status::Current||reply.State==CampaignReplication::Status::Record))
-                pickupPermit=CampaignAccess::ReserveQuestPickup(m_world,*event.pPlayer,{p.PickupClaim.data(),p.PickupClaim.size()},p.Nonce);
+            // Ordinary replication never authorizes a live action.
         }
         NotifyCampaignRecord out;
-        out.PickupPermit=pickupPermit;
         out.Campaign=reply.Campaign;out.Nonce=reply.Nonce;out.BaseRevision=reply.Base.Revision;out.BaseTag=reply.Base.Tag;
         out.TargetRevision=reply.Target.Revision;out.TargetTag=reply.Target.Tag;out.Total=reply.Total;
         out.State=static_cast<uint32_t>(reply.State);out.Row=reply.Row.c_str();
