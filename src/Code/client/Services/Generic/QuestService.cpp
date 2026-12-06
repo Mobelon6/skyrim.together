@@ -1266,8 +1266,9 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     using Delivery=NotifyQuestUpdate::DeliveryKind;
     const bool historyUnavailable=CampaignAccess::Mode()==CampaignReplication::Link::Mode::Failed;
     if (historyUnavailable&&aUpdate.Delivery==Delivery::History) return;
+    const bool guardedTail=!aUpdate.RequiredLocalStages.empty();
     const bool liveOnly=historyUnavailable||aUpdate.Delivery==Delivery::LiveWithoutHistory||
-        aUpdate.Delivery==Delivery::LocalOnly;
+        aUpdate.Delivery==Delivery::LocalOnly||guardedTail;
     if (liveOnly&&(pQuest->currentInstanceID!=aUpdate.LocalInstance||!CanObserveLiveOnlyStage(pQuest,aUpdate))) return;
     auto deferred = m_afterHeldStages.find(formId);
     if (deferred != m_afterHeldStages.end())
@@ -1293,6 +1294,28 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     {
         if (conflict->second==pQuest->currentInstanceID) return;
         m_branchConflicts.erase(conflict);
+    }
+
+    if (guardedTail)
+    {
+        if (!historyUnavailable&&aUpdate.Delivery==Delivery::Live&&
+            pQuest->GetStageItemCount(aUpdate.Stage)&&!HasLiveRewardStage(m_world,aUpdate))
+            return; // the existing planner may recover this stage
+        // These are prerequisites, not instructions to set old stages.
+        // If a verified history is still available, leave catch-up free to
+        // restore a missed earlier stage. Otherwise wait for native progress.
+        const bool ready=std::all_of(aUpdate.RequiredLocalStages.begin(),aUpdate.RequiredLocalStages.end(),
+            [&](uint16_t stage){return stage!=aUpdate.Stage&&pQuest->IsStageReached(stage)&&
+                !QuestPhysicalStagePending(formId,pQuest->currentInstanceID,stage);});
+        if (!ready)
+        {
+            if (historyUnavailable||aUpdate.Delivery==Delivery::LiveWithoutHistory)
+            {
+                m_afterHeldStages[formId].push_back(aUpdate);
+                m_questRetryAt[formId]=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+            }
+            return;
+        }
     }
 
     // A fresh shared scripted stage has a ticket for this exact pair and

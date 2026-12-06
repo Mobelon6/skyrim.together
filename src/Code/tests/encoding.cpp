@@ -409,6 +409,8 @@ TEST_CASE("Packets", "[encoding.packets]")
             sent.Speaker=7;
             sent.SharedRun=1;
             sent.Delivery=delivery;
+            if (delivery==NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory)
+                sent.RequiredLocalStages={10,15,19};
             if (delivery==NotifyQuestUpdate::DeliveryKind::Live)
             {
                 sent.RewardToken=9123456789ULL;

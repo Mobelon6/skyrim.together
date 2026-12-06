@@ -919,7 +919,20 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             std::set<uint64_t> liveMembers;
             for (auto* peer:pParty->Members)
                 if (const auto id=CampaignAccess::Character(*peer)) liveMembers.insert(id);
-            if (authority.Journal.Ready()&&HasPhysicalStages(authority.Journal,formKey,run.Generation)) return;
+            if (authority.Journal.Ready()&&HasPhysicalStages(authority.Journal,formKey,run.Generation))
+            {
+                // A failed writer may still have a readable prefix. Use it
+                // only to identify previous barriers and deduplicate, not
+                // to publish old stage offers.
+                if (!run.Started&&!run.Stopped&&run.OrderedStages.empty()&&
+                    !RestoreQuestRun(authority.Journal,formKey,run)) return;
+                const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
+                if (!physical) return;
+                if (message.Status==RequestQuestUpdate::StageUpdate&&
+                    !message.PhysicalStage&&!message.UnconfirmedStage&&
+                    !QuestPhysicalStage::DirectTail(*physical,formKey,run.Generation,
+                        run.OrderedStages,liveMembers,notify.RequiredLocalStages)) return;
+            }
             if (!ObserveLiveOnlyStage(run,message,notify,CampaignAccess::Character(*pPlayer),liveMembers)) return;
             notify.Speaker=pPlayer->GetId();
             notify.SharedRun=run.Generation;
@@ -985,9 +998,22 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         const auto instance=bind?std::optional<uint32_t>(message.Instance):std::nullopt;
         if(durable&&stage&&message.PhysicalStage&&targets.empty()&&
             !RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)) return;
+        const bool hasBarrier=durable&&HasPhysicalStages(authority.Journal,scopedKey,next.Generation);
+        bool directTail=false;
+        if (hasBarrier&&stage&&!bind&&!completed&&targets.empty()&&
+            !message.PhysicalStage&&!message.UnconfirmedStage)
+        {
+            const auto physical=QuestPhysicalStage::Read(authority.Journal.Operations());
+            std::set<uint64_t> pair;
+            for (auto* peer:pParty->Members)
+                if (const auto id=CampaignAccess::Character(*peer)) pair.insert(id);
+            if (physical&&pair.size()==2)
+                directTail=QuestPhysicalStage::DirectTail(*physical,scopedKey,next.Generation,
+                    run.OrderedStages,pair,notify.RequiredLocalStages);
+        }
         const bool eligible=durable&&!bind&&!completed&&(start||stage)&&targets.empty()&&
-            !message.PhysicalStage&&!message.UnconfirmedStage&&!HasPhysicalStages(authority.Journal,scopedKey,next.Generation);
-        const auto recoveryPrior=eligible?CampaignAccess::RecoveryPrefix():std::string{};
+            !message.PhysicalStage&&!message.UnconfirmedStage&&(!hasBarrier||directTail);
+        const auto recoveryPrior=eligible&&!hasBarrier?CampaignAccess::RecoveryPrefix():std::string{};
         // Ordinary progress is accepted in memory regardless of whether a
         // recovery witness can be signed. Signing is recovery, not admission.
         const bool deferred=eligible;
@@ -1029,10 +1055,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // Do not force-stop a listener while its native completion fragments are pending.
         // Confirmed history is replayed through the existing quest consent handler.
         if (completed) return;
-        // A run containing a physical barrier is delivered via the existing
-        // durable pull/catch-up path, which checks the local ESS before
-        // applying any later stage or Stop. Never bypass it with live offers.
-        if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;
+        // A fresh ordinary tail may travel directly after known barriers.
+        // Its prerequisites are checked against the recipient's native ESS;
+        // other stages/instances still use the existing history planner.
+        if(durable&&(hasBarrier||message.PhysicalStage||message.UnconfirmedStage)&&!directTail) return;
         notify.Speaker = pPlayer->GetId();
         notify.Delivery=NotifyQuestUpdate::DeliveryKind::Live;
         if(deferred&&!recoveryPrior.empty())

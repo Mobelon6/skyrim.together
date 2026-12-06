@@ -53,9 +53,13 @@ quest = (common.parent/"server/Services/QuestService.cpp").read_text(encoding="u
 publication = quest[quest.index("const bool eligible=durable&&!bind"):quest.index("// The sender stores evidence/ticket; it never replays its own action.")]
 assert "const bool deferred=eligible;" in publication
 assert "if(deferred&&!recoveryPrior.empty())" in publication
+assert "eligible&&!hasBarrier?CampaignAccess::RecoveryPrefix()" in publication
 assert "FlushPending()" not in publication
 assert "StoreQuestRun(authority.Journal, key, character, next" in publication
-assert "if(durable&&HasPhysicalStages" in publication
+assert "if(durable&&(hasBarrier||message.PhysicalStage||message.UnconfirmedStage)&&!directTail) return;" in publication
+assert "(!hasBarrier||directTail)" in publication
+assert "QuestPhysicalStage::DirectTail(*physical,scopedKey,next.Generation," in quest
+assert "QuestPhysicalStage::DirectTail(*physical,formKey,run.Generation," in quest
 # Refuse to skip a missing prefix, but retain the accepted live run when
 # storage is the cause. Invalid/conflicting events cannot take this route.
 assert "if (eligible && storageResult==CampaignJournal::Result::StorageError)" in publication

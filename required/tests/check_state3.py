@@ -193,7 +193,7 @@ struct UpdateEvent{};struct DisconnectedEvent{};struct PartyLeftEvent{};
 struct ScopedQuestOverride{ScopedQuestOverride(){}};
 struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};GameId Id;uint16_t Stage;uint8_t Status;uint8_t ClientQuestType{};std::string Targets{};uint32_t LocalInstance{};bool CheckInstance{};uint32_t ExpectedInstance{},SharedRun{};
     enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
-    uint64_t RewardToken{};};
+    uint64_t RewardToken{};std::vector<uint16_t> RequiredLocalStages;};
 struct TESForm{static TESForm* GetById(uint32_t);};
 template<class T> T* Cast(TESForm* p){return static_cast<T*>(p);}
 struct Conditions{uint16_t wants;};
@@ -536,12 +536,24 @@ int main(int argc,char** argv){
     assert(reopenedBarrier.Open(barrierPath,71,"profile",false));
     assert(RestoreQuestRun(reopenedBarrier,key,local)&&local.Stages.contains(40));
     assert(HasPhysicalStages(reopenedBarrier,key,1));
+    std::vector<uint16_t> required;
+    const auto firstBarrierRecords=QuestPhysicalStage::Read(reopenedBarrier.Operations());
+    assert(firstBarrierRecords);
+    assert(!QuestPhysicalStage::DirectTail(*firstBarrierRecords,key,1,local.OrderedStages,
+        std::set<uint64_t>{101,202},required)&&required.empty());
     const auto beforeReceipt=reopenedBarrier.Current();
     assert(RecordPhysicalStage(reopenedBarrier,key,1,40,101,true)&&reopenedBarrier.Current()==beforeReceipt);
     assert(RecordPhysicalStage(reopenedBarrier,key,1,40,202));
     const auto barrierRecords=QuestPhysicalStage::Read(reopenedBarrier.Operations());
     assert(barrierRecords);
     assert(!QuestPhysicalStage::Blocks(QuestPhysicalStage::Find(*barrierRecords,key,1,40),202,true,false));
+    assert(QuestPhysicalStage::DirectTail(*barrierRecords,key,1,local.OrderedStages,
+        std::set<uint64_t>{101,202},required)&&required==std::vector<uint16_t>{40});
+    required.clear();
+    assert(!QuestPhysicalStage::DirectTail(*barrierRecords,key,1,std::vector<uint16_t>{30},
+        std::set<uint64_t>{101,202},required)&&required.empty());
+    assert(!QuestPhysicalStage::DirectTail(*barrierRecords,key,1,std::vector<uint16_t>(256,40),
+        std::set<uint64_t>{101,202},required)&&required.empty());
     // Two author roles x two valid branches, same ordered journal format.
     unsigned scenario=0;
     for(uint64_t author:{101u,202u}) for(uint16_t chosen:{30u,40u}){
@@ -678,6 +690,27 @@ int main(int argc,char** argv){
     liveScene.ready=true;retryLive();
     assert((quest.actions==Vector<int>{100}));
     quest.scenes.clear();
+
+    // A readable old prefix can supply prerequisites, not old actions.
+    reset({});
+    NotifyQuestUpdate tail{2,130,NotifyQuestUpdate::StageUpdate,0,{},quest.currentInstanceID};
+    tail.SharedRun=1;tail.Delivery=Delivery::LiveWithoutHistory;tail.RewardToken=77;
+    tail.RequiredLocalStages={110,120};
+    service.OnQuestUpdate(tail);retryLive();
+    assert(quest.actions.empty()&&service.m_afterHeldStages.contains(2));
+    quest.reached.insert(110);retryLive();assert(quest.actions.empty());
+    quest.reached.insert(120);livePhysicalPending=true;retryLive();assert(quest.actions.empty());
+    livePhysicalPending=false;retryLive();assert((quest.actions==Vector<int>{130}));
+    // With history still ready, allow the old planner to supply a missed
+    // preceding stage rather than trapping the planner behind this notice.
+    reset({});
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Ready;
+    tail.LocalInstance=quest.currentInstanceID;tail.Delivery=Delivery::Live;
+    service.OnQuestUpdate(tail);
+    assert(quest.actions.empty()&&service.m_afterHeldStages.empty());
+    quest.reached.insert(110);quest.reached.insert(120);
+    service.OnQuestUpdate(tail);assert((quest.actions==Vector<int>{130}));
+    CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
 
     // A lost/stale stage ticket cannot authorize a delayed scripted replay.
     reset({});liveStageTicket=false;
@@ -2500,7 +2533,9 @@ assert 'QueuePhysicalQuestProgress(m_world,formId,instance,std::move(update),ite
 assert 'if(quest->GetStageItemCount(message.Stage)&&!classifiedStages.contains(key)) return;' in physical_client
 physical_server=(code/'server/Services/QuestService.cpp').read_text()
 assert physical_server.index('!RecordPhysicalStage(authority.Journal,key,next.Generation,message.Stage,character)')<physical_server.index('if (durable && !StoreQuestRun(authority.Journal, key, character, next')
-assert 'if(durable&&HasPhysicalStages(authority.Journal,scopedKey,run.Generation)) return;' in physical_server
+assert 'if(durable&&(hasBarrier||message.PhysicalStage||message.UnconfirmedStage)&&!directTail) return;' in physical_server
+assert 'QuestPhysicalStage::DirectTail(*physical,scopedKey,next.Generation,' in physical_server
+assert 'pQuest->IsStageReached(stage)&&' in physical_client
 assert 'SubmitObservedQuestStage(m_world,' in (code/'client/Services/Generic/InventoryService.cpp').read_text()
 print('PASS Q-14 marker before stage, journal planner barrier, native source and alternate report wiring',flush=True)
 
@@ -4460,6 +4495,7 @@ run('direct quest permits and real inventory evidence without a history flush',h
 #include <CampaignReplication.h>
 #include <fstream>
 #include <filesystem>
+#include <thread>
 struct GameId {uint32_t Value{};explicit operator bool()const{return Value!=0;}uint32_t LogFormat()const{return Value;}};
 struct QuestRun {uint32_t Generation=1;bool Stopped{},CompletedRunOnce{},Started=true;std::vector<uint16_t> OrderedStages;};
 bool RestoreQuestRun(const CampaignJournal::Journal& j,const std::string&,QuestRun& r){assert(j.Ready());r=QuestRun{};return true;}
@@ -4537,7 +4573,10 @@ int main(){
  assert(C::RecordQuestItemChange(w,a,msg(0x456,3,-1)));
  assert(journal.Current().Revision==2&&journal.DurableCurrent()==genesis);
  assert(!C::ReserveQuestPickup(w,a,"turnin "+c.Encode(),12));
+ assert(!journal.FlushPending()&&journal.PendingStorageError());
  fs::remove(blocked);
+ for(int i=0;i<80&&journal.DurableCurrent()!=journal.Current();++i)
+     std::this_thread::sleep_for(std::chrono::milliseconds(25));
  assert(journal.FlushPending()&&journal.DurableCurrent()==journal.Current());
  assert(P::Acknowledged(journal.Operations(),{c,-1,false},101));
  C::link=CampaignReplication::Link{};

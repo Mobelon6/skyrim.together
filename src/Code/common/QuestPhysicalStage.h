@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <sstream>
@@ -83,6 +84,27 @@ inline const Stage* Find(const Records& r,const std::string& key,uint32_t run,ui
     if(it==r.end()) return nullptr;
     const auto s=it->second.find(stage);
     return s==it->second.end()?nullptr:&s->second;
+}
+// Guard a fresh stage with the actual preceding native stage bits. This
+// is not a request to execute historical stages. Unknown/ambiguous barriers
+// must retain the existing recovery path. Bound the direct packet size.
+template<class Sequence,class Output>
+bool DirectTail(const Records& records,const std::string& key,uint32_t run,
+    const Sequence& prior,const std::set<uint64_t>& participants,Output& required)
+{
+    required.clear();
+    const auto found=records.find({key,run});
+    if (found==records.end()) return true;
+    if (run!=1||participants.size()!=2||prior.empty()||prior.size()>255) return false;
+    for (const auto& [stage,barrier]:found->second)
+    {
+        if (std::find(prior.begin(),prior.end(),stage)==prior.end()) return false;
+        if (barrier.RequiresBoth)
+            for (auto who:participants)
+                if (!barrier.Participants.contains(who)) return false;
+    }
+    required.assign(prior.begin(),prior.end());
+    return true;
 }
 inline std::string Payload(const std::string& key,uint32_t run,uint16_t stage,uint64_t who)
 {return key+" "+std::to_string(run)+" "+std::to_string(stage)+" "+std::to_string(who);}

@@ -1,6 +1,7 @@
 
 #include <Messages/NotifyQuestUpdate.h>
 #include <TiltedCore/Serialization.hpp>
+#include <algorithm>
 
 void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -19,6 +20,9 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     aWriter.WriteBits(static_cast<uint8_t>(Delivery),2);
     TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
     if (RewardToken) TiltedPhoques::Serialization::WriteString(aWriter,RewardState);
+    const auto count=std::min<size_t>(RequiredLocalStages.size(),255);
+    aWriter.WriteBits(count,8);
+    for (size_t i=0;i<count;++i) aWriter.WriteBits(RequiredLocalStages[i],16);
 }
 
 void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -49,4 +53,12 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader);
     RewardState.clear();
     if (RewardToken) RewardState=TiltedPhoques::Serialization::ReadString(aReader);
+    aReader.ReadBits(tmp,8);
+    const auto count=tmp;
+    RequiredLocalStages.clear();
+    for (size_t i=0;i<count;++i)
+    {
+        aReader.ReadBits(tmp,16);
+        RequiredLocalStages.push_back(static_cast<uint16_t>(tmp));
+    }
 }
