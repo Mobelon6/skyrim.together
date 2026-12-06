@@ -2,6 +2,8 @@
 
 ## Действующий вход для продолжения
 
+**Открыто, 06.12.2026.** В ff899d0 отсутствие серверной Campaigns вызывает отказ при входе со старым кооперативным ESS. Исправление должно охватить подключение, живую передачу событий и повторный вход. Критерий приёмки закреплён в начале [спецификации кампании](Coop-Campaign-RU.md).
+
 Рабочая ветка [development/coop-dialogue-recovery](https://github.com/Mobelon6/skyrim.together/tree/development/coop-dialogue-recovery). Сверять её HEAD, исходники в `src/` и сборку по [build.yml](../.github/workflows/build.yml). Последняя подтверждённая полная проверка [`79e1d37` / CI 47391085541](https://github.com/Mobelon6/skyrim.together/actions/runs/47391085541). Для парной проверки собран профильный архив `STM-Skyrim-SE-1.6.1170-MO2-79e1d37.zip` с проверенным `WETriggerScript.pex`. Один архив для обоих клиентов и сервера. Чистка У01–У07 и исправление выхода из исторической копии дома ранее прошли [CI 47074303324](https://github.com/Mobelon6/skyrim.together/actions/runs/47074303324).
 
 **Ближайшая проверка NPC.** `0e21729` исправил C3892 [CI 47188987044](https://github.com/Mobelon6/skyrim.together/actions/runs/47188987044), `409f8e8` добавил трассу дорожных встреч [CI 47189814477](https://github.com/Mobelon6/skyrim.together/actions/runs/47189814477). Во всех трёх CI прошли Linux и Windows. В парном игровом сеансе проверить неперемещающегося NPC на границе наружных ячеек и смену лидера. В следующей нативной дорожной встрече сопоставить строки `story request`, `story quest` и `story actor`. Затем проверить единственный запуск с клиентом, первым получившим разрешение по И03.
