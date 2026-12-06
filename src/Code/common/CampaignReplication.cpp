@@ -39,7 +39,7 @@ Result Receive(CampaignJournal::Journal& journal, const Pull& request, const Rep
     if (reply.State==Status::Current)
         return reply.Row.empty() && reply.Target==request.Base && reply.Total==request.Base.Revision ? Result::Duplicate : Result::Invalid;
     if (reply.State==Status::Conflict) return Result::Conflict;
-    if (reply.State==Status::Unavailable) return Result::StorageError;
+    if (reply.State==Status::Unavailable || reply.State==Status::LiveOnly) return Result::StorageError;
     if (reply.State!=Status::Record || request.Base.Revision>=UINT32_MAX-1 ||
         reply.Target.Revision!=request.Base.Revision+1 || reply.Total<reply.Target.Revision)
         return Result::Invalid;

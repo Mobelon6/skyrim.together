@@ -158,8 +158,11 @@ bool RestoreQuestRun(const CampaignJournal::Journal& journal, const std::string&
 
 bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
                    uint64_t character, const QuestRun& run, const NotifyQuestUpdate& event,
-                   std::optional<uint32_t> instance,bool bindingOnly=false,bool deferred=false,bool unconfirmed=false)
+                   std::optional<uint32_t> instance,bool bindingOnly=false,bool deferred=false,bool unconfirmed=false,
+                   CampaignJournal::Result* outcome=nullptr)
 {
+    using Result=CampaignJournal::Result;
+    if (outcome) *outcome=Result::Invalid;
     if (!character || key.empty()) return false;
     const auto head = journal.Current();
     auto payload = QuestRunMember::RecordKey(key,run.Targets) + " " + std::to_string(run.Generation) + " " +
@@ -170,9 +173,10 @@ bool StoreQuestRun(CampaignJournal::Journal& journal, const std::string& key,
     const auto kind=bindingOnly?"quest-binding-v1":run.CompletedRunOnce?"quest-completed-v1":
         unconfirmed?QuestPhysicalStage::LocalProgressKind:"quest-progress-v1";
     CampaignJournal::Operation op{"quest-progress-" + std::to_string(head.Revision + 1),std::string(kind),payload};
-    if(deferred&&!bindingOnly&&!run.CompletedRunOnce&&!unconfirmed)
-        return journal.AppendDeferred(head,op)==CampaignJournal::Result::Accepted;
-    return journal.Append(head,op)==CampaignJournal::Result::Committed;
+    const bool background=deferred&&!bindingOnly&&!run.CompletedRunOnce&&!unconfirmed;
+    const auto result=background?journal.AppendDeferred(head,op):journal.Append(head,op);
+    if (outcome) *outcome=result;
+    return result==(background?Result::Accepted:Result::Committed);
 }
 
 bool CanRecordQuestPickup(const QuestRun& run,bool initialEvidence,int32_t count)
@@ -852,8 +856,28 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         // Ordinary progress is accepted in memory regardless of whether a
         // recovery witness can be signed. Signing is recovery, not admission.
         const bool deferred=eligible;
-        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred,message.UnconfirmedStage))
+        CampaignJournal::Result storageResult=CampaignJournal::Result::Invalid;
+        if (durable && !StoreQuestRun(authority.Journal, key, character, next, notify,instance,false,deferred,message.UnconfirmedStage,&storageResult))
         {
+            // A full/failed background queue is not an invalid native event.
+            // If a valid ordinary row cannot be retained, no later receipt
+            // may pretend the history is complete. Keep the existing party
+            // run and switch to the already supported live-only route.
+            if (eligible && storageResult==CampaignJournal::Result::StorageError)
+            {
+                authority.Fail();
+                run=std::move(next);
+                spdlog::warn("STM ordinary quest history unavailable; continuing live for {:X}",message.Id.LogFormat());
+                if (stage&&run.Generation==1)
+                {
+                    notify.Delivery=NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
+                    notify.Speaker=pPlayer->GetId();
+                    notify.SharedRun=run.Generation;
+                    for (auto* peer:pParty->Members)
+                        if (peer!=pPlayer&&CampaignAccess::Character(*peer)) peer->Send(notify);
+                }
+                return;
+            }
             spdlog::error("STM could not persist quest progress {:X}", message.Id.LogFormat());
             return;
         }

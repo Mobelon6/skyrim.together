@@ -306,7 +306,14 @@ void QuestService::OnCampaignPull(const PacketEvent<RequestCampaignPull>& event)
         const CampaignIdentity::Stamp stamp{p.Campaign,p.Character,{p.SaveRevision,p.SaveTag}};
         const bool admitted=CampaignAccess::Admit(m_world,*event.pPlayer,stamp,pull.Profile,
             {p.Credential.data(),p.Credential.size()});
-        if (admitted && campaignLink.Journal.At(pull.Base.Revision)!=pull.Base)
+        // A connected character already admitted by normal STR checks may
+        // learn that history has been suspended. Do not authorize a receipt
+        // or disclose rows from a failed authority.
+        if (campaignLink.State()==CampaignReplication::Link::Mode::Failed&&
+            p.Campaign==campaignLink.Campaign&&pull.Profile==campaignLink.Profile&&
+            p.Character&&p.Character==CampaignAccess::Character(*event.pPlayer))
+            reply.State=CampaignReplication::Status::LiveOnly;
+        else if (admitted && campaignLink.Journal.At(pull.Base.Revision)!=pull.Base)
             reply.State=CampaignReplication::Status::Conflict;
         else if (admitted)
         {

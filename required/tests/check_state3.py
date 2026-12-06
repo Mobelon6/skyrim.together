@@ -173,6 +173,7 @@ run('actual client quest handlers with simulated Skyrim scenes',headers+'''
 #include <QuestRunMember.h>
 #include <TradeProperties.h>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #define __FUNCTION__ "test"
 struct GameId{uint32_t BaseId;uint32_t ModId=0;GameId(uint32_t x=0):BaseId(x){}operator uint32_t()const{return BaseId;} uint32_t LogFormat()const{return BaseId;}};
@@ -591,6 +592,28 @@ int main(int argc,char** argv){
     reset({10,40});send(30,NotifyQuestUpdate::StageUpdate);
     assert(quest.actions.empty()&&service.m_branchConflicts.count(2));
     std::puts("PASS Q-11 known race characterization: no second native branch replay, server does not arbitrate different stages");
+    // Saturate the actual background writer by blocking its first disk row.
+    // The production StoreQuestRun must distinguish a storage failure from
+    // invalid native progress so the caller can keep the live result.
+    {
+        namespace CJ=CampaignJournal;
+        CJ::Journal full;
+        const auto root=dir/"full-quest-writer";
+        assert(full.Open(root,71,"profile",true));
+        const auto blocked=root/"71"/"2.tsv";
+        {std::ofstream out(blocked);out<<"conflicting row";}
+        for (unsigned i=0;i<4096;++i)
+            assert(full.AppendDeferred(full.Current(),{"queued-"+std::to_string(i),"quest-progress-v1","stage"})==CJ::Result::Accepted);
+        const auto before=full.Current();
+        QuestRun accepted;
+        NotifyQuestUpdate event{2,110,NotifyQuestUpdate::StageUpdate,6};
+        assert(AdvanceQuestRun(accepted,event));
+        CJ::Result outcome=CJ::Result::Invalid;
+        assert(!StoreQuestRun(full,key,101,accepted,event,std::nullopt,false,true,false,&outcome));
+        assert(outcome==CJ::Result::StorageError&&full.Current()==before&&accepted.Stages.contains(110));
+        assert(!StoreQuestRun(full,key,0,accepted,event,std::nullopt,false,true,false,&outcome));
+        assert(outcome==CJ::Result::Invalid&&full.Current()==before);
+    }
     // Run the real native handler with the same queue and no verified history.
     reset({});
     quest.nativeFragment={};quest.stopped=false;quest.flags=TESQuest::RunOnce;

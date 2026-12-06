@@ -56,4 +56,12 @@ assert "if(deferred&&!recoveryPrior.empty())" in publication
 assert "FlushPending()" not in publication
 assert "StoreQuestRun(authority.Journal, key, character, next" in publication
 assert "if(durable&&HasPhysicalStages" in publication
+# Refuse to skip a missing prefix, but retain the accepted live run when
+# storage is the cause. Invalid/conflicting events cannot take this route.
+assert "if (eligible && storageResult==CampaignJournal::Result::StorageError)" in publication
+assert "authority.Fail();" in publication and "run=std::move(next);" in publication
+assert "NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory" in publication
+assert "reply.State=CampaignReplication::Status::LiveOnly;" in server
+assert "reply.State==CampaignReplication::Status::LiveOnly" in client
+assert "STM server history suspended; live session continues" in client
 print("PASS durable rows, retries, competing writers, gaps, automatic campaign routing and nonblocking witness publication")

@@ -6,7 +6,9 @@
 namespace CampaignReplication
 {
 using CampaignJournal::Head;
-enum class Status : uint8_t { Current, Record, Conflict, Unavailable };
+// LiveOnly: authority stopped accepting history; unlike Unavailable this
+// is not a transient request/admission failure. No rows may be applied.
+enum class Status : uint8_t { Current, Record, Conflict, Unavailable, LiveOnly };
 struct Pull
 {
     uint64_t Campaign{}, Nonce{};
@@ -37,7 +39,7 @@ public:
     bool OpenLiveOnly(uint64_t campaign);
     bool Automatic() const { return m_automatic; }
     static constexpr std::string_view AutomaticProfile="stm-v1";
-    Mode State() const { return m_mode; }
+    Mode State() const { return m_mode==Mode::Ready&&!Journal.Ready()?Mode::Failed:m_mode; }
     void Fail() { m_mode=Mode::Failed; }
     uint64_t Campaign{};
     std::string Profile;

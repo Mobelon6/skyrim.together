@@ -1995,9 +1995,22 @@ void QuestService::OnCampaignRecord(const NotifyCampaignRecord& packet) noexcept
         reply.Campaign=packet.Campaign;reply.Nonce=packet.Nonce;
         reply.Base={packet.BaseRevision,packet.BaseTag};reply.Target={packet.TargetRevision,packet.TargetTag};
         reply.Total=packet.Total;
-        if (packet.State>3 || packet.Row.size()>4096) {campaignLink.Fail();return;}
+        if (packet.State>static_cast<uint32_t>(CampaignReplication::Status::LiveOnly) || packet.Row.size()>4096)
+        {campaignLink.Fail();return;}
         reply.State=static_cast<CampaignReplication::Status>(packet.State);
         reply.Row.assign(packet.Row.data(),packet.Row.size());
+        if (reply.State==CampaignReplication::Status::LiveOnly)
+        {
+            // Stop protected history processing, not the live connection.
+            // The old files and ESS identity are retained unchanged.
+            if (reply.Base!=pending.Base||!reply.Row.empty()||packet.PickupPermit) {campaignLink.Fail();return;}
+            campaignLink.Fail();
+            pending={};nextPull={};
+            uniqueRewardEpoch.store(0,std::memory_order_release);
+            deferredQuestPickup.reset();deferredQuestTurnIn.reset();
+            spdlog::warn("STM server history suspended; live session continues");
+            return;
+        }
         // The old connection can still hold the character while the guest
         // reconnects. No reply data is accepted until admission succeeds.
         if (reply.State==CampaignReplication::Status::Unavailable)

@@ -169,8 +169,12 @@ struct Player {unsigned id=1;unsigned GetId(){return id;}} owner;
 struct RequestQuestUpdate {enum {StageUpdate,Started,Stopped};unsigned Id{}, Status{};bool JournalObjective{},CompletedRunOnce{},BindInstance{true};unsigned Stage{};};
 struct Notice {unsigned ClientQuestType{},Subject{},Encounter{};};
 bool bEnableMiscQuestSync=false;
-namespace CampaignReplication {struct Link {enum class Mode{Ready};};}
-namespace CampaignAccess {struct Link {auto State(){return CampaignReplication::Link::Mode::Ready;}};Link Authority(){return {};}}
+namespace CampaignReplication {struct Link {enum class Mode{Disabled,Failed,Ready};};}
+namespace CampaignAccess {
+ auto mode=CampaignReplication::Link::Mode::Ready;
+ struct Link {auto State(){return mode;}};
+ Link Authority(){return {};}
+}
 
 void route(Party* pParty, Player* pPlayer, RequestQuestUpdate message, Notice& notify, int& sent,bool knownSharedQuest=false,bool knownRepeatStart=false){
  const Party::Conversation* participants=nullptr;
@@ -208,6 +212,13 @@ int main(){
  assert(oneShot(0,10,true,false)); // stage fragment displayed the objective
  assert(oneShot(0,200,false,true)&&oneShot(2,255,false,true)); // turn-in removed the objective
  assert(!oneShot(0,10,true,false,0)); // hidden framework quest
+ // Identical native objective acceptance when disk history is unavailable.
+ CampaignAccess::mode=CampaignReplication::Link::Mode::Failed;
+ assert(oneShot(1,0,true,false)&&oneShot(0,10,true,false));
+ assert(oneShot(0,200,false,true)&&oneShot(2,255,false,true));
+ assert(!oneShot(0,10,true,false,0)&&!oneShot(0,10,false,false));
+ CampaignAccess::mode=CampaignReplication::Link::Mode::Disabled;
+ assert(!oneShot(1,0,true,false)&&!oneShot(0,200,false,true));
 
 }
 """

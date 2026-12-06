@@ -40,6 +40,9 @@ int main(int argc,char** argv)
     p.Nonce++;p.Base=g.Current();
     r=Serve(h,71,"profile",p);
     assert(r.State==Status::Current&&Receive(g,p,r)==Result::Duplicate);
+    auto stopped=r;stopped.State=Status::LiveOnly;
+    assert(Receive(g,p,stopped)==Result::StorageError&&g.Current()==p.Base);
+    stopped.Nonce++;assert(Receive(g,p,stopped)==Result::Conflict);
     p.Base.Tag++;assert(Serve(h,71,"profile",p).State==Status::Conflict);
     p.Base=g.Current();p.Profile="wrong";assert(Serve(h,71,"profile",p).State==Status::Unavailable);
     p.Profile="profile";p.Campaign=72;assert(Serve(h,71,"profile",p).State==Status::Unavailable);
@@ -142,6 +145,14 @@ int main(int argc,char** argv)
     assert(reopenedAuto.OpenAutomatic(base,false,101,false));
     assert(reopenedAuto.Journal.Current()==a.Journal.Current());
     assert(reopenedAuto.Journal.Operations().size()==4);
+    // Failing recovery retains the verified disk prefix and identity.
+    const auto saved=reopenedAuto.Journal.Current();
+    reopenedAuto.Fail();
+    assert(reopenedAuto.State()==Link::Mode::Failed&&reopenedAuto.Automatic());
+    assert(reopenedAuto.Journal.Current()==saved&&reopenedAuto.Campaign==101);
+    Link liveOnly;assert(liveOnly.OpenLiveOnly(101));
+    assert(liveOnly.State()==Link::Mode::Failed&&!liveOnly.Journal.Ready());
+    assert(!liveOnly.OpenLiveOnly(102)&&liveOnly.Campaign==101);
 
 }
 """
