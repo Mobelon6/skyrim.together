@@ -733,28 +733,27 @@ void Actor::SetActorValues(const ActorValues& acActorValues) noexcept
 
 void Actor::SetFactions(const Factions& acFactions) noexcept
 {
-    RemoveFromAllFactions();
-
-    auto& modSystem = World::Get().GetModSystem();
-
-    for (auto& entry : acFactions.NpcFactions)
+    // Preserve native per-player follower state and avoid resetting unchanged
+    // ranks (which can interrupt quest aliases and native AI).
+    const auto effectiveRanks=[](const Factions& source) {
+        Map<GameId,int8_t> ranks;
+        for (const auto& entry:source.NpcFactions) ranks[entry.Id]=entry.Rank;
+        for (const auto& entry:source.ExtraFactions) ranks[entry.Id]=entry.Rank;
+        return ranks;
+    };
+    const auto current=effectiveRanks(GetFactions());
+    auto desired=effectiveRanks(acFactions);
+    for (const auto& [id,rank]:current) desired.try_emplace(id,-1);
+    auto& modSystem=World::Get().GetModSystem();
+    for (const auto& [id,rank]:desired)
     {
-        auto pForm = GetById(modSystem.GetGameId(entry.Id));
-        auto pFaction = Cast<TESFaction>(pForm);
-        if (pFaction)
-        {
-            SetFactionRank(pFaction, entry.Rank);
-        }
-    }
-
-    for (auto& entry : acFactions.ExtraFactions)
-    {
-        auto pForm = GetById(modSystem.GetGameId(entry.Id));
-        auto pFaction = Cast<TESFaction>(pForm);
-        if (pFaction)
-        {
-            SetFactionRank(pFaction, entry.Rank);
-        }
+        const auto old=current.find(id);
+        if ((old==current.end()?-1:old->second)==rank) continue;
+        const auto local=modSystem.GetGameId(id);
+        // CurrentFollowerFaction is owned by native DialogueFollower scripts.
+        // Do not copy membership from a different player's local alias.
+        if (local==0x5C84E && World::Get().GetTransport().IsOnline()) continue;
+        if (auto* faction=Cast<TESFaction>(GetById(local))) SetFactionRank(faction,rank);
     }
 }
 

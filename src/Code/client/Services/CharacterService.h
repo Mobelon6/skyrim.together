@@ -88,6 +88,8 @@ struct CharacterService
     void OnAddExperienceEvent(const AddExperienceEvent& acEvent) noexcept;
     void OnNotifySyncExperience(const NotifySyncExperience& acMessage) noexcept;
     void OnDialogueEvent(const DialogueEvent& acEvent) noexcept;
+    uint32_t BeginDialogueOutcome(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
+    void CancelDialogueOutcome(uint32_t token) noexcept;
     void OnNotifyDialogue(const NotifyDialogue& acMessage) noexcept;
     void OnSubtitleEvent(const SubtitleEvent& acEvent) noexcept;
     void OnNotifySubtitle(const NotifySubtitle& acMessage) noexcept;
@@ -117,6 +119,8 @@ private:
 
     void RunLocalUpdates() const noexcept;
     void RunNativeBrawlUpdates() noexcept;
+    void RunDialogueOutcomeUpdates() noexcept;
+    void RunNativeFollowerUpdates() noexcept;
     void RunRemoteUpdates() noexcept;
     void RunFactionsUpdates() const noexcept;
     void RunSpawnUpdates() const noexcept;
@@ -138,6 +142,17 @@ private:
     mutable std::map<uint32_t,uint64_t> m_replicaRequests;
     float m_cachedExperience = 0.f;
     uint32_t m_brawlClaimId{},m_brawlClaimEpoch{};
+    uint32_t m_nativeFollower{},m_followerClaimId{},m_followerClaimEpoch{};
+    std::chrono::steady_clock::time_point m_followerPoll{};
+    struct DialogueOutcomeWatch
+    {
+        uint32_t Form{},Server{},Choice{};
+        GameId Quest{},Topic{};
+        int32_t Baseline{};
+        std::chrono::steady_clock::time_point ObserveUntil{},Expires{},Poll{};
+    };
+    DialogueOutcomeWatch m_outcome{};
+    uint32_t m_choiceSequence{};
 
     // TODO: revamp this, read the local anim var like vampire lord?
     struct WeaponDrawData

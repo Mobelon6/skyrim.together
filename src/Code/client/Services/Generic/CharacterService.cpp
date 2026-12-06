@@ -369,6 +369,8 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     if (!m_transport.IsOnline()) return;
     RunSpawnUpdates();
     RunNativeBrawlUpdates();
+    RunNativeFollowerUpdates();
+    RunDialogueOutcomeUpdates();
     RunPendingOwnershipGrants();
     RunLocalUpdates();
     RunFactionsUpdates();
@@ -406,6 +408,9 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_cachedExperience=0.f;
     s_nativeBrawlOpponent.store(0,std::memory_order_release);
     m_brawlClaimId=m_brawlClaimEpoch=0;
+    m_nativeFollower=m_followerClaimId=m_followerClaimEpoch=0;
+    m_followerPoll={};
+    m_outcome={};
     m_weaponDrawUpdates.clear();
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
@@ -1531,6 +1536,80 @@ static bool IsLineVoicedByLocalScene(Actor* apActor, const GameId& acSceneId, ui
     return !IsPhaseStuckOnRemotePackage(pScene, cPhase);
 }
 
+namespace
+{
+std::optional<int32_t> NativeRelationship(World& world,Actor* actor) noexcept
+{
+    const auto* method=world.ctx().at<PapyrusService>().Get("Actor","GetRelationshipRank");
+    auto* player=PlayerCharacter::Get();
+    if (!method || !actor || !player || !GameVM::Get() || !GameVM::Get()->virtualMachine) return {};
+    return PapyrusFunction<int32_t,Actor,Actor*>{method}(actor,player);
+}
+}
+
+uint32_t CharacterService::BeginDialogueOutcome(uint32_t form,uint32_t topic,uint32_t quest) noexcept
+{
+    // Called before the original native dialogue option. Do not intercept or
+    // replace its script; only capture the actual selected record and rank.
+    m_outcome={}; // a different selected line invalidates the previous watch
+    if (!m_transport.IsOnline() || m_world.IsLoadingSave() || !m_world.GetPartyService().IsInParty()) return 0;
+    auto* actor=Cast<Actor>(TESForm::GetById(form));
+    if (!actor || actor->IsTemporary() || actor->IsDead() || actor->GetExtension()->IsPlayer()) return 0;
+    const auto rank=NativeRelationship(m_world,actor);
+    if (!rank || *rank < -4 || *rank > 4) return 0;
+    DialogueRequest request{};
+    if (!m_world.GetModSystem().GetServerModId(topic,request.TopicId) ||
+        !m_world.GetModSystem().GetServerModId(quest,request.QuestId)) return 0;
+    for (auto entity:m_world.view<FormIdComponent>())
+    {
+        if (m_world.get<FormIdComponent>(entity).Id!=form) continue;
+        const auto id=Utils::GetServerId(entity);
+        if (!id) return 0;
+        request.ServerId=*id;
+        break;
+    }
+    if (!request.ServerId) return 0;
+    if (++m_choiceSequence==0) ++m_choiceSequence;
+    request.Interaction=DialogueRequest::Choice;
+    request.ChoiceId=m_choiceSequence;
+    if (!m_transport.Send(request)) return 0;
+    const auto now=std::chrono::steady_clock::now();
+    m_outcome={form,request.ServerId,request.ChoiceId,request.QuestId,request.TopicId,*rank,now+15s,now+300s,now};
+    return request.ChoiceId;
+}
+
+void CharacterService::CancelDialogueOutcome(uint32_t token) noexcept
+{
+    if (m_outcome.Choice==token) m_outcome={};
+}
+
+void CharacterService::RunDialogueOutcomeUpdates() noexcept
+{
+    if (!m_outcome.Choice) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now>=m_outcome.Expires || !m_world.GetPartyService().IsInParty())
+    {
+        m_outcome={};
+        return;
+    }
+    if (now<m_outcome.Poll) return;
+    m_outcome.Poll=now+250ms;
+    if (IsNativeBrawlOpponent(m_outcome.Form)) m_outcome.ObserveUntil=now+15s;
+    if (now>=m_outcome.ObserveUntil) return;
+    auto* actor=Cast<Actor>(TESForm::GetById(m_outcome.Form));
+    if (!actor || actor->IsDead() || actor->IsDisabled() || !actor->GetNiNode() || actor->IsStillLoading()) return;
+    const auto rank=NativeRelationship(m_world,actor);
+    if (!rank || *rank<=m_outcome.Baseline || *rank<1 || *rank>4) return;
+    DialogueRequest request{};
+    request.ServerId=m_outcome.Server;
+    request.Interaction=DialogueRequest::Outcome;
+    request.ChoiceId=m_outcome.Choice;
+    request.QuestId=m_outcome.Quest;
+    request.TopicId=m_outcome.Topic;
+    request.Rank=static_cast<uint8_t>(*rank);
+    if (m_transport.Send(request)) m_outcome.Baseline=*rank;
+}
+
 void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
 {
     if (!m_transport.IsConnected())
@@ -1560,6 +1639,30 @@ void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
 
 void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcept
 {
+    if (acMessage.Interaction)
+    {
+        if (acMessage.Interaction!=NotifyDialogue::Outcome ||
+            !m_world.GetPartyService().IsInParty() || m_world.IsLoadingSave() ||
+            !m_outcome.Choice || m_outcome.Choice!=acMessage.ChoiceId ||
+            m_outcome.Server!=acMessage.ServerId || m_outcome.Topic!=acMessage.TopicId ||
+            m_outcome.Quest!=acMessage.QuestId || std::chrono::steady_clock::now()>=m_outcome.Expires ||
+            acMessage.Rank<1 || acMessage.Rank>4) return;
+        auto* actor=Utils::GetByServerId<Actor>(acMessage.ServerId);
+        if (!actor || actor->formID!=m_outcome.Form || actor->IsDead() || actor->IsDisabled() ||
+            !actor->GetNiNode() || actor->IsStillLoading()) return;
+        const auto rank=NativeRelationship(m_world,actor);
+        if (!rank) return;
+        if (*rank<acMessage.Rank)
+        {
+            const auto* setter=m_world.ctx().at<PapyrusService>().Get("Actor","SetRelationshipRank");
+            auto* player=PlayerCharacter::Get();
+            if (!setter || !player) return;
+            PapyrusFunction<void,Actor,Actor*,int32_t>{setter}(actor,player,static_cast<int32_t>(acMessage.Rank));
+        }
+        // Never echo a received rank as an independently achieved outcome.
+        m_outcome.Baseline=std::max(m_outcome.Baseline,static_cast<int32_t>(acMessage.Rank));
+        return;
+    }
     // A member can initiate dialogue with an NPC owned by this client.
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ServerId);
     if (!pActor)
@@ -2308,6 +2411,49 @@ void CharacterService::RunNativeBrawlUpdates() noexcept
     }
 }
 
+void CharacterService::RunNativeFollowerUpdates() noexcept
+{
+    // DialogueFollower's native human follower alias determines the local
+    // simulator preference. This is not permission to hire/dismiss another
+    // player's follower, nor a request to modify the alias.
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_followerPoll) return;
+    m_followerPoll=now+250ms;
+    auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
+    if (!quest) return;
+    const auto handle=quest->GetAliasedHandle(0);
+    const auto* nullHandle=TESObjectREFR::GetNullHandle();
+    if (!nullHandle) return;
+    const bool empty=!handle || handle==*nullHandle;
+    auto* follower=empty?nullptr:Cast<Actor>(TESObjectREFR::GetByHandle(handle));
+    if (!empty && !follower) return; // unresolved is not dismissal
+    const auto form=follower?follower->formID:0;
+    if (form!=m_nativeFollower)
+    {
+        m_nativeFollower=form;
+        m_followerClaimId=m_followerClaimEpoch=0;
+    }
+    if (!follower || follower->IsTemporary() || follower->IsDeleted() ||
+        follower->IsDead() || follower->IsDisabled() || !follower->GetNiNode() ||
+        follower->IsStillLoading() || !m_world.GetPartyService().IsInParty()) return;
+    for (auto entity:m_world.view<FormIdComponent,RemoteComponent>())
+    {
+        if (m_world.get<FormIdComponent>(entity).Id!=form) continue;
+        const auto& remote=m_world.get<RemoteComponent>(entity);
+        if (!remote.OwnershipEpoch || remote.FailedLeveledPick ||
+            m_world.any_of<WaitingFor3D>(entity) || m_pendingLeveledConforms.count(form)) return;
+        if (remote.Id==m_followerClaimId && remote.OwnershipEpoch==m_followerClaimEpoch) return;
+        m_followerClaimId=remote.Id;
+        m_followerClaimEpoch=remote.OwnershipEpoch;
+        RequestOwnershipClaim request{};
+        request.ServerId=remote.Id;
+        request.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
+        request.NativeFollower=true;
+        m_transport.Send(request);
+        return;
+    }
+}
+
 void CharacterService::RunLocalUpdates() const noexcept
 {
     // Remote clients show actors about one snapshot interval late, so players, mounts and actors in combat get every snapshot
@@ -2370,6 +2516,7 @@ void CharacterService::RunLocalUpdates() const noexcept
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
         movement.BleedingOut=pActor->actorState.IsBleedingOut();
         movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
+        movement.NativeFollower=m_nativeFollower && pActor->formID==m_nativeFollower;
         if (pActor==pPlayer)
             movement.CombatMode=pActor->IsInCombat()&&!movement.BleedingOut?2:1;
         else if (!pActor->IsDead())

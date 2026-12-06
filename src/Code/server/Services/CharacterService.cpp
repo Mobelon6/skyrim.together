@@ -145,6 +145,12 @@ void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
     ProcessFactionsChanges();
     // ESS is authoritative when a new session starts after all players left.
     if (!m_world.GetPlayerManager().Count()) m_retiredLeveledPicks.clear();
+    const auto now=std::chrono::steady_clock::now();
+    std::erase_if(m_dialogueChoices,[&](const auto& entry){
+        const auto* player=m_world.GetPlayerManager().GetById(entry.first);
+        return now>=entry.second.Expires || !player || !player->GetParty().JoinedPartyId ||
+            *player->GetParty().JoinedPartyId!=entry.second.Party;
+    });
 }
 
 void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCellChangeEvent& acEvent) const noexcept
@@ -386,9 +392,10 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
     const auto& message = acMessage.Packet;
     const entt::entity cEntity = static_cast<entt::entity>(message.ServerId);
 
+    if (message.NativeBrawl && message.NativeFollower) return;
     if (message.ExpectedOwnershipEpoch==RequestOwnershipClaim::ReplicaOnly)
     {
-        if (message.NativeBrawl) return;
+        if (message.NativeBrawl || message.NativeFollower) return;
         const auto* owner=m_world.try_get<OwnerComponent>(cEntity);
         const auto* character=m_world.try_get<CharacterComponent>(cEntity);
         const auto* location=m_world.try_get<CellIdComponent>(cEntity);
@@ -401,7 +408,8 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         return;
     }
 
-    const auto reason=message.NativeBrawl?OwnershipTransferReason::NativeBrawl:OwnershipTransferReason::LeaderClaim;
+    const auto reason=message.NativeBrawl?OwnershipTransferReason::NativeBrawl:
+        message.NativeFollower?OwnershipTransferReason::NativeFollower:OwnershipTransferReason::LeaderClaim;
     if (!CanClaimOwnership(acMessage.pPlayer, cEntity, message.ExpectedOwnershipEpoch, reason))
     {
         // A claim from an older epoch means the leader missed a transfer and would keep claiming with it.
@@ -494,6 +502,7 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             // No separate lock timeout: the current simulator's latest
             // native state ends the priority as soon as the brawl stops.
             owner.NativeBrawl=movement.NativeBrawl && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
+            owner.NativeFollower=movement.NativeFollower && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
             movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
             movementComponent.LastMovementTick = message.Tick;
             movementComponent.Tick = message.Tick;
@@ -724,6 +733,50 @@ void CharacterService::OnSyncExperienceRequest(const PacketEvent<SyncExperienceR
 void CharacterService::OnDialogueRequest(const PacketEvent<DialogueRequest>& acMessage) const noexcept
 {
     auto& message = acMessage.Packet;
+    if (message.Interaction)
+    {
+        auto* sender=acMessage.pPlayer;
+        auto* party=m_world.GetPartyService().GetPlayerParty(sender);
+        const auto entity=static_cast<entt::entity>(message.ServerId);
+        const auto* actor=m_world.try_get<CharacterComponent>(entity);
+        const auto* cell=m_world.try_get<CellIdComponent>(entity);
+        const auto partyId=sender->GetParty().JoinedPartyId;
+        if (!partyId || !party || !actor || actor->IsPlayer() || actor->IsPlayerSummon() ||
+            !m_world.all_of<FormIdComponent>(entity) || !cell ||
+            !cell->IsInRange(sender->GetCellComponent(),actor->IsDragon()) ||
+            !message.ChoiceId || !message.TopicId || !message.QuestId) return;
+        const auto now=std::chrono::steady_clock::now();
+        if (message.Interaction==DialogueRequest::Choice)
+        {
+            if (message.Rank) return;
+            m_dialogueChoices[sender->GetId()]={message.ServerId,message.ChoiceId,*partyId,message.QuestId,message.TopicId,now+std::chrono::seconds(300),0};
+            return;
+        }
+        if (message.Interaction!=DialogueRequest::Outcome || message.Rank<1 || message.Rank>4) return;
+        const auto it=m_dialogueChoices.find(sender->GetId());
+        const auto matches=[&](const DialogueChoice& choice) {
+            return now<choice.Expires && choice.Party==*partyId && choice.Actor==message.ServerId &&
+                choice.Quest==message.QuestId && choice.Topic==message.TopicId;
+        };
+        if (it==m_dialogueChoices.end() || !matches(it->second) ||
+            it->second.Nonce!=message.ChoiceId || it->second.Rank>=message.Rank) return;
+        it->second.Rank=message.Rank;
+        for (auto* peer:party->Members)
+        {
+            if (!peer || peer==sender || !cell->IsInRange(peer->GetCellComponent(),actor->IsDragon())) continue;
+            const auto other=m_dialogueChoices.find(peer->GetId());
+            if (other==m_dialogueChoices.end() || !matches(other->second)) continue;
+            NotifyDialogue outcome{};
+            outcome.ServerId=message.ServerId;
+            outcome.Interaction=NotifyDialogue::Outcome;
+            outcome.ChoiceId=other->second.Nonce;
+            outcome.TopicId=message.TopicId;
+            outcome.QuestId=message.QuestId;
+            outcome.Rank=message.Rank;
+            peer->Send(outcome);
+        }
+        return;
+    }
 
     NotifyDialogue notify{};
     notify.ServerId = message.ServerId;
@@ -912,6 +965,8 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
         return "party leader claim";
     case OwnershipTransferReason::NativeBrawl:
         return "native brawl participant";
+    case OwnershipTransferReason::NativeFollower:
+        return "native follower alias";
     case OwnershipTransferReason::Mount:
         return "mounting";
     case OwnershipTransferReason::Relinquish:
@@ -957,15 +1012,15 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
 
     if (characterComponent.IsMount() || characterComponent.IsPlayer() || characterComponent.IsPlayerSummon())
         return reject("the actor cannot be claimed");
-    if (ownerComponent.NativeBrawl)
-        return reject("the current simulator is the active native brawl participant");
+    if (ownerComponent.NativeBrawl || ownerComponent.NativeFollower)
+        return reject("the current simulator has native brawl/follower priority");
 
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
         return reject("the actor is out of range");
 
     auto& partyService = m_world.GetPartyService();
     if (!partyService.IsPlayerInParty(apPlayer) ||
-        (aReason!=OwnershipTransferReason::NativeBrawl && !partyService.IsPlayerLeader(apPlayer)))
+        (aReason!=OwnershipTransferReason::NativeBrawl && aReason!=OwnershipTransferReason::NativeFollower && !partyService.IsPlayerLeader(apPlayer)))
         return reject("the player is not the party leader or native brawl participant");
 
     PartyService::Party* const pParty = partyService.GetPlayerParty(apPlayer);
@@ -994,7 +1049,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     const auto& character = view.get<CharacterComponent>(*it);
     const auto& location = view.get<CellIdComponent>(*it);
     const bool leaving = aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable ||
-        aReason == OwnershipTransferReason::NativeBrawl;
+        aReason == OwnershipTransferReason::NativeBrawl || aReason == OwnershipTransferReason::NativeFollower;
     if (leaving && !character.IsPlayer())
     {
         CharacterSpawnRequest snapshot{};
@@ -1027,6 +1082,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
     ownerComponent.NativeBrawl=aReason==OwnershipTransferReason::NativeBrawl;
+    ownerComponent.NativeFollower=aReason==OwnershipTransferReason::NativeFollower;
     if (auto* animation = m_world.try_get<AnimationComponent>(aEntity))
         animation->ActionsReplayCache.Clear();
     if (aResetInvalidOwners)

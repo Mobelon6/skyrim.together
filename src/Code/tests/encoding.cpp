@@ -20,6 +20,8 @@
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <Messages/RequestOwnershipClaim.h>
+#include <Messages/DialogueRequest.h>
+#include <Messages/NotifyDialogue.h>
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NewPackageRequest.h>
 #include <Messages/NotifyRemoveCharacter.h>
@@ -735,6 +737,7 @@ TEST_CASE("STM native combat observation and in-place recovery", "[encoding.stm.
         sent.CombatMode=2;
         sent.BleedingOut=true;
         sent.NativeBrawl=true;
+        sent.NativeFollower=true;
         Buffer buff(4096);
         Buffer::Writer writer(&buff);
         sent.Serialize(writer);
@@ -823,16 +826,46 @@ TEST_CASE("STM placed encounter reset is generation scoped", "[encoding.stm.npc]
     REQUIRE(NextLeveledGeneration(0xffffffffu)==1);
 }
 
-TEST_CASE("STM native brawl claim reuses ownership epoch", "[encoding.stm.npc]")
+TEST_CASE("STM native follower claim reuses ownership epoch", "[encoding.stm.npc]")
 {
     RequestOwnershipClaim sent{},received{};
     sent.ServerId=42;
     sent.ExpectedOwnershipEpoch=11;
-    sent.NativeBrawl=true;
+    sent.NativeFollower=true;
     Buffer buff(256);
     Buffer::Writer writer(&buff);
     sent.SerializeRaw(writer);
     Buffer::Reader reader(&buff);
     received.DeserializeRaw(reader);
     REQUIRE(sent==received);
+}
+
+TEST_CASE("STM dialogue outcomes carry exact choice identity", "[encoding.stm.npc]")
+{
+    DialogueRequest request{},read{};
+    request.ServerId=42;
+    request.Interaction=DialogueRequest::Outcome;
+    request.ChoiceId=17;
+    request.QuestId=GameId(1,0x1234);
+    request.TopicId=GameId(1,0x5678);
+    request.Rank=1;
+    Buffer buff(4096);
+    Buffer::Writer writer(&buff);
+    request.SerializeRaw(writer);
+    Buffer::Reader reader(&buff);
+    read.DeserializeRaw(reader);
+    REQUIRE(read==request);
+    NotifyDialogue sent{},received{};
+    sent.ServerId=42;
+    sent.Interaction=NotifyDialogue::Outcome;
+    sent.ChoiceId=19;
+    sent.QuestId=request.QuestId;
+    sent.TopicId=request.TopicId;
+    sent.Rank=1;
+    Buffer nb(4096);
+    Buffer::Writer nw(&nb);
+    sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);
+    received.DeserializeRaw(nr);
+    REQUIRE(received==sent);
 }

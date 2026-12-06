@@ -4,6 +4,7 @@
 #include <Structs/ActorData.h>
 #include <Structs/GameId.h>
 #include <map>
+#include <chrono>
 
 struct UpdateEvent;
 struct CharacterInteriorCellChangeEvent;
@@ -47,6 +48,7 @@ protected:
         LeaderAssignment,
         LeaderClaim,
         NativeBrawl,
+        NativeFollower,
         Mount,
         Relinquish,
         OwnerUnavailable
@@ -87,6 +89,8 @@ private:
     // Temporary session RAM, not an NPC catalog or durable world state.
     struct RetiredLeveledPick { GameId Pick{}; uint32_t Generation{}; };
     mutable std::map<uint64_t,RetiredLeveledPick> m_retiredLeveledPicks;
+    struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };
+    mutable std::map<uint32_t,DialogueChoice> m_dialogueChoices;
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_exteriorCellChangeEventConnection;
