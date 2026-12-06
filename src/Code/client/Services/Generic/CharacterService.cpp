@@ -67,6 +67,10 @@
 #include <Messages/SubtitleRequest.h>
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
+#include <Messages/NotifyActorValueChanges.h>
+#include <Messages/NotifyDeathStateChange.h>
+#include <Forms/ActorValueInfo.h>
+#include <cmath>
 
 #include <World.h>
 #include <Games/TES.h>
@@ -192,14 +196,10 @@ void CharacterService::ReconcileActorData(
             spdlog::info("Killing actor {:X} to match server state, local owner: {}", apActor->formID, aIsLocalOwner);
             apActor->Kill();
         }
-        // Respawn resets the reference, which re-rolls leveled actors and reloads their 3D. The owner would
-        // rediscover it as a new actor, so keep the local death and let the death state sync report it.
-        else if (aIsLocalOwner)
-            spdlog::warn("Keeping actor {:X} dead although the server has it alive", apActor->formID);
-        else
+        else if (apActor->GetExtension()->IsRemote())
         {
-            spdlog::info("Respawning actor {:X} to match server state", apActor->formID);
-            apActor->Respawn();
+            spdlog::info("Applying confirmed live state without resetting actor {:X}",apActor->formID);
+            apActor->RestoreRemoteLife();
         }
     }
 
@@ -597,6 +597,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         // A transfer was missed, so the updates relayed since then were dropped as stale. Catch up from the spawn state.
         spdlog::info("Adopting ownership epoch {} for spawned actor {:X}, the transfer from epoch {} was missed", acMessage.OwnershipEpoch, acMessage.ServerId, remoteComponent.OwnershipEpoch);
         remoteComponent.OwnershipEpoch = acMessage.OwnershipEpoch;
+        remoteComponent.LastHealth.reset();
         InterpolationSystem::Setup(m_world,*remoteItor).Position=acMessage.Position;
         AnimationSystem::Setup(m_world,*remoteItor);
         AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(*remoteItor),acMessage.ActionsToReplay);
@@ -620,7 +621,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 pActor->SetActorValues(acMessage.InitialActorValues);
                 pActor->SetFactions(acMessage.FactionsContent);
                 if (!acMessage.IsPlayer && pActor->IsDead() != acMessage.IsDead)
-                    acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+                    acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
             }
         }
 
@@ -737,7 +738,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     }
 
     if (pActor->IsDead() != acMessage.IsDead)
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+        acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
 
     spdlog::info("Spawn Request Is summon {}", acMessage.IsPlayerSummon);
 
@@ -970,7 +971,10 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                     waiting->PendingEquipmentChanges.clear();
                 }
                 if (auto* remote=m_world.try_get<RemoteComponent>(*entity))
+                {
                     remote->OwnershipEpoch=acMessage.OwnershipEpoch;
+                    remote->LastHealth.reset();
+                }
                 if (auto* old=m_world.try_get<InterpolationComponent>(*entity))
                 {
                     const glm::vec3 position=acMessage.FinalPosition?static_cast<const glm::vec3&>(acMessage.FinalPosition->Position):old->Position;
@@ -1028,6 +1032,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     else if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
     {
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
+        pRemoteComponent->LastHealth.reset();
         if (auto* old=m_world.try_get<InterpolationComponent>(cEntity))
         {
             const auto position=old->Position;
@@ -1911,7 +1916,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     }
 
     if (pActor->IsDead() != acMessage.IsDead)
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
+        acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
 
     spdlog::info("Spawned character for entity, server id: {:X}", remoteComponent.Id);
 
@@ -2217,7 +2222,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             continue;
 
         // By now, the actor has materialized in the world and is ready for further setup
-
+        if (!waitingFor3D.SpawnRequest.IsPlayer) pActor->SetActorValues(waitingFor3D.SpawnRequest.InitialActorValues);
         pActor->SetActorInventory(waitingFor3D.SpawnRequest.InventoryContent);
         pActor->SetFactions(waitingFor3D.SpawnRequest.FactionsContent);
 
@@ -2240,7 +2245,7 @@ void CharacterService::RunRemoteUpdates() noexcept
         m_weaponDrawUpdates[pActor->formID] = {waitingFor3D.SpawnRequest.IsWeaponDrawn};
 
         if (pActor->IsDead() != waitingFor3D.SpawnRequest.IsDead)
-            waitingFor3D.SpawnRequest.IsDead ? pActor->Kill() : pActor->Respawn();
+            waitingFor3D.SpawnRequest.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
 
         if (pActor->IsVampireLord())
             pActor->FixVampireLordModel();
@@ -2298,6 +2303,24 @@ void CharacterService::RunFactionsUpdates() const noexcept
 
     if (!message.Changes.empty())
         m_transport.Send(message);
+}
+
+void CharacterService::UpdatePendingActorValues(const NotifyActorValueChanges& message) noexcept
+{
+    const auto it=m_pendingCellSpawns.find(message.Id);
+    if (it==m_pendingCellSpawns.end() || !message.OwnershipEpoch || it->second.Request.OwnershipEpoch!=message.OwnershipEpoch) return;
+    for (const auto& [key,value]:message.Values)
+        if (std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+            it->second.Request.InitialActorValues.ActorValuesList[key]=value;
+}
+
+void CharacterService::UpdatePendingDeathState(const NotifyDeathStateChange& message) noexcept
+{
+    const auto it=m_pendingCellSpawns.find(message.Id);
+    if (it==m_pendingCellSpawns.end() || !message.OwnershipEpoch || it->second.Request.OwnershipEpoch!=message.OwnershipEpoch) return;
+    auto& spawn=it->second.Request;
+    if (spawn.IsDead!=message.IsDead || message.IsDead) spawn.ActionsToReplay={};
+    spawn.IsDead=message.IsDead;
 }
 
 void CharacterService::RunPendingCellSpawns() const noexcept

@@ -534,6 +534,8 @@ void CharacterService::OnActionEventsRequest(const PacketEvent<RequestActionEven
         const auto epoch = message.Epochs.find(id);
         const auto& owner = m_world.get<OwnerComponent>(*itor);
         if (epoch == message.Epochs.end() || !owner.IsCurrentOwner(acMessage.pPlayer, epoch->second)) continue;
+        if (const auto* character=m_world.try_get<CharacterComponent>(*itor);
+            character && !character->IsPlayer() && character->IsDead()) continue;
         NotifyActionEvents notify;
         notify.Epochs[id] = epoch->second;
         auto& acceptedActions = notify.Actions[id];

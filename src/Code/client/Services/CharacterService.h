@@ -21,6 +21,8 @@ struct NotifyInventoryChanges;
 struct NotifyFactionsChanges;
 struct NotifyRemoveCharacter;
 struct NotifyOwnershipTransfer;
+struct NotifyActorValueChanges;
+struct NotifyDeathStateChange;
 struct SpellCastEvent;
 struct NotifySpellCast;
 struct InterruptCastEvent;
@@ -91,6 +93,8 @@ struct CharacterService
     void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
 
     void ProcessNewEntity(entt::entity aEntity) const noexcept;
+    void UpdatePendingActorValues(const NotifyActorValueChanges&) noexcept;
+    void UpdatePendingDeathState(const NotifyDeathStateChange&) noexcept;
 
 private:
     void MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;

@@ -19,6 +19,8 @@
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NewPackageRequest.h>
 #include <Messages/NotifyRemoveCharacter.h>
+#include <Messages/RequestHealthChangeBroadcast.h>
+#include <Messages/NotifyHealthChangeBroadcast.h>
 #include <Structs/Vector2_NetQuantize.h>
 
 #include <TiltedCore/Math.hpp>
@@ -690,4 +692,31 @@ TEST_CASE("STM actor handoff protocol", "[encoding.stm.npc]")
         received.DeserializeRaw(reader);
         REQUIRE(sent==received);
     }
+}
+
+TEST_CASE("STM health relay keeps ownership and native nonlethal outcome", "[encoding.stm.npc]")
+{
+    RequestHealthChangeBroadcast request, readRequest;
+    request.Id=1;
+    request.OwnershipEpoch=123;
+    request.DeltaHealth=-17.5f;
+    request.KeepAlive=true;
+    Buffer rb(256);
+    Buffer::Writer rw(&rb);
+    request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);
+    readRequest.DeserializeRaw(rr);
+    REQUIRE(request==readRequest);
+
+    NotifyHealthChangeBroadcast notify, readNotify;
+    notify.Id=request.Id;
+    notify.OwnershipEpoch=request.OwnershipEpoch;
+    notify.DeltaHealth=request.DeltaHealth;
+    notify.KeepAlive=request.KeepAlive;
+    Buffer nb(256);
+    Buffer::Writer nw(&nb);
+    notify.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);
+    readNotify.DeserializeRaw(nr);
+    REQUIRE(notify==readNotify);
 }

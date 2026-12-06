@@ -24,6 +24,13 @@
 void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationComponent& aAnimationComponent, const uint64_t aTick) noexcept
 {
     auto& actions = aAnimationComponent.TimePoints;
+    if (!apActor) return;
+    if (apActor->GetExtension()->IsRemote() && !apActor->GetExtension()->IsPlayer() && apActor->IsDead())
+    {
+        actions.clear();
+        aAnimationComponent.ReplayCount=0;
+        return; // native death owns the body, not a queued living action
+    }
 
     const auto it = std::begin(actions);
     if (it != std::end(actions) && it->Tick <= aTick)
@@ -48,7 +55,10 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         const auto pAction = Cast<BGSAction>(TESForm::GetById(actionId));
         const auto pTarget = Cast<TESObjectREFR>(TESForm::GetById(targetId));
 
-        apActor->actorState.flags1 = first.State1;
+        // Life bits belong to native life transitions, never to old action history.
+        constexpr uint32_t lifeMask=0xFu<<21;
+        apActor->actorState.flags1 = apActor->GetExtension()->IsRemote() && !apActor->GetExtension()->IsPlayer()
+            ? (apActor->actorState.flags1&lifeMask)|(first.State1&~lifeMask) : first.State1;
         apActor->actorState.flags2 = first.State2;
 
         apActor->LoadAnimationVariables(first.Variables);
