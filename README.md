@@ -6,6 +6,8 @@
 
 Начало работы: [AGENTS.md](AGENTS.md). Актуальные задачи и следующий шаг: [COOP-STATUS.md](docs/COOP-STATUS.md). Журнал: [WORKLOG.md](docs/WORKLOG.md).
 
+**Эталон архитектуры оригинального STR:** [STR-ARCHITECTURE-RU.md](docs/STR-ARCHITECTURE-RU.md). [Аудит упрощения STM](docs/STM-SIMPLIFICATION-AUDIT-RU.md) — кандидаты на удаление, упрощение и сохранение; не разрешение на удаление без проверки.
+
 ## Структура
 
 | Каталог | Назначение |
