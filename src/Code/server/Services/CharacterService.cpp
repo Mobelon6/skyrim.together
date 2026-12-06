@@ -36,6 +36,8 @@
 #include <Messages/NotifySyncExperience.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
+#include <Messages/RequestFollowerState.h>
+#include <Messages/NotifyFollowerState.h>
 #include <Messages/SubtitleRequest.h>
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
@@ -69,6 +71,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher)
     , m_dialogueConnection(aDispatcher.sink<PacketEvent<DialogueRequest>>().connect<&CharacterService::OnDialogueRequest>(this))
     , m_subtitleConnection(aDispatcher.sink<PacketEvent<SubtitleRequest>>().connect<&CharacterService::OnSubtitleRequest>(this))
 {
+    m_followerConnection=aDispatcher.sink<PacketEvent<RequestFollowerState>>().connect<&CharacterService::OnFollowerState>(this);
 }
 
 void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept
@@ -143,6 +146,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
 void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
 {
     ProcessFactionsChanges();
+    UpdateFollowerRights();
     // ESS is authoritative when a new session starts after all players left.
     if (!m_world.GetPlayerManager().Count()) m_retiredLeveledPicks.clear();
     const auto now=std::chrono::steady_clock::now();
@@ -502,7 +506,9 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             // No separate lock timeout: the current simulator's latest
             // native state ends the priority as soon as the brawl stops.
             owner.NativeBrawl=movement.NativeBrawl && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
-            owner.NativeFollower=movement.NativeFollower && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
+            const auto* form=m_world.try_get<FormIdComponent>(*itor);
+            const auto right=form?m_followerRights.find(form->Id.LogFormat()):m_followerRights.end();
+            owner.NativeFollower=movement.NativeFollower && right!=m_followerRights.end() && right->second.Confirmed && right->second.Owner==acMessage.pPlayer->GetId();
             movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
             movementComponent.LastMovementTick = message.Tick;
             movementComponent.Tick = message.Tick;
@@ -728,6 +734,119 @@ void CharacterService::OnSyncExperienceRequest(const PacketEvent<SyncExperienceR
 
     const auto& partyComponent = acMessage.pPlayer->GetParty();
     GameServer::Get()->SendToParty(notify, partyComponent, acMessage.GetSender());
+}
+
+void CharacterService::BroadcastFollower(const GameId& npc,uint32_t owner,bool occupied) const noexcept
+{
+    for (auto* peer:m_world.GetPlayerManager())
+    {
+        NotifyFollowerState state{}; state.Npc=npc;
+        state.Kind=occupied && owner!=peer->GetId()?NotifyFollowerState::Busy:NotifyFollowerState::Free;
+        peer->Send(state);
+    }
+}
+
+void CharacterService::UpdateFollowerRights() const noexcept
+{
+    if (!m_world.GetPlayerManager().Count()) { m_followerRights.clear(); m_followerReported.clear(); return; }
+    std::erase_if(m_followerReported,[&](uint32_t id){ return !m_world.GetPlayerManager().GetById(id); });
+    const auto now=std::chrono::steady_clock::now();
+    for (auto it=m_followerRights.begin();it!=m_followerRights.end();)
+    {
+        auto& right=it->second;
+        if (!right.Confirmed && (now>=right.Deadline || !m_world.GetPlayerManager().GetById(right.Owner)))
+        {
+            BroadcastFollower(right.Npc,0,false);
+            it=m_followerRights.erase(it);
+            continue;
+        }
+        if (right.Confirmed && right.Owner && !m_world.GetPlayerManager().GetById(right.Owner))
+        {
+            right.Owner=0; // retain the claim, not the simulation or a stale connection id
+            BroadcastFollower(right.Npc,0,true);
+        }
+        ++it;
+    }
+}
+
+void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& event) const noexcept
+{
+    const auto& req=event.Packet;
+    auto* player=event.pPlayer;
+    const auto id=player->GetId();
+    UpdateFollowerRights();
+    if (req.Kind==RequestFollowerState::Report)
+    {
+        if (req.Token) return;
+        m_followerReported.insert(id);
+        // An explicit native alias observation releases only this connection's
+        // previous confirmed follower. An unresolved handle never sends a report.
+        for (auto it=m_followerRights.begin();it!=m_followerRights.end();)
+        {
+            const auto& right=it->second;
+            if (right.Owner==id && right.Confirmed && right.Npc!=req.Npc)
+            {
+                BroadcastFollower(right.Npc,0,false);
+                it=m_followerRights.erase(it);
+            }
+            else ++it;
+        }
+        if (req.Npc)
+        {
+            auto [it,inserted]=m_followerRights.try_emplace(req.Npc.LogFormat(),FollowerRight{req.Npc,id,0,true,{}});
+            auto& right=it->second;
+            if (inserted || right.Owner==id || (!right.Owner && right.Confirmed))
+            {
+                right.Owner=id; right.Confirmed=true; right.Token=0;
+                BroadcastFollower(req.Npc,id,true);
+            }
+        }
+        // Send existing live and detached rights to a newly reporting client.
+        for (const auto& [key,right]:m_followerRights)
+        {
+            NotifyFollowerState state{}; state.Npc=right.Npc;
+            state.Kind=right.Owner==id?NotifyFollowerState::Free:NotifyFollowerState::Busy;
+            player->Send(state);
+        }
+        return;
+    }
+    if (!req.Npc || !req.Token) return;
+    auto it=m_followerRights.find(req.Npc.LogFormat());
+    if (req.Kind==RequestFollowerState::Cancel)
+    {
+        if (it!=m_followerRights.end() && !it->second.Confirmed && it->second.Owner==id && it->second.Token==req.Token)
+        {
+            m_followerRights.erase(it);
+            BroadcastFollower(req.Npc,0,false);
+        }
+        return;
+    }
+    if (req.Kind!=RequestFollowerState::Reserve) return;
+    NotifyFollowerState result{}; result.Npc=req.Npc; result.Token=req.Token; result.Kind=NotifyFollowerState::Denied;
+    bool available=it==m_followerRights.end() && m_followerReported.count(id);
+    // Do not race an existing native follower in a newly connected ESS.
+    // Only the hire option waits for initial reports, not the game/connection.
+    for (auto* peer:m_world.GetPlayerManager())
+        if (peer->GetCharacter() && !m_followerReported.count(peer->GetId())) available=false;
+    for (const auto& [key,right]:m_followerRights)
+        if (right.Owner==id) available=false;
+    // A native hire is only reserved for an existing nearby placed NPC.
+    bool nearby=false;
+    auto view=m_world.view<FormIdComponent,CharacterComponent,CellIdComponent>();
+    for (auto entity:view)
+    {
+        const auto& actor=view.get<CharacterComponent>(entity);
+        if (view.get<FormIdComponent>(entity).Id!=req.Npc || actor.IsPlayer() || actor.IsPlayerSummon()) continue;
+        nearby=view.get<CellIdComponent>(entity).IsInRange(player->GetCellComponent(),actor.IsDragon());
+        break;
+    }
+    if (available && nearby)
+    {
+        m_followerRights.emplace(req.Npc.LogFormat(),FollowerRight{req.Npc,id,req.Token,false,std::chrono::steady_clock::now()+std::chrono::seconds(15)});
+        BroadcastFollower(req.Npc,id,true);
+        result.Kind=NotifyFollowerState::Granted;
+    }
+    player->Send(result);
 }
 
 void CharacterService::OnDialogueRequest(const PacketEvent<DialogueRequest>& acMessage) const noexcept
@@ -1012,7 +1131,15 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
 
     if (characterComponent.IsMount() || characterComponent.IsPlayer() || characterComponent.IsPlayerSummon())
         return reject("the actor cannot be claimed");
-    if (ownerComponent.NativeBrawl || ownerComponent.NativeFollower)
+    const auto& form=view.get<FormIdComponent>(*it).Id;
+    const auto right=m_followerRights.find(form.LogFormat());
+    if (aReason==OwnershipTransferReason::NativeFollower &&
+        (right==m_followerRights.end() || !right->second.Confirmed || right->second.Owner!=apPlayer->GetId()))
+        return reject("no confirmed native follower alias for this player");
+    if (right!=m_followerRights.end() && right->second.Confirmed && right->second.Owner &&
+        m_world.GetPlayerManager().GetById(right->second.Owner) && right->second.Owner!=apPlayer->GetId())
+        return reject("another connected player has the native follower right");
+    if (ownerComponent.NativeBrawl || (ownerComponent.NativeFollower && aReason!=OwnershipTransferReason::NativeFollower))
         return reject("the current simulator has native brawl/follower priority");
 
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))

@@ -4,6 +4,9 @@
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NotifyOwnershipTransfer.h>
 #include <map>
+#include <set>
+#include <mutex>
+#include <Messages/NotifyFollowerState.h>
 #include <chrono>
 
 struct ActorAddedEvent;
@@ -90,6 +93,10 @@ struct CharacterService
     void OnDialogueEvent(const DialogueEvent& acEvent) noexcept;
     uint32_t BeginDialogueOutcome(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
     void CancelDialogueOutcome(uint32_t token) noexcept;
+    bool IsForeignFollower(uint32_t form) const noexcept;
+    bool BeginNativeHire(uint32_t form,uint32_t topic) noexcept;
+    void CancelNativeHire() noexcept;
+    void OnFollowerState(const NotifyFollowerState&) noexcept;
     void OnNotifyDialogue(const NotifyDialogue& acMessage) noexcept;
     void OnSubtitleEvent(const SubtitleEvent& acEvent) noexcept;
     void OnNotifySubtitle(const NotifySubtitle& acMessage) noexcept;
@@ -144,6 +151,14 @@ private:
     uint32_t m_brawlClaimId{},m_brawlClaimEpoch{};
     uint32_t m_nativeFollower{},m_followerClaimId{},m_followerClaimEpoch{};
     std::chrono::steady_clock::time_point m_followerPoll{};
+    bool m_followerReportKnown{};
+    GameId m_reportedFollower{};
+    mutable std::mutex m_followerMutex;
+    std::set<uint32_t> m_foreignFollowers; // local form ids, read by native condition evaluation
+    struct PendingHire { GameId Npc{}; uint32_t Form{},Topic{},Token{}; std::chrono::steady_clock::time_point Deadline{}; };
+    PendingHire m_hire{};
+    uint32_t m_hireSequence{};
+    entt::scoped_connection m_followerConnection;
     struct DialogueOutcomeWatch
     {
         uint32_t Form{},Server{},Choice{};

@@ -22,6 +22,8 @@
 #include <Messages/RequestOwnershipClaim.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
+#include <Messages/RequestFollowerState.h>
+#include <Messages/NotifyFollowerState.h>
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NewPackageRequest.h>
 #include <Messages/NotifyRemoveCharacter.h>
@@ -868,4 +870,16 @@ TEST_CASE("STM dialogue outcomes carry exact choice identity", "[encoding.stm.np
     Buffer::Reader nr(&nb);
     received.DeserializeRaw(nr);
     REQUIRE(received==sent);
+}
+
+TEST_CASE("STM follower report and native hire reservation encoding","[encoding.stm.npc]")
+{
+    RequestFollowerState send{},recv{};
+    send.Kind=RequestFollowerState::Reserve; send.Npc=GameId(1,0x1234); send.Token=19;
+    Buffer buff(256); Buffer::Writer w(&buff); send.SerializeRaw(w); Buffer::Reader r(&buff); recv.DeserializeRaw(r);
+    REQUIRE(recv.Kind==send.Kind); REQUIRE(recv.Npc==send.Npc); REQUIRE(recv.Token==send.Token);
+    NotifyFollowerState notice{},read{};
+    notice.Kind=NotifyFollowerState::Granted; notice.Npc=send.Npc; notice.Token=send.Token;
+    Buffer nb(256); Buffer::Writer nw(&nb); notice.SerializeRaw(nw); Buffer::Reader nr(&nb); read.DeserializeRaw(nr);
+    REQUIRE(read.Kind==notice.Kind); REQUIRE(read.Npc==notice.Npc); REQUIRE(read.Token==notice.Token);
 }

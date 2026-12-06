@@ -4,7 +4,9 @@
 #include <Structs/ActorData.h>
 #include <Structs/GameId.h>
 #include <map>
+#include <set>
 #include <chrono>
+#include <Messages/RequestFollowerState.h>
 
 struct UpdateEvent;
 struct CharacterInteriorCellChangeEvent;
@@ -71,6 +73,9 @@ protected:
     void OnRequestRespawn(const PacketEvent<RequestRespawn>& acMessage) const noexcept;
     void OnSyncExperienceRequest(const PacketEvent<SyncExperienceRequest>& acMessage) const noexcept;
     void OnDialogueRequest(const PacketEvent<DialogueRequest>& acMessage) const noexcept;
+    void OnFollowerState(const PacketEvent<RequestFollowerState>&) const noexcept;
+    void BroadcastFollower(const GameId&,uint32_t owner,bool occupied) const noexcept;
+    void UpdateFollowerRights() const noexcept;
     void OnSubtitleRequest(const PacketEvent<SubtitleRequest>& acMessage) const noexcept;
 
     void CreateCharacter(const PacketEvent<AssignCharacterRequest>& acMessage) const noexcept;
@@ -91,6 +96,11 @@ private:
     mutable std::map<uint64_t,RetiredLeveledPick> m_retiredLeveledPicks;
     struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };
     mutable std::map<uint32_t,DialogueChoice> m_dialogueChoices;
+    // Session only. Owner zero on a confirmed record means detached, not free.
+    struct FollowerRight { GameId Npc{}; uint32_t Owner{},Token{}; bool Confirmed{}; std::chrono::steady_clock::time_point Deadline{}; };
+    mutable std::map<uint64_t,FollowerRight> m_followerRights;
+    mutable std::set<uint32_t> m_followerReported;
+    entt::scoped_connection m_followerConnection;
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_exteriorCellChangeEventConnection;

@@ -8,6 +8,7 @@ struct MenuTopicManager
 {
     static MenuTopicManager* Get() noexcept;
     static bool IsPlayerDialogueSpeaker(const TESObjectREFR* apSpeaker) noexcept;
+    bool ResumeNativeHire(uint32_t form,uint32_t topic) noexcept;
 
     bool IsCurrentSpeaker(const BSPointerHandle<TESObjectREFR>& acHandle) const noexcept
     {

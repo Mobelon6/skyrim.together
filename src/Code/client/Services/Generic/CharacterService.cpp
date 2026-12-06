@@ -64,6 +64,9 @@
 #include <Messages/NotifySyncExperience.h>
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
+#include <Messages/RequestFollowerState.h>
+#include <Messages/NotifyFollowerState.h>
+#include <Games/Misc/MenuTopicManager.h>
 #include <Messages/SubtitleRequest.h>
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
@@ -177,6 +180,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
 
     m_dialogueEventConnection = m_dispatcher.sink<DialogueEvent>().connect<&CharacterService::OnDialogueEvent>(this);
     m_dialogueSyncConnection = m_dispatcher.sink<NotifyDialogue>().connect<&CharacterService::OnNotifyDialogue>(this);
+    m_followerConnection=m_dispatcher.sink<NotifyFollowerState>().connect<&CharacterService::OnFollowerState>(this);
 
     m_subtitleEventConnection = m_dispatcher.sink<SubtitleEvent>().connect<&CharacterService::OnSubtitleEvent>(this);
     m_subtitleSyncConnection = m_dispatcher.sink<NotifySubtitle>().connect<&CharacterService::OnNotifySubtitle>(this);
@@ -410,6 +414,10 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_brawlClaimId=m_brawlClaimEpoch=0;
     m_nativeFollower=m_followerClaimId=m_followerClaimEpoch=0;
     m_followerPoll={};
+    m_followerReportKnown=false;
+    m_reportedFollower={};
+    { std::lock_guard lock(m_followerMutex); m_foreignFollowers.clear(); }
+    m_hire={};
     m_outcome={};
     m_weaponDrawUpdates.clear();
     m_pendingCellSpawns.clear();
@@ -2411,6 +2419,88 @@ void CharacterService::RunNativeBrawlUpdates() noexcept
     }
 }
 
+bool CharacterService::IsForeignFollower(uint32_t form) const noexcept
+{
+    if (!m_transport.IsOnline() || !form) return false;
+    std::lock_guard lock(m_followerMutex);
+    return m_foreignFollowers.count(form)!=0;
+}
+
+bool CharacterService::BeginNativeHire(uint32_t form,uint32_t topic) noexcept
+{
+    if (!m_transport.IsOnline()) return false;
+    if (IsForeignFollower(form))
+    {
+        Utils::ShowHudMessage("Этот спутник уже сопровождает другого игрока.");
+        return true;
+    }
+    if (m_hire.Token)
+    {
+        if (m_hire.Form==form && m_hire.Topic==topic) return true;
+        CancelNativeHire();
+    }
+    if (!m_followerReportKnown)
+    {
+        Utils::ShowHudMessage("Состояние спутников ещё не получено.");
+        return true;
+    }
+    RequestFollowerState req{};
+    if (!m_world.GetModSystem().GetServerModId(form,req.Npc) || !req.Npc || form>=0xff000000) return false;
+    if (++m_hireSequence==0) ++m_hireSequence;
+    req.Kind=RequestFollowerState::Reserve;
+    req.Token=m_hireSequence;
+    if (!m_transport.Send(req))
+    {
+        Utils::ShowHudMessage("Не удалось запросить найм спутника.");
+        return true;
+    }
+    m_hire={req.Npc,form,topic,req.Token,std::chrono::steady_clock::now()+3s};
+    return true; // defer only this native hire option, not the dialogue/game
+}
+
+void CharacterService::CancelNativeHire() noexcept
+{
+    if (!m_hire.Token) return;
+    RequestFollowerState cancel{};
+    cancel.Kind=RequestFollowerState::Cancel; cancel.Npc=m_hire.Npc; cancel.Token=m_hire.Token;
+    if (m_transport.IsOnline()) m_transport.Send(cancel);
+    m_hire={};
+}
+
+void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
+{
+    if (!msg.Npc) return;
+    if (msg.Kind==NotifyFollowerState::Busy || msg.Kind==NotifyFollowerState::Free)
+    {
+        const auto form=m_world.GetModSystem().GetGameId(msg.Npc);
+        if (!form) return;
+        std::lock_guard lock(m_followerMutex);
+        if (msg.Kind==NotifyFollowerState::Busy) m_foreignFollowers.insert(form);
+        else m_foreignFollowers.erase(form);
+        return;
+    }
+    if (!m_hire.Token || msg.Token!=m_hire.Token || msg.Npc!=m_hire.Npc)
+    {
+        if (msg.Kind==NotifyFollowerState::Granted)
+        {
+            RequestFollowerState cancel{}; cancel.Kind=RequestFollowerState::Cancel; cancel.Npc=msg.Npc; cancel.Token=msg.Token;
+            m_transport.Send(cancel);
+        }
+        return;
+    }
+    const auto hire=m_hire;
+    m_hire={};
+    if (msg.Kind==NotifyFollowerState::Granted)
+    {
+        auto* menu=MenuTopicManager::Get();
+        if (std::chrono::steady_clock::now()<hire.Deadline && menu &&
+            !IsForeignFollower(hire.Form) && menu->ResumeNativeHire(hire.Form,hire.Topic)) return;
+        RequestFollowerState cancel{}; cancel.Kind=RequestFollowerState::Cancel; cancel.Npc=hire.Npc; cancel.Token=hire.Token;
+        m_transport.Send(cancel);
+    }
+    Utils::ShowHudMessage("Найм спутника сейчас недоступен.");
+}
+
 void CharacterService::RunNativeFollowerUpdates() noexcept
 {
     // DialogueFollower's native human follower alias determines the local
@@ -2419,6 +2509,14 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
     const auto now=std::chrono::steady_clock::now();
     if (now<m_followerPoll) return;
     m_followerPoll=now+250ms;
+    if (m_hire.Token && now>=m_hire.Deadline)
+    {
+        CancelNativeHire();
+        Utils::ShowHudMessage("Запрос найма не завершён. Повторите выбор реплики.");
+    }
+    const auto* local=PlayerCharacter::Get();
+    if (!local || !local->parentCell || !local->GetNiNode() || m_world.IsLoadingSave()) return;
+    if (auto* ui=UI::Get(); ui && ui->GetMenuOpen(BSFixedString("Loading Menu"))) return;
     auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
     if (!quest) return;
     const auto handle=quest->GetAliasedHandle(0);
@@ -2428,12 +2526,19 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
     auto* follower=empty?nullptr:Cast<Actor>(TESObjectREFR::GetByHandle(handle));
     if (!empty && !follower) return; // unresolved is not dismissal
     const auto form=follower?follower->formID:0;
+    GameId native{};
+    if (!empty && (form>=0xff000000 || !m_world.GetModSystem().GetServerModId(form,native) || !native)) return;
+    if (!m_followerReportKnown || native!=m_reportedFollower)
+    {
+        RequestFollowerState report{}; report.Npc=native;
+        if (m_transport.Send(report)) { m_reportedFollower=native; m_followerReportKnown=true; }
+    }
     if (form!=m_nativeFollower)
     {
         m_nativeFollower=form;
         m_followerClaimId=m_followerClaimEpoch=0;
     }
-    if (!follower || follower->IsTemporary() || follower->IsDeleted() ||
+    if (!follower || IsForeignFollower(form) || follower->IsTemporary() || follower->IsDeleted() ||
         follower->IsDead() || follower->IsDisabled() || !follower->GetNiNode() ||
         follower->IsStillLoading() || !m_world.GetPartyService().IsInParty()) return;
     for (auto entity:m_world.view<FormIdComponent,RemoteComponent>())
@@ -2516,7 +2621,7 @@ void CharacterService::RunLocalUpdates() const noexcept
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
         movement.BleedingOut=pActor->actorState.IsBleedingOut();
         movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
-        movement.NativeFollower=m_nativeFollower && pActor->formID==m_nativeFollower;
+        movement.NativeFollower=m_nativeFollower && pActor->formID==m_nativeFollower && !IsForeignFollower(pActor->formID);
         if (pActor==pPlayer)
             movement.CombatMode=pActor->IsInCombat()&&!movement.BleedingOut?2:1;
         else if (!pActor->IsDead())
