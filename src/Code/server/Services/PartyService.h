@@ -42,6 +42,8 @@ struct PartyService
             bool CompletedRunOnce = false;
             std::string Targets;
             QuestRunMember::Members Members;
+            // Local barriers observed in this live-only run, never replay commands.
+            std::set<uint16_t> LiveLocalStages;
         };
         std::map<std::string,KeywordQuestReward::LiveStage> LiveRewardStages;
         std::map<std::string,QuestRun> TargetQuestRuns; // same QUST, different actual targets

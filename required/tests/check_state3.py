@@ -4441,12 +4441,14 @@ run('fresh one-shot stages without campaign history preserve barriers and dedupl
 #include <map>
 #include <set>
 struct NotifyQuestUpdate{enum {StageUpdate,Started,Stopped};uint16_t Stage{};uint8_t Status{};std::string Targets{};
-    enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;};
+    enum class DeliveryKind{History,Live,LiveWithoutHistory,LocalOnly};DeliveryKind Delivery=DeliveryKind::History;
+    std::vector<uint16_t> RequiredLocalStages;};
 struct RequestQuestUpdate{enum {StageUpdate,Started,Stopped,LocalStageReached};uint16_t Stage{};uint8_t Status{};std::string Targets{};bool BindInstance{},CompletedRunOnce{},PhysicalStage{},UnconfirmedStage{};uint32_t ExpectedRun{};};
 struct QuestRun{
     unsigned Generation{1};std::set<uint16_t> Stages;std::vector<uint16_t> OrderedStages;
     bool Stopped=false,Started=false,CompletedRunOnce=false;std::string Targets;
     std::map<uint64_t,std::map<uint32_t,uint32_t>> Members;
+    std::set<uint16_t> LiveLocalStages;
 };
 bool ValidQuestTargets(std::string_view value){return value.empty();}
 '''+server+live+'''
@@ -4455,23 +4457,35 @@ int main(){
     const std::set<uint64_t> pair{101,202};
     using D=NotifyQuestUpdate::DeliveryKind;
     D delivery=D::History;
+    std::vector<uint16_t> required;
     auto event=[&](uint16_t stage,uint8_t status,uint64_t who,bool physical=false,bool unconfirmed=false){
         RequestQuestUpdate m{};m.Stage=stage;m.Status=status;m.PhysicalStage=physical;m.UnconfirmedStage=unconfirmed;
         NotifyQuestUpdate n{stage,status};
-        const auto send=ObserveLiveOnlyStage(r,m,n,who,pair);delivery=n.Delivery;return send;
+        const auto send=ObserveLiveOnlyStage(r,m,n,who,pair);delivery=n.Delivery;required=n.RequiredLocalStages;return send;
     };
     assert(!event(0,RequestQuestUpdate::Started,101)&&r.Started);
-    assert(event(10,RequestQuestUpdate::StageUpdate,101)&&delivery==D::LiveWithoutHistory);
+    assert(event(10,RequestQuestUpdate::StageUpdate,101)&&delivery==D::LiveWithoutHistory&&required.empty());
     assert(!event(10,RequestQuestUpdate::StageUpdate,202));
     assert(event(20,RequestQuestUpdate::StageUpdate,101,true)&&delivery==D::LocalOnly);
     assert(event(30,RequestQuestUpdate::StageUpdate,101)&&delivery==D::LiveWithoutHistory);
+    assert((required==std::vector<uint16_t>{20}));
     assert(!event(20,RequestQuestUpdate::StageUpdate,202));
     assert(!event(30,RequestQuestUpdate::StageUpdate,202));
     assert(event(40,RequestQuestUpdate::StageUpdate,101,false,true)&&delivery==D::LocalOnly);
     assert(event(50,RequestQuestUpdate::StageUpdate,202)&&delivery==D::LiveWithoutHistory);
+    assert((required==std::vector<uint16_t>{20,40}));
     assert(!event(40,RequestQuestUpdate::StageUpdate,202,false,true));
     assert(!event(50,RequestQuestUpdate::StageUpdate,101));
     assert(!event(60,RequestQuestUpdate::StageUpdate,303));
+    // A readable prefix can already carry prerequisites; merge without duplicates.
+    QuestRun merged=r;
+    RequestQuestUpdate tail{};tail.Stage=60;tail.Status=RequestQuestUpdate::StageUpdate;
+    NotifyQuestUpdate prior{60,RequestQuestUpdate::StageUpdate};prior.RequiredLocalStages={5,20};
+    assert(ObserveLiveOnlyStage(merged,tail,prior,101,pair));
+    assert((prior.RequiredLocalStages==std::vector<uint16_t>{5,20,40}));
+    QuestRun bounded=r;
+    NotifyQuestUpdate full{60,RequestQuestUpdate::StageUpdate};full.RequiredLocalStages.assign(255,5);
+    assert(!ObserveLiveOnlyStage(bounded,tail,full,101,pair)&&!bounded.Stages.contains(60));
     RequestQuestUpdate scoped{};scoped.Stage=60;scoped.BindInstance=true;
     NotifyQuestUpdate n{60,0};
     assert(!ObserveLiveOnlyStage(r,scoped,n,101,pair));

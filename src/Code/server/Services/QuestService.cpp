@@ -286,7 +286,23 @@ bool ObserveLiveOnlyStage(QuestRun& run,const RequestQuestUpdate& message,
         return false;
     }
     if (message.Status!=RequestQuestUpdate::StageUpdate||!message.Stage) return false;
+    const bool localOnly=message.PhysicalStage||message.UnconfirmedStage;
+    if (!localOnly)
+    {
+        // A recipient may have missed the earlier LocalOnly notice (e.g.
+        // reconnect). Preserve its native prerequisites on the fresh tail,
+        // even when there is no readable campaign history. Merge rather
+        // than replace any prerequisites supplied by the readable prefix.
+        for (auto stage:run.OrderedStages)
+            if (run.LiveLocalStages.contains(stage)&&
+                std::find(notice.RequiredLocalStages.begin(),notice.RequiredLocalStages.end(),stage)==notice.RequiredLocalStages.end())
+            {
+                if (notice.RequiredLocalStages.size()>=255) return false;
+                notice.RequiredLocalStages.push_back(stage);
+            }
+    }
     if (!AdvanceQuestRun(run,notice)) return false;
+    if (localOnly) run.LiveLocalStages.insert(message.Stage);
     notice.Delivery=message.PhysicalStage||message.UnconfirmedStage?
         NotifyQuestUpdate::DeliveryKind::LocalOnly:NotifyQuestUpdate::DeliveryKind::LiveWithoutHistory;
     return participants.size()==2;
