@@ -2,7 +2,7 @@
 
 Исполняемый код STM находится в `src/`. Эти файлы заменяют одноимённые файлы закреплённой версии TiltedEvolution и двух её библиотек перед компиляцией. Правки игрового поведения вносите непосредственно в исходники. Обе сборки используют `src/`. Исторические патчи доступны в [дереве 517ba1a](https://github.com/Mobelon6/skyrim.together/tree/517ba1abbfbf16aacb5f2b98a62eb981354d408d).
 
-Рабочая ветка: `development/coop-dialogue-recovery`. Цель — полноценное совместное прохождение Skyrim в одном согласованном мире, без сетевых блокировок прогресса, потерь и дублирования.
+Рабочая ветка: **`stm`** — чистовая версия на основе архитектуры оригинального STR. Цель — полноценное совместное прохождение двумя игроками без сетевых блокировок, потерь и дублирования, с минимально необходимыми расширениями. Исходная линия [development/coop-dialogue-recovery](https://github.com/Mobelon6/skyrim.together/tree/development/coop-dialogue-recovery) сохранена; точка ответвления [d5abfe4](https://github.com/Mobelon6/skyrim.together/commit/d5abfe49d5ebe1da358389aae9bb7c3988e11ef6). Код при создании ветки не изменён. `main` остаётся исторической версией.
 
 Начало работы: [AGENTS.md](AGENTS.md). Актуальные задачи и следующий шаг: [COOP-STATUS.md](docs/COOP-STATUS.md). Журнал: [WORKLOG.md](docs/WORKLOG.md).
 
