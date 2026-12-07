@@ -1180,3 +1180,20 @@ TEST_CASE("STM assignment distinguishes known unlocked from unavailable lock sta
     REQUIRE_FALSE(received.Objects[0].CurrentLockData.IsLocked);
     REQUIRE_FALSE(received.Objects[1].HasLockState);
 }
+
+TEST_CASE("STM ordinary workbench reservation is distinct from an activation","[encoding.stm.world]")
+{
+    ActivateRequest request{},received{};
+    request.Id=GameId(1,0x1234);request.CellId=GameId(1,0x5678);
+    request.WorkbenchOp=ActivateRequest::ReserveWorkbench;request.WorkbenchNonce=7;
+    Buffer b(1024);Buffer::Writer w(&b);request.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==request);
+    REQUIRE(received.WorkbenchOp==ActivateRequest::ReserveWorkbench);
+    NotifyActivate reply{},read{};
+    reply.Id=request.Id;reply.WorkbenchOp=NotifyActivate::WorkbenchBusy;reply.WorkbenchNonce=7;
+    Buffer b2(1024);Buffer::Writer w2(&b2);reply.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);read.DeserializeRaw(r2);
+    REQUIRE(read==reply);
+    REQUIRE(read.WorkbenchNonce==7);
+}

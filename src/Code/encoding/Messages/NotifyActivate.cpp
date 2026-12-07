@@ -5,6 +5,8 @@ void NotifyActivate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const 
     Id.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter, ActivatorId);
     aWriter.WriteBits(PreActivationOpenState, 8);
+    aWriter.WriteBits(WorkbenchOp,8);
+    Serialization::WriteVarInt(aWriter,WorkbenchNonce);
     QuestId.Serialize(aWriter);
     if (QuestId)
     {
@@ -24,6 +26,9 @@ void NotifyActivate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noex
     uint64_t preActivationOpenState = 0;
     aReader.ReadBits(preActivationOpenState, 8);
     PreActivationOpenState = preActivationOpenState & 0xFF;
+    uint64_t op{};aReader.ReadBits(op,8);
+    WorkbenchOp=static_cast<uint8_t>(op);
+    WorkbenchNonce=Serialization::ReadVarInt(aReader)&0xffffffffu;
     QuestId.Deserialize(aReader);
     QuestItem={}; QuestAlias=PickupCount=0; QuestStage=0;
     if (QuestId)

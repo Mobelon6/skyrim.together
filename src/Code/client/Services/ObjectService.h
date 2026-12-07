@@ -4,6 +4,7 @@
 #include <Games/Events.h>
 #include <Structs/ObjectData.h>
 #include <unordered_map>
+#include <chrono>
 
 struct ServerTimeSettings;
 struct DisconnectedEvent;
@@ -33,11 +34,16 @@ public:
     void FlushNativeResets() noexcept;
     void ResetWorldTracking() noexcept;
     GameId SharedContainerId(TESObjectREFR* ref) noexcept;
+    bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;
     void OnNativeContainerObserved(const NativeContainerObservedEvent&) noexcept;
     void OnUpdate(const UpdateEvent&) noexcept;
+    void UpdateWorkbench() noexcept;
+    void ReleaseWorkbench() noexcept;
+    void StartWorkbench(bool coordinated) noexcept;
+    void OnWorkbenchReply(const NotifyActivate&) noexcept;
     void OnCellChange(const CellChangeEvent&) noexcept;
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     bool MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept;
@@ -54,6 +60,16 @@ private:
 
     entt::entity CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId) noexcept;
 
+    struct WorkbenchUse
+    {
+        GameId Id{},Cell{};
+        uint32_t Form{},PlayerCell{},Nonce{};
+        uint8_t Unk{};
+        bool Processing{},Started{},Observed{};
+        std::chrono::steady_clock::time_point Deadline{};
+    };
+    WorkbenchUse m_workbench{};
+    uint32_t m_nextWorkbenchNonce{};
     struct NativeReset {uint32_t Generation{};bool Sent{};};
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;
     std::unordered_map<uint32_t,NativeReset> m_nativeResets;

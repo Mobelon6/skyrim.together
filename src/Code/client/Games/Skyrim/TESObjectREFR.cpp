@@ -1,6 +1,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestOriginal.h>
 #include <Services/LiveDropClient.h>
+#include <Services/ObjectService.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
@@ -1033,6 +1034,10 @@ bool TP_MAKE_THISCALL(HookPlayAnimation, void, uint32_t auiStackID, TESObjectREF
 bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, uint8_t aUnk1, TESBoundObject* apObjectToGet, int32_t aCount, char aDefaultProcessing)
 {
     Actor* pActivator = Cast<Actor>(apActivator);
+    if (!ScopedActivateOverride::IsOverriden() && pActivator && pActivator==PlayerCharacter::Get() &&
+        !apObjectToGet && aCount==1 && World::Exists() &&
+        World::Get().ctx().at<ObjectService>().TryBeginWorkbench(apThis,aUnk1,aDefaultProcessing!=0))
+        return false;
 
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 

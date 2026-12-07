@@ -34,6 +34,9 @@ private:
 
     World& m_world;
 
+    struct WorkbenchReservation {uint32_t PlayerId{},PartyId{},Nonce{};GameId Cell{};};
+    mutable std::unordered_map<GameId,WorkbenchReservation> m_workbenches;
+
     // Only current state of a placed container; removed when its ECS entity returns.
     std::unordered_map<GameId,ObjectData> m_retiredInventories;
     entt::scoped_connection m_leaveConnection;

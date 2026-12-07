@@ -24,6 +24,11 @@
 #include <Messages/NotifyScriptAnimation.h>
 
 #include <PlayerCharacter.h>
+#include <AI/AIProcess.h>
+#include <Misc/MiddleProcess.h>
+#include <Interface/UI.h>
+#include <Utils.h>
+#include <cstring>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESWorldSpace.h>
 #include <Forms/BGSEncounterZone.h>
@@ -122,6 +127,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_nativeResets.clear();
     m_pendingInventories.clear();
     m_nativeObservations.clear();
+    m_workbench={};
 }
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -134,6 +140,37 @@ void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 
 namespace
 {
+// Skyrim FURN WBDT (CommonLibSSE-NG TESFurniture::workBenchData,
+// 0xE0). This is also the donor's native classification, not a FormID list.
+bool IsNativeWorkbench(const TESObjectREFR* ref) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!ref || !ref->baseForm || static_cast<uint8_t>(ref->baseForm->formType)!=40) return false;
+    uint8_t type{};
+    std::memcpy(&type,reinterpret_cast<const uint8_t*>(ref->baseForm)+0xE0,sizeof(type));
+    return type>=1 && type<=7;
+#else
+    return false;
+#endif
+}
+bool WorkbenchContext(PlayerCharacter* player,TESObjectREFR* ref) noexcept
+{
+    if (!player || !IsNativeWorkbench(ref) || ref->IsTemporary() || ref->IsDeleted() ||
+        ref->IsDisabled() || ref->IsStillLoading() || player->IsDead()) return false;
+    auto* a=player->GetParentCellEx();
+    auto* b=ref->GetParentCellEx();
+    if (!a || !b || !a->IsAttached() || !b->IsAttached() ||
+        (a!=b && (!a->worldspace || a->worldspace!=b->worldspace))) return false;
+    return glm::distance(static_cast<const glm::vec3&>(player->position),
+                         static_cast<const glm::vec3&>(ref->position))<=350.f;
+}
+bool ObservedWorkbenchUse(PlayerCharacter* player,TESObjectREFR* ref) noexcept
+{
+    if (auto* ui=UI::Get();ui && ui->GetMenuOpen(BSFixedString("Crafting Menu"))) return true;
+    if (!player || !player->currentProcess || !player->currentProcess->middleProcess) return false;
+    const auto handle=player->currentProcess->middleProcess->occupiedFurniture.handle.iBits;
+    return handle && ((player->actorState.flags1>>14)&15u)!=0 && TESObjectREFR::GetByHandle(handle)==ref;
+}
 bool IsReadyContainer(TESObjectREFR* ref) noexcept
 {
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container ||
@@ -186,8 +223,103 @@ void ObjectService::OnNativeContainerObserved(const NativeContainerObservedEvent
         m_nativeObservations.try_emplace(event.FormId,false);
 }
 
+bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept
+{
+    if (!m_transport.IsOnline() || !m_world.GetPartyService().IsInParty() ||
+        m_world.IsLoadingSave() || !IsNativeWorkbench(ref)) return false;
+    auto* player=PlayerCharacter::Get();
+    if (!WorkbenchContext(player,ref)) return false; // native game owns normal admission
+    if (m_workbench.Nonce) return true;
+    auto& mods=m_world.GetModSystem();
+    GameId id{},cell{};
+    if (!mods.GetServerModId(ref->formID,id) || !id ||
+        !mods.GetServerModId(player->GetParentCellEx()->formID,cell) || !cell) return false;
+    if (!++m_nextWorkbenchNonce) ++m_nextWorkbenchNonce;
+    ActivateRequest request{};
+    request.Id=id;
+    request.CellId=cell;
+    request.WorkbenchOp=ActivateRequest::ReserveWorkbench;
+    request.WorkbenchNonce=m_nextWorkbenchNonce;
+    if (!m_transport.Send(request)) return false;
+    m_workbench.Id=id;
+    m_workbench.Cell=cell;
+    m_workbench.Form=ref->formID;
+    m_workbench.PlayerCell=player->GetParentCellEx()->formID;
+    m_workbench.Nonce=request.WorkbenchNonce;
+    m_workbench.Unk=unk;
+    m_workbench.Processing=processing;
+    m_workbench.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    return true; // defer just this native interaction until the reply
+}
+void ObjectService::ReleaseWorkbench() noexcept
+{
+    if (!m_workbench.Nonce) return;
+    if (m_transport.IsOnline())
+    {
+        ActivateRequest request{};
+        request.Id=m_workbench.Id;
+        request.CellId=m_workbench.Cell;
+        request.WorkbenchOp=ActivateRequest::ReleaseWorkbench;
+        request.WorkbenchNonce=m_workbench.Nonce;
+        m_transport.Send(request);
+    }
+    m_workbench={};
+}
+void ObjectService::StartWorkbench(bool coordinated) noexcept
+{
+    auto* player=PlayerCharacter::Get();
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(m_workbench.Form));
+    if (!WorkbenchContext(player,ref) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell ||
+        ((player->actorState.flags1>>14)&15u)!=0)
+    {ReleaseWorkbench();return;}
+    const auto use=m_workbench;
+    if (!coordinated) ReleaseWorkbench();
+    else
+    {
+        m_workbench.Started=true;
+        m_workbench.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    }
+    // Existing native wrapper bypasses HookActivate. Replicate the ordinary
+    // activation once after success; no custom crafting/menu/material logic.
+    if (!ref->Activate(player,use.Unk,nullptr,1,use.Processing))
+    {ReleaseWorkbench();return;}
+    OnActivate(ActivateEvent(ref,player,nullptr,1,use.Processing,use.Unk,TESObjectREFR::kNone));
+}
+void ObjectService::OnWorkbenchReply(const NotifyActivate& reply) noexcept
+{
+    if (!m_workbench.Nonce || m_workbench.Started ||
+        reply.Id!=m_workbench.Id || reply.WorkbenchNonce!=m_workbench.Nonce) return;
+    if (reply.WorkbenchOp==NotifyActivate::WorkbenchBusy)
+    {
+        ReleaseWorkbench();
+        Utils::ShowHudMessage("Станок пока занят другим игроком.");
+        return;
+    }
+    if (reply.WorkbenchOp==NotifyActivate::WorkbenchGranted) StartWorkbench(true);
+}
+void ObjectService::UpdateWorkbench() noexcept
+{
+    if (!m_workbench.Nonce) return;
+    auto* player=PlayerCharacter::Get();
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(m_workbench.Form));
+    if (!m_transport.IsOnline() || !m_world.GetPartyService().IsInParty() || m_world.IsLoadingSave() ||
+        !WorkbenchContext(player,ref) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell)
+    {ReleaseWorkbench();return;}
+    const auto now=std::chrono::steady_clock::now();
+    if (!m_workbench.Started)
+    {
+        // A missing response cannot leave ordinary native crafting blocked.
+        // Fall back once, only while the original local context still exists.
+        if (now>=m_workbench.Deadline) StartWorkbench(false);
+        return;
+    }
+    if (ObservedWorkbenchUse(player,ref)) m_workbench.Observed=true;
+    else if (m_workbench.Observed || now>=m_workbench.Deadline) ReleaseWorkbench();
+}
+
 void ObjectService::OnUpdate(const UpdateEvent&) noexcept
 {
+    UpdateWorkbench();
     if (m_nativeObservations.empty()) return;
     // Consume actual observations once, after RunnerService drains native
     // change events. No periodic scan and no forced inventory generation.
@@ -466,6 +598,7 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
 {
+    if (acMessage.WorkbenchOp) {OnWorkbenchReply(acMessage);return;}
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ActivatorId);
     if (!pActor)
     {

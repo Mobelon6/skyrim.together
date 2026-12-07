@@ -35,6 +35,11 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
 // Clients need a message saying the entity was destroyed.
 void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) noexcept
 {
+    std::erase_if(m_workbenches,[&](const auto& entry)
+    {
+        const auto* owner=m_world.GetPlayerManager().GetById(entry.second.PlayerId);
+        return !owner || owner->GetCellComponent().Cell!=entry.second.Cell;
+    });
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
         if (pPlayer->GetCellComponent().Cell == acEvent.OldCell)
@@ -65,6 +70,8 @@ void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) 
 
 void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
 {
+    if (event.pPlayer)
+        std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==event.pPlayer->GetId();});
     for (auto* peer:m_world.GetPlayerManager())
         if (peer && peer!=event.pPlayer) return;
     m_retiredInventories.clear();
@@ -190,6 +197,43 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
 {
+    const auto& request=acMessage.Packet;
+    if (request.WorkbenchOp)
+    {
+        auto* sender=acMessage.pPlayer;
+        if (!request.Id || request.Id.ModId==0xffffffffu || !request.WorkbenchNonce ||
+            request.QuestId) return;
+        auto found=m_workbenches.find(request.Id);
+        if (request.WorkbenchOp==ActivateRequest::ReleaseWorkbench)
+        {
+            if (found!=m_workbenches.end() && found->second.PlayerId==sender->GetId() &&
+                found->second.Nonce==request.WorkbenchNonce) m_workbenches.erase(found);
+            return;
+        }
+        if (request.WorkbenchOp!=ActivateRequest::ReserveWorkbench) return;
+        const auto party=sender->GetParty().JoinedPartyId;
+        if (!party || !sender->GetCharacter() || request.CellId!=sender->GetCellComponent().Cell) return;
+        if (found!=m_workbenches.end())
+        {
+            const auto& reservation=found->second;
+            const auto* owner=m_world.GetPlayerManager().GetById(reservation.PlayerId);
+            if (!owner || !owner->GetParty().JoinedPartyId ||
+                *owner->GetParty().JoinedPartyId!=reservation.PartyId ||
+                owner->GetCellComponent().Cell!=reservation.Cell)
+            {m_workbenches.erase(found);found=m_workbenches.end();}
+        }
+        NotifyActivate reply{};
+        reply.Id=request.Id;reply.WorkbenchNonce=request.WorkbenchNonce;
+        reply.WorkbenchOp=NotifyActivate::WorkbenchBusy;
+        if (found==m_workbenches.end() || found->second.PlayerId==sender->GetId())
+        {
+            m_workbenches.insert_or_assign(request.Id,WorkbenchReservation{
+                sender->GetId(),*party,request.WorkbenchNonce,request.CellId});
+            reply.WorkbenchOp=NotifyActivate::WorkbenchGranted;
+        }
+        sender->Send(reply);
+        return; // reservation packets are not native activation replays
+    }
     NotifyActivate notifyActivate;
     notifyActivate.Id = acMessage.Packet.Id;
     notifyActivate.ActivatorId = acMessage.Packet.ActivatorId;

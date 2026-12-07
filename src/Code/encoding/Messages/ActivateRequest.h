@@ -16,12 +16,15 @@ struct ActivateRequest final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const ActivateRequest& acRhs) const noexcept { return Id == acRhs.Id && ActivatorId == acRhs.ActivatorId && CellId == acRhs.CellId && PreActivationOpenState == acRhs.PreActivationOpenState && QuestId==acRhs.QuestId && QuestItem==acRhs.QuestItem && QuestAlias==acRhs.QuestAlias && QuestStage==acRhs.QuestStage && PickupCount==acRhs.PickupCount && GetOpcode() == acRhs.GetOpcode(); }
+    bool operator==(const ActivateRequest& acRhs) const noexcept { return Id == acRhs.Id && ActivatorId == acRhs.ActivatorId && CellId == acRhs.CellId && PreActivationOpenState == acRhs.PreActivationOpenState && QuestId==acRhs.QuestId && QuestItem==acRhs.QuestItem && QuestAlias==acRhs.QuestAlias && QuestStage==acRhs.QuestStage && PickupCount==acRhs.PickupCount && WorkbenchOp==acRhs.WorkbenchOp && WorkbenchNonce==acRhs.WorkbenchNonce && GetOpcode() == acRhs.GetOpcode(); }
 
     GameId Id;
     GameId CellId;
-    uint32_t ActivatorId;
-    uint8_t PreActivationOpenState;
+    uint32_t ActivatorId{};
+    uint8_t PreActivationOpenState{};
+    enum : uint8_t { ReserveWorkbench=1, ReleaseWorkbench=2 };
+    uint8_t WorkbenchOp{};
+    uint32_t WorkbenchNonce{};
     // QuestId is nonzero only for a confirmed native protected original.
     // Id already identifies its exact placed reference, not its base form.
     GameId QuestId{},QuestItem{};
