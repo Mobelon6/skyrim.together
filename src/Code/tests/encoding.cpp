@@ -1140,7 +1140,17 @@ TEST_CASE("STM native exterior and interior builds preserve exact native recipe 
     using namespace CityHouseBinding;
     REQUIRE(ValidBuildPiece(0x305E,0,8));
     REQUIRE(ValidBuildPiece(0xBE09,13,127));
-    REQUIRE_FALSE(ValidBuildPiece(0x305E,14,0));
+    REQUIRE(ValidBuildPiece(0x305E,StructureSlot,223));
+    REQUIRE_FALSE(ValidBuildPiece(0x305E,StructureSlot,1024));
+    REQUIRE_FALSE(ValidBuildPiece(0x305E,15,0));
+    REQUIRE(NativeEstateStage(100));REQUIRE(StructureStage(120));REQUIRE(StructureStage(130));
+    REQUIRE(StructureStage(1120));REQUIRE_FALSE(NativeEstateStage(110));
+    REQUIRE_FALSE(StructureStage(1011));REQUIRE_FALSE(StructureStage(1130));
+    REQUIRE(ClassifyStructure(true,true,false,true,0)==BuildState::NeedsToken);
+    REQUIRE(ClassifyStructure(false,true,true,true,1)==BuildState::Complete);
+    REQUIRE(ClassifyStructure(false,true,true,true,0)==BuildState::Conflict);
+    REQUIRE(ClassifyStructure(false,false,true,false,0)==BuildState::Ready);
+    REQUIRE(ClassifyStructure(true,false,false,false,0)==BuildState::Conflict);
     REQUIRE_FALSE(ValidBuildPiece(0x305E,0,128));
     REQUIRE(ClassifyBuildPiece(true,0)==BuildState::Ready);
     REQUIRE(ClassifyBuildPiece(false,0)==BuildState::NeedsToken);

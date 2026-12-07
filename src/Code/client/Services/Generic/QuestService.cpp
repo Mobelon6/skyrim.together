@@ -608,8 +608,10 @@ void PumpCityPurchases(World& world)
     // Preserve the observed order per estate, especially interior
     // completion and adoption consequences; another estate can progress.
     std::set<uint32_t> workingPlots;
+    bool structureInFlight=false;
     for (auto it=s_incomingBuilds.begin();it!=s_incomingBuilds.end();)
     {
+        if (it->Piece.Slot==CityHouseBinding::StructureSlot&&structureInFlight) {++it;continue;}
         if (!workingPlots.insert(it->Piece.Plot).second) {++it;continue;}
         using B=CityHouseBinding::BuildState;
         const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece);
@@ -634,6 +636,7 @@ void PumpCityPurchases(World& world)
             }
             it->Dispatched=true;
         }
+        if (it->Dispatched&&it->Piece.Slot==CityHouseBinding::StructureSlot) structureInFlight=true;
         ++it;
     }
     // Only the confirmed resulting marker pair is sent, not each native
@@ -1138,7 +1141,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
             {
                 if (!m_world.GetPartyService().IsInParty()) return;
                 // A start packet must not accidentally execute a paid plot stage.
-                if (stageId==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(formId)) return;
+                if (CityHouseBinding::NativeEstateStage(stageId)&&NativeHomePurchase::IsPlotQuest(formId)) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
                 if (!quest || quest->currentInstanceID!=instance) return;
                 GameId Id;
@@ -1165,9 +1168,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
-    // Stage 100 is a real paid BuyProperty fragment for these three quests.
-    // Send only the separately observed actual paid native purchase result.
-    if (apEvent->stageId==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(apEvent->formId))
+    // Paid plot purchase and native structural stages belong to the
+    // observed native purchase/build route. Never execute fragments twice.
+    if (CityHouseBinding::NativeEstateStage(apEvent->stageId)&&NativeHomePurchase::IsPlotQuest(apEvent->formId))
         return BSTEventResult::kOk;
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
@@ -1727,7 +1730,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         m_heldStages.clear();
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
-    if (aUpdate.Stage==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(formId)) return;
+    if (CityHouseBinding::NativeEstateStage(aUpdate.Stage)&&NativeHomePurchase::IsPlotQuest(formId)) return;
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(formId));
     if (!pQuest)
     {
