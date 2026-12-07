@@ -1058,6 +1058,31 @@ TEST_CASE("STM steward room completion is distinct from an order or item","[enco
     REQUIRE(read.HomeIndex==0);
 }
 
+TEST_CASE("STM trophy result retains exact base and recipe without dynamic reference","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(PlotByInteriorCell(0x4849)==0x305E);
+    REQUIRE(PlotByInteriorCell(0x15154)==0xBE09);
+    REQUIRE(PlotByInteriorCell(0x16A55)==0x10BEE);
+    REQUIRE(PlotByInteriorCell(0)==0);
+    REQUIRE(ClassifyTrophy(false,false,false,true,0,0)==TrophyState::Deferred);
+    REQUIRE(ClassifyTrophy(true,false,false,true,0,0)==TrophyState::Ready);
+    REQUIRE(ClassifyTrophy(true,true,true,false,1,0)==TrophyState::Complete);
+    REQUIRE(ClassifyTrophy(true,true,true,false,0,0)==TrophyState::Unknown);
+    REQUIRE(ClassifyTrophy(true,false,false,true,1,0)==TrophyState::Unknown);
+    REQUIRE(ClassifyTrophy(true,true,true,false,0,1)==TrophyState::Conflict);
+    REQUIRE(ClassifyTrophy(true,true,true,false,2,0)==TrophyState::Conflict);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x3456); request.HomePart=GameId(3,0x2345);
+    request.Status=RequestQuestUpdate::HomeTrophyBuilt;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.HomePart=request.HomePart; sent.Status=NotifyQuestUpdate::HomeTrophyBuilt;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

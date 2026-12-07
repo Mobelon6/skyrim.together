@@ -27,7 +27,17 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeStewardCompleted) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeTrophyBuilt) return;
+    if (message.Status==RequestQuestUpdate::HomeTrophyBuilt)
+    {
+        if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||message.Stage||message.HomeIndex) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;
+        notice.HomePart=message.HomePart;
+        notice.Status=NotifyQuestUpdate::HomeTrophyBuilt;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
     if (message.Status==RequestQuestUpdate::HomeStewardPiece)
     {
         if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||

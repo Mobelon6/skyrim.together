@@ -31,7 +31,8 @@ struct RequestQuestUpdate final : ClientMessage
         HomeRoomChanged,
         HomeStewardOrdered,
         HomeStewardPiece,
-        HomeStewardCompleted
+        HomeStewardCompleted,
+        HomeTrophyBuilt
     };
 
     GameId Id;

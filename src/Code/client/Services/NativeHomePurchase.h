@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
-namespace CityHouseBinding { enum class PieceState:uint8_t; }
+namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; }
 
 namespace NativeHomePurchase
 {
@@ -43,4 +43,10 @@ bool ShareEnabled() noexcept;
 CityHouseBinding::PieceState ReadStewardPiece(const StewardPiece&) noexcept;
 bool ApplyStewardPiece(const StewardPiece&) noexcept;
 void ObservedStewardPiece(const StewardPiece&) noexcept;
+// The original trophy base is the identity. Never send a temporary FF
+// object reference from another ESS or replay an inventory recipe.
+struct Trophy {uint32_t Base{},Token{};};
+CityHouseBinding::TrophyState ReadTrophy(const Trophy&) noexcept;
+bool ApplyTrophy(const Trophy&) noexcept;
+void ObservedTrophy(const Trophy&) noexcept;
 }

@@ -32,7 +32,8 @@ struct NotifyQuestUpdate final : ServerMessage
         HomeRoomChanged,
         HomeStewardOrdered,
         HomeStewardPiece,
-        HomeStewardCompleted
+        HomeStewardCompleted,
+        HomeTrophyBuilt
     };
 
     GameId Id;

@@ -139,6 +139,27 @@ constexpr PieceState ClassifyStewardPiece(bool ordered,bool disabled,int64_t tok
     if (ordered&&disabled&&(tokens==0||tokens==1)) return PieceState::Ready;
     return PieceState::Unknown;
 }
+// Original estate house/basement CELL identities. The actual trophy
+// bases, linked markers and recipe lists are resolved by native scripts.
+constexpr uint32_t PlotByInteriorCell(uint32_t local) noexcept
+{
+    switch(local)
+    {
+        case 0x2FEC:case 0x4849:return Plots[0].Quest;
+        case 0x11CB3:case 0x15154:return Plots[1].Quest;
+        case 0x16A56:case 0x16A55:return Plots[2].Quest;
+        default:return 0;
+    }
+}
+enum class TrophyState:uint8_t {Unknown,Deferred,Ready,Complete,Conflict};
+constexpr TrophyState ClassifyTrophy(bool attached,bool destroyed,bool idleReady,bool initial,uint32_t matching,uint32_t other) noexcept
+{
+    if (!attached) return TrophyState::Deferred;
+    if (matching==1&&!other&&destroyed&&idleReady) return TrophyState::Complete;
+    if (!matching&&!other&&!destroyed&&initial) return TrophyState::Ready;
+    if (other||matching>1) return TrophyState::Conflict;
+    return TrophyState::Unknown;
+}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);

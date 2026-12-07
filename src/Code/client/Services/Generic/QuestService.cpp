@@ -455,6 +455,9 @@ std::map<uint32_t,RoomChange> s_observedRooms,s_incomingRooms;
 std::map<std::pair<uint32_t,uint16_t>,StageClock::time_point> s_incomingSteward,s_incomingStewardDone;
 struct PendingStewardPiece {NativeHomePurchase::StewardPiece Piece;StageClock::time_point Deadline;};
 std::map<std::tuple<uint32_t,uint16_t,uint16_t>,PendingStewardPiece> s_incomingPieces;
+// Only current-session deferred native trophy results, keyed by the
+// original base. No permanent history or arbitrary dynamic-ref map.
+std::map<uint32_t,NativeHomePurchase::Trophy> s_incomingTrophies;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 
@@ -465,7 +468,7 @@ void ClearNativeStages()
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
-    s_incomingStewardDone.clear();
+    s_incomingStewardDone.clear();s_incomingTrophies.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -597,6 +600,17 @@ void PumpCityPurchases(World& world)
         }
         ++it;
     }
+    for (auto it=s_incomingTrophies.begin();it!=s_incomingTrophies.end();)
+    {
+        using T=CityHouseBinding::TrophyState;
+        const auto state=NativeHomePurchase::ReadTrophy(it->second);
+        if (state==T::Deferred) {++it;continue;}
+        if (state==T::Ready&&!NativeHomePurchase::ApplyTrophy(it->second))
+            Utils::ShowHudMessage("Не удалось полностью воспроизвести трофей.");
+        else if (state==T::Conflict||state==T::Unknown)
+            Utils::ShowHudMessage("Состояние трофея не подтверждено; существующие предметы сохранены.");
+        it=s_incomingTrophies.erase(it);
+    }
     for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
     {
         const auto cell=it->first;
@@ -653,6 +667,24 @@ void PumpCityPurchases(World& world)
         ++it;
     }
 }
+}
+void NativeHomePurchase::ObservedTrophy(const Trophy& e) noexcept
+{
+    if (!e.Base||!e.Token||!ShareEnabled()||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([e,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)||
+            NativeHomePurchase::ReadTrophy(e)!=CityHouseBinding::TrophyState::Complete) return;
+        RequestQuestUpdate packet{};
+        if (!world.GetModSystem().GetServerModId(e.Base,packet.Id)||
+            !world.GetModSystem().GetServerModId(e.Token,packet.HomePart)) return;
+        packet.Status=RequestQuestUpdate::HomeTrophyBuilt;
+        world.GetTransport().Send(packet);
+    });
 }
 bool NativeHomePurchase::ShareEnabled() noexcept
 {return s_homeEnabled.load(std::memory_order_acquire);}
@@ -1300,6 +1332,22 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeTrophyBuilt)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&
+            !aUpdate.Repeat&&!aUpdate.Stage&&!aUpdate.HomeIndex)
+        {
+            auto& mods=m_world.GetModSystem();
+            const auto base=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            if (base&&token)
+            {
+                auto [it,inserted]=s_incomingTrophies.try_emplace(base,NativeHomePurchase::Trophy{base,token});
+                if (!inserted&&it->second.Token!=token)
+                    Utils::ShowHudMessage("Получены разные варианты трофея; существующий выбор не заменён.");
+            }
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeStewardPiece)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&

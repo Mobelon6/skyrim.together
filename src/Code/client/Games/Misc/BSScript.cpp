@@ -19,6 +19,8 @@
 #include <Forms/TESBoundObject.h>
 #include <Forms/TESFaction.h>
 #include <Forms/TESGlobal.h>
+#include <Forms/TESObjectCELL.h>
+#include <cmath>
 #include <Forms/BGSListForm.h>
 #include <Games/TES.h>
 #include <atomic>
@@ -47,6 +49,8 @@ std::atomic<const void*> s_roomEnable{},s_roomDisable{},s_stewardSetValueNative{
 std::atomic_bool s_stewardSetValueLong{};
 std::atomic<const void*> s_stewardEnableAddress{};
 std::atomic_bool s_stewardEnableLong{};
+std::atomic<const void*> s_trophyLinked{},s_trophyPlace{},s_trophyDestroy{};
+std::atomic_bool s_trophyLinkedLong{},s_trophyPlaceLong{},s_trophyDestroyLong{};
 std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches keep their exact payment waiver in the loaded
 // world; network queue invalidation is not an ESS boundary.
@@ -567,6 +571,179 @@ struct StewardCompletionArguments final:BSScript::IFunctionArguments
     }
 };
 
+// Original trophy script binding. Resolve the real base's linked markers
+// and the installed master's paired form lists, not a trophy object catalog.
+void* HomePropertyForm(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name,uint32_t type)
+{
+    BSScript::Variable value;
+    return vm->GetPropertyValue(bound.Value,name,value)?HomeForm(vm,value,type):nullptr;
+}
+TESObjectREFR* TrophyLink(BSScript::IVirtualMachine* vm,TESObjectREFR* base,TESForm* keyword)
+{
+    const auto* address=s_trophyLinked.load(std::memory_order_acquire);
+    if (!address||!base) return nullptr;
+    return s_trophyLinkedLong.load(std::memory_order_acquire)?
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*)>(const_cast<void*>(address))(vm,0,base,keyword):
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(TESObjectREFR*,TESForm*)>(const_cast<void*>(address))(base,keyword);
+}
+struct TrophyBinding
+{
+    BSScript::IVirtualMachine* Vm{};
+    TESObjectREFR *Base{},*Build{},*Idle{};
+    BGSListForm* PlaceList{};
+    TESForm* Placed{};
+    uint32_t Part{};
+};
+bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
+{
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    if (!dlc||!dlc->IsLoaded()||dlc->IsLite()||!policy||
+        !s_trophyLinked.load(std::memory_order_acquire)) return false;
+    auto* base=Cast<TESObjectREFR>(TESForm::GetById(e.Base));
+    auto* token=TESForm::GetById(e.Token);
+    auto* cell=base?base->GetParentCellEx():nullptr;
+    if (!base||base->IsDeleted()||base->IsTemporary()||!base->baseForm||
+        static_cast<uint32_t>(base->baseForm->formType)!=40||!cell||
+        !token||token->IsDeleted()||token->IsTemporary()||static_cast<uint32_t>(token->formType)!=32) return false;
+    const auto local=cell->formID&0xFFFFFFu;
+    const auto plot=CityHouseBinding::PlotByInteriorCell(local);
+    if (!plot||dlc->GetFormId(local)!=cell->formID||
+        ReadPlot(dlc->GetFormId(plot))!=NativeHomePurchase::State::Owned) return false;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)));
+    const auto bh=policy->GetHandleForObject(61,base),mh=HouseHandle(vm,master);
+    HomeBoundScript bench,building;
+    if (!master||master->IsStopped()||!ExactHandle(policy,61,bh,base)||!mh||
+        !vm->FindBoundObject(bh,"BYOHHouseTrophyBaseScript",bench.Value)||
+        !bench.Value||bench.Value->GetHandle()!=bh||
+        HomePropertyForm(vm,bench,"BYOHHouseBuilding",kQuestType)!=master||
+        !vm->FindBoundObject(mh,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=mh) return false;
+    auto* keyword=static_cast<TESForm*>(HomePropertyForm(vm,bench,"BYOHBuildingTrophyLink",4));
+    if (!keyword) return false;
+    auto* build=TrophyLink(vm,base,nullptr);
+    auto* idle=TrophyLink(vm,base,keyword);
+    if (!build||build==base||build->IsTemporary()||build->IsDeleted()||
+        build->GetParentCellEx()!=cell||(idle&&(idle==base||idle==build||
+        idle->IsTemporary()||idle->IsDeleted()||idle->GetParentCellEx()!=cell))) return false;
+    auto* list=static_cast<BGSListForm*>(HomePropertyForm(vm,building,"BYOHHouseBuildingTrophyMasterList",0x5B));
+    auto* placed=static_cast<BGSListForm*>(HomePropertyForm(vm,building,"BYOHHouseBuildingTrophyPlaceList",0x5B));
+    if (!list||!placed||HomePropertyForm(vm,bench,"BYOHHouseBuildingTrophyMasterList",0x5B)!=list||
+        list->iScriptAddedFormCount||placed->iScriptAddedFormCount||!list->ArrayOfForms.data||
+        !placed->ArrayOfForms.data||!list->ArrayOfForms.length||list->ArrayOfForms.length>1024||
+        list->ArrayOfForms.length!=placed->ArrayOfForms.length) return false;
+    auto part=[&](TESForm* form)->std::optional<uint32_t>{
+        if (!form||static_cast<uint32_t>(form->formType)!=32) return {};
+        const auto h=policy->GetHandleForObject(32,form);
+        HomeBoundScript recipe;
+        if (!ExactHandle(policy,32,h,form)||
+            !vm->FindBoundObject(h,"BYOHBuildingObjectTrophyScript",recipe.Value)||
+            !recipe.Value||recipe.Value->GetHandle()!=h||
+            HomePropertyForm(vm,recipe,"BYOHHouseBuilding",kQuestType)!=master) return {};
+        BSScript::Variable value;
+        if (!vm->GetPropertyValue(recipe.Value,"ID",value)||
+            value.type!=BSScript::Variable::kInteger||value.data.i<0) return {};
+        return static_cast<uint32_t>(value.data.i);
+    };
+    const auto wanted=part(token);
+    if (!wanted) return false;
+    // Original BuildTrophy selects the FIRST matching part ID, so a
+    // different installed recipe with the same ID is not equivalent.
+    for (uint32_t i=0;i<list->ArrayOfForms.length;++i)
+    {
+        auto* form=list->ArrayOfForms[i];
+        const auto id=part(form);
+        if (!id) return false;
+        if (*id!=*wanted) continue;
+        auto* placedForm=placed->ArrayOfForms[i];
+        if (form!=token||!placedForm||placedForm->IsDeleted()||placedForm->IsTemporary()) return false;
+        out={vm,base,build,idle,placed,placedForm,*wanted};
+        return true;
+    }
+    return false;
+}
+CityHouseBinding::TrophyState TrophyReadback(const TrophyBinding& b)
+{
+    using T=CityHouseBinding::TrophyState;
+    auto* cell=b.Build->GetParentCellEx();
+    if (!cell) return T::Unknown;
+    if (!cell->IsAttached()) return T::Deferred;
+    if (!cell->refData.refArray) return T::Unknown;
+    uint32_t matching=0,other=0;
+    // The dynamic placed trophy belongs to this ESS. Use the same
+    // placement-marker readback as the inspected donor, never its FF ID.
+    for (uint32_t i=0;i<cell->refData.capacity;++i)
+    {
+        auto* ref=cell->refData.refArray[i].Get();
+        if (!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
+            ref->GetParentCellEx()!=cell) continue;
+        const float dx=ref->position.x-b.Build->position.x,dy=ref->position.y-b.Build->position.y,
+            dz=ref->position.z-b.Build->position.z;
+        if (!std::isfinite(dx)||!std::isfinite(dy)||!std::isfinite(dz)||dx*dx+dy*dy+dz*dz>256.f) continue;
+        for (uint32_t k=0;k<b.PlaceList->ArrayOfForms.length;++k)
+            if (b.PlaceList->ArrayOfForms[k]==ref->baseForm)
+            {
+                if (ref->baseForm==b.Placed&&!ref->IsDisabled()) ++matching;
+                else ++other;
+                break;
+            }
+    }
+    return CityHouseBinding::ClassifyTrophy(true,(b.Base->flags&(1u<<23))!=0,
+        !b.Idle||!b.Idle->IsDisabled(),!b.Base->IsDisabled()&&(!b.Idle||b.Idle->IsDisabled()),matching,other);
+}
+bool HomeFrameIs(RewardFrame* frame,const char* script,const char* method,uint32_t argc)
+{
+    if (!frame||!frame->Parent||!frame->Function||frame->Function->GetParamCount()!=argc) return false;
+    const auto* actualScript=frame->Function->GetObjectTypeName().AsAscii();
+    const auto* actualMethod=frame->Function->GetName().AsAscii();
+    return actualScript&&actualMethod&&!_stricmp(actualScript,script)&&!_stricmp(actualMethod,method);
+}
+NativeHomePurchase::Trophy ObserveTrophy(const void* function,void* argument)
+{
+    if (!argument||function!=s_stewardSetValueNative.load(std::memory_order_acquire)||
+        !NativeHomePurchase::ShareEnabled()||!World::Exists()||World::Get().IsLoadingSave()) return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* update=native?native->Previous:nullptr;
+    auto* master=update?update->Previous:nullptr;
+    auto* source=master?master->Previous:nullptr;
+    if (!HomeFrameIs(update,"BYOHHouseBuildingScript","UpdateLogCount",0)||
+        !HomeFrameIs(master,"BYOHHouseBuildingScript","BuildTrophy",1)||
+        !HomeFrameIs(source,"BYOHBuildingObjectTrophyScript","OnContainerChanged",2)||
+        native->Parent!=update->Parent||update->Parent!=master->Parent||master->Parent!=source->Parent) return {};
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!vm||!dlc||!dlc->IsLoaded()) return {};
+    auto* q=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)));
+    const auto part=HomeFrameArg(master,0);
+    const auto* target=HomeFrameArg(source,0);
+    const auto* old=HomeFrameArg(source,1);
+    auto* token=static_cast<TESForm*>(HomeForm(vm,source->Self,32));
+    if (!q||HomeForm(vm,master->Self,kQuestType)!=q||HomeForm(vm,update->Self,kQuestType)!=q||
+        !part||part->type!=BSScript::Variable::kInteger||part->data.i<0||
+        !token||!target||!PlayerCharacter::Get()||
+        HomeForm(vm,*target,static_cast<uint32_t>(Actor::Type))!=PlayerCharacter::Get()||
+        !old||old->GetObject()) return {};
+    const auto h=HouseHandle(vm,q);
+    HomeBoundScript building;
+    if (!h||!vm->FindBoundObject(h,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=h) return {};
+    auto* base=static_cast<TESObjectREFR*>(HomePropertyForm(vm,building,"TrophyBase",61));
+    if (!base) return {};
+    NativeHomePurchase::Trophy e{base->formID,token->formID};
+    TrophyBinding b;
+    if (!ResolveTrophy(e,b)||b.Part!=static_cast<uint32_t>(part->data.i)||
+        HomePropertyForm(vm,building,"TrophyBuildMarker",61)!=b.Build||
+        HomePropertyForm(vm,building,"TrophyIdleMarker",61)!=b.Idle||
+        TrophyReadback(b)!=CityHouseBinding::TrophyState::Complete) return {};
+    return e;
+}
+
 // Observe only original native dialogue -> adoption helper -> Enable/Disable.
 // A remote direct helper invocation lacks the INFO parent and cannot echo.
 struct RoomObservation {uint32_t Cell{};uint16_t Choice{};};
@@ -642,6 +819,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     bool stewardCompleted=false;
     const auto steward=ObserveStewardFlag(apThis,stackArgument,stewardCompleted);
     const auto piece=ObserveStewardPiece(apThis,stackArgument);
+    const auto trophy=ObserveTrophy(apThis,stackArgument);
     BSScript::CallResult result;
     {
         // Exact native furnishing token only; its paired result travels
@@ -658,6 +836,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
             chest->GetContainerChanges()->entries&&chest->GetItemCountInInventory(token)==1)
             NativeHomePurchase::ObservedStewardPiece(piece.Piece);
     }
+    if (trophy.Base&&result==BSScript::CallResult::kCompleted)
+        NativeHomePurchase::ObservedTrophy(trophy);
     if (steward&&result==BSScript::CallResult::kCompleted)
     {
         const auto* form=TESForm::GetById(steward);
@@ -673,6 +853,54 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+
+CityHouseBinding::TrophyState NativeHomePurchase::ReadTrophy(const Trophy& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    // Do not repeatedly resolve an unloaded estate's script lists.
+    auto* base=Cast<TESObjectREFR>(TESForm::GetById(e.Base));
+    auto* cell=base?base->GetParentCellEx():nullptr;
+    if (cell&&!cell->IsAttached()) return CityHouseBinding::TrophyState::Deferred;
+    TrophyBinding b;
+    if (ResolveTrophy(e,b)) return TrophyReadback(b);
+#endif
+    return CityHouseBinding::TrophyState::Unknown;
+}
+bool NativeHomePurchase::ApplyTrophy(const Trophy& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    TrophyBinding b;
+    const auto* place=s_trophyPlace.load(std::memory_order_acquire);
+    const auto* destroy=s_trophyDestroy.load(std::memory_order_acquire);
+    const auto* enable=s_stewardEnableAddress.load(std::memory_order_acquire);
+    if (!place||!destroy||!enable||!ResolveTrophy(e,b)||
+        TrophyReadback(b)!=CityHouseBinding::TrophyState::Ready) return false;
+    // Exact original BuildTrophy effects using registered native
+    // callbacks. Do not write the master's ambient TrophyBase context:
+    // an asynchronous replay could use a different local workbench.
+    // Original PSC defaults: count 1, forcePersist false, initiallyDisabled false.
+    auto* spawned=s_trophyPlaceLong.load(std::memory_order_acquire)?
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*,int32_t,bool,bool)>(const_cast<void*>(place))(b.Vm,0,b.Build,b.Placed,1,false,false):
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(TESObjectREFR*,TESForm*,int32_t,bool,bool)>(const_cast<void*>(place))(b.Build,b.Placed,1,false,false);
+    if (!spawned||spawned->IsDeleted()||spawned->baseForm!=b.Placed||
+        spawned->GetParentCellEx()!=b.Build->GetParentCellEx()) return false;
+    if (s_trophyDestroyLong.load(std::memory_order_acquire))
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(destroy))(b.Vm,0,b.Base,true);
+    else reinterpret_cast<void(__fastcall*)(TESObjectREFR*,bool)>(const_cast<void*>(destroy))(b.Base,true);
+    if (b.Idle)
+    {
+        if (s_stewardEnableLong.load(std::memory_order_acquire))
+            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(enable))(b.Vm,0,b.Idle,false);
+        else reinterpret_cast<void(__fastcall*)(TESObjectREFR*,bool)>(const_cast<void*>(enable))(b.Idle,false);
+    }
+    // Never delete a partially created trophy or retry an ambiguous spawn.
+    // UpdateLogCount is left to the shared native lumber block; no recipe
+    // token or ingredient is granted or consumed here.
+    return TrophyReadback(b)==CityHouseBinding::TrophyState::Complete;
+#else
+    return false;
+#endif
+}
 
 CityHouseBinding::PieceState NativeHomePurchase::ReadStewardPiece(const StewardPiece& piece) noexcept
 {
@@ -996,6 +1224,26 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     {
         if (!_stricmp(apFunction->functionName.AsAscii(),"Enable")) s_roomEnable.store(apFunction,std::memory_order_release);
         if (!_stricmp(apFunction->functionName.AsAscii(),"Disable")) s_roomDisable.store(apFunction,std::memory_order_release);
+        if (apFunction->usesLongSignature<=1&&apFunction->functionAddress)
+        {
+            const bool longSignature=apFunction->usesLongSignature==1;
+            const auto* name=apFunction->functionName.AsAscii();
+            if (!_stricmp(name,"GetLinkedRef")&&apFunction->GetParamCount()==1)
+            {
+                s_trophyLinkedLong.store(longSignature,std::memory_order_release);
+                s_trophyLinked.store(apFunction->functionAddress,std::memory_order_release);
+            }
+            if (!_stricmp(name,"PlaceAtMe")&&apFunction->GetParamCount()==4)
+            {
+                s_trophyPlaceLong.store(longSignature,std::memory_order_release);
+                s_trophyPlace.store(apFunction->functionAddress,std::memory_order_release);
+            }
+            if (!_stricmp(name,"SetDestroyed")&&apFunction->GetParamCount()==1)
+            {
+                s_trophyDestroyLong.store(longSignature,std::memory_order_release);
+                s_trophyDestroy.store(apFunction->functionAddress,std::memory_order_release);
+            }
+        }
         if (!_stricmp(apFunction->functionName.AsAscii(),"EnableNoWait")&&apFunction->usesLongSignature<=1)
         {
             s_stewardEnableLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
