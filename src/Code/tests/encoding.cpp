@@ -1847,16 +1847,54 @@ TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
     REQUIRE(Valid(Difficulty,5)); REQUIRE_FALSE(Valid(Difficulty,6));
     REQUIRE(Valid(TimeScale,1000)); REQUIRE_FALSE(Valid(TimeScale,1001));
     REQUIRE(Valid(Calendar,0)); REQUIRE_FALSE(Valid(Calendar,2));
-    REQUIRE_FALSE(Valid(0,0)); REQUIRE_FALSE(Valid(8,1));
+    REQUIRE_FALSE(Valid(0,0)); REQUIRE(Valid(PeriodicSaveMinutes,0)); REQUIRE(Valid(PeriodicSaveMinutes,120));
+    REQUIRE_FALSE(Valid(PeriodicSaveMinutes,121)); REQUIRE_FALSE(Valid(9,1));
     RequestGameplaySetting request{},decoded{};
     request.Key=TimeScale;request.Value=1000;
     Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
     Buffer::Reader r(&b);decoded.DeserializeRaw(r);REQUIRE(decoded==request);
     NotifySettingsChange settings{},copy{};
     settings.Settings.SyncPlayerCalendar=true;
-    settings.Settings.TimeScale=37;settings.Settings.CanEditGameplay=true;
+    settings.Settings.TimeScale=37;settings.Settings.PeriodicSaveMinutes=10;settings.Settings.CanEditGameplay=true;
     Buffer b2(4096);Buffer::Writer w2(&b2);settings.SerializeRaw(w2);
     Buffer::Reader r2(&b2);copy.DeserializeRaw(r2);REQUIRE(copy==settings);
     copy.Settings.CanEditGameplay=false;REQUIRE_FALSE(copy==settings);
     copy=settings;copy.Settings.SyncPlayerCalendar=false;REQUIRE_FALSE(copy==settings);
+}
+
+#include "../common/PairedSave.h"
+#include <Messages/RequestPairedSave.h>
+#include <Messages/NotifyPairedSave.h>
+TEST_CASE("STM paired periodic saves require two distinct ready clients and two confirmed writes","[stm.saves]")
+{
+    using namespace PairedSave;
+    Round r;r.Start(100,7,9,500);
+    REQUIRE(r.Reply(99,7,Prepare,true,501)==Idle);
+    REQUIRE(r.Reply(100,8,Prepare,true,501)==Idle);
+    REQUIRE(r.Reply(100,7,Prepare,true,501)==Idle);
+    REQUIRE(r.Reply(100,7,Prepare,true,502)==Idle);
+    REQUIRE(r.Reply(100,9,Prepare,true,503)==Write);
+    REQUIRE(r.Reply(100,7,Prepare,true,504)==Idle);
+    REQUIRE(r.Reply(100,7,Write,true,504)==Idle);
+    REQUIRE(r.Reply(100,9,Write,true,505)==Complete);
+    r.Start(101,7,9,600);
+    REQUIRE(r.Reply(101,9,Prepare,false,601)==Cancelled);
+    r.Start(102,7,9,600);
+    REQUIRE(r.Expired(5600)==Cancelled);
+    r.Start(103,7,9,600);
+    REQUIRE(r.Reply(103,7,Prepare,true,601)==Idle);
+    REQUIRE(r.Reply(103,9,Prepare,true,602)==Write);
+    REQUIRE(r.Reply(103,7,Write,true,603)==Idle);
+    REQUIRE(r.Reply(103,9,Write,false,604)==Partial);
+    r.Start(104,7,9,600);
+    REQUIRE(r.Reply(104,7,Prepare,true,601)==Idle);
+    REQUIRE(r.Reply(104,9,Prepare,true,602)==Write);
+    REQUIRE(r.Expired(30602)==Partial);
+    REQUIRE(r.SameMembers(9,7)); REQUIRE_FALSE(r.SameMembers(7,8));
+    RequestPairedSave req{},decoded{};req.Token=0x123456789abULL;req.Phase=Write;req.Success=true;
+    Buffer b(4096);Buffer::Writer w(&b);req.SerializeRaw(w);Buffer::Reader rd(&b);decoded.DeserializeRaw(rd);
+    REQUIRE(decoded.Token==req.Token); REQUIRE(decoded.Phase==req.Phase); REQUIRE(decoded.Success);
+    NotifyPairedSave msg{},copy{};msg.Token=req.Token;msg.Phase=Complete;
+    Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);copy.DeserializeRaw(rd2);
+    REQUIRE(copy.Token==msg.Token); REQUIRE(copy.Phase==msg.Phase);
 }

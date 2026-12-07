@@ -3,6 +3,7 @@
 #include <Events/PacketEvent.h>
 #include <chrono>
 #include <LumberSync.h>
+#include <PairedSave.h>
 
 struct World;
 struct UpdateEvent;
@@ -15,6 +16,7 @@ struct NotifyPartyInfo;
 struct PartyCreateRequest;
 struct PartyChangeLeaderRequest;
 struct PartyKickRequest;
+struct RequestPairedSave;
 
 /**
  * @brief Manages every party in the server.
@@ -50,6 +52,9 @@ struct PartyService
         Vector<RewardStage> RewardStages{};
         uint32_t NextRewardToken{};
         LumberSync::Pool Lumber{};
+        PairedSave::Round Save{};
+        uint64_t NextSave{};
+        uint32_t SaveMinutes{};
     };
 
     PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;
@@ -72,6 +77,9 @@ protected:
     void OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket) noexcept;
     void OnPartyChangeLeader(const PacketEvent<PartyChangeLeaderRequest>& acPacket) noexcept;
     void OnPartyKick(const PacketEvent<PartyKickRequest>& acPacket) noexcept;
+    void OnPairedSave(const PacketEvent<RequestPairedSave>&) noexcept;
+    void UpdatePairedSave(Party&,uint64_t now) noexcept;
+    void SendPairedSave(Party&,PairedSave::Phase) noexcept;
     void RemovePlayerFromParty(Player* apPlayer) noexcept;
 
     void BroadcastPlayerList(Player* apPlayer = nullptr) const noexcept;
@@ -93,7 +101,8 @@ private:
     entt::scoped_connection m_partyLeaveConnection;
     entt::scoped_connection m_partyCreateConnection;
     entt::scoped_connection m_partyChangeLeaderConnection;
-    entt::scoped_connection m_partyKickConnection;
+    entt::scoped_connection m_partyKickConnection,m_pairedSaveConnection;
+    uint64_t m_lastSaveToken{};
 
     void SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept;
 };

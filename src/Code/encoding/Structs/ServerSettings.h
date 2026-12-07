@@ -19,5 +19,6 @@ struct ServerSettings
     bool AutoPartyJoin{};
     bool ConsoleCommandsAllowed{true};
     uint32_t TimeScale{20};
+    uint32_t PeriodicSaveMinutes{};
     bool CanEditGameplay{};
 };

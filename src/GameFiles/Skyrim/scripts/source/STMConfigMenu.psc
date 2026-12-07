@@ -13,6 +13,7 @@ Int Property Calendar Auto
 Int Property AutoJoin Auto
 Int Property ConsoleCommands Auto
 Int Property TimeScale Auto
+Int Property PeriodicSaveMinutes Auto
 
 Function RefreshSharedSettings()
     AccessState = ReadSharedSetting(0)
@@ -27,6 +28,7 @@ Function RefreshSharedSettings()
     AutoJoin = ReadSharedSetting(5)
     ConsoleCommands = ReadSharedSetting(6)
     TimeScale = ReadSharedSetting(7)
+    PeriodicSaveMinutes = ReadSharedSetting(8)
     RefreshMenu()
 EndFunction
 
@@ -54,6 +56,8 @@ Event OnSettingChange(String settingID)
             SubmitSharedSetting(6, ConsoleCommands)
         ElseIf settingID == "STM_TimeScale"
             SubmitSharedSetting(7, TimeScale)
+        ElseIf settingID == "STM_PeriodicSaveMinutes"
+            SubmitSharedSetting(8, PeriodicSaveMinutes)
         EndIf
     EndIf
     ; A local edit is not acceptance; show the confirmed view until reply.

@@ -3,7 +3,7 @@
 namespace GameplaySetting
 {
 // Closed list: no secrets, arbitrary commands, startup settings or death/home overrides.
-enum Key : uint32_t { Difficulty=1, Greetings, PvP, Calendar, AutoJoin, ConsoleCommands, TimeScale };
+enum Key : uint32_t { Difficulty=1, Greetings, PvP, Calendar, AutoJoin, ConsoleCommands, TimeScale, PeriodicSaveMinutes };
 constexpr bool Valid(uint32_t key,uint32_t value) noexcept
 {
     switch(key)
@@ -11,6 +11,7 @@ constexpr bool Valid(uint32_t key,uint32_t value) noexcept
     case Difficulty:return value<=5;
     case Greetings:case PvP:case Calendar:case AutoJoin:case ConsoleCommands:return value<=1;
     case TimeScale:return value<=1000;
+    case PeriodicSaveMinutes:return value<=120;
     default:return false;
     }
 }

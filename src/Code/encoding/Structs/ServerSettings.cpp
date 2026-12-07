@@ -5,7 +5,7 @@ using TiltedPhoques::Serialization;
 
 bool ServerSettings::operator==(const ServerSettings& acRhs) const noexcept
 {
-    return Difficulty == acRhs.Difficulty && GreetingsEnabled == acRhs.GreetingsEnabled && PvpEnabled == acRhs.PvpEnabled && SyncPlayerHomes == acRhs.SyncPlayerHomes && DeathSystemEnabled == acRhs.DeathSystemEnabled && SyncPlayerCalendar == acRhs.SyncPlayerCalendar && AutoPartyJoin == acRhs.AutoPartyJoin && ConsoleCommandsAllowed == acRhs.ConsoleCommandsAllowed && TimeScale == acRhs.TimeScale && CanEditGameplay == acRhs.CanEditGameplay;
+    return Difficulty == acRhs.Difficulty && GreetingsEnabled == acRhs.GreetingsEnabled && PvpEnabled == acRhs.PvpEnabled && SyncPlayerHomes == acRhs.SyncPlayerHomes && DeathSystemEnabled == acRhs.DeathSystemEnabled && SyncPlayerCalendar == acRhs.SyncPlayerCalendar && AutoPartyJoin == acRhs.AutoPartyJoin && ConsoleCommandsAllowed == acRhs.ConsoleCommandsAllowed && TimeScale == acRhs.TimeScale && PeriodicSaveMinutes == acRhs.PeriodicSaveMinutes && CanEditGameplay == acRhs.CanEditGameplay;
 }
 
 bool ServerSettings::operator!=(const ServerSettings& acRhs) const noexcept
@@ -24,6 +24,7 @@ void ServerSettings::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noe
     Serialization::WriteBool(aWriter, AutoPartyJoin);
     Serialization::WriteBool(aWriter, ConsoleCommandsAllowed);
     Serialization::WriteVarInt(aWriter, TimeScale);
+    Serialization::WriteVarInt(aWriter, PeriodicSaveMinutes);
     Serialization::WriteBool(aWriter, CanEditGameplay);
 }
 
@@ -38,5 +39,6 @@ void ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcep
     AutoPartyJoin = Serialization::ReadBool(aReader);
     ConsoleCommandsAllowed = Serialization::ReadBool(aReader);
     TimeScale = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    PeriodicSaveMinutes = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     CanEditGameplay = Serialization::ReadBool(aReader);
 }

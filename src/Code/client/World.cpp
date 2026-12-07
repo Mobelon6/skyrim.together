@@ -18,6 +18,8 @@
 #include <Services/NativeTrade.h>
 #include <Services/NativeHomePurchase.h>
 #include <Messages/NotifyTrade.h>
+#include <Messages/NotifyPairedSave.h>
+#include <Services/PairedSaveClient.h>
 #include <Services/MagicService.h>
 #include <Services/CommandService.h>
 #include <Services/CalendarService.h>
@@ -55,6 +57,7 @@ World::World()
     ctx().emplace<ActorValueService>(*this, m_dispatcher, m_transport);
     ctx().emplace<InventoryService>(*this, m_dispatcher, m_transport);
     m_dispatcher.sink<NotifyTrade>().connect<&NativeTrade::OnMessage>();
+    m_dispatcher.sink<NotifyPairedSave>().connect<&PairedSaveClient::OnMessage>();
     ctx().emplace<MagicService>(*this, m_dispatcher, m_transport);
     ctx().emplace<CommandService>(*this, m_transport, m_dispatcher);
     ctx().emplace<PlayerService>(*this, m_dispatcher, m_transport);
@@ -122,6 +125,7 @@ void World::ResetWorldTracking() noexcept
     ctx().at<WeatherService>().ResetWeather();
     LiveDropClient::Clear();
     NativeTrade::RequestIdleRecovery();
+    PairedSaveClient::Reset();
     m_dispatcher.clear();
 }
 

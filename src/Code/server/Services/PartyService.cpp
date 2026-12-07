@@ -20,6 +20,8 @@
 #include <Messages/PartyChangeLeaderRequest.h>
 #include <Messages/PartyKickRequest.h>
 #include <Messages/NotifyPlayerJoined.h>
+#include <Messages/RequestPairedSave.h>
+#include <Messages/NotifyPairedSave.h>
 
 PartyService::PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
@@ -32,6 +34,7 @@ PartyService::PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcep
     , m_partyCreateConnection(aDispatcher.sink<PacketEvent<PartyCreateRequest>>().connect<&PartyService::OnPartyCreate>(this))
     , m_partyChangeLeaderConnection(aDispatcher.sink<PacketEvent<PartyChangeLeaderRequest>>().connect<&PartyService::OnPartyChangeLeader>(this))
     , m_partyKickConnection(aDispatcher.sink<PacketEvent<PartyKickRequest>>().connect<&PartyService::OnPartyKick>(this))
+    , m_pairedSaveConnection(aDispatcher.sink<PacketEvent<RequestPairedSave>>().connect<&PartyService::OnPairedSave>(this))
 {
 }
 
@@ -82,6 +85,7 @@ void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
         m_nextLocatorUpdate=cCurrentTick+500;
         for (auto& [partyId,party]:m_parties)
         {
+            UpdatePairedSave(party,cCurrentTick);
             if (party.Members.size()!=2) continue;
             for (auto* sender:party.Members)
             {
@@ -391,6 +395,8 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
 
         Party& party = m_parties[id];
         auto& members = party.Members;
+        if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+        party.Save={};party.NextSave=0;
 
         members.erase(std::find(std::begin(members), std::end(members), apPlayer));
         party.NativeQuestRuns.clear();
@@ -482,4 +488,52 @@ void PartyService::SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept
     }
     spdlog::debug("[PartyService]: Sending party join event to player");
     aPlayer->Send(joinedMessage);
+}
+
+void PartyService::SendPairedSave(Party& party,PairedSave::Phase phase) noexcept
+{
+    NotifyPairedSave message;message.Token=party.Save.Token;message.Phase=phase;
+    for(auto* player:party.Members)
+        if(player&&(player->GetId()==party.Save.First||player->GetId()==party.Save.Second))player->Send(message);
+}
+
+void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noexcept
+{
+    auto* player=event.pPlayer;
+    auto* party=player?GetPlayerParty(player):nullptr;
+    if(!party||party->Members.size()!=2||!party->Save.Token||
+        !party->Save.SameMembers(party->Members[0]->GetId(),party->Members[1]->GetId()))return;
+    const auto& msg=event.Packet;
+    const auto phase=party->Save.Reply(msg.Token,player->GetId(),msg.Phase,msg.Success,GameServer::Get()->GetTick());
+    if(phase==PairedSave::Idle)return;
+    SendPairedSave(*party,phase);
+    if(phase!=PairedSave::Write)party->Save={};
+}
+
+void PartyService::UpdatePairedSave(Party& party,uint64_t now) noexcept
+{
+    const auto minutes=GameServer::Get()->GetPeriodicSaveMinutes();
+    const bool duo=party.Members.size()==2&&party.Members[0]&&party.Members[1]&&
+        party.Members[0]->GetCharacter()&&party.Members[1]->GetCharacter();
+    if(!duo||minutes!=party.SaveMinutes)
+    {
+        if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+        party.Save={};party.NextSave=0;party.SaveMinutes=minutes;
+    }
+    if(!duo||!minutes)return;
+    if(party.Save.Token)
+    {
+        const auto phase=party.Save.Expired(now);
+        if(phase!=PairedSave::Idle){SendPairedSave(party,phase);party.Save={};}
+        return;
+    }
+    const auto interval=uint64_t(minutes)*60000;
+    if(!party.NextSave){party.NextSave=now+interval;return;}
+    if(now<party.NextSave)return;
+    party.NextSave=now+interval;
+    const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    m_lastSaveToken=(std::max)(m_lastSaveToken+1,wall);
+    party.Save.Start(m_lastSaveToken,party.Members[0]->GetId(),party.Members[1]->GetId(),now);
+    SendPairedSave(party,PairedSave::Prepare);
 }

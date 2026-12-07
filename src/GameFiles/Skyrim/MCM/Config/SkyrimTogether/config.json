@@ -139,6 +139,25 @@
         "step": 1,
         "formatString": "{0}"
       }
+    },
+    {
+      "type": "header",
+      "text": "Сохранения"
+    },
+    {
+      "id": "STM_PeriodicSaveMinutes",
+      "type": "slider",
+      "text": "Интервал совместных сохранений, мин.",
+      "help": "0 — отключено. При записи сохраняется собственный персонаж каждого игрока. Сейчас автоматическое удаление старых файлов не выполняется.",
+      "groupCondition": 1,
+      "valueOptions": {
+        "sourceType": "PropertyValueInt",
+        "propertyName": "PeriodicSaveMinutes",
+        "min": 0,
+        "max": 120,
+        "step": 1,
+        "formatString": "{0}"
+      }
     }
   ]
 }

@@ -1,0 +1,31 @@
+#pragma once
+#include <cstdint>
+namespace PairedSave
+{
+enum Phase : uint8_t { Idle, Prepare, Write, Complete, Partial, Cancelled };
+struct Round
+{
+    uint64_t Token{},Deadline{};
+    uint32_t First{},Second{};
+    Phase Stage{Idle};
+    uint8_t Received{},Succeeded{};
+    void Start(uint64_t token,uint32_t first,uint32_t second,uint64_t now) noexcept
+    { *this={token,now+5000,first,second,Prepare,0,0}; }
+    bool SameMembers(uint32_t first,uint32_t second) const noexcept
+    {return (First==first&&Second==second)||(First==second&&Second==first);}
+    Phase Reply(uint64_t token,uint32_t player,uint8_t phase,bool ok,uint64_t now) noexcept
+    {
+        if(!Token||Token!=token||phase!=Stage||now>=Deadline||
+            (Stage!=Prepare&&Stage!=Write))return Idle;
+        const uint8_t bit=player==First?1:player==Second?2:0;
+        if(!bit||(Received&bit))return Idle;
+        Received|=bit;if(ok)Succeeded|=bit;
+        if(Stage==Prepare&&!ok)return Cancelled;
+        if(Received!=3)return Idle;
+        if(Stage==Write)return Succeeded==3?Complete:Partial;
+        Stage=Write;Received=Succeeded=0;Deadline=now+30000;return Write;
+    }
+    Phase Expired(uint64_t now) const noexcept
+    {return Token&&now>=Deadline?(Stage==Write?Partial:Cancelled):Idle;}
+};
+}

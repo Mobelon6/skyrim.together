@@ -39,6 +39,7 @@ Console::Setting uDifficulty{"Gameplay:uDifficulty", "Difficulty for all players
 Console::Setting bEnableGreetings{"Gameplay:bEnableGreetings", "Enables native NPC greetings", false};
 Console::Setting bEnablePvp{"Gameplay:bEnablePvp", "Enables pvp", false};
 Console::Setting bEnableDeathSystem{"Gameplay:bEnableDeathSystem", "Enables the custom multiplayer death system. Only disable it if you use another mod that replaces death", true};
+Console::Setting uPeriodicSaveMinutes{"Gameplay:uPeriodicSaveMinutes", "Cooperative periodic saves, minutes (0 disables; opt-in until retention is validated)", 0u};
 Console::Setting uTimeScale{"Gameplay:uTimeScale", "How many seconds pass ingame for every real second (0 to 1000). Changing this can make the game unstable", 20u};
 Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Share calendar dates; time of day and elapsed rest time remain synchronized when false.", true};
 Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automatically, as long as there is only one party in the server", true};
@@ -150,6 +151,7 @@ ServerSettings GetSettings()
     settings.AutoPartyJoin = bAutoPartyJoin;
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
     settings.TimeScale = uTimeScale.value_as<uint32_t>();
+    settings.PeriodicSaveMinutes=(std::min)(uPeriodicSaveMinutes.value_as<uint32_t>(),120u);
     return settings;
 }
 
@@ -307,6 +309,7 @@ void GameServer::BindMessageHandlers()
         case AutoJoin:bAutoPartyJoin=value!=0;break;
         case ConsoleCommands:bAllowConsoleCommands=value!=0;break;
         case TimeScale:uTimeScale=value;UpdateTimeScale();break;
+        case PeriodicSaveMinutes:uPeriodicSaveMinutes=value;break;
         default:return;
         }
         m_commands.MarkDirty();
@@ -1004,6 +1007,9 @@ void GameServer::SendGameplaySettings(ConnectionId_t connection) const
     notify.Settings.CanEditGameplay=m_adminSessions.contains(connection);
     Send(connection,notify);
 }
+
+uint32_t GameServer::GetPeriodicSaveMinutes() const noexcept
+{return (std::min)(uPeriodicSaveMinutes.value_as<uint32_t>(),120u);}
 
 void GameServer::UpdateSettings()
 {
