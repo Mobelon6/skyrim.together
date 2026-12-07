@@ -16,6 +16,8 @@
 #include <Games/Memory.h>
 #include <Forms/TESBoundObject.h>
 #include <Forms/TESFaction.h>
+#include <Forms/TESGlobal.h>
+#include <Forms/BGSListForm.h>
 #include <Games/TES.h>
 #include <atomic>
 #include <cstring>
@@ -39,7 +41,8 @@ TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFuncti
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TRewardNativeCall* s_nativeCall{};
 std::atomic<const void*> s_addItemNative{},s_removeItemNative{},s_cityFactionOwner{};
-std::atomic<const void*> s_roomEnable{},s_roomDisable{};
+std::atomic<const void*> s_roomEnable{},s_roomDisable{},s_stewardSetValueNative{},s_stewardSetValueAddress{};
+std::atomic_bool s_stewardSetValueLong{};
 std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches keep their exact payment waiver in the loaded
 // world; network queue invalidation is not an ESS boundary.
@@ -262,6 +265,70 @@ NativeHomePurchase::State ReadPlot(uint32_t id)
     return S::Unknown;
 }
 
+// Resolve the room flag from the actual installed house script. A
+// canonical plot/room number identifies only a native list entry.
+TESGlobal* StewardFlag(uint32_t plot,uint16_t room)
+{
+    const auto* binding=RuntimePlot(plot);
+    if (!binding||!CityHouseBinding::ValidStewardOrder(binding->Quest,room)||
+        ReadPlot(plot)!=NativeHomePurchase::State::Owned) return nullptr;
+    auto* quest=Cast<TESQuest>(TESForm::GetById(plot));
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto handle=HouseHandle(vm,quest);
+    HomeBoundScript house;
+    if (!handle||!vm->FindBoundObject(handle,"BYOHHouseScript",house.Value)||
+        !house.Value||house.Value->GetHandle()!=handle) return nullptr;
+    if (room==1)
+    {
+        BSScript::Variable remodeled;
+        if (!vm->GetPropertyValue(house.Value,"bRoom1Remodeled",remodeled)||
+            remodeled.type!=BSScript::Variable::kBoolean||remodeled.data.b) return nullptr;
+    }
+    BSScript::Variable flags;
+    if (!vm->GetPropertyValue(house.Value,"RoomDoneFlags",flags)) return nullptr;
+    auto* policy=vm->GetObjectHandlePolicy();
+    auto* object=flags.GetObject();
+    const auto h=object?object->GetHandle():0;
+    constexpr uint32_t listType=0x5B;
+    if (!policy||!h||!policy->HandleIsType(listType,h)||!policy->IsHandleObjectAvailable(h)) return nullptr;
+    auto* list=static_cast<BGSListForm*>(policy->GetObjectForHandle(listType,h));
+    if (!list||static_cast<uint32_t>(list->formType)!=listType||list->iScriptAddedFormCount||
+        !list->ArrayOfForms.data||list->ArrayOfForms.length!=CityHouseBinding::StewardRoomCount) return nullptr;
+    auto* form=list->ArrayOfForms[room-1];
+    if (!form||static_cast<uint32_t>(form->formType)!=9||form->IsDeleted()||form->IsTemporary()) return nullptr;
+    return static_cast<TESGlobal*>(form);
+}
+// Recognize only the actual native master BuyRoomFurniture call changing
+// an existing flag from 1. Its identity is verified on the game thread
+// against the real RoomDoneFlags after native completion.
+uint32_t ObserveStewardFlag(const void* function,void* argument)
+{
+    if (!argument||function!=s_stewardSetValueNative.load(std::memory_order_acquire)||
+        !World::Exists()||World::Get().IsLoadingSave()) return 0;
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    if (!frame||!frame->Parent||!caller||caller->Parent!=frame->Parent||!caller->Function||
+        caller->Function->GetParamCount()!=2) return 0;
+    const auto* script=caller->Function->GetObjectTypeName().AsAscii();
+    const auto* method=caller->Function->GetName().AsAscii();
+    if (!script||!method||_stricmp(script,"BYOHHouseBuildingScript")||_stricmp(method,"BuyRoomFurniture")) return 0;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* policy=game&&game->virtualMachine&&!game->inactive?game->virtualMachine->GetObjectHandlePolicy():nullptr;
+    auto* self=caller->Self.GetObject();
+    if (!dlc||!dlc->IsLoaded()||!self||
+        !ExactHandle(policy,kQuestType,self->GetHandle(),
+            TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)))) return 0;
+    auto* object=frame->Self.GetObject();
+    const auto h=object?object->GetHandle():0;
+    if (!h||!policy->HandleIsType(9,h)||!policy->IsHandleObjectAvailable(h)) return 0;
+    const auto* global=static_cast<const TESGlobal*>(policy->GetObjectForHandle(9,h));
+    return global&&static_cast<uint32_t>(global->formType)==9&&global->f==1.f?global->formID:0;
+}
+
 // Observe only original native dialogue -> adoption helper -> Enable/Disable.
 // A remote direct helper invocation lacks the INFO parent and cannot echo.
 struct RoomObservation {uint32_t Cell{};uint16_t Choice{};};
@@ -334,7 +401,14 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         }
     }
     const auto room=ObserveRoom(apThis,stackArgument);
+    const auto steward=ObserveStewardFlag(apThis,stackArgument);
     const auto result=TiltedPhoques::ThisCall(s_nativeCall,apThis,stackArgument,logger,vm,flag);
+    if (steward&&result==BSScript::CallResult::kCompleted)
+    {
+        const auto* form=TESForm::GetById(steward);
+        if (form&&static_cast<uint32_t>(form->formType)==9&&static_cast<const TESGlobal*>(form)->f==2.f)
+            NativeHomePurchase::ObservedStewardOrder(steward);
+    }
     if (room.Cell&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
         NativeHomePurchase::ObservedRoom(room.Cell,room.Choice);
     return result;
@@ -344,6 +418,57 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+
+std::optional<NativeHomePurchase::StewardOrder> NativeHomePurchase::DescribeStewardOrder(uint32_t flag) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!dlc||!dlc->IsLoaded()||!flag) return {};
+    std::optional<StewardOrder> found;
+    for (const auto& plot:CityHouseBinding::Plots)
+    {
+        const auto id=dlc->GetFormId(plot.Quest);
+        for (uint16_t room=1;room<=CityHouseBinding::StewardRoomCount;++room)
+        {
+            const auto* global=StewardFlag(id,room);
+            if (!global||global->formID!=flag||(global->f!=2.f&&global->f!=3.f)) continue;
+            if (found) return {}; // ambiguous native binding
+            found=StewardOrder{id,room};
+        }
+    }
+    return found;
+#else
+    return {};
+#endif
+}
+NativeHomePurchase::StewardState NativeHomePurchase::ReadStewardOrder(uint32_t plot,uint16_t room) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    const auto* flag=StewardFlag(plot,room);
+    if (flag&&flag->f==1.f) return StewardState::Ready;
+    if (flag&&(flag->f==2.f||flag->f==3.f)) return StewardState::Ordered;
+#endif
+    return StewardState::Unknown;
+}
+bool NativeHomePurchase::ApplyStewardOrder(uint32_t plot,uint16_t room) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* flag=StewardFlag(plot,room);
+    const auto* address=s_stewardSetValueAddress.load(std::memory_order_acquire);
+    auto* game=GameVM::Get();
+    if (!flag||flag->f!=1.f||!address||!game||game->inactive||!game->virtualMachine) return false;
+    // The verified donor BuyRoomFurniture effect is SetValue(2).
+    // No material grant, furniture enable, time advancement or gold debit.
+    // The actual game still runs its ordinary gradual furnishing routine.
+    if (s_stewardSetValueLong.load(std::memory_order_acquire))
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESGlobal*,float)>(const_cast<void*>(address))(game->virtualMachine,0,flag,2.f);
+    else reinterpret_cast<void(__fastcall*)(TESGlobal*,float)>(const_cast<void*>(address))(flag,2.f);
+    return flag->f==2.f||flag->f==3.f;
+#else
+    return false;
+#endif
+}
 
 std::optional<uint8_t> NativeHomePurchase::ReadRoom(uint32_t cell) noexcept
 {
@@ -562,6 +687,14 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     {
         if (!_stricmp(apFunction->functionName.AsAscii(),"Enable")) s_roomEnable.store(apFunction,std::memory_order_release);
         if (!_stricmp(apFunction->functionName.AsAscii(),"Disable")) s_roomDisable.store(apFunction,std::memory_order_release);
+    }
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"GlobalVariable")&&
+        !_stricmp(apFunction->functionName.AsAscii(),"SetValue")&&apFunction->usesLongSignature<=1)
+    {
+        s_stewardSetValueLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+        s_stewardSetValueAddress.store(apFunction->functionAddress,std::memory_order_release);
+        s_stewardSetValueNative.store(apFunction,std::memory_order_release);
     }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"Cell")&&

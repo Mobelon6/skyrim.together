@@ -1002,6 +1002,23 @@ TEST_CASE("STM replaceable rooms preserve native house and chosen room","[encodi
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM steward order preserves native plot and RoomDoneFlags index","[encoding.stm.home]")
+{
+    REQUIRE(CityHouseBinding::ValidStewardOrder(0x305E,1));
+    REQUIRE(CityHouseBinding::ValidStewardOrder(0xBE09,12));
+    REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(0x305E,0));
+    REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(0x305E,13));
+    REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(91560,1));
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x10BEE); request.Status=RequestQuestUpdate::HomeStewardOrdered; request.Stage=12;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.Status=NotifyQuestUpdate::HomeStewardOrdered;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

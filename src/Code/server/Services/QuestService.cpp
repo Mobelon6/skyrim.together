@@ -27,7 +27,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeRoomChanged) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeStewardOrdered) return;
+    if (message.Status==RequestQuestUpdate::HomeStewardOrdered)
+    {
+        if (pParty->Members.size()!=2||message.Repeat||
+            !CityHouseBinding::ValidStewardOrder(message.Id.BaseId,message.Stage)) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;
+        notice.Stage=message.Stage;
+        notice.Status=NotifyQuestUpdate::HomeStewardOrdered;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
     if (message.Status==RequestQuestUpdate::HomeRoomChanged)
     {
         if (pParty->Members.size()!=2||message.Repeat||

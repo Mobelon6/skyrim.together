@@ -120,6 +120,12 @@ constexpr const Room* FindRoom(uint32_t cell) noexcept
 inline constexpr uint16_t ChildRoom=1,AlternativeRoom=2;
 constexpr bool ValidRoom(uint32_t cell,uint16_t choice) noexcept
 {return FindRoom(cell)&&(choice==ChildRoom||choice==AlternativeRoom);}
+// RoomDoneFlags indexes in the actual native BYOHHouseScript, not a list
+// of furniture objects or a replacement for the game's gradual furnishing.
+inline constexpr uint32_t StewardMaster=0x305D;
+inline constexpr uint16_t StewardRoomCount=12;
+constexpr bool ValidStewardOrder(uint32_t localPlot,uint16_t room) noexcept
+{return FindPlot(localPlot)&&room>=1&&room<=StewardRoomCount;}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);

@@ -25,4 +25,12 @@ void ObservedDebit(uint32_t cell) noexcept;
 std::optional<uint8_t> ReadRoom(uint32_t cell) noexcept;
 bool ReplayRoom(uint32_t cell,uint16_t choice) noexcept;
 void ObservedRoom(uint32_t cell,uint16_t choice) noexcept;
+// A verified native room order is the RoomDoneFlags transition 1 -> 2.
+// 3 means the native game already completed that room; never downgrade it.
+struct StewardOrder {uint32_t Plot{};uint16_t Room{};};
+std::optional<StewardOrder> DescribeStewardOrder(uint32_t flag) noexcept;
+enum class StewardState:uint8_t {Unknown,Ready,Ordered};
+StewardState ReadStewardOrder(uint32_t plot,uint16_t room) noexcept;
+bool ApplyStewardOrder(uint32_t plot,uint16_t room) noexcept;
+void ObservedStewardOrder(uint32_t flag) noexcept;
 }
