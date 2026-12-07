@@ -22,6 +22,7 @@ struct ObjectData
     GameId WorldSpaceId{};
     GridCellCoords CurrentCoords{};
     LockData CurrentLockData{};
+    bool HasLockState{};
     Inventory CurrentInventory{};
     bool IsSenderFirst{};
     bool HasInventory{}; // false is unknown, not a known empty container

@@ -16,7 +16,7 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/RequestInventoryChanges.h>
-#include <SharedContainerDelta.h>
+#include "../common/SharedContainerDelta.h"
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -1162,4 +1162,21 @@ TEST_CASE("STM shared container remainder cannot become negative or consume diff
     REQUIRE(ApplySharedContainerDelta(inventory,item)==0);
     tempered.Count=-2;REQUIRE(ApplySharedContainerDelta(inventory,tempered)==-2);
     REQUIRE(inventory.Entries.empty());
+}
+
+TEST_CASE("STM assignment distinguishes known unlocked from unavailable lock state","[encoding.stm.world]")
+{
+    AssignObjectsResponse sent{},received{};
+    ObjectData known{},unknown{};
+    known.Id=GameId(1,0x1234);
+    known.HasLockState=true; // unlocked at level zero is valid
+    unknown.Id=GameId(1,0x1235);
+    sent.Objects.push_back(known);
+    sent.Objects.push_back(unknown);
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.Objects[0].HasLockState);
+    REQUIRE_FALSE(received.Objects[0].CurrentLockData.IsLocked);
+    REQUIRE_FALSE(received.Objects[1].HasLockState);
 }

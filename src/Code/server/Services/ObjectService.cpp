@@ -88,6 +88,7 @@ ObjectData ObjectService::Snapshot(entt::entity entity) noexcept
     result.WorldSpaceId=location->WorldSpaceId;
     result.CurrentCoords=location->CenterCoords;
     result.CurrentLockData=object->CurrentLockData;
+    result.HasLockState=object->HasLockState;
     result.InventoryGeneration=object->InventoryGeneration;
     result.HasInventory=result.InventoryGeneration!=0;
     if (result.HasInventory) result.CurrentInventory=inventory->Content;
@@ -142,13 +143,17 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
         auto& inventory=m_world.get<InventoryComponent>(entity).Content;
         if (!existing)
         {
-            current.CurrentLockData=object.CurrentLockData;
             if (const auto retired=m_retiredInventories.find(object.Id);retired!=m_retiredInventories.end())
             {
                 current.InventoryGeneration=retired->second.InventoryGeneration;
                 inventory=std::move(retired->second.CurrentInventory);
                 m_retiredInventories.erase(retired);
             }
+        }
+        if (!current.HasLockState && object.HasLockState)
+        {
+            current.CurrentLockData=object.CurrentLockData;
+            current.HasLockState=true;
         }
         bool firstInventory=false;
         if (object.HasInventory && object.Id.ModId!=0xffffffffu)
@@ -241,6 +246,7 @@ void ObjectService::OnLockChange(const PacketEvent<LockChangeRequest>& acMessage
     if (iter != std::end(objectView))
     {
         auto& objectComponent = objectView.get<ObjectComponent>(*iter);
+        objectComponent.HasLockState=true;
         objectComponent.CurrentLockData.IsLocked = acMessage.Packet.IsLocked;
         objectComponent.CurrentLockData.LockLevel = acMessage.Packet.LockLevel;
     }

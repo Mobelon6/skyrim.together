@@ -141,6 +141,26 @@ bool IsReadyContainer(TESObjectREFR* ref) noexcept
     auto* cell=ref->GetParentCellEx();
     return cell && cell->IsAttached();
 }
+// Apply the observed result, not a second activation or a toggle.
+// Do not create a lock merely to represent an unlocked object.
+void ApplyNativeLockState(TESObjectREFR* ref,const LockData& state) noexcept
+{
+    if (!ref || ref->IsDeleted() || ref->IsStillLoading()) return;
+    auto* cell=ref->GetParentCellEx();
+    if (!cell || !cell->IsAttached()) return;
+    auto* lock=ref->GetLock();
+    if (!lock)
+    {
+        if (!state.IsLocked) return;
+        lock=ref->CreateLock();
+        if (!lock) return;
+    }
+    if (lock->IsLocked()==state.IsLocked && lock->lockLevel==state.LockLevel) return;
+    lock->lockLevel=state.LockLevel;
+    lock->SetLock(state.IsLocked);
+    ref->LockChange(); // existing native real-function wrapper, not the outgoing hook
+}
+
 bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory) noexcept
 {
     if (!IsReadyContainer(ref)) return false;
@@ -200,10 +220,14 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
     if (!mods.GetServerModId(ref->formID,data.Id) || !mods.GetServerModId(cell->formID,data.CellId)) return false;
     if (auto* space=ref->GetWorldSpace();space && !mods.GetServerModId(space->formID,data.WorldSpaceId)) return false;
     data.CurrentCoords=GridCellCoords::CalculateGridCellCoords(ref->position.x,ref->position.y);
-    if (auto* lock=ref->GetLock())
+    if (cell->IsAttached() && !ref->IsDeleted() && !ref->IsStillLoading())
     {
-        data.CurrentLockData.IsLocked=lock->IsLocked();
-        data.CurrentLockData.LockLevel=lock->lockLevel;
+        data.HasLockState=true;
+        if (auto* lock=ref->GetLock())
+        {
+            data.CurrentLockData.IsLocked=lock->IsLocked();
+            data.CurrentLockData.LockLevel=lock->lockLevel;
+        }
     }
     if (ref->baseForm->formType==FormType::Container)
     {
@@ -351,17 +375,7 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
             }
             continue;
         }
-        if (ref && data.CurrentLockData!=LockData{})
-        {
-            auto* lock=ref->GetLock();
-            if (!lock) lock=ref->CreateLock();
-            if (lock)
-            {
-                lock->lockLevel=data.CurrentLockData.LockLevel;
-                lock->SetLock(data.CurrentLockData.IsLocked);
-                ref->LockChange();
-            }
-        }
+        if (data.HasLockState) ApplyNativeLockState(ref,data.CurrentLockData);
         if (data.HasInventory)
         {
             if (ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
@@ -396,6 +410,13 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
     if (!m_transport.IsConnected())
         return;
+
+    // An unavailable or transitioning door state does not establish a
+    // safe native toggle on the other client. Keep ordinary activation local
+    // in this case; no class-wide exclusion of doors or scripted objects.
+    if (acEvent.pObject->baseForm->formType==FormType::Door &&
+        acEvent.PreActivationOpenState!=TESObjectREFR::kOpen &&
+        acEvent.PreActivationOpenState!=TESObjectREFR::kClosed) return;
 
     if (Lock* pLock = acEvent.pObject->GetLock())
     {
@@ -494,7 +515,9 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         auto remotePreActivationState = static_cast<TESObjectREFR::OpenState>(acMessage.PreActivationOpenState);
         TESObjectREFR::OpenState localState = pObject->GetOpenState();
 
-        if (remotePreActivationState != localState)
+        if ((remotePreActivationState!=TESObjectREFR::kOpen &&
+             remotePreActivationState!=TESObjectREFR::kClosed) ||
+            remotePreActivationState != localState)
         {
             // The doors are unsynced at this point. If we'll Activate the one on our side
             // it'll just continue to be unsynced (open remotely, closed locally and vice versa)
@@ -521,6 +544,7 @@ void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
     }
 
     const auto* const pObject = Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
+    if (!pObject || pObject->IsDeleted()) return;
 
     TESObjectCELL* pCell = pObject->GetParentCellEx();
     if (!pCell)
@@ -557,27 +581,10 @@ void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexce
         return;
     }
 
-    auto* pLock = pObject->GetLock();
-
-    if(!acMessage.IsLocked)
-    {
-        if (!pLock || !pLock->IsLocked())
-            return;
-    }
-
-    if (!pLock && acMessage.IsLocked)
-    {
-        pLock = pObject->CreateLock();
-        if (!pLock)
-        {
-            spdlog::error("Failed to create lock for object form id {:X}", pObject->formID);
-            return;
-        }
-    }
-
-    pLock->lockLevel = acMessage.LockLevel;
-    pLock->SetLock(acMessage.IsLocked);
-    pObject->LockChange();
+    LockData state{};
+    state.IsLocked=acMessage.IsLocked;
+    state.LockLevel=acMessage.LockLevel;
+    ApplyNativeLockState(pObject,state);
 }
 
 void ObjectService::OnScriptAnimationEvent(const ScriptAnimationEvent& acEvent) noexcept

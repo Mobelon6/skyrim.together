@@ -1042,7 +1042,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
         apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
-    if (pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal && !LiveDropClient::DescribePickup(apThis).Token)
+    if (!ScopedActivateOverride::IsOverriden() && pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal && !LiveDropClient::DescribePickup(apThis).Token)
     {
         auto openState = TESObjectREFR::kNone;
         if (apThis->baseForm->formType == FormType::Door)
