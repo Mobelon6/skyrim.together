@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
-namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; enum class ResidentState:uint8_t; }
+namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; enum class ResidentState:uint8_t; enum class BuildState:uint8_t; }
 
 struct TESObjectREFR;
 namespace NativeHomePurchase
@@ -69,4 +69,12 @@ struct StewardChange {uint32_t Plot{},Actor{};uint16_t Action{};};
 CityHouseBinding::ResidentState ReadStewardChange(const StewardChange&) noexcept;
 bool ApplyStewardChange(const StewardChange&) noexcept;
 void ObservedStewardChange(const StewardChange&) noexcept;
+// Canonical recipe and its real native list position, not a crafted item
+// grant or a list of world objects to be copied indiscriminately.
+struct BuildPiece {uint32_t Plot{},Token{};uint16_t Slot{},Index{};};
+bool ConfirmBuiltPiece(const BuildPiece&) noexcept;
+CityHouseBinding::BuildState ReadBuildPiece(const BuildPiece&) noexcept;
+bool DispatchBuildPiece(const BuildPiece&) noexcept;
+bool FinishBuildPiece(const BuildPiece&,bool completion) noexcept;
+void ObservedBuildPiece(const BuildPiece&) noexcept;
 }

@@ -51,6 +51,7 @@ std::atomic<const void*> s_roomEnable{},s_roomDisable{},s_stewardSetValueNative{
 std::atomic_bool s_stewardSetValueLong{};
 std::atomic<const void*> s_stewardEnableAddress{};
 std::atomic_bool s_stewardEnableLong{};
+std::atomic<const void*> s_buildEnableNative{};
 std::atomic<const void*> s_trophyLinked{},s_trophyPlace{},s_trophyDestroy{};
 std::atomic_bool s_trophyLinkedLong{},s_trophyPlaceLong{},s_trophyDestroyLong{};
 std::atomic<const void*> s_aliasGet{},s_aliasForce{},s_aliasClear{},s_aliasForceNative{},s_aliasClearNative{};
@@ -306,7 +307,7 @@ TESGlobal* StewardFlag(uint32_t plot,uint16_t room)
     if (!policy||!h||!policy->HandleIsType(listType,h)||!policy->IsHandleObjectAvailable(h)) return nullptr;
     auto* list=static_cast<BGSListForm*>(policy->GetObjectForHandle(listType,h));
     if (!list||static_cast<uint32_t>(list->formType)!=listType||list->iScriptAddedFormCount||
-        !list->ArrayOfForms.data||list->ArrayOfForms.length!=CityHouseBinding::StewardRoomCount) return nullptr;
+        !list->ArrayOfForms.data||room>list->ArrayOfForms.length||list->ArrayOfForms.length>1024) return nullptr;
     auto* form=list->ArrayOfForms[room-1];
     if (!form||static_cast<uint32_t>(form->formType)!=9||form->IsDeleted()||form->IsTemporary()) return nullptr;
     return static_cast<TESGlobal*>(form);
@@ -370,7 +371,7 @@ const char* StewardEnableList(uint16_t room)
     // Names of the original script's properties, not furniture identities.
     constexpr const char* names[]={"Room01AEnableList","Room01BEnableList","Room02EnableList",
         "Room03EnableList","Room04EnableList","Room05EnableList","Room06EnableList",
-        "Room07EnableList","Room08EnableList","Room09EnableList","Room10EnableList","Room11EnableList"};
+        "Room07EnableList","Room08EnableList","Room09EnableList","Room10EnableList","Room11EnableList","Room12EnableList"};
     static_assert(std::size(names)==CityHouseBinding::StewardRoomCount);
     return room&&room<=std::size(names)?names[room-1]:nullptr;
 }
@@ -705,6 +706,222 @@ bool HomeFrameIs(RewardFrame* frame,const char* script,const char* method,uint32
     const auto* actualMethod=frame->Function->GetName().AsAscii();
     return actualScript&&actualMethod&&!_stricmp(actualScript,script)&&!_stricmp(actualMethod,method);
 }
+// Resolve the actual installed original native recipe/list/holding
+// container. No new FormID catalog, ambient master rewrite or ingredients.
+struct BuildPieceBinding
+{
+    BSScript::IVirtualMachine* Vm{};
+    uint64_t HouseHandle{},MasterHandle{};
+    TESQuest *House{},*Master{};
+    TESBoundObject* Token{};
+    TESObjectREFR *Marker{},*Holding{};
+    uint32_t Location{},Part{};
+    bool InTrigger{};
+};
+std::optional<uint32_t> HomeInteger(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
+{
+    BSScript::Variable value;
+    if (!vm->GetPropertyValue(bound.Value,name,value)||value.type!=BSScript::Variable::kInteger||value.data.i<0) return {};
+    return static_cast<uint32_t>(value.data.i);
+}
+std::optional<bool> HomeBoolean(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
+{
+    BSScript::Variable value;
+    if (!vm->GetPropertyValue(bound.Value,name,value)||value.type!=BSScript::Variable::kBoolean) return {};
+    return value.data.b;
+}
+bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding& out,bool storage)
+{
+    const auto* plot=RuntimePlot(e.Plot);
+    if (!plot||!CityHouseBinding::ValidBuildPiece(plot->Quest,e.Slot,e.Index)||
+        ReadPlot(e.Plot)!=NativeHomePurchase::State::Owned) return false;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    if (!dlc||!dlc->IsLoaded()||!policy) return false;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)));
+    auto* house=Cast<TESQuest>(TESForm::GetById(e.Plot));
+    auto* token=Cast<TESBoundObject>(TESForm::GetById(e.Token));
+    const auto hh=HouseHandle(vm,house),mh=HouseHandle(vm,master);
+    const auto th=token?policy->GetHandleForObject(32,token):0;
+    HomeBoundScript estate,building,recipe;
+    const auto* recipeScript=e.Slot?"BYOHBuildingObjectInteriorScript":"BYOHBuildingObjectExteriorScript";
+    if (!master||master->IsStopped()||!hh||!mh||!token||static_cast<uint32_t>(token->formType)!=32||
+        !ExactHandle(policy,32,th,token)||
+        !vm->FindBoundObject(hh,"BYOHHouseScript",estate.Value)||!estate.Value||estate.Value->GetHandle()!=hh||
+        !vm->FindBoundObject(mh,"BYOHHouseBuildingScript",building.Value)||!building.Value||building.Value->GetHandle()!=mh||
+        !vm->FindBoundObject(th,recipeScript,recipe.Value)||!recipe.Value||recipe.Value->GetHandle()!=th||
+        HomePropertyForm(vm,recipe,"myself",32)!=token||
+        HomePropertyForm(vm,recipe,"BYOHHouseBuilding",kQuestType)!=master) return false;
+    uint32_t location=UINT32_MAX;
+    for (uint32_t i=0;i<CityHouseBinding::Plots.size();++i)
+        if (HomeArrayEntry(vm,building,"HouseQuests",i,kQuestType)==house)
+        {if (location!=UINT32_MAX) return false;location=i;}
+    const auto part=HomeInteger(vm,recipe,"ID");
+    if (location==UINT32_MAX||!part) return false;
+    auto* list=static_cast<BGSListForm*>(e.Slot?
+        HomeArrayEntry(vm,building,"RoomMasterLists",e.Slot-1,0x5B):
+        HomePropertyForm(vm,building,"ExteriorMasterList",0x5B));
+    auto* marker=static_cast<TESObjectREFR*>(HomeArrayEntry(vm,estate,
+        e.Slot?StewardEnableList(e.Slot):"ExteriorEnableList",e.Index,61));
+    if (!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+        list->ArrayOfForms.length>1024||e.Index>=list->ArrayOfForms.length||
+        list->ArrayOfForms[e.Index]!=token||!marker||marker->IsDeleted()||marker->IsTemporary()) return false;
+    if (e.Slot==1||e.Slot==2)
+    {
+        const auto remodeled=HomeBoolean(vm,estate,"bRoom1Remodeled");
+        if (!remodeled||*remodeled!=(e.Slot==2)) return false;
+    }
+    out={vm,hh,mh,house,master,token,marker,nullptr,location,*part,false};
+    if (!storage) return true;
+    // The target interior must actually exist in this ESS before its
+    // furniture is replayed. Native room flags, not a synthetic stage.
+    if (e.Slot)
+    {
+        auto* done=StewardFlag(e.Plot,e.Slot);
+        if (!done||done->f<1.f||done->f>3.f) return false;
+    }
+    auto* holding=static_cast<TESObjectREFR*>(e.Slot?
+        HomeArrayEntry(vm,estate,"RoomHoldingChests",e.Slot-1,61):
+        HomePropertyForm(vm,estate,"HouseHoldingChest",61));
+    if (!holding||holding->IsDeleted()||holding->IsTemporary()||!holding->baseForm||
+        holding->baseForm->formType!=FormType::Container) return false;
+    // Match the exact original crafting trigger by its real HoldingContainer
+    // property. For an interior, read the installed InteriorSwapTriggers
+    // array; do not infer a player's room from stale ambient selection.
+    std::optional<bool> active;
+    auto inspect=[&](TESObjectREFR* trigger)->bool
+    {
+        if (!trigger||trigger->IsDeleted()||trigger->IsTemporary()) return true;
+        const auto h=policy->GetHandleForObject(61,trigger);
+        HomeBoundScript bound;
+        if (!ExactHandle(policy,61,h,trigger)||
+            !vm->FindBoundObject(h,"BYOHHouseCraftingTriggerScript",bound.Value)||
+            !bound.Value||bound.Value->GetHandle()!=h) return true;
+        if (HomePropertyForm(vm,bound,"HoldingContainer",61)!=holding) return true;
+        if (active||HomePropertyForm(vm,bound,"BYOHHouseBuilding",kQuestType)!=master) return false;
+        active=HomeBoolean(vm,bound,"bPlayerInTrigger");
+        return active.has_value();
+    };
+    if (!e.Slot)
+    {
+        if (!inspect(static_cast<TESObjectREFR*>(HomePropertyForm(vm,estate,"HouseCraftingTrigger",61)))) return false;
+    }
+    else
+    {
+        BSScript::Variable triggers;
+        if (!vm->GetPropertyValue(estate.Value,"InteriorSwapTriggers",triggers)||
+            triggers.type<=BSScript::Variable::kMax||!(triggers.type&1)||!triggers.data.pObj) return false;
+        const auto* bytes=reinterpret_cast<const uint8_t*>(triggers.data.pObj);
+        uint32_t size{};std::memcpy(&size,bytes+0x10,sizeof(size));
+        if (!size||size>128) return false;
+        const auto* entries=reinterpret_cast<const BSScript::Variable*>(bytes+0x20);
+        for (uint32_t i=0;i<size;++i)
+            if (!inspect(static_cast<TESObjectREFR*>(HomeForm(vm,entries[i],61)))) return false;
+    }
+    const auto busy=HomeBoolean(vm,building,"bCraftingTriggerBusy");
+    if (!active||!busy||*busy) return false;
+    out.Holding=holding;out.InTrigger=*active;
+    return true;
+}
+std::optional<int64_t> BuildCount(TESObjectREFR* holder,TESBoundObject* token)
+{
+    if (!holder||!token||!holder->GetContainer()) return {};
+    const auto* changes=holder->GetContainerChanges();
+    if (!changes||!changes->entries) return {};
+    const auto n=holder->GetItemCountInInventory(token);
+    return n>=0?std::optional<int64_t>{n}:std::nullopt;
+}
+std::optional<int64_t> BuildTokens(const BuildPieceBinding& b)
+{
+    const auto chest=BuildCount(b.Holding,b.Token);
+    if (!chest) return {};
+    if (!b.InTrigger) return chest;
+    const auto player=BuildCount(PlayerCharacter::Get(),b.Token);
+    if (!player) return {};
+    return *chest+*player;
+}
+// Capture the exact lower call with explicit native index and room variant.
+// The original crafted token's OnContainerChanged must be the origin;
+// replaying the lower method or steward furnishing cannot echo a build.
+NativeHomePurchase::BuildPiece ObserveBuildPiece(const void* function,void* argument)
+{
+    if (!argument||function!=s_buildEnableNative.load(std::memory_order_acquire)||
+        !NativeHomePurchase::ShareEnabled()||!World::Exists()||World::Get().IsLoadingSave()) return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* house=native?native->Previous:nullptr;
+    auto* master=house?house->Previous:nullptr;
+    auto* source=master?master->Previous:nullptr;
+    const bool interior=HomeFrameIs(house,"BYOHHouseScript","BuildHouseInteriorPart",3);
+    const auto* method=interior?"BuildHouseInteriorPart":"BuildHouseExteriorPart";
+    if ((!interior&&!HomeFrameIs(house,"BYOHHouseScript",method,1))||
+        !HomeFrameIs(master,"BYOHHouseBuildingScript",method,interior?4:3)||
+        !HomeFrameIs(source,interior?"BYOHBuildingObjectInteriorScript":"BYOHBuildingObjectExteriorScript","OnContainerChanged",2)||
+        native->Parent!=house->Parent||house->Parent!=master->Parent||master->Parent!=source->Parent) return {};
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!vm||!PlayerCharacter::Get()) return {};
+    const auto* loc=HomeFrameArg(master,0);
+    const auto* part=HomeFrameArg(master,1);
+    const auto* item=HomeFrameArg(master,2);
+    const auto* target=HomeFrameArg(source,0);
+    const auto* old=HomeFrameArg(source,1);
+    const auto* index=HomeFrameArg(house,interior?2:0);
+    auto* token=item?static_cast<TESForm*>(HomeForm(vm,*item,32)):nullptr;
+    auto* quest=static_cast<TESQuest*>(HomeForm(vm,house->Self,kQuestType));
+    auto* marker=static_cast<TESObjectREFR*>(HomeForm(vm,native->Self,61));
+    if (!quest||!token||!marker||!marker->IsDisabled()||
+        HomeForm(vm,source->Self,32)!=token||
+        !target||HomeForm(vm,*target,static_cast<uint32_t>(Actor::Type))!=PlayerCharacter::Get()||
+        !old||old->GetObject()||!loc||loc->type!=BSScript::Variable::kInteger||loc->data.i<0||
+        !part||part->type!=BSScript::Variable::kInteger||part->data.i<0||
+        !index||index->type!=BSScript::Variable::kInteger||index->data.i<0||index->data.i>=128) return {};
+    uint16_t slot=0;
+    if (interior)
+    {
+        const auto* room=HomeFrameArg(house,0);
+        const auto* variant=HomeFrameArg(house,1);
+        const auto* masterRoom=HomeFrameArg(master,3);
+        if (!room||room->type!=BSScript::Variable::kInteger||room->data.i<1||room->data.i>12||
+            !masterRoom||masterRoom->type!=BSScript::Variable::kInteger||masterRoom->data.i!=room->data.i) return {};
+        slot=static_cast<uint16_t>(room->data.i+1);
+        if (room->data.i==1)
+        {
+            if (!variant||variant->type!=BSScript::Variable::kString||!variant->data.s) return {};
+            if (!std::strcmp(variant->data.s,"A")) slot=1;
+            else if (!std::strcmp(variant->data.s,"B")) slot=2;
+            else return {};
+        }
+    }
+    NativeHomePurchase::BuildPiece e{quest->formID,token->formID,slot,static_cast<uint16_t>(index->data.i)};
+    BuildPieceBinding b;
+    if (!ResolveBuildPiece(e,b,false)||b.Marker!=marker||
+        b.Master!=HomeForm(vm,master->Self,kQuestType)||b.Location!=static_cast<uint32_t>(loc->data.i)||
+        b.Part!=static_cast<uint32_t>(part->data.i)) return {};
+    return e;
+}
+struct BuildPieceArguments final:BSScript::IFunctionArguments
+{
+    uint16_t Slot,Index;
+    BuildPieceArguments(uint16_t slot,uint16_t index):Slot(slot),Index(index){}
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out) const noexcept override
+    {
+        out.SetSize(Slot?3:1);
+        if (!out.vars||out.size!=(Slot?3:1)||out.capacity<out.size) return false;
+        if (!Slot) out.vars[0].Set(static_cast<int32_t>(Index));
+        else
+        {
+            out.vars[0].Set(static_cast<int32_t>(Slot<=2?1:Slot-1));
+            out.vars[1].Set(Slot==1?"A":Slot==2?"B":"");
+            out.vars[2].Set(static_cast<int32_t>(Index));
+        }
+        return true;
+    }
+};
 NativeHomePurchase::Trophy ObserveTrophy(const void* function,void* argument)
 {
     if (!argument||function!=s_stewardSetValueNative.load(std::memory_order_acquire)||
@@ -1005,6 +1222,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     const auto piece=ObserveStewardPiece(apThis,stackArgument);
     const auto trophy=ObserveTrophy(apThis,stackArgument);
     const auto alias=ObserveStewardAlias(apThis,stackArgument);
+    const auto build=ObserveBuildPiece(apThis,stackArgument);
     BSScript::CallResult result;
     {
         // Exact native furnishing token only; its paired result travels
@@ -1040,6 +1258,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
             chest->GetContainerChanges()->entries&&chest->GetItemCountInInventory(token)==1)
             NativeHomePurchase::ObservedStewardPiece(piece.Piece);
     }
+    if (build.Plot&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
+        NativeHomePurchase::ObservedBuildPiece(build);
     if (alias.Plot&&result==BSScript::CallResult::kCompleted)
         NativeHomePurchase::ObservedStewardChange(alias);
     if (trophy.Base&&result==BSScript::CallResult::kCompleted)
@@ -1138,6 +1358,86 @@ bool NativeHomePurchase::SkipMirroredStarter(uint32_t item,int32_t count) noexce
 #endif
 }
 
+bool NativeHomePurchase::ConfirmBuiltPiece(const BuildPiece& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    BuildPieceBinding b;
+    return ResolveBuildPiece(e,b,false)&&!b.Marker->IsDisabled();
+#else
+    return false;
+#endif
+}
+CityHouseBinding::BuildState NativeHomePurchase::ReadBuildPiece(const BuildPiece& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    BuildPieceBinding b;
+    if (ResolveBuildPiece(e,b,true))
+        if (const auto tokens=BuildTokens(b))
+            return CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),*tokens);
+#endif
+    return CityHouseBinding::BuildState::Unknown;
+}
+bool NativeHomePurchase::DispatchBuildPiece(const BuildPiece& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    BuildPieceBinding b;
+    if (!ResolveBuildPiece(e,b,true)) return false;
+    const auto tokens=BuildTokens(b);
+    if (!tokens||CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),*tokens)!=
+        CityHouseBinding::BuildState::Ready) return false;
+    auto* memory=Memory::Allocate(sizeof(BuildPieceArguments));
+    if (!memory) return false;
+    // Lower original method preserves USSEP's actual furniture consequences.
+    // Its explicit room/variant avoids touching the master's ambient state.
+    BSFixedString scope("BYOHHouseScript"),method(e.Slot?"BuildHouseInteriorPart":"BuildHouseExteriorPart");
+    void* callback=nullptr;
+    return b.Vm->DispatchMethodCall2(b.HouseHandle,scope,method,::new(memory) BuildPieceArguments(e.Slot,e.Index),callback);
+#else
+    return false;
+#endif
+}
+bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    BuildPieceBinding b;
+    if (!ResolveBuildPiece(e,b,true)||b.Marker->IsDisabled()) return false;
+    const auto tokens=BuildTokens(b);
+    if (!tokens||*tokens>1) return false;
+    if (!*tokens)
+    {
+        // Put the hidden recipe token in the actual native holding chest.
+        // Transfer with a non-None old container if this exact trigger is
+        // active; no fresh OnContainerChanged craft and no ingredient debit.
+        ScopedInventoryOverride guard;
+        b.Holding->AddObjectToContainer(b.Token,nullptr,1,nullptr);
+        if (BuildCount(b.Holding,b.Token)!=1) return false;
+    }
+    if (b.InTrigger&&BuildCount(b.Holding,b.Token)==1)
+    {
+        auto* player=PlayerCharacter::Get();
+        if (!player||BuildCount(player,b.Token)!=0) return false;
+        ScopedInventoryOverride guard;
+        b.Holding->RemoveItem(b.Token,1,ITEM_REMOVE_REASON::kRemove,nullptr,player);
+        if (BuildCount(player,b.Token)!=1||BuildCount(b.Holding,b.Token)!=0) return false;
+    }
+    if (BuildTokens(b)!=1) return false;
+    // The master's original completion helper increments native counters.
+    // Only run it once after our own accepted lower replay, never merely
+    // because a preexisting enabled marker needed its token restored.
+    if (e.Slot&&completion)
+    {
+        auto* memory=Memory::Allocate(sizeof(StewardCompletionArguments));
+        if (!memory) return false;
+        BSFixedString scope("BYOHHouseBuildingScript"),method("UpdateCompletionStatus");
+        void* callback=nullptr;
+        return b.Vm->DispatchMethodCall2(b.MasterHandle,scope,method,
+            ::new(memory) StewardCompletionArguments(b.Vm,b.HouseHandle,e.Slot,b.Part),callback);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
@@ -1682,6 +1982,7 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         {
             s_stewardEnableLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
             s_stewardEnableAddress.store(apFunction->functionAddress,std::memory_order_release);
+            s_buildEnableNative.store(apFunction,std::memory_order_release);
         }
     }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&

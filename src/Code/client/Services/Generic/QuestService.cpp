@@ -1,3 +1,5 @@
+#include <set>
+#include <vector>
 #include <TiltedOnlinePCH.h>
 
 #include <Events/ConnectedEvent.h>
@@ -463,6 +465,8 @@ struct PendingResident {NativeHomePurchase::ResidentPurchase Purchase;StageClock
 std::map<std::pair<uint32_t,uint16_t>,PendingResident> s_incomingResidents;
 struct PendingStewardAlias {NativeHomePurchase::StewardChange Change;StageClock::time_point Deadline;};
 std::map<uint32_t,PendingStewardAlias> s_observedAliases,s_incomingAliases;
+struct PendingBuildPiece {NativeHomePurchase::BuildPiece Piece;StageClock::time_point Deadline;bool Dispatched{};};
+std::vector<PendingBuildPiece> s_observedBuilds,s_incomingBuilds;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 std::atomic_bool s_lumberDirty{true},s_lumberSynchronized{};
@@ -487,6 +491,7 @@ void ClearNativeStages()
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
     s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
     s_observedAliases.clear();s_incomingAliases.clear();
+    s_observedBuilds.clear();s_incomingBuilds.clear();
     s_lumberSynchronized.store(false,std::memory_order_release);
     s_lumberDirty.store(true,std::memory_order_release);
     s_lumber={};
@@ -582,6 +587,55 @@ void PumpCityPurchases(World& world)
 {
     using S=NativeHomePurchase::State;
     const auto now=StageClock::now();
+    for (auto it=s_observedBuilds.begin();it!=s_observedBuilds.end();)
+    {
+        const auto& piece=it->Piece;
+        if (NativeHomePurchase::ConfirmBuiltPiece(piece))
+        {
+            RequestQuestUpdate packet{};
+            if (world.GetModSystem().GetServerModId(piece.Plot,packet.Id)&&
+                world.GetModSystem().GetServerModId(piece.Token,packet.HomePart))
+            {
+                packet.Status=RequestQuestUpdate::HomeConstructionPiece;
+                packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
+                world.GetTransport().Send(packet);
+            }
+            it=s_observedBuilds.erase(it);continue;
+        }
+        if (now>=it->Deadline) {it=s_observedBuilds.erase(it);continue;}
+        ++it;
+    }
+    // Preserve the observed order per estate, especially interior
+    // completion and adoption consequences; another estate can progress.
+    std::set<uint32_t> workingPlots;
+    for (auto it=s_incomingBuilds.begin();it!=s_incomingBuilds.end();)
+    {
+        if (!workingPlots.insert(it->Piece.Plot).second) {++it;continue;}
+        using B=CityHouseBinding::BuildState;
+        const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece);
+        if (state==B::Complete||state==B::NeedsToken)
+        {
+            if ((state==B::NeedsToken||it->Dispatched)&&
+                !NativeHomePurchase::FinishBuildPiece(it->Piece,it->Dispatched))
+                Utils::ShowHudMessage("Не удалось полностью подтвердить строительную деталь.");
+            it=s_incomingBuilds.erase(it);continue;
+        }
+        if (state==B::Conflict||now>=it->Deadline)
+        {
+            Utils::ShowHudMessage("Строительная деталь не синхронизирована; местное состояние сохранено.");
+            it=s_incomingBuilds.erase(it);continue;
+        }
+        if (state==B::Ready&&!it->Dispatched)
+        {
+            if (!NativeHomePurchase::DispatchBuildPiece(it->Piece))
+            {
+                Utils::ShowHudMessage("Не удалось вызвать штатное строительство.");
+                it=s_incomingBuilds.erase(it);continue;
+            }
+            it->Dispatched=true;
+        }
+        ++it;
+    }
     // Only the confirmed resulting marker pair is sent, not each native
     // Enable/Disable call or the paid dialogue itself.
     for (auto it=s_observedRooms.begin();it!=s_observedRooms.end();)
@@ -813,6 +867,19 @@ void NativeHomePurchase::LumberChanged() noexcept
 {s_lumberDirty.store(true,std::memory_order_release);}
 bool NativeHomePurchase::LumberSynchronized() noexcept
 {return s_lumberSynchronized.load(std::memory_order_acquire);}
+void NativeHomePurchase::ObservedBuildPiece(const BuildPiece& e) noexcept
+{
+    if (!e.Plot||!e.Token||!ShareEnabled()||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([e,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
+        s_observedBuilds.push_back({e,StageClock::now()+std::chrono::seconds(30),false});
+    });
+}
 void NativeHomePurchase::ObservedStewardChange(const StewardChange& e) noexcept
 {
     if (!e.Plot||!e.Actor||!ShareEnabled()||!World::Exists()) return;
@@ -1509,6 +1576,25 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeConstructionPiece)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&
+            CityHouseBinding::ValidBuildPiece(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
+        {
+            auto& mods=m_world.GetModSystem();
+            const auto plot=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            if (NativeHomePurchase::IsPlotQuest(plot)&&token)
+            {
+                const NativeHomePurchase::BuildPiece piece{plot,token,aUpdate.Stage,aUpdate.HomeIndex};
+                const auto duplicate=std::find_if(s_incomingBuilds.begin(),s_incomingBuilds.end(),[&](const auto& p){
+                    return p.Piece.Plot==plot&&p.Piece.Slot==piece.Slot&&p.Piece.Index==piece.Index;
+                });
+                if (duplicate==s_incomingBuilds.end())
+                    s_incomingBuilds.push_back({piece,StageClock::now()+std::chrono::seconds(30),false});
+            }
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeLumberBalance)
     {
         if (RefreshNativeStages(m_world)&&s_lumber.Reported&&s_lumber.Known&&

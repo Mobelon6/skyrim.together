@@ -36,7 +36,8 @@ struct RequestQuestUpdate final : ClientMessage
         HomeResidentPurchased,
         HomeStewardChanged,
         HomeLumberReport,
-        HomeLumberDelta
+        HomeLumberDelta,
+        HomeConstructionPiece
     };
 
     GameId Id;

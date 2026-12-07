@@ -1008,7 +1008,8 @@ TEST_CASE("STM steward order preserves native plot and RoomDoneFlags index","[en
     REQUIRE(CityHouseBinding::ValidStewardOrder(0x305E,1));
     REQUIRE(CityHouseBinding::ValidStewardOrder(0xBE09,12));
     REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(0x305E,0));
-    REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(0x305E,13));
+    REQUIRE(CityHouseBinding::ValidStewardOrder(0x305E,13));
+    REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(0x305E,14));
     REQUIRE_FALSE(CityHouseBinding::ValidStewardOrder(91560,1));
     RequestQuestUpdate request{},received{};
     request.Id=GameId(3,0x10BEE); request.Status=RequestQuestUpdate::HomeStewardOrdered; request.Stage=12;
@@ -1132,6 +1133,31 @@ TEST_CASE("STM steward assignment preserves native alias identity","[encoding.st
     sent.Status=NotifyQuestUpdate::HomeStewardChanged;
     Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
+TEST_CASE("STM native exterior and interior builds preserve exact native recipe state","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ValidBuildPiece(0x305E,0,8));
+    REQUIRE(ValidBuildPiece(0xBE09,13,127));
+    REQUIRE_FALSE(ValidBuildPiece(0x305E,14,0));
+    REQUIRE_FALSE(ValidBuildPiece(0x305E,0,128));
+    REQUIRE(ClassifyBuildPiece(true,0)==BuildState::Ready);
+    REQUIRE(ClassifyBuildPiece(false,0)==BuildState::NeedsToken);
+    REQUIRE(ClassifyBuildPiece(false,1)==BuildState::Complete);
+    REQUIRE(ClassifyBuildPiece(true,1)==BuildState::Conflict);
+    REQUIRE(ClassifyBuildPiece(false,2)==BuildState::Conflict);
+    REQUIRE(ClassifyBuildPiece(false,-1)==BuildState::Unknown);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x305E);request.Status=RequestQuestUpdate::HomeConstructionPiece;
+    request.Stage=13;request.HomeIndex=17;request.HomePart=GameId(3,0x2345);
+    Buffer rb(256);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+    NotifyQuestUpdate notice{},read{};
+    notice.Id=request.Id;notice.Status=NotifyQuestUpdate::HomeConstructionPiece;
+    notice.Stage=request.Stage;notice.HomeIndex=request.HomeIndex;notice.HomePart=request.HomePart;
+    Buffer nb(256);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
 }
 
 TEST_CASE("STM native lumber pool complements saved balances and applies actual changes","[encoding.stm.home]")

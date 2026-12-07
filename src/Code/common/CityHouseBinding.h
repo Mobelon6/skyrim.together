@@ -123,7 +123,8 @@ constexpr bool ValidRoom(uint32_t cell,uint16_t choice) noexcept
 // RoomDoneFlags indexes in the actual native BYOHHouseScript, not a list
 // of furniture objects or a replacement for the game's gradual furnishing.
 inline constexpr uint32_t StewardMaster=0x305D;
-inline constexpr uint16_t StewardRoomCount=12;
+// Native arrays have indices 0 (room 1A), 1 (room 1B), 2..12.
+inline constexpr uint16_t StewardRoomCount=13;
 constexpr bool ValidStewardOrder(uint32_t localPlot,uint16_t room) noexcept
 {return FindPlot(localPlot)&&room>=1&&room<=StewardRoomCount;}
 // Index is the actual room enable/master array index, not a crafted item ID.
@@ -131,6 +132,18 @@ inline constexpr uint16_t StewardPartLimit=128;
 constexpr bool ValidStewardPart(uint32_t plot,uint16_t room,uint16_t index) noexcept
 {return ValidStewardOrder(plot,room)&&index<StewardPartLimit;}
 enum class PieceState:uint8_t {Unknown,Ready,Complete};
+// Slot zero is the independent exterior list. The remaining slots are
+// the original 13 room lists (one-based on the wire).
+constexpr bool ValidBuildPiece(uint32_t plot,uint16_t slot,uint16_t index) noexcept
+{return FindPlot(plot)&&slot<=StewardRoomCount&&index<StewardPartLimit;}
+enum class BuildState:uint8_t {Unknown,Ready,NeedsToken,Complete,Conflict};
+constexpr BuildState ClassifyBuildPiece(bool disabled,int64_t tokens) noexcept
+{
+    if (tokens<0) return BuildState::Unknown;
+    if (tokens>1||(disabled&&tokens)) return BuildState::Conflict;
+    if (disabled) return BuildState::Ready;
+    return tokens?BuildState::Complete:BuildState::NeedsToken;
+}
 constexpr PieceState ClassifyStewardPiece(bool ordered,bool disabled,int64_t tokens) noexcept
 {
     // Do not infer completion from an enabled marker alone. Preserve

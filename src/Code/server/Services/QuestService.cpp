@@ -28,7 +28,17 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeLumberDelta) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeConstructionPiece) return;
+    if (message.Status==RequestQuestUpdate::HomeConstructionPiece)
+    {
+        if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||
+            !CityHouseBinding::ValidBuildPiece(message.Id.BaseId,message.Stage,message.HomeIndex)) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;notice.Status=NotifyQuestUpdate::HomeConstructionPiece;
+        notice.HomePart=message.HomePart;notice.Stage=message.Stage;notice.HomeIndex=message.HomeIndex;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
     if (message.Status==RequestQuestUpdate::HomeLumberReport||message.Status==RequestQuestUpdate::HomeLumberDelta)
     {
         if (pParty->Members.size()!=2||message.Id.BaseId!=LumberSync::Logs||message.Repeat||
