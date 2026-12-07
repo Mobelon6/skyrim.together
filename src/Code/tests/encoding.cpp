@@ -21,6 +21,7 @@
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestTrade.h>
+#include "../common/RescuePotionPolicy.h"
 #include <Messages/NotifyTrade.h>
 #include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/NotifyPlayerCellChanged.h>
@@ -1333,4 +1334,25 @@ TEST_CASE("STM trade wire preserves exact item and short-lived transfer ID","[en
     stock.Trade.Nonce=7;stock.Contents.Entries.push_back(sent.Trade.Item);
     Buffer b2(4096);Buffer::Writer w2(&b2);stock.SerializeRaw(w2);
     Buffer::Reader r2(&b2);read.DeserializeRaw(r2);REQUIRE(read==stock);
+}
+
+
+TEST_CASE("STM rescue filter identifies actual positive restore health effects","[stm.rescue]")
+{
+    using RescuePotionPolicy::RestoresHealth;
+    REQUIRE(RestoresHealth(true,true,0,20.f));
+    REQUIRE_FALSE(RestoresHealth(false,true,0,20.f));
+    REQUIRE_FALSE(RestoresHealth(true,false,0,20.f));
+    REQUIRE_FALSE(RestoresHealth(true,true,2,20.f)); // fortify
+    REQUIRE_FALSE(RestoresHealth(true,true,4,20.f)); // detrimental
+    REQUIRE_FALSE(RestoresHealth(true,true,0,-20.f));
+    REQUIRE_FALSE(RestoresHealth(true,true,0,0.f));
+}
+TEST_CASE("STM rescue reuses trade wire with distinct patient role","[encoding.stm.trade]")
+{
+    NotifyTrade sent{},received{};
+    sent.Trade.Op=TradeWire::RescueOpen;sent.Trade.Session=12;
+    sent.Trade.Peer=3;sent.Trade.Nonce=1;
+    Buffer b(4096);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
 }

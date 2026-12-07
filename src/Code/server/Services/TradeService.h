@@ -21,7 +21,7 @@ private:
         std::array<uint32_t,2> Players{};
         std::array<Inventory,2> Contributions{};
         std::array<uint32_t,2> LastRequest{};
-        bool Open{};
+        bool Open{},Healing{},Closing{};
         uint32_t Recipient{},Grant{},TakeRequest{};
         std::vector<Part> Pending; // only the current requested take, at most two inventories
         std::chrono::steady_clock::time_point Deadline{};

@@ -78,7 +78,7 @@ void TradeService::NextGrant(uint32_t id,Session& s) noexcept
     {
         const auto who=s.Recipient,ack=s.TakeRequest;
         s.Recipient=s.Grant=s.TakeRequest=0;
-        Publish(id,s,who,ack);
+        Publish(id,s,s.Healing?s.Players[0]:who,ack);
         return;
     }
     if (++m_nextGrant==0) ++m_nextGrant;
@@ -96,25 +96,51 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
     const auto who=player->GetId();
     auto& manager=m_world.GetPlayerManager();
     const auto existing=Find(who);
-    if (e.Op==Invite)
+    if (e.Op==Invite || e.Op==RescueInvite)
     {
         auto* peer=manager.GetById(e.Peer);
         if (existing || !peer || Find(e.Peer) || !Near(player,peer))
+        {Send(who,{Close,0});return;}
+        const bool healing=e.Op==RescueInvite;
+        if (healing && (!player->GetParty().JoinedPartyId ||
+            player->GetParty().JoinedPartyId!=peer->GetParty().JoinedPartyId))
         {Send(who,{Close,0});return;}
         if (++m_nextSession==0) ++m_nextSession;
         auto& s=m_sessions[m_nextSession];
         s.Players={who,e.Peer};
         s.Deadline=std::chrono::steady_clock::now()+20s;
-        Send(who,{Invited,m_nextSession,e.Peer});
-        Send(e.Peer,{Offer,m_nextSession,who});
+        s.Healing=healing;
+        if (healing)
+        {
+            s.Open=true;
+            // Nonce is role on RescueOpen only: helper=0, patient=1.
+            Send(e.Peer,{RescueOpen,m_nextSession,who,1});
+            Send(who,{RescueOpen,m_nextSession,e.Peer,0});
+            Publish(m_nextSession,s);
+        }
+        else
+        {
+            Send(who,{Invited,m_nextSession,e.Peer});
+            Send(e.Peer,{Offer,m_nextSession,who});
+        }
         return;
     }
     if (!existing || e.Session!=existing) return;
     auto& s=m_sessions.at(existing);
     const unsigned index=s.Players[0]==who?0:1;
     const auto other=s.Players[1-index];
-    if (e.Op==Close) {Finish(existing);return;}
-    if (!Near(player,manager.GetById(other))) {Finish(existing);return;}
+    if (e.Op==Close)
+    {
+        if(s.Grant) s.Closing=true; // settle the current native receipt before returning escrow
+        else Finish(existing);
+        return;
+    }
+    if (!Near(player,manager.GetById(other)))
+    {
+        if (!s.Grant) {Finish(existing);return;}
+        s.Closing=true;
+    }
+    if (s.Closing && e.Op!=Received) return;
     if (e.Op==Accept && !s.Open && index==1)
     {
         s.Open=true;
@@ -141,7 +167,7 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
             Send(part.Owner,{Debit,existing,who,e.Nonce,item});
         }
         // No repeated native grant on partial or uncertain delivery.
-        if (e.Item.Count!=part.Item.Count) {Finish(existing);return;}
+        if (e.Item.Count!=part.Item.Count || s.Closing) {Finish(existing);return;}
         s.Pending.erase(s.Pending.begin());
         NextGrant(existing,s);
         return;
@@ -149,13 +175,22 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
     if (e.Op!=Deposit && e.Op!=Take && e.Op!=TakeAll) return;
     if (!e.Nonce || e.Nonce<=s.LastRequest[index]) return;
     s.LastRequest[index]=e.Nonce;
+    if (s.Healing && (index!=0 || e.Op!=Deposit || s.Grant)) {Finish(existing);return;}
     if (e.Op==Deposit)
     {
-        if (!Supported(e.Item) || s.Contributions[0].Entries.size()+s.Contributions[1].Entries.size()>=MaxStacks ||
+        if (!Supported(e.Item) || (s.Healing && e.Item.ContainsExtraData()) || s.Contributions[0].Entries.size()+s.Contributions[1].Entries.size()>=MaxStacks ||
             Count(s.Contributions[0],e.Item)+Count(s.Contributions[1],e.Item)+e.Item.Count>std::numeric_limits<int32_t>::max())
         {Finish(existing);return;} // the actual unaccepted deposit is still in the local escrow
         ApplySharedContainerDelta(s.Contributions[index],e.Item);
-        Publish(existing,s,who,e.Nonce);
+        if(s.Healing)
+        {
+            // The same current-take path is used, but only the helper can
+            // contribute and the patient receives the actual consumable.
+            s.Pending.push_back({who,e.Item});
+            s.Recipient=other;s.TakeRequest=e.Nonce;
+            NextGrant(existing,s);
+        }
+        else Publish(existing,s,who,e.Nonce);
         return;
     }
     if (s.Grant) {Publish(existing,s,who,e.Nonce);return;}
@@ -183,10 +218,14 @@ void TradeService::OnUpdate(const UpdateEvent&) noexcept
     for (auto it=m_sessions.begin();it!=m_sessions.end();)
     {
         const auto id=it->first;
-        const auto& s=it->second;
+        auto& s=it->second;
         ++it;
-        if (((!s.Open || s.Grant) && now>=s.Deadline) ||
-            !Near(m_world.GetPlayerManager().GetById(s.Players[0]),m_world.GetPlayerManager().GetById(s.Players[1])))
-            Finish(id);
+        if ((!s.Open || s.Grant) && now>=s.Deadline)
+        {Finish(id);continue;}
+        if (!Near(m_world.GetPlayerManager().GetById(s.Players[0]),m_world.GetPlayerManager().GetById(s.Players[1])))
+        {
+            if(s.Grant)s.Closing=true;
+            else Finish(id);
+        }
     }
 }

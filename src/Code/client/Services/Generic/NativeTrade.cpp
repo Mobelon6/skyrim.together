@@ -18,6 +18,11 @@
 #include <VersionDb.h>
 #include <ExtraData/ExtraDataList.h>
 #include <SharedContainerDelta.h>
+#include <RescuePotionPolicy.h>
+#include <Forms/AlchemyItem.h>
+#include <Forms/MagicItem.h>
+#include <Misc/InventoryEntry.h>
+#include <Services/PlayerService.h>
 #include <algorithm>
 #include <optional>
 #include <chrono>
@@ -116,7 +121,7 @@ using namespace TradeWire;
 struct ActiveTrade
 {
     uint32_t Session{},Peer{},NextRequest{},PendingNonce{},LastGrant{},LastDebit{};
-    bool Incoming{},Open{},MenuSeen{},RequestPending{};
+    bool Incoming{},Open{},MenuSeen{},RequestPending{},Healing{},Patient{},Closing{},AwaitingResult{};
     Clock::time_point Deadline{};
     Inventory Stock{};
 };
@@ -150,7 +155,14 @@ bool Send(Event event)
 }
 void Finish(bool notify)
 {
-    if (notify && trade.Session) Send({Close,trade.Session});
+    if (notify && trade.Session && World::Exists() && World::Get().GetTransport().IsOnline() &&
+        !trade.Closing && Send({Close,trade.Session}))
+    {
+        // Keep the active session long enough to receive a confirmed debit.
+        // Do not block normal play or saves; the menu closes immediately.
+        trade.Closing=true;trade.Deadline=Clock::now()+12s;Hide();return;
+    }
+    if(notify && trade.Closing)return;
     Hide();
     trade={};
     recoverIdle=true;
@@ -184,7 +196,7 @@ bool ReadyPlayer()
         !player->IsStillLoading() && player->GetNiNode() && cell && cell->IsAttached() &&
         ui && !ui->IsUnpausedMenuOpen() && !ui->GetMenuOpen(BSFixedString("ContainerMenu"));
 }
-uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr)
+uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr,bool allowFallen=false)
 {
     auto* player=PlayerCharacter::Get();
     if (!player) return 0;
@@ -195,7 +207,7 @@ uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr)
         if (!id || id==world.GetTransport().GetLocalPlayerId() || (!target && id!=trade.Peer)) continue;
         auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(e).Id));
         if (!actor || actor==player || (target && actor!=target) || actor->IsDead() ||
-            actor->actorState.IsBleedingOut() || actor->IsStillLoading() || !actor->GetNiNode()) continue;
+            (!allowFallen && actor->actorState.IsBleedingOut()) || actor->IsStillLoading() || !actor->GetNiNode()) continue;
         auto* a=player->GetParentCellEx();auto* b=actor->GetParentCellEx();
         if (!a || !b || !a->IsAttached() || !b->IsAttached() ||
             (a!=b && (!a->worldspace || a->worldspace!=b->worldspace))) continue;
@@ -203,6 +215,33 @@ uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr)
             static_cast<const glm::vec3&>(actor->position))<=350.f) return id;
     }
     return 0;
+}
+bool HealingItem(TESForm* form)
+{
+    if(!SupportedRuntime() || !form || form->formType!=FormType::Alchemy) return false;
+    auto* potion=Cast<AlchemyItem>(form);
+    auto* magic=Cast<MagicItem>(form);
+    if(!potion || !magic)return false;
+    // AE AlchemyItem::data.flags at 0x13C; poison bit 17.
+    uint32_t flags{};
+    std::memcpy(&flags,reinterpret_cast<const char*>(potion)+0x13C,sizeof(flags));
+    if(flags&(1u<<17))return false;
+    for(const auto* effect:magic->listOfEffects)
+    {
+        const auto* setting=effect?effect->pEffectSetting:nullptr;
+        if(setting && RescuePotionPolicy::RestoresHealth(
+            setting->primaryActorValue==ActorValueInfo::kHealth,
+            setting->eArchetype==EffectArchetypes::kValueModifier,setting->flags,effect->data.fMagnitude))
+            return true;
+    }
+    return false;
+}
+bool PartyPeer(World& world,uint32_t peer)
+{
+    const auto& party=world.GetPartyService();
+    const auto& members=party.GetPartyMembers();
+    return party.IsInParty() && members.size()==2 &&
+        std::find(members.begin(),members.end(),peer)!=members.end();
 }
 bool ResolveItem(const Inventory::Entry& item)
 {
@@ -324,6 +363,56 @@ int32_t Credit(PlayerCharacter& player,const Inventory::Entry& item)
     const auto credited=Count(player,item)-before;
     return credited>0 && credited<=item.Count?static_cast<int32_t>(credited):0;
 }
+int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
+{
+    if(!ResolveItem(item) || item.ContainsExtraData() || !player.actorState.IsBleedingOut() ||
+        player.IsDead() || !player.GetNiNode())return 0;
+    auto* form=TESForm::GetById(World::Get().GetModSystem().GetGameId(item.BaseId));
+    if(!HealingItem(form))return 0;
+    auto* potion=Cast<AlchemyItem>(form);
+    auto* base=Cast<TESBoundObject>(form);
+    auto** table=*reinterpret_cast<void***>(&player);
+    if(!base || !table || table!=Address<void*>(208040) || !table[0x10F])return 0;
+    // Native Actor::DrinkPotion (the inspected AE vtable slot). Keep the
+    // real item effects, durations, perks and additional effects. Do not
+    // manufacture HP or force the player out of bleedout before healing.
+    using Drink=bool(Actor*,AlchemyItem*,ExtraDataList*);
+    auto* drink=reinterpret_cast<Drink*>(table[0x10F]);
+    ScopedInventoryOverride inventory;
+    ScopedSpellCastOverride magic;
+    int32_t consumed=0;
+    for(int32_t n=0;n<item.Count && player.actorState.IsBleedingOut() && !player.IsDead();++n)
+    {
+        // Only stage a clean fungible copy. Do not allow the native call
+        // to select a different local quest or modified instance.
+        Inventory::Entry clean{};
+        if(!Capture(player,base,nullptr,1,clean) || !clean.CanBeMerged(item))break;
+        const auto before=Count(player,item);
+        if(before<0 || before>=INT32_MAX)break;
+        player.AddObjectToContainer(base,nullptr,1,nullptr);
+        if(Count(player,item)!=before+1)break;
+        const bool accepted=drink(&player,potion,nullptr);
+        const auto afterDrink=Count(player,item);
+        if(afterDrink==before+1)
+        {
+            // Some native paths apply the effect but leave the staged
+            // copy in inventory. Remove ONLY that one fungible copy.
+            player.RemoveItem(base,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+            if(Count(player,item)!=before)break;
+            if(!accepted)break;
+        }
+        else if(afterDrink!=before)break;
+        ++consumed;
+        // The existing native HealthChangeEvent/PlayerService handles
+        // actual restoration (including later duration ticks).
+        if(player.GetActorValue(ActorValueInfo::kHealth)>0.f)
+        {
+            World::Get().ctx().at<PlayerService>().ObserveNativeRescueHeal();
+            break;
+        }
+    }
+    return consumed;
+}
 bool RefreshDisplay(const Inventory& stock)
 {
     auto* ref=Display();
@@ -392,7 +481,7 @@ bool bulkRegistered{};
 void TakeAllCallback(const FxDelegateArgs* args)
 {
     if(!MenuOpen()){if(oldTakeAll)oldTakeAll(args);return;}
-    if(!World::Exists() || !World::Get().IsGameThread() || !trade.Open || trade.RequestPending)return;
+    if(!World::Exists() || !World::Get().IsGameThread() || !trade.Open || trade.RequestPending || trade.Closing || trade.Healing)return;
     const auto nonce=++trade.NextRequest;
     if(Send({TakeAll,trade.Session,0,nonce}))MarkPending(nonce);
 }
@@ -428,11 +517,50 @@ bool GuardBulk()
     menuTable=table;DWORD unused{};VirtualProtect(table+1,sizeof(void*),prior,&unused);
     return true;
 }
+// Same StandardItemData filter/enable callbacks as native ContainerMenu
+// (AE, inspected donor). Limit the hook to the helper's own item rows.
+struct RescueItemRow {void* Vtable;InventoryEntry* Desc;uint32_t Owner;uint32_t Padding;};
+using RescueFlagFn=uint32_t(RescueItemRow*);
+using RescueEnabledFn=bool(RescueItemRow*);
+RescueFlagFn* oldRescueFlag{};
+RescueEnabledFn* oldRescueEnabled{};
+void** rescueTable{};
+bool HideRescueRow(RescueItemRow* row)
+{
+    if(!trade.Healing || trade.Patient || !trade.Open || !row)return false;
+    auto* player=PlayerCharacter::Get();
+    return player && row->Owner==player->GetHandle().handle.iBits &&
+        (!row->Desc || !row->Desc->pObject || !HealingItem(row->Desc->pObject));
+}
+uint32_t RescueFlag(RescueItemRow* row){return HideRescueRow(row)?0:oldRescueFlag(row);}
+bool RescueEnabled(RescueItemRow* row){return !HideRescueRow(row)&&oldRescueEnabled(row);}
+bool GuardRescueRows()
+{
+    auto** table=Address<void*>(214924);
+    if(!table)return false;
+    if(rescueTable)return rescueTable==table && table[4]==reinterpret_cast<void*>(&RescueFlag) &&
+        table[6]==reinterpret_cast<void*>(&RescueEnabled);
+    for(auto slot:{4,6})
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if(!table[slot] || !VirtualQuery(table[slot],&info,sizeof(info)) || info.State!=MEM_COMMIT ||
+            (info.Protect&(PAGE_GUARD|PAGE_NOACCESS)))return false;
+        const auto prot=info.Protect&0xff;
+        if(prot!=PAGE_EXECUTE && prot!=PAGE_EXECUTE_READ && prot!=PAGE_EXECUTE_READWRITE && prot!=PAGE_EXECUTE_WRITECOPY)return false;
+    }
+    DWORD prior{};if(!VirtualProtect(table+4,3*sizeof(void*),PAGE_READWRITE,&prior))return false;
+    oldRescueFlag=reinterpret_cast<RescueFlagFn*>(table[4]);
+    oldRescueEnabled=reinterpret_cast<RescueEnabledFn*>(table[6]);
+    InterlockedExchangePointer(table+4,reinterpret_cast<void*>(&RescueFlag));
+    InterlockedExchangePointer(table+6,reinterpret_cast<void*>(&RescueEnabled));
+    rescueTable=table;DWORD unused{};VirtualProtect(table+4,3*sizeof(void*),prior,&unused);
+    return true;
+}
 bool OpenNative()
 {
     if(!SupportedRuntime() || !ReadyPlayer() || !Escrow() || !Display() ||
         !Address<uint32_t>(405962) || !Address<void*>(400445) || !Address<void>(13631) ||
-        !GuardPlayer() || !GuardBulk())return false;
+        !GuardPlayer() || !GuardBulk() || (trade.Healing && !GuardRescueRows()))return false;
     auto* open=Address<void(const TESObjectREFR*,int32_t)>(51140);
     if(!open || !Display()->GetHandle().handle.iBits || !RefreshDisplay({}))return false;
     bulkRegistered=false;
@@ -463,7 +591,8 @@ bool InterceptRemove(TESObjectREFR* from,TESObjectREFR* to,TESBoundObject* base,
 {
     if(ScopedInventoryOverride::IsOverriden() || (!IsDisplay(from) && !IsDisplay(to)))return false;
     if(!World::Exists() || !World::Get().IsGameThread() || !trade.Open ||
-        !MenuOpen() || !World::Get().GetTransport().IsOnline() || trade.RequestPending)return true;
+        !MenuOpen() || !World::Get().GetTransport().IsOnline() || trade.RequestPending ||
+        trade.Closing || trade.Patient)return true;
     auto& world=World::Get();auto* player=PlayerCharacter::Get();
     auto* display=Display();
     if(!player || !display || player->IsDead() || player->actorState.IsBleedingOut() || !base || count<=0)return true;
@@ -471,6 +600,8 @@ bool InterceptRemove(TESObjectREFR* from,TESObjectREFR* to,TESBoundObject* base,
     Inventory::Entry item{};
     if(!Capture(*from,base,extra,count,item))
     {Utils::ShowHudMessage("Этот экземпляр нельзя безопасно передать.");return true;}
+    if(trade.Healing && (from!=player || !HealingItem(base) || item.ContainsExtraData()))
+    {Utils::ShowHudMessage("Для лечения доступны только подходящие лечебные предметы.");return true;}
     const auto nonce=++trade.NextRequest;
     if(from==display)
     {
@@ -496,8 +627,11 @@ bool TryActivate(TESObjectREFR* target) noexcept
     if(!World::Exists() || !target || !World::Get().IsGameThread())return false;
     auto& world=World::Get();
     if(!world.GetTransport().IsOnline() || world.IsLoadingSave() || !SupportedRuntime())return false;
-    const auto peer=NearPeer(world,target);if(!peer)return false;
-    if(!ReadyPlayer())return true;
+    const auto peer=NearPeer(world,target,true);if(!peer)return false;
+    const auto* actor=Cast<Actor>(target);
+    const bool healing=actor && actor->actorState.IsBleedingOut();
+    if(healing && !PartyPeer(world,peer))return false;
+    if(!ReadyPlayer() || trade.Closing)return true;
     if(trade.Session)
     {
         if(trade.Incoming && !trade.Open && trade.Peer==peer)
@@ -512,8 +646,8 @@ bool TryActivate(TESObjectREFR* target) noexcept
     if(trade.RequestPending)return true;
     if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
     {Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
-    if(Send({Invite,0,peer}))
-    {trade.Peer=peer;trade.RequestPending=true;trade.Deadline=Clock::now()+20s;}
+    if(Send({static_cast<uint8_t>(healing?RescueInvite:Invite),0,peer}))
+    {trade.Peer=peer;trade.Healing=healing;trade.RequestPending=true;trade.Deadline=Clock::now()+20s;}
     return true;
 }
 void OnMessage(const NotifyTrade& message) noexcept
@@ -526,6 +660,21 @@ void OnMessage(const NotifyTrade& message) noexcept
     {
         if(e.Session==trade.Session || (!e.Session && trade.RequestPending && !trade.Session))
             Finish(false);
+        return;
+    }
+    if(e.Op==RescueOpen)
+    {
+        auto* player=PlayerCharacter::Get();
+        const bool patient=e.Nonce==1;
+        if(!e.Session || !e.Peer || e.Nonce>1 || !player || trade.Session ||
+            !PartyPeer(world,e.Peer) || player->IsDead() ||
+            (patient?!player->actorState.IsBleedingOut():
+                (!trade.RequestPending || !trade.Healing || trade.Peer!=e.Peer || !ReadyPlayer())))
+        {if(e.Session)Send({Close,e.Session});return;}
+        trade={};trade.Session=e.Session;trade.Peer=e.Peer;trade.Healing=true;trade.Patient=patient;
+        trade.Deadline=Clock::now()+5s;
+        if(patient){trade.Open=true;trade.MenuSeen=true;}
+        else if(!OpenNative()){Finish(true);Utils::ShowHudMessage("Не удалось открыть меню лечения.");}
         return;
     }
     if(e.Op==Invited || e.Op==Offer)
@@ -550,7 +699,14 @@ void OnMessage(const NotifyTrade& message) noexcept
     if(e.Op==Stock)
     {
         trade.Stock=message.Contents;
-        if(!RefreshDisplay(trade.Stock)){Finish(true);return;}
+        if(trade.Patient)
+        {
+            trade.AwaitingResult=false;
+            auto* p=PlayerCharacter::Get();
+            if(p && !p->actorState.IsBleedingOut() && !trade.Closing)Finish(true);
+            return;
+        }
+        if(!trade.Closing && !RefreshDisplay(trade.Stock)){Finish(true);return;}
         if(e.Nonce && e.Nonce==trade.PendingNonce)
         {trade.RequestPending=false;trade.PendingNonce=0;}
         return;
@@ -561,7 +717,14 @@ void OnMessage(const NotifyTrade& message) noexcept
         if(!e.Nonce || e.Nonce<=trade.LastGrant)return;
         trade.LastGrant=e.Nonce;
         auto item=e.Item;int32_t n=0;
-        if(trade.RequestPending && trade.PendingNonce && player && !player->IsDead() &&
+        if(!trade.Closing && trade.Patient && trade.Healing && e.Peer==trade.Peer &&
+            player && PartyPeer(world,trade.Peer))
+        {
+            n=ConsumeHealing(*player,item);
+            trade.AwaitingResult=true;
+            trade.Deadline=Clock::now()+12s;
+        }
+        else if(!trade.Closing && !trade.Healing && trade.RequestPending && trade.PendingNonce && player && !player->IsDead() &&
             !player->actorState.IsBleedingOut() && MenuOpen() && ResolveItem(item))
         {
             n=e.Peer==world.GetTransport().GetLocalPlayerId()?MoveEscrow(item,player):Credit(*player,item);
@@ -587,10 +750,21 @@ void Update(World& world) noexcept
     if(trade.Session || trade.RequestPending)
     {
         auto* player=PlayerCharacter::Get();
-        if(!world.GetTransport().IsOnline() || !player || player->IsDead() ||
-            player->actorState.IsBleedingOut() || (trade.Peer && !NearPeer(world)) ||
-            ((!trade.Open || trade.RequestPending || !trade.MenuSeen) && now>=trade.Deadline))
+        if(!world.GetTransport().IsOnline())Finish(false);
+        else if(trade.Closing)
+        {
+            if(now>=trade.Deadline)Finish(false);
+        }
+        else if(!player || player->IsDead() ||
+            (!trade.Patient && player->actorState.IsBleedingOut()) ||
+            (trade.Healing && !PartyPeer(world,trade.Peer)) ||
+            (trade.Peer && !NearPeer(world,nullptr,trade.Healing)) ||
+            ((!trade.Open || trade.RequestPending || !trade.MenuSeen || trade.AwaitingResult) && now>=trade.Deadline))
             Finish(true);
+        else if(trade.Patient)
+        {
+            if(!player->actorState.IsBleedingOut() && !trade.AwaitingResult)Finish(true);
+        }
         else if(trade.Open)
         {
             if(MenuOpen())

@@ -6,7 +6,7 @@
 namespace TradeWire
 {
 enum Kind : uint8_t { Invite, Invited, Offer, Accept, Open, Deposit, Take,
-                      TakeAll, Grant, Received, Debit, Stock, Close };
+                      TakeAll, Grant, Received, Debit, Stock, Close, RescueInvite, RescueOpen };
 constexpr size_t MaxStacks=128;
 struct Event
 {
