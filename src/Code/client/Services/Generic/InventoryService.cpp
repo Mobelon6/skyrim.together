@@ -48,6 +48,7 @@ void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
     if (!m_transport.IsOnline()) LiveDropClient::Clear();
+    else LiveDropClient::Update(m_world);
 }
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
@@ -153,7 +154,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     if (m_world.IsLoadingSave()||!m_transport.IsOnline()) return;
     if (acMessage.Ground.Token&&!acMessage.Drop&&!acMessage.ServerId&&!acMessage.OwnershipEpoch&&!acMessage.Item.Count)
     {
-        LiveDropClient::ApplyRemaining(acMessage.Ground.Token,acMessage.Ground.Remaining);
+        if (acMessage.Ground.Motion!=LiveDropWire::None)
+            LiveDropClient::ReceiveMotion(acMessage.Ground);
+        else LiveDropClient::ApplyRemaining(acMessage.Ground.Token,acMessage.Ground.Remaining);
         return;
     }
     if (acMessage.Drop&&acMessage.Ground.Token&&LiveDropClient::Seen(acMessage.Ground.Token)) return;
@@ -208,7 +211,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
                 ground.Remaining==static_cast<uint32_t>(-acMessage.Item.Count))
             {
                 NiPoint3 position(static_cast<const glm::vec3&>(ground.Position));
-                NiPoint3 rotation(ground.X,ground.Y,ground.Z);
+                NiPoint3 rotation(glm::vec3(ground.X,ground.Y,ground.Z));
                 const auto before=pActor->GetItemCountInInventory(base);
                 const auto handle=pActor->DropOrPickUpObject(acMessage.Item,&position,&rotation);
                 if (LiveDropClient::BindRemote(ground,handle,base->formID,ground.Remaining)) return;

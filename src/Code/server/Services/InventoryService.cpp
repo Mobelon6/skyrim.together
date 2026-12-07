@@ -16,6 +16,7 @@
 #include <Setting.h>
 #include <Events/PlayerLeaveEvent.h>
 #include <climits>
+#include <cmath>
 namespace
 {
 Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "Syncs native dropped items by players", true};
@@ -36,6 +37,9 @@ void InventoryService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
     bool another=false;
     for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=event.pPlayer) {another=true;break;}
     if (!another) m_liveDrops.clear();
+    else if (event.pPlayer)
+        for (auto& [id,stack]:m_liveDrops)
+            if (stack.Mover==event.pPlayer->GetId()) {stack.Mover=0;stack.MotionUntil=0;}
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
@@ -91,7 +95,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return;
     }
 
-    if (!message.Item.BaseId||!message.Item.Count||message.Item.Count==INT32_MIN) return;
+    if (!message.Item.BaseId||message.Item.Count==INT32_MIN) return;
     const auto* character=m_world.try_get<CharacterComponent>(*it);
     const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
         pOwnerComponent->GetOwner()==acMessage.pPlayer;
@@ -102,6 +106,42 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return placement.World==location.WorldSpaceId&&
             (placement.World||placement.Cell==location.Cell);
     };
+    if (ground.Motion!=LiveDropWire::None)
+    {
+        if (!bEnableItemDrops||!ownPlayer||message.Drop||message.Item.Count||!ground.ValidPlacement()||
+            !ground.Remaining||ground.Motion>LiveDropWire::Released||!sameSpace(ground)) return;
+        const auto it=m_liveDrops.find(ground.Token);
+        // Look up the actor movement through the existing inventory entity.
+        if (it==m_liveDrops.end()) return;
+        auto& stack=it->second;
+        const auto* actorMove=m_world.try_get<MovementComponent>(static_cast<entt::entity>(message.ServerId));
+        if (!actorMove||stack.Base!=message.Item.BaseId||stack.Ground.Remaining!=ground.Remaining||
+            stack.Ground.Cell!=ground.Cell||stack.Ground.World!=ground.World) return;
+        const auto delta=static_cast<const glm::vec3&>(ground.Position)-actorMove->Position;
+        const auto distance=glm::dot(delta,delta);
+        if (!std::isfinite(distance)||distance>1536.f*1536.f) return;
+        const auto now=GameServer::Get()->GetTick();
+        const auto sender=acMessage.pPlayer->GetId();
+        const bool active=stack.Mover&&now<stack.MotionUntil;
+        if (ground.Motion==LiveDropWire::Held)
+        {
+            if (active&&stack.Mover!=sender) return;
+        }
+        else if (!active||stack.Mover!=sender) return;
+        stack.Ground=ground;
+        stack.Ground.Motion=LiveDropWire::None; // ordinary count state is distinct
+        stack.Mover=ground.Motion==LiveDropWire::Released?0:sender;
+        stack.MotionUntil=stack.Mover?now+1500:0;
+        NotifyInventoryChanges notice{};
+        notice.Ground=ground;
+        if (ground.Motion==LiveDropWire::Released)
+        {
+            for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=acMessage.pPlayer) peer->Send(notice);
+        }
+        else GameServer::Get()->SendToPlayersInRange(notice,static_cast<entt::entity>(message.ServerId),acMessage.GetSender());
+        return; // pose only, never modify an inventory
+    }
+    if (!message.Item.Count) return;
     bool publishDrop=false;
     if (bEnableItemDrops&&ownPlayer&&ground.Token&&!message.Item.IsQuestItem)
     {
@@ -121,6 +161,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
                 auto& stack=it->second.Ground;
                 const auto count=static_cast<uint32_t>(message.Item.Count);
                 stack.Remaining=count>=stack.Remaining?0:stack.Remaining-count;
+                if (!stack.Remaining) {it->second.Mover=0;it->second.MotionUntil=0;}
                 NotifyInventoryChanges status{};
                 status.Ground=stack;
                 // Status can retire a saved reference outside the picker grid;

@@ -1034,3 +1034,17 @@ TEST_CASE("STM physical drop token and placement roundtrip independently of base
     Buffer::Reader r2(&b2);read.DeserializeRaw(r2);REQUIRE(read==status);
     REQUIRE(read.ServerId==0);REQUIRE(read.Item.Count==0);
 }
+
+TEST_CASE("STM drop motion carries a current pose without an inventory mutation","[encoding.stm.drop]")
+{
+    RequestInventoryChanges sent{},read{};
+    sent.ServerId=12;sent.OwnershipEpoch=3;
+    sent.Item.BaseId=GameId(1,0x1234);
+    sent.Ground.Token=17;sent.Ground.Cell=GameId(1,0x2345);
+    sent.Ground.Position=glm::vec3(100,200,30);
+    sent.Ground.Remaining=2;sent.Ground.Motion=LiveDropWire::Released;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read==sent);REQUIRE(read.Item.Count==0);REQUIRE_FALSE(read.Drop);
+    REQUIRE(read.Ground.Motion==LiveDropWire::Released);
+}
