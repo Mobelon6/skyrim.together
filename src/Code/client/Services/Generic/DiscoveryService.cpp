@@ -2,6 +2,7 @@
 
 #include <Services/DiscoveryService.h>
 #include <Services/ObjectService.h>
+#include <Services/SavedInventoryEvidence.h>
 #include <Games/TES.h>
 
 #include <Games/References.h>
@@ -320,6 +321,7 @@ BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventD
 {
     const auto ticket=m_world.GetRunner().WorldTicket();
     const auto* ref=event?event->Object:nullptr;
+    if (ref && !m_world.IsLoadingSave()) SavedInventoryEvidence::Forget(ref->formID);
     if (!ref || ref->formID==0x14 || ref->formID>=0xff000000 ||
         m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;
     if (ref->formType!=FormType::Character &&

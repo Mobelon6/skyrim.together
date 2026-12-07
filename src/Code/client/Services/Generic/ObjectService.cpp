@@ -1,4 +1,5 @@
 #include <Services/ObjectService.h>
+#include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestOriginal.h>
 #include <Games/ActorExtension.h>
 #include <ExtraData/ExtraDataList.h>
@@ -532,6 +533,8 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
         data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory,data.VendorInventory);
         if (const auto seen=m_observedGenerations.find(ref->formID);seen!=m_observedGenerations.end())
             data.InventoryGeneration=seen->second;
+        else if (data.HasInventory && SavedInventoryEvidence::Known(ref->formID))
+            data.InventoryBasis=ObjectData::SavedInventory;
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end() &&
             !reset->second.Sent && data.HasInventory)
         {

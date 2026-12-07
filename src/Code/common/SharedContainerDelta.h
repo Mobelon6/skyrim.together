@@ -53,3 +53,26 @@ inline bool SharedStacksMatched(const Inventory& left,const Inventory& right) no
     return std::all_of(left.Entries.begin(),left.Entries.end(),empty) &&
            std::all_of(right.Entries.begin(),right.Entries.end(),empty);
 }
+
+// Only used for a genuine conflict of known saved common inventories.
+// Exact compatible counts are matched across split stacks. Append only
+// the unmatched incoming count, not the sum of both saves. Local quest
+// originals never become an additional common award.
+inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) noexcept
+{
+    const auto comparable=[](const Inventory::Entry& e)
+    {
+        return e.IsQuestItem || (e.BaseId && e.Count>0 &&
+            (e.ExtraEnchantId.ModId!=0xffffffffu || e.HasResolvedEnchantEffects()));
+    };
+    if (!std::all_of(current.Entries.begin(),current.Entries.end(),comparable) ||
+        !std::all_of(incoming.Entries.begin(),incoming.Entries.end(),comparable)) return false;
+    auto left=current;
+    auto right=incoming;
+    left.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    right.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    MatchSharedStacks(left,right);
+    for (const auto& entry:right.Entries)
+        if (entry.Count>0) ApplySharedContainerDelta(current,entry);
+    return true;
+}

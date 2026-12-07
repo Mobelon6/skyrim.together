@@ -1,3 +1,4 @@
+#include <Structs/ObjectData.h>
 #include "InventoryService.h"
 
 #include <Components.h>
@@ -192,13 +193,14 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     // Preserve actual native credits; never guess which backpack item to
     // remove in the event of concurrent acquisition.
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
-    const auto* container=m_world.try_get<ObjectComponent>(*it);
+    auto* container=m_world.try_get<ObjectComponent>(*it);
     const bool sharedContainer=container&&container->InventoryGeneration;
     auto appliedItem=message.Item;
     if (sharedContainer)
     {
         appliedItem.Count=ApplySharedContainerDelta(inventoryComponent.Content,message.Item);
         if (!appliedItem.Count) return;
+        container->InventoryBasis=ObjectData::LiveInventory;
     }
     else inventoryComponent.Content.AddOrRemoveEntry(message.Item);
     // Merchant stock can live in a hidden cell outside either player's

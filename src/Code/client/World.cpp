@@ -10,6 +10,7 @@
 #include <Services/PapyrusService.h>
 #include <Services/DiscordService.h>
 #include <Services/ObjectService.h>
+#include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestService.h>
 #include <Services/ActorValueService.h>
 #include <Services/InventoryService.h>
@@ -72,6 +73,7 @@ void World::BeginSaveLoad() noexcept
 {
     if (m_loadDepth.fetch_add(1,std::memory_order_acq_rel)!=0)
         return; // inner native loader uses the same boundary
+    SavedInventoryEvidence::Clear();
     m_transport.SuspendForSaveLoad();
     std::unique_lock lock(m_frameMutex,std::try_to_lock);
     // Never block a native load on a game frame or invoke engine teardown on
@@ -96,6 +98,7 @@ void World::NoteWorldLoaded() noexcept
     // Fallback for loads not entering through the supported early hook.
     // The engine event can run on a worker; no registry or actor operations here.
     if (IsLoadingSave() || m_transport.AtTitle()) return;
+    SavedInventoryEvidence::Clear(); // fallback: provenance not established
     m_lateReset.store(true,std::memory_order_release);
     m_transport.SuspendForSaveLoad();
 }
@@ -127,6 +130,7 @@ void World::Update() noexcept
     }
     const bool wasSuspended=m_transport.AtTitle();
     const bool ready=m_transport.PrepareWorldFrame();
+    if (!wasSuspended && m_transport.AtTitle()) SavedInventoryEvidence::Clear();
     if (m_trackingReset.load(std::memory_order_acquire) || (!wasSuspended && m_transport.AtTitle()))
         ResetWorldTracking();
     const auto cNow = std::chrono::high_resolution_clock::now();

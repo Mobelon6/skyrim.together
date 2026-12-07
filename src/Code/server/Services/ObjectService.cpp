@@ -118,6 +118,7 @@ ObjectData ObjectService::Snapshot(entt::entity entity) noexcept
     result.CurrentLockData=object->CurrentLockData;
     result.HasLockState=object->HasLockState;
     result.VendorInventory=object->VendorInventory;
+    result.InventoryBasis=object->InventoryBasis;
     result.InventoryGeneration=object->InventoryGeneration;
     result.HasInventory=result.InventoryGeneration!=0;
     if (result.HasInventory) result.CurrentInventory=inventory->Content;
@@ -143,6 +144,7 @@ void ObjectService::ApplyRetiredInventoryDelta(const GameId& id,const Inventory:
     const auto it=m_retiredInventories.find(id);
     if (it==m_retiredInventories.end() || !it->second.HasInventory) return;
     if (!ApplySharedContainerDelta(it->second.CurrentInventory,item)) return;
+    it->second.InventoryBasis=ObjectData::LiveInventory;
     AssignObjectsResponse response{};
     response.Objects.push_back(it->second);
     response.Objects.back().InventoryOnly=true;
@@ -191,6 +193,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             {
                 current.InventoryGeneration=retired->second.InventoryGeneration;
                 current.VendorInventory=retired->second.VendorInventory;
+                current.InventoryBasis=retired->second.InventoryBasis;
                 inventory=std::move(retired->second.CurrentInventory);
                 m_retiredInventories.erase(retired);
             }
@@ -201,13 +204,15 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             current.HasLockState=true;
         }
         current.VendorInventory=current.VendorInventory || object.VendorInventory;
-        bool firstInventory=false;
+        bool firstInventory=false,changedSaved=false,unresolvedSaved=false;
         if (object.HasInventory && object.Id.ModId!=0xffffffffu)
         {
             if (!current.InventoryGeneration)
             {
                 current.InventoryGeneration=1;
                 inventory=object.CurrentInventory;
+                current.InventoryBasis=object.InventoryBasis==ObjectData::SavedInventory?
+                    ObjectData::SavedInventory:ObjectData::GeneratedInventory;
                 firstInventory=true;
             }
             else if (object.NativeReset && object.InventoryGeneration==current.InventoryGeneration &&
@@ -222,14 +227,47 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
                 {
                     ++current.InventoryGeneration;
                     inventory=object.CurrentInventory;
+                    current.InventoryBasis=ObjectData::LiveInventory;
                     firstInventory=true;
+                }
+            }
+            else if (!object.NativeReset && !object.InventoryGeneration &&
+                     object.InventoryBasis==ObjectData::SavedInventory &&
+                     current.InventoryBasis!=ObjectData::LiveInventory &&
+                     current.InventoryGeneration==1)
+            {
+                // A proven saved state outranks a newly generated baseline.
+                // Two saved candidates without proven freshness use D-12.
+                if (m_world.get<CellIdComponent>(entity).Cell!=object.CellId)
+                    unresolvedSaved=true;
+                else if (current.InventoryBasis==ObjectData::GeneratedInventory)
+                {
+                    inventory=object.CurrentInventory;
+                    current.InventoryBasis=ObjectData::SavedInventory;
+                    changedSaved=true;
+                }
+                else
+                {
+                    const auto before=inventory;
+                    if (!MergeSavedInventory(inventory,object.CurrentInventory))
+                        unresolvedSaved=true;
+                    else changedSaved=inventory!=before;
                 }
             }
         }
         auto result=Snapshot(entity);
         result.IsSenderFirst=firstInventory || (!existing && !result.HasInventory);
+        if (unresolvedSaved)
+        {
+            // Unknown is not empty. Keep the candidate's actual native state;
+            // do not send the conflicting baseline as a destructive answer.
+            result.HasInventory=false;
+            result.InventoryGeneration=0;
+            result.CurrentInventory={};
+            result.IsSenderFirst=false;
+        }
         response.Objects.push_back(std::move(result));
-        if (firstInventory) PublishInventory(entity,acMessage.pPlayer,true);
+        if (firstInventory || changedSaved) PublishInventory(entity,acMessage.pPlayer,true);
     }
     if (!response.Objects.empty()) acMessage.pPlayer->Send(response);
 }

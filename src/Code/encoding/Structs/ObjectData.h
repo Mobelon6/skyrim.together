@@ -29,5 +29,7 @@ struct ObjectData
     uint32_t InventoryGeneration{}; // one native reset cycle
     bool NativeReset{};
     bool InventoryOnly{};
+    enum : uint8_t { GeneratedInventory=0, SavedInventory=1, LiveInventory=2 };
+    uint8_t InventoryBasis{}; // actual native-load evidence or accepted live change
     bool VendorInventory{}; // observed native VENC stock; not player money or price
 };

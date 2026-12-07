@@ -1240,3 +1240,43 @@ TEST_CASE("STM shared snapshot diff matches split stacks and retains distinct ex
     left.Entries[1].Count=0;
     REQUIRE(SharedStacksMatched(left,right));
 }
+
+TEST_CASE("STM D-12 saved conflict keeps maximum counts and different instances","[stm.world]")
+{
+    Inventory a{},b{};
+    Inventory::Entry plain{};plain.BaseId=GameId(1,0x1234);plain.Count=2;
+    auto tempered=plain;tempered.ExtraHealth=1.5f;
+    a.Entries={plain,plain};
+    plain.Count=3;b.Entries={plain,tempered};
+    REQUIRE(MergeSavedInventory(a,b));
+    REQUIRE(a.Entries.size()==3);
+    REQUIRE(a.Entries[0].Count+a.Entries[1].Count==4);
+    REQUIRE(a.Entries[2]==tempered);
+    auto merged=a;
+    REQUIRE(MergeSavedInventory(a,b));
+    REQUIRE(a==merged);
+    Inventory empty{};
+    REQUIRE(MergeSavedInventory(a,empty));
+    REQUIRE(a==merged);
+    REQUIRE(MergeSavedInventory(empty,b));
+    REQUIRE(empty==b);
+    auto invalid=b;
+    invalid.Entries[0].ExtraEnchantId=GameId(0xffffffffu,1);
+    REQUIRE_FALSE(MergeSavedInventory(a,invalid));
+    REQUIRE(a==merged);
+}
+TEST_CASE("STM saved provenance and known empty inventory are independent","[encoding.stm.world]")
+{
+    AssignObjectsRequest sent{},received{};
+    ObjectData known{},unknown{};
+    known.Id=GameId(1,0x1234);known.HasInventory=true;
+    known.InventoryBasis=ObjectData::SavedInventory;
+    unknown.Id=GameId(1,0x4321);
+    sent.Objects={known,unknown};
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.Objects[0].HasInventory);
+    REQUIRE(received.Objects[0].InventoryBasis==ObjectData::SavedInventory);
+    REQUIRE_FALSE(received.Objects[1].HasInventory);
+}

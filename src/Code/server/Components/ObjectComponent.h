@@ -18,5 +18,6 @@ struct ObjectComponent
     LockData CurrentLockData{};
     bool HasLockState{};
     bool VendorInventory{};
+    uint8_t InventoryBasis{};
     uint32_t InventoryGeneration{};
 };

@@ -1,3 +1,4 @@
+#include <optional>
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestOriginal.h>
 #include <Services/LiveDropClient.h>
@@ -1061,10 +1062,68 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     return TiltedPhoques::ThisCall(RealActivate, apThis, apActivator, aUnk1, apObjectToGet, aCount, aDefaultProcessing);
 }
 
+namespace
+{
+bool IsObservedCommonContainer(TESObjectREFR* ref,TESBoundObject* item) noexcept
+{
+    return ref && item && ref->baseForm && ref->baseForm->formType==FormType::Container &&
+        !ref->IsTemporary() && !ref->IsDeleted() && !ScopedInventoryOverride::IsOverriden() &&
+        World::Exists() && World::Get().GetTransport().IsOnline() && !World::Get().IsLoadingSave();
+}
+std::optional<int64_t> NativeContainerCount(TESObjectREFR* ref,TESBoundObject* item) noexcept
+{
+    if (!ref || !item || !ref->GetContainer()) return {};
+    auto* changes=ref->GetContainerChanges();
+    if (!changes || !changes->entries) return {}; // not generated yet
+    const auto count=ref->GetItemCountInInventory(item);
+    if (count<0) return {};
+    return count;
+}
+// Nested native wrappers for the same object/item must not report twice.
+struct ContainerCountObservation
+{
+    inline static thread_local ContainerCountObservation* Active{};
+    ContainerCountObservation* Previous{};
+    TESObjectREFR* Ref{};
+    TESBoundObject* Base{};
+    bool Outer{};
+    std::optional<int64_t> Before;
+    Inventory::Entry Item{};
+    ContainerCountObservation(TESObjectREFR* ref,TESBoundObject* base,ExtraDataList* extra) noexcept
+        : Previous(Active),Ref(ref),Base(base)
+    {
+        if (!IsObservedCommonContainer(ref,base)) return;
+        for (auto* p=Previous;p;p=p->Previous)
+            if (p->Ref==ref && p->Base==base && p->Outer) return;
+        Outer=true;
+        Active=this;
+        Before=NativeContainerCount(ref,base);
+        World::Get().GetModSystem().GetServerModId(base->formID,Item.BaseId);
+        if (extra)
+        {
+            ScopedExtraDataOverride guard;
+            TESObjectREFR::GetItemFromExtraData(Item,extra);
+        }
+    }
+    ~ContainerCountObservation(){if (Outer) Active=Previous;}
+    void Publish(bool added,TESObjectREFR* other,int32_t requested) noexcept
+    {
+        if (!Outer || !Before || !Item.BaseId || Item.IsQuestItem || requested<=0) return;
+        const auto after=NativeContainerCount(Ref,Base);
+        if (!after) return;
+        const auto delta=*after-*Before;
+        if ((added && delta<=0) || (!added && delta>=0) ||
+            delta>requested || delta<-int64_t(requested)) return;
+        Item.Count=static_cast<int32_t>(delta);
+        QueueReferenceInventoryChange(InventoryChangeEvent(Ref->formID,std::move(Item)),other);
+    }
+};
+}
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
-    if (!ScopedInventoryOverride::IsOverriden() &&
+    ContainerCountObservation observed(apThis,apItem,apExtraData);
+    if (!IsObservedCommonContainer(apThis,apItem) && apItem && !ScopedInventoryOverride::IsOverriden() &&
         !(apItem&&IsNestedOriginalPickup(apThis->formID,apItem->formID)))
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1084,6 +1143,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
     spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
 
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
+    observed.Publish(true,apOldOwner,aCount);
     ObserveNativeContainer(apThis);
 }
 
@@ -1091,9 +1151,10 @@ BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
     if (apItem) QuestRewardInventoryTouched(apThis,apItem->formID);
+    ContainerCountObservation observed(apThis,apItem,apExtraList);
     // Actor::DropObject observes the actual native handle/debit. Do not
     // also publish the outer requested RemoveItem for the same drop.
-    if (!ScopedInventoryOverride::IsOverriden()&&!(aReason==ITEM_REMOVE_REASON::kDropping&&
+    if (!IsObservedCommonContainer(apThis,apItem) && apItem && !ScopedInventoryOverride::IsOverriden()&&!(aReason==ITEM_REMOVE_REASON::kDropping&&
         apThis==PlayerCharacter::Get()&&World::Exists()&&World::Get().GetTransport().IsOnline()&&!World::Get().IsLoadingSave()))
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1117,6 +1178,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     ScopedEquipOverride _;
 
     auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    observed.Publish(false,apMoveToRef,aCount);
     ObserveNativeContainer(apThis);
     return result;
 }
