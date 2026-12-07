@@ -1,5 +1,6 @@
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/NativePersonalStorage.h>
 #include <Services/PapyrusService.h>
 #include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
@@ -167,6 +168,7 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
 
 void ObjectService::ResetWorldTracking() noexcept
 {
+    NativePersonalStorage::ResetSession();
     m_observedGenerations.clear();
     m_nativeResets.clear();
     m_pendingInventories.clear();
@@ -939,6 +941,7 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
 {
+    if (acMessage.WorkbenchOp==NotifyActivate::PersonalOwner) {NativePersonalStorage::OnOwner(acMessage);return;}
     if (acMessage.WorkbenchOp) {OnWorkbenchReply(acMessage);return;}
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ActivatorId);
     if (!pActor)

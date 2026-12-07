@@ -5,7 +5,7 @@
 namespace PersonalStorageHud
 {
 enum Mode:uint32_t {Hidden,Common,Personal};
-enum class SwitchPhase:uint8_t {Idle,Closing,Opening};
+enum class SwitchPhase:uint8_t {Idle,Claiming,Closing,Opening};
 enum class SwitchAction:uint8_t {Wait,Open,Complete,Cancel};
 // Only the native menu lifecycle authorizes the next single open.
 constexpr SwitchAction DecideSwitch(SwitchPhase phase,bool valid,bool menuOpen,

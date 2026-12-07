@@ -17,6 +17,9 @@
 #include <Games/Overrides.h>
 #include <Utils.h>
 #include <Messages/RequestTrade.h>
+#include <Messages/ActivateRequest.h>
+#include <Messages/NotifyActivate.h>
+#include <unordered_map>
 #include <Messages/NotifyTrade.h>
 #include <Messages/RequestInventorySnapshot.h>
 #include <Components.h>
@@ -807,6 +810,8 @@ struct MenuSwitch
     std::chrono::steady_clock::time_point Deadline{};
 };
 MenuSwitch switching{};
+std::unordered_map<GameId,uint32_t> pointOwners; // live owner only
+bool announced{};
 BGSListForm* Bindings() noexcept
 {
     auto* mod=NativeTrade::ServiceMod();
@@ -821,6 +826,72 @@ bool Ready() noexcept
         !World::Get().IsLoadingSave()&&!World::Get().GetTransport().AtTitle()&&
         vm&&!vm->inactive&&vm->virtualMachine;
 }
+GameId PointId(uint32_t form) noexcept
+{
+    GameId id{};
+    if (form&&World::Exists()&&World::Get().GetModSystem().GetServerModId(form,id)&&id.ModId!=0xffffffffu) return id;
+    return {};
+}
+uint32_t Owner(uint32_t form) noexcept
+{
+    const auto id=PointId(form);
+    const auto it=pointOwners.find(id);
+    return it==pointOwners.end()?0:it->second;
+}
+bool Occupied(uint32_t form) noexcept
+{
+    if (!World::Get().GetTransport().IsOnline()) return false;
+    const auto owner=Owner(form);
+    return owner&&owner!=World::Get().GetTransport().GetLocalPlayerId();
+}
+bool SendPoint(uint8_t op,uint32_t form=0) noexcept
+{
+    ActivateRequest request{};
+    request.WorkbenchOp=op;request.Id=PointId(form);
+    if (op!=ActivateRequest::PersonalReset&&!request.Id) return false;
+    return World::Get().GetTransport().Send(request);
+}
+void AnnounceSaved() noexcept
+{
+    if (announced||!World::Get().GetTransport().IsOnline()) return;
+    auto* list=Bindings();
+    auto& papyrus=World::Get().ctx().at<PapyrusService>();
+    const auto* size=papyrus.Get("FormList","GetSize");
+    const auto* get=papyrus.Get("FormList","GetAt");
+    if (!list||!size||!get) return;
+    const auto count=PapyrusFunction<int32_t,BGSListForm>(size)(list);
+    if (count<0||!SendPoint(ActivateRequest::PersonalReset)) return;
+    announced=true;
+    for (int32_t i=0;i<count;++i)
+    {
+        auto* form=PapyrusFunction<TESForm*,BGSListForm,int32_t>(get)(list,i);
+        auto* ref=Cast<TESObjectREFR>(form);
+        if (ref&&!ref->IsTemporary()&&!ref->IsDeleted()&&ref->baseForm&&
+            ref->baseForm->formType==FormType::Container&&!NativeTrade::IsServiceContainer(ref))
+            SendPoint(ActivateRequest::PersonalClaim,ref->formID);
+    }
+}
+void CancelSwitch() noexcept
+{
+    // Only an uncommitted new claim can be cancelled here. A saved
+    // designation never gets deleted on timeout, load or conflict.
+    if (!switching.WasAssigned&&(switching.Phase==PersonalStorageHud::SwitchPhase::Claiming||
+        switching.Phase==PersonalStorageHud::SwitchPhase::Closing)&&World::Exists()&&
+        World::Get().GetTransport().IsOnline())
+        SendPoint(ActivateRequest::PersonalRelease,switching.Point);
+    switching={};
+}
+}
+void ResetSession() noexcept
+{
+    switching={};pointOwners.clear();announced=false;menuPoint=0;personalMenuSeen=false;hudFrame.store(0);
+}
+void OnOwner(const NotifyActivate& message) noexcept
+{
+    if (!World::Exists()||!World::Get().GetTransport().IsOnline()||
+        message.WorkbenchOp!=NotifyActivate::PersonalOwner||!message.Id) return;
+    if (message.ActivatorId) pointOwners.insert_or_assign(message.Id,message.ActivatorId);
+    else pointOwners.erase(message.Id);
 }
 TESObjectREFR* Storage() noexcept
 {
@@ -853,8 +924,18 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
 bool TryActivate(TESObjectREFR* point) noexcept
 {
     // A real new activation supersedes a pending automatic menu change.
-    switching={};
+    if (!Ready()) return false;
+    CancelSwitch();
+    if (!point||!point->baseForm||point->baseForm->formType!=FormType::Container) return false;
+    AnnounceSaved();
+    if (Occupied(point->formID))
+    {
+        Utils::ShowHudMessage("Это личное хранилище другого игрока.");
+        return true;
+    }
     if (Assigned(point)!=std::optional<bool>{true}) return false;
+    if (World::Get().GetTransport().IsOnline()&&!Owner(point->formID))
+        SendPoint(ActivateRequest::PersonalClaim,point->formID);
     // Lost native residence rights / a locked point never grants access.
     if (!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return false;
     auto* storage=Storage();
@@ -921,7 +1002,7 @@ void Toggle(uint64_t expected) noexcept
         !World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return;
     const auto assigned=Assigned(point);
     const auto mode=static_cast<uint32_t>(expected);
-    if (!assigned||mode!=(*assigned?Personal:Common)) return;
+    if (!assigned||mode!=(*assigned?Personal:Common)||Occupied(point->formID)) return;
     if (switching.Phase!=SwitchPhase::Idle) return;
     auto* stock=Storage();
     auto* cell=point->GetParentCellEx();
@@ -935,9 +1016,15 @@ void Toggle(uint64_t expected) noexcept
         !queue||!*queue||!add||!open||!handle||TESObjectREFR::GetByHandle(*handle)!=from) return;
     // Do not change the FormList until the previous native menu has
     // actually gone away; its displayed rows still belong to "from".
+    const bool claim=!*assigned&&World::Get().GetTransport().IsOnline();
     switching={point->formID,cell->formID,from->formID,to->formID,*assigned,
-        SwitchPhase::Closing,std::chrono::steady_clock::now()+std::chrono::seconds(3)};
+        claim?SwitchPhase::Claiming:SwitchPhase::Closing,std::chrono::steady_clock::now()+std::chrono::seconds(3)};
     hudFrame.store(0);
+    if (claim)
+    {
+        if (!SendPoint(ActivateRequest::PersonalClaim,point->formID)) CancelSwitch();
+        return;
+    }
     add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
 }
 // Rebuild the native menu once after observed close, using the existing
@@ -958,13 +1045,30 @@ void AdvanceSwitch() noexcept
     const bool valid=ui&&player&&cell&&cell->formID==pending.Cell&&point&&
         !World::Get().GetOverlayService().GetActive()&&
         World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point);
-    const auto decision=DecideSwitch(pending.Phase,valid,menuOpen,visible?visible->formID:0,
+    if (pending.Phase==SwitchPhase::Claiming)
+    {
+        if (!valid||!menuOpen||!visible||visible->formID!=pending.OldTarget||
+            Occupied(pending.Point)||std::chrono::steady_clock::now()>=pending.Deadline||
+            !World::Get().GetTransport().IsOnline())
+        {
+            CancelSwitch();Utils::ShowHudMessage("Личное назначение не подтверждено.");return;
+        }
+        if (Owner(pending.Point)!=World::Get().GetTransport().GetLocalPlayerId()) return;
+        auto** queue=NativeTrade::Address<void*>(400445);
+        auto* add=NativeTrade::Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
+        if (!queue||!*queue||!add) {CancelSwitch();return;}
+        switching.Phase=SwitchPhase::Closing;
+        switching.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
+        return;
+    }
+    const auto decision=DecideSwitch(pending.Phase,valid&&!Occupied(pending.Point),menuOpen,visible?visible->formID:0,
         pending.OldTarget,pending.NewTarget,!menuOpen&&NativeTrade::ReadyPlayer(),
         std::chrono::steady_clock::now()>=pending.Deadline);
     if (decision==SwitchAction::Wait) return;
     if (decision==SwitchAction::Cancel)
     {
-        switching={};
+        CancelSwitch();
         if (valid) Utils::ShowHudMessage(pending.Phase==SwitchPhase::Opening?
             "Режим изменён; не удалось автоматически обновить меню.":
             "Не удалось переключить режим сундука.");
@@ -982,10 +1086,12 @@ void AdvanceSwitch() noexcept
         Assigned(point)!=std::optional<bool>{pending.WasAssigned}||
         !SetAssigned(point,!pending.WasAssigned))
     {
-        switching={};
+        CancelSwitch();
         Utils::ShowHudMessage("Не удалось изменить назначение сундука.");
         return;
     }
+    if (pending.WasAssigned&&World::Get().GetTransport().IsOnline())
+        SendPoint(ActivateRequest::PersonalRelease,pending.Point);
     menuPoint=pending.WasAssigned?0:pending.Point;
     personalMenuSeen=false;
     switching.Phase=SwitchPhase::Opening;
@@ -1061,13 +1167,16 @@ void UpdateHud() noexcept
     {
         switching={};menuPoint=0;personalMenuSeen=false;hudPoint=0;hudFrame.store(0);return;
     }
+    if (!World::Get().GetTransport().IsOnline())
+    {pointOwners.clear();announced=false;}
+    else AnnounceSaved();
     AdvanceSwitch();
     if (switching.Phase!=SwitchPhase::Idle)
     {hudFrame.store(0);return;}
     // Observe personal menu closure even when no ContainerMenu is open.
     if (personalMenuSeen) (void)MenuPoint();
     auto* point=CurrentPoint();
-    if (!point||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)||
+    if (!point||Occupied(point->formID)||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)||
         !Storage()||!Cursor()||!GuardHud())
     {hudPoint=0;hudFrame.store(0);return;}
     const auto assigned=Assigned(point);

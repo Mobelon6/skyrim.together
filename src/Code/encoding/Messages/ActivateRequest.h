@@ -22,7 +22,7 @@ struct ActivateRequest final : ClientMessage
     GameId CellId;
     uint32_t ActivatorId{};
     uint8_t PreActivationOpenState{};
-    enum : uint8_t { ReserveWorkbench=1, ReleaseWorkbench=2, ReserveConstructionWorkbench=3 };
+    enum : uint8_t { ReserveWorkbench=1, ReleaseWorkbench=2, ReserveConstructionWorkbench=3, PersonalClaim=4, PersonalRelease=5, PersonalReset=6 };
     static constexpr bool WorkbenchConflict(bool sameRef,bool heldConstruction,bool requestedConstruction,bool sameParty) noexcept
     {return sameRef||(sameParty&&heldConstruction&&requestedConstruction);}
     uint8_t WorkbenchOp{};

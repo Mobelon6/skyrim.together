@@ -1730,3 +1730,11 @@ TEST_CASE("STM personal chest switches only after native close and confirms new 
     REQUIRE(DecideSwitch(P::Opening,true,true,30,10,20,false,false)==A::Cancel);
     REQUIRE(DecideSwitch(P::Opening,true,false,0,10,20,true,true)==A::Cancel);
 }
+
+TEST_CASE("STM personal point operations do not alias workbench operations","[stm.home]")
+{
+    REQUIRE(ActivateRequest::PersonalClaim>ActivateRequest::ReserveConstructionWorkbench);
+    REQUIRE(ActivateRequest::PersonalClaim!=ActivateRequest::PersonalRelease);
+    REQUIRE(ActivateRequest::PersonalReset!=ActivateRequest::PersonalRelease);
+    REQUIRE(NotifyActivate::PersonalOwner>NotifyActivate::WorkbenchBusy);
+}

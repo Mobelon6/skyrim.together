@@ -2,6 +2,7 @@
 #include <optional>
 #include <cstdint>
 struct TESObjectREFR;
+struct NotifyActivate;
 
 namespace NativePersonalStorage
 {
@@ -14,5 +15,7 @@ bool TryActivate(TESObjectREFR*) noexcept;
 // The visible reference from which the current native menu was opened.
 TESObjectREFR* MenuPoint() noexcept;
 void UpdateHud() noexcept;
+void ResetSession() noexcept;
+void OnOwner(const NotifyActivate&) noexcept;
 uint32_t HudMode() noexcept;
 }

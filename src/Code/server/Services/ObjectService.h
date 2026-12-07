@@ -38,6 +38,10 @@ private:
 
     struct WorkbenchReservation {uint32_t PlayerId{},PartyId{},Nonce{};GameId Cell{};bool Construction{};};
     mutable std::unordered_map<GameId,WorkbenchReservation> m_workbenches;
+    // Current session designations only; no personal contents or saved history.
+    mutable std::unordered_map<GameId,uint32_t> m_personalPoints;
+    void PublishPersonalOwner(const GameId&,uint32_t owner,Player* only=nullptr) const noexcept;
+    void ReleasePersonalPoints(uint32_t owner) const noexcept;
 
     // Only current state of a placed container; removed when its ECS entity returns.
     std::unordered_map<GameId,ObjectData> m_retiredInventories;

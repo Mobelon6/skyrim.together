@@ -70,10 +70,30 @@ void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) 
     }
 }
 
+void ObjectService::PublishPersonalOwner(const GameId& id,uint32_t owner,Player* only) const noexcept
+{
+    NotifyActivate reply{};
+    reply.Id=id;reply.ActivatorId=owner;reply.WorkbenchOp=NotifyActivate::PersonalOwner;
+    if (only) {only->Send(reply);return;}
+    for (auto* peer:m_world.GetPlayerManager()) if (peer) peer->Send(reply);
+}
+void ObjectService::ReleasePersonalPoints(uint32_t owner) const noexcept
+{
+    for (auto it=m_personalPoints.begin();it!=m_personalPoints.end();)
+    {
+        if (it->second!=owner) {++it;continue;}
+        const auto id=it->first;
+        it=m_personalPoints.erase(it);
+        PublishPersonalOwner(id,0);
+    }
+}
 void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
 {
     if (event.pPlayer)
+    {
         std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==event.pPlayer->GetId();});
+        ReleasePersonalPoints(event.pPlayer->GetId());
+    }
     for (auto* peer:m_world.GetPlayerManager())
         if (peer && peer!=event.pPlayer) return;
     m_retiredInventories.clear();
@@ -85,6 +105,7 @@ void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
 void ObjectService::OnPlayerJoin(const PlayerJoinEvent& event) noexcept
 {
     if (!event.pPlayer) return;
+    for (const auto& [id,owner]:m_personalPoints) PublishPersonalOwner(id,owner,event.pPlayer);
     // Authentication and mod mapping were sent before PlayerJoinEvent.
     // Send only current known states, one existing snapshot per packet.
     const auto send=[&](ObjectData data)
@@ -275,6 +296,34 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
 {
     const auto& request=acMessage.Packet;
+    if (request.WorkbenchOp>=ActivateRequest::PersonalClaim&&request.WorkbenchOp<=ActivateRequest::PersonalReset)
+    {
+        auto* sender=acMessage.pPlayer;
+        if (!sender||!sender->GetId()||request.QuestId) return;
+        const auto owner=sender->GetId();
+        if (request.WorkbenchOp==ActivateRequest::PersonalReset)
+        {
+            ReleasePersonalPoints(owner);
+            for (const auto& [id,other]:m_personalPoints) PublishPersonalOwner(id,other,sender);
+            return;
+        }
+        if (!request.Id||request.Id.ModId==0xffffffffu) return;
+        const auto found=m_personalPoints.find(request.Id);
+        if (request.WorkbenchOp==ActivateRequest::PersonalRelease)
+        {
+            if (found!=m_personalPoints.end()&&found->second==owner)
+            {m_personalPoints.erase(found);PublishPersonalOwner(request.Id,0);}
+            return;
+        }
+        // A saved local designation is announced once at connection/load.
+        // A new live assignment is admitted only by the same current owner
+        // rule. Never overwrite another participant's existing point.
+        if (found!=m_personalPoints.end())
+        {PublishPersonalOwner(request.Id,found->second,sender);return;}
+        m_personalPoints.emplace(request.Id,owner);
+        PublishPersonalOwner(request.Id,owner);
+        return;
+    }
     if (request.WorkbenchOp)
     {
         auto* sender=acMessage.pPlayer;
