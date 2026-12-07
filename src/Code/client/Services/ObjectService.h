@@ -41,6 +41,7 @@ public:
     bool ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
     bool CanAssignPersonalStorage(TESObjectREFR* ref) noexcept;
+    bool IsRentedStorage(TESObjectREFR* ref) noexcept;
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;

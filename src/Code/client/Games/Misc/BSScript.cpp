@@ -1886,6 +1886,25 @@ bool NativeHomePurchase::IsConstructionHoldingContainer(const TESObjectREFR* ref
 #endif
     return false;
 }
+TESObjectREFR* NativeHomePurchase::RentalBed(Actor* keeper) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!keeper||keeper->IsDead()||keeper->IsDeleted()||keeper->IsDisabled()||
+        keeper->IsStillLoading()) return nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    constexpr auto type=static_cast<uint32_t>(Actor::Type);
+    const auto handle=policy?policy->GetHandleForObject(type,keeper):0;
+    HomeBoundScript bound;
+    if (!ExactHandle(policy,type,handle,keeper)||
+        !vm->FindBoundObject(handle,"RentRoomScript",bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=handle) return nullptr;
+    return static_cast<TESObjectREFR*>(HomePropertyForm(vm,bound,"Bed",61));
+#else
+    return nullptr;
+#endif
+}
 bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170

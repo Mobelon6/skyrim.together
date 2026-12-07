@@ -797,7 +797,7 @@ namespace NativePersonalStorage
 namespace
 {
 uint32_t menuPoint{}; // transient UI origin only, never persisted
-bool personalMenuSeen{};
+bool personalMenuSeen{},rentalMenu{}; // automatic rental view is not a permanent designation
 std::atomic<uint64_t> hudFrame{}; // high word: menu generation, low word: mode
 uint32_t hudPoint{},hudGeneration{}; // game thread only
 // One native menu transition, not an inventory transaction. A target
@@ -884,7 +884,7 @@ void CancelSwitch() noexcept
 }
 void ResetSession() noexcept
 {
-    switching={};pointOwners.clear();announced=false;menuPoint=0;personalMenuSeen=false;hudFrame.store(0);
+    switching={};pointOwners.clear();announced=false;menuPoint=0;personalMenuSeen=false;rentalMenu=false;hudFrame.store(0);
 }
 void OnOwner(const NotifyActivate& message) noexcept
 {
@@ -918,7 +918,8 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
     if (!list||!change) return false;
     // Only the native FormList changes. No inventory operation is issued
     // on either the visible common chest or the persistent personal stock.
-    PapyrusFunction<void,BGSListForm,TESForm*>(change)(list,point);
+    const PapyrusFunction<void,BGSListForm,TESForm*> changeBinding(change);
+    changeBinding(list,point);
     return Assigned(point)==std::optional<bool>{assigned};
 }
 bool TryActivate(TESObjectREFR* point) noexcept
@@ -928,16 +929,21 @@ bool TryActivate(TESObjectREFR* point) noexcept
     CancelSwitch();
     if (!point||!point->baseForm||point->baseForm->formType!=FormType::Container) return false;
     AnnounceSaved();
-    if (Occupied(point->formID))
+    auto& objects=World::Get().ctx().at<ObjectService>();
+    // Rental access is individual, even when both clients rent the same
+    // native room. It never claims the common point or edits the FormList.
+    const bool rented=objects.IsRentedStorage(point);
+    if (!rented)
     {
-        Utils::ShowHudMessage("Это личное хранилище другого игрока.");
-        return true;
+        if (Occupied(point->formID))
+        {
+            Utils::ShowHudMessage("Это личное хранилище другого игрока.");
+            return true;
+        }
+        if (Assigned(point)!=std::optional<bool>{true}||!objects.CanAssignPersonalStorage(point)) return false;
+        if (World::Get().GetTransport().IsOnline()&&!Owner(point->formID))
+            SendPoint(ActivateRequest::PersonalClaim,point->formID);
     }
-    if (Assigned(point)!=std::optional<bool>{true}) return false;
-    if (World::Get().GetTransport().IsOnline()&&!Owner(point->formID))
-        SendPoint(ActivateRequest::PersonalClaim,point->formID);
-    // Lost native residence rights / a locked point never grants access.
-    if (!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return false;
     auto* storage=Storage();
     auto* open=NativeTrade::Address<void(const TESObjectREFR*,int32_t)>(51140);
     if (!storage||!NativeTrade::ReadyPlayer()||!open||
@@ -948,6 +954,7 @@ bool TryActivate(TESObjectREFR* point) noexcept
     }
     menuPoint=point->formID;
     personalMenuSeen=false;
+    rentalMenu=rented;
     open(storage,0);
     return true;
 }
@@ -962,12 +969,12 @@ TESObjectREFR* MenuPoint() noexcept
     {
         // A menu-open request is asynchronous. Do not lose the origin
         // before ContainerMenu actually appears.
-        if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;}
+        if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;rentalMenu=false;}
         return nullptr;
     }
     personalMenuSeen=true;
     auto* point=menuPoint?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):nullptr;
-    return Assigned(point)==std::optional<bool>{true}?point:nullptr;
+    return !rentalMenu&&Assigned(point)==std::optional<bool>{true}?point:nullptr;
 }
 
 namespace
@@ -1094,6 +1101,7 @@ void AdvanceSwitch() noexcept
         SendPoint(ActivateRequest::PersonalRelease,pending.Point);
     menuPoint=pending.WasAssigned?0:pending.Point;
     personalMenuSeen=false;
+    rentalMenu=false;
     switching.Phase=SwitchPhase::Opening;
     switching.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     open(target,0);
@@ -1165,7 +1173,7 @@ void UpdateHud() noexcept
 {
     if (!Ready())
     {
-        switching={};menuPoint=0;personalMenuSeen=false;hudPoint=0;hudFrame.store(0);return;
+        switching={};menuPoint=0;personalMenuSeen=false;rentalMenu=false;hudPoint=0;hudFrame.store(0);return;
     }
     if (!World::Get().GetTransport().IsOnline())
     {pointOwners.clear();announced=false;}

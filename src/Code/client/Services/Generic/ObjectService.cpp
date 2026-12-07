@@ -197,6 +197,104 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
     return false;
 }
 
+bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    // RentRoomScript grants the native bed owner, not the entire cell.
+    // The automatic personal access exists only while that grant remains.
+    auto* player=PlayerCharacter::Get();
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    if (m_world.IsLoadingSave()||!player||!cell||!cell->IsAttached()||
+        cell!=player->GetParentCellEx()||!(cell->cellFlags&1)||
+        !ref->baseForm||ref->baseForm->formType!=FormType::Container||
+        ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()||
+        ref->IsStillLoading()||!ref->GetNiNode()) return false;
+    auto* manager=ModManager::Get();
+    auto* game=GameVM::Get();
+    if (!manager||!game||game->inactive||!game->virtualMachine) return false;
+    auto& papyrus=m_world.ctx().at<PapyrusService>();
+    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
+    const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
+    const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
+    const auto* link=papyrus.Get("ObjectReference","GetLinkedRef");
+    const auto* allowed=papyrus.Get("ObjectReference","IsOffLimits");
+    if (!actorOwner||!factionOwner||!cellFactionOwner||!allowed) return false;
+    const auto stashes=GetPlayerStashContainers();
+    const auto* cellFaction=PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell);
+    const auto owns=[&](const TESForm* owner)
+    {return owner&&(owner->formID==7||owner==player->baseForm);};
+    const auto sleep=[](const TESObjectREFR* bed)
+    {
+        if (!bed||!bed->baseForm||static_cast<uint32_t>(bed->baseForm->formType)!=40||
+            bed->IsTemporary()||bed->IsDeleted()||bed->IsDisabled()||bed->IsStillLoading()) return false;
+        uint32_t flags{};
+        std::memcpy(&flags,reinterpret_cast<const char*>(bed->baseForm)+0xE4,sizeof(flags));
+        return (flags&0x80000000u)!=0;
+    };
+    const auto distance=[](const TESObjectREFR* a,const TESObjectREFR* b)
+    {
+        const auto dx=a->position.x-b->position.x,dy=a->position.y-b->position.y,dz=a->position.z-b->position.z;
+        return dx*dx+dy*dy+dz*dz;
+    };
+    const auto beds=cell->GetRefsByFormTypes({static_cast<FormType>(40)});
+    const auto candidates=cell->GetRefsByFormTypes({FormType::Container});
+    const auto eligible=[&](TESObjectREFR* chest,Actor* keeper)
+    {
+        if (!chest||!chest->baseForm||chest->baseForm->formType!=FormType::Container||
+            chest->GetParentCellEx()!=cell||chest->IsTemporary()||chest->IsDeleted()||
+            chest->IsDisabled()||chest->IsStillLoading()||!ShouldSyncObject(chest,stashes)||
+            (chest->GetExtraDataList()&&chest->GetExtraDataList()->HasQuestObjectAlias())) return false;
+        if (auto* lock=chest->GetLock();lock&&lock->IsLocked()) return false;
+        for (const auto* faction:manager->factions)
+            if (faction&&faction->merchantContainer==chest) return false;
+        const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(chest);
+        const auto* faction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(chest);
+        // No change to ownership or original inventory: the rented point
+        // only opens the local personal stock. Reject third-party owners.
+        return (!owner||owns(owner)||owner==keeper->baseForm)&&(!faction||faction==cellFaction);
+    };
+    TESObjectREFR* selected=nullptr;
+    for (auto* entry:cell->GetRefsByFormTypes({FormType::Npc,FormType::LeveledCharacter}))
+    {
+        auto* keeper=Cast<Actor>(entry);
+        if (!keeper||keeper==player||keeper->GetParentCellEx()!=cell) continue;
+        auto* bed=NativeHomePurchase::RentalBed(keeper);
+        if (!sleep(bed)||bed->GetParentCellEx()!=cell||
+            !owns(PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed))||
+            PapyrusFunction<bool,TESObjectREFR>(allowed)(bed)) continue;
+        // Prefer an actual authored default link, when one exists.
+        TESObjectREFR* candidate=link?PapyrusFunction<TESObjectREFR*,TESObjectREFR,TESForm*>(link)(bed,nullptr):nullptr;
+        if (!eligible(candidate,keeper))
+        {
+            candidate=nullptr;
+            // Vanilla RentRoomScript has no chest property. Only accept
+            // an unambiguous nearby point on the same floor, clearly
+            // nearer this bed than any other bed. No catalog, no guess
+            // between competing containers. Ambiguous rooms stay native.
+            for (auto* chest:candidates)
+            {
+                if (!chest||std::abs(chest->position.z-bed->position.z)>96.f||
+                    !(distance(chest,bed)<=420.f*420.f)||!eligible(chest,keeper)) continue;
+                bool competing=false;
+                const auto d=std::sqrt(distance(chest,bed));
+                for (auto* other:beds)
+                    if (other!=bed&&sleep(other)&&
+                        std::sqrt(distance(chest,other))<=d+64.f) {competing=true;break;}
+                if (competing) continue;
+                if (candidate&&candidate!=chest) {candidate=nullptr;break;}
+                candidate=chest;
+            }
+        }
+        if (!candidate) continue;
+        if (selected&&selected!=candidate) return false;
+        selected=candidate;
+    }
+    return selected==ref;
+#else
+    return false;
+#endif
+}
+
 void ObjectService::ResetWorldTracking() noexcept
 {
     NativePersonalStorage::ResetSession();
