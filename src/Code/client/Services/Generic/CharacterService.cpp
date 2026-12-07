@@ -501,6 +501,40 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_world.clear<WaitingForAssignmentComponent, LocalComponent, RemoteComponent>();
 }
 
+namespace
+{
+bool NativeActorInventoryReady(Actor* actor) noexcept
+{
+    if (!actor || actor->IsDeleted() || actor->IsStillLoading()) return false;
+    auto* cell=actor->GetParentCellEx();
+    if (!cell || !cell->IsAttached()) return false;
+    auto* changes=actor->GetContainerChanges();
+    return changes && changes->entries;
+}
+bool CanApplyCorpseSnapshot(World& world,const Inventory& inventory) noexcept
+{
+    auto& mods=world.GetModSystem();
+    for (const auto& entry:inventory.Entries)
+    {
+        if (entry.Count<=0 || !entry.BaseId || !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
+        if (entry.ExtraEnchantId.ModId==0xffffffffu)
+        {
+            if (!entry.HasResolvedEnchantEffects()) return false;
+            for (const auto& effect:entry.EnchantData.Effects)
+                if (!TESForm::GetById(mods.GetGameId(effect.EffectId))) return false;
+        }
+        else if (entry.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(entry.ExtraEnchantId))) return false;
+        if (entry.ExtraPoisonId && !TESForm::GetById(mods.GetGameId(entry.ExtraPoisonId))) return false;
+    }
+    return true;
+}
+bool SameInventory(const Inventory& lhs,const Inventory& rhs) noexcept
+{
+    return lhs.CurrentMagicEquipment==rhs.CurrentMagicEquipment &&
+        std::is_permutation(lhs.Entries.begin(),lhs.Entries.end(),rhs.Entries.begin(),rhs.Entries.end());
+}
+}
+
 void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessage) noexcept
 {
     spdlog::info("Received for cookie {:X}, server id {:X}", acMessage.Cookie, acMessage.ServerId);
@@ -515,7 +549,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     }
 
     const auto cEntity = *itor;
-    const bool isCancelled = view.get<WaitingForAssignmentComponent>(cEntity).Cancelled;
+    auto& waiting=view.get<WaitingForAssignmentComponent>(cEntity);
+    const bool isCancelled=waiting.Cancelled;
+    auto corpseAtRequest=std::move(waiting.CorpseInventoryAtRequest);
 
     m_world.remove<WaitingForAssignmentComponent>(cEntity);
 #if (!IS_MASTER)
@@ -612,7 +648,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         auto& localComponent = m_world.emplace_or_replace<LocalComponent>(cEntity, acMessage.ServerId, acMessage.OwnershipEpoch);
         localComponent.IsDead = acMessage.IsDead;
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
-        if (!pActor->IsTemporary() && acMessage.LeveledGeneration)
+        if (!pActor->IsTemporary() && acMessage.LeveledNpcPickId && acMessage.LeveledGeneration)
             ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
         const bool rebuilding=m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end();
         // A reactivated encounter can receive the earlier pick rather than
@@ -622,15 +658,33 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         // The hooks can't send inventory changes without a LocalComponent, so anything that changed while the request was
         // in flight (e.g. the outfit being equipped as the actor loads) is missing on the server. Send the whole inventory.
-        const Inventory currentInventory = pActor->GetActorInventory();
-        if (currentInventory.Entries != acMessage.CurrentInventory.Entries || currentInventory.CurrentMagicEquipment != acMessage.CurrentInventory.CurrentMagicEquipment)
+        Inventory currentInventory = pActor->GetActorInventory();
+        if (acMessage.RestoredCorpseInventory && corpseAtRequest && pActor->IsDead() &&
+            !pActor->IsTemporary() && NativeActorInventoryReady(pActor) &&
+            SameInventory(currentInventory,*corpseAtRequest) &&
+            CanApplyCorpseSnapshot(m_world,acMessage.CurrentInventory) &&
+            CanApplyCorpseSnapshot(m_world,currentInventory))
         {
-            spdlog::info("Inventory of local actor {:X} changed while its assignment was in flight, sending it to the server", pActor->formID);
+            // This response is the latest actual shared corpse, not our
+            // request echoed by the server. Do not overwrite it with an
+            // older locally saved copy. Never resurrect/kill/reset here.
+            if (!SameInventory(currentInventory,acMessage.CurrentInventory))
+            {
+                pActor->SetActorInventory(acMessage.CurrentInventory);
+                currentInventory=pActor->GetActorInventory();
+            }
+        }
+        else if (acMessage.RestoredCorpseInventory)
+            spdlog::warn("STM corpse {:X}: native state changed or is not ready; retaining local state",pActor->formID);
+        if (!SameInventory(currentInventory,acMessage.CurrentInventory))
+        {
+            spdlog::info("Inventory of local actor {:X} differs from assignment, sending actual native state to server", pActor->formID);
 
             RequestInventorySnapshot request{};
             request.ServerId = acMessage.ServerId;
             request.OwnershipEpoch = acMessage.OwnershipEpoch;
             request.CurrentInventory = currentInventory;
+            request.HasNativeInventory=NativeActorInventoryReady(pActor);
             m_transport.Send(request);
         }
     }
@@ -2125,6 +2179,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     }
 
     message.CurrentActorData = BuildActorData(pActor);
+    message.HasNativeInventory=NativeActorInventoryReady(pActor);
 
     message.FactionsContent = pActor->GetFactions();
     message.IsDragon = pActor->IsDragon();
@@ -2166,7 +2221,9 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
 
     if (m_transport.Send(message))
     {
-        m_world.emplace<WaitingForAssignmentComponent>(aEntity, sCookieSeed);
+        auto& waiting=m_world.emplace<WaitingForAssignmentComponent>(aEntity, sCookieSeed);
+        if (!isPlayer && !isTemporary && !message.IsPlayerSummon && message.CurrentActorData.IsDead && message.HasNativeInventory)
+            waiting.CorpseInventoryAtRequest=std::move(message.CurrentActorData.InitialInventory);
 
         sCookieSeed++;
     }
@@ -2359,7 +2416,7 @@ void CharacterService::ObserveNativeReset(uint32_t formId) noexcept
     }
     seen->second.Reset=true;
     seen->second.AttemptedWhileLocal=false;
-    spdlog::info("Native reset observed for placed leveled actor {:X}, life generation {}",formId,seen->second.Generation);
+    spdlog::info("Native reset observed for placed actor {:X}, life generation {}",formId,seen->second.Generation);
 }
 
 void CharacterService::ApplyLeveledNpcPick(Actor* apActor, const GameId& acPickId) const noexcept
@@ -2476,6 +2533,7 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
                 request.ServerId=local.Id;
                 request.OwnershipEpoch=local.OwnershipEpoch;
                 request.CurrentInventory=actor->GetActorInventory();
+                request.HasNativeInventory=NativeActorInventoryReady(actor);
                 m_transport.Send(request);
             }
             break;
@@ -2776,7 +2834,7 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
         if (!pActor || m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
         if (const auto seen=m_seenLeveled.find(formIdComponent.Id);seen!=m_seenLeveled.end() && seen->second.Reset && !seen->second.AttemptedWhileLocal &&
-            pActor->GetNiNode() && !pActor->IsStillLoading() && pActor->parentCell && !pActor->IsDead() && pActor->GetLeveledPick())
+            pActor->GetNiNode() && !pActor->IsStillLoading() && pActor->parentCell && !pActor->IsDead())
         {
             nativeResets.push_back(entity);
             continue;

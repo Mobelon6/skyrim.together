@@ -774,6 +774,7 @@ TEST_CASE("STM AssignCharacterRequest native leveled life generation", "[encodin
 {
     AssignCharacterRequest sent{},received{};
     sent.ResetLeveledGeneration=19;
+    sent.HasNativeInventory=true;
     sent.LeveledNpcPickId=GameId(2,0x1234);
     Buffer buff(16384);
     Buffer::Writer writer(&buff);
@@ -781,6 +782,7 @@ TEST_CASE("STM AssignCharacterRequest native leveled life generation", "[encodin
     Buffer::Reader reader(&buff);
     received.DeserializeRaw(reader);
     REQUIRE(received.ResetLeveledGeneration==19);
+    REQUIRE(received.HasNativeInventory);
     REQUIRE(received.LeveledNpcPickId==sent.LeveledNpcPickId);
 }
 
@@ -1104,4 +1106,31 @@ TEST_CASE("STM container snapshot distinguishes unknown and known empty in a nat
     Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);
     REQUIRE(decoded==reset);REQUIRE(decoded.Objects[0].NativeReset);
     REQUIRE(decoded.Objects[0].InventoryGeneration==4);
+}
+
+TEST_CASE("STM retained corpse inventory is not a new local assignment echo","[encoding.stm.world]")
+{
+    AssignCharacterResponse sent{},read{};
+    sent.Owner=true;sent.IsDead=true;sent.RestoredCorpseInventory=true;
+    sent.LeveledGeneration=8;
+    Buffer b(16384);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read==sent);
+    REQUIRE(read.RestoredCorpseInventory);
+    REQUIRE(read.CurrentInventory.Entries.empty());
+    REQUIRE(CanRestoreCorpseInventory(true,true,true,0));
+    REQUIRE_FALSE(CanRestoreCorpseInventory(false,true,true,0));
+    REQUIRE_FALSE(CanRestoreCorpseInventory(true,false,true,0));
+    REQUIRE_FALSE(CanRestoreCorpseInventory(true,true,false,0));
+    REQUIRE_FALSE(CanRestoreCorpseInventory(true,true,true,8));
+}
+
+TEST_CASE("STM native owner inventory snapshot carries initialization evidence","[encoding.stm.world]")
+{
+    RequestInventorySnapshot sent{},read{};
+    sent.ServerId=12;sent.OwnershipEpoch=3;sent.HasNativeInventory=true;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read==sent);
+    REQUIRE(read.HasNativeInventory);
 }

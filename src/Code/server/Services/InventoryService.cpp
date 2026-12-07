@@ -219,7 +219,9 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
         return;
     }
 
-    view.get<InventoryComponent>(*it).Content = message.CurrentInventory;
+    auto& inventory=view.get<InventoryComponent>(*it);
+    inventory.Content = message.CurrentInventory;
+    inventory.NativeInventoryKnown=message.HasNativeInventory;
 
     NotifyInventorySnapshot notify;
     notify.ServerId = message.ServerId;

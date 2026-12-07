@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <chrono>
+#include <optional>
 #include <Messages/RequestFollowerState.h>
 
 struct UpdateEvent;
@@ -90,10 +91,16 @@ protected:
 
 private:
     World& m_world;
-    // Only encountered placed leveled actors with no live network entity.
-    // Temporary session RAM, not an NPC catalog or durable world state.
-    struct RetiredLeveledPick { GameId Pick{}; uint32_t Generation{}; };
-    mutable std::map<uint64_t,RetiredLeveledPick> m_retiredLeveledPicks;
+    // Only encountered placed actors with no live network entity.
+    // Reuse the native lifetime/pick cache, retaining an inventory only
+    // for a confirmed corpse. No NPC simulation or persistent history.
+    struct RetiredPlacedActor
+    {
+        GameId Pick{};
+        uint32_t Generation{};
+        std::optional<Inventory> CorpseInventory;
+    };
+    mutable std::map<uint64_t,RetiredPlacedActor> m_retiredPlacedActors;
     struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };
     mutable std::map<uint32_t,DialogueChoice> m_dialogueChoices;
     // Session only. Owner zero on a confirmed record means detached, not free.

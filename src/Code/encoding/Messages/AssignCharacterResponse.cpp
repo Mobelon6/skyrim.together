@@ -17,6 +17,7 @@ void AssignCharacterResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
     Serialization::WriteBool(aWriter, IsWeaponDrawn);
     LeveledNpcPickId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter,LeveledGeneration);
+    Serialization::WriteBool(aWriter,RestoredCorpseInventory);
 }
 
 void AssignCharacterResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -37,4 +38,5 @@ void AssignCharacterResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     LeveledNpcPickId.Deserialize(aReader);
     const auto generation=Serialization::ReadVarInt(aReader);
     LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
+    RestoredCorpseInventory=Serialization::ReadBool(aReader);
 }

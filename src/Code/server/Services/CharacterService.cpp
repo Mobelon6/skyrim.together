@@ -148,7 +148,7 @@ void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
     ProcessFactionsChanges();
     UpdateFollowerRights();
     // ESS is authoritative when a new session starts after all players left.
-    if (!m_world.GetPlayerManager().Count()) m_retiredLeveledPicks.clear();
+    if (!m_world.GetPlayerManager().Count()) m_retiredPlacedActors.clear();
     const auto now=std::chrono::steady_clock::now();
     const auto expired=[&](const auto& entry){
         const auto* player=m_world.GetPlayerManager().GetById(entry.first);
@@ -246,18 +246,18 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             // local reset. Only its present simulator can report that reset.
             if (isOwner && !characterComponent.IsPlayerSummon() &&
                 CanAcceptLeveledReset(characterComponent.LeveledGeneration,message.ResetLeveledGeneration,
-                    static_cast<bool>(message.LeveledNpcPickId),message.CurrentActorData.IsDead))
+                    !characterComponent.LeveledNpcPickId || static_cast<bool>(message.LeveledNpcPickId),message.CurrentActorData.IsDead))
             {
                 const auto next=NextLeveledGeneration(characterComponent.LeveledGeneration);
                 m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(*itor)));
-                m_retiredLeveledPicks[refId.LogFormat()]={message.LeveledNpcPickId,next};
+                m_retiredPlacedActors[refId.LogFormat()]={message.LeveledNpcPickId,next};
                 CreateCharacter(acMessage);
                 return;
             }
             if (!characterComponent.LeveledNpcPickId && message.LeveledNpcPickId != GameId{})
             {
                 characterComponent.LeveledNpcPickId = FormIdComponent(message.LeveledNpcPickId);
-                if (!characterComponent.IsPlayerSummon()) characterComponent.LeveledGeneration=1;
+                if (!characterComponent.IsPlayerSummon() && !characterComponent.LeveledGeneration) characterComponent.LeveledGeneration=1;
                 spdlog::debug(
                     "Stored previously unknown leveled NPC pick {:x}:{:x} for FormId {:x}:{:x}",
                     message.LeveledNpcPickId.ModId,
@@ -373,13 +373,21 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     if (it == view.end())
         return;
 
-    // Native unload is not a native reset. Keep only the first selected
-    // pick and its life generation after the final simulator leaves.
+    // Native unload is not a reset. Keep the existing native lifetime,
+    // selected pick and confirmed corpse's latest common inventory.
     const auto* form=m_world.try_get<FormIdComponent>(*it);
     const auto* character=m_world.try_get<CharacterComponent>(*it);
-    if (form && character && character->LeveledNpcPickId && character->LeveledGeneration &&
+    if (form && form->Id && form->Id.ModId!=0xffffffffu && character && character->LeveledGeneration &&
         !character->IsPlayer() && !character->IsPlayerSummon())
-        m_retiredLeveledPicks[form->Id.LogFormat()]={character->LeveledNpcPickId.Id,character->LeveledGeneration};
+    {
+        RetiredPlacedActor retained{character->LeveledNpcPickId.Id,character->LeveledGeneration,{}};
+        const auto* inventory=m_world.try_get<InventoryComponent>(*it);
+        if (character->IsDead() && inventory && inventory->NativeInventoryKnown &&
+            std::all_of(inventory->Content.Entries.begin(),inventory->Content.Entries.end(),
+                [](const auto& entry){return entry.BaseId && entry.Count>0;}))
+            retained.CorpseInventory=inventory->Content; // empty is a known result too
+        m_retiredPlacedActors.insert_or_assign(form->Id.LogFormat(),std::move(retained));
+    }
     GameServer::Get()->GetWorld().GetScriptService().HandleCharacterDestoy(*it);
 
     NotifyRemoveCharacter response;
@@ -977,18 +985,29 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.SaveBuffer = std::move(message.AppearanceBuffer);
     characterComponent.BaseId = FormIdComponent(message.FormId);
     GameId selectedPick=message.LeveledNpcPickId;
+    std::optional<Inventory> retainedInventory;
     if (!isCustom && !message.IsPlayerSummon)
     {
-        if (const auto retired=m_retiredLeveledPicks.find(gameId.LogFormat()); retired!=m_retiredLeveledPicks.end())
+        if (const auto retired=m_retiredPlacedActors.find(gameId.LogFormat()); retired!=m_retiredPlacedActors.end())
         {
-            characterComponent.LeveledGeneration=retired->second.Generation;
-            if (CanAcceptLeveledReset(retired->second.Generation,message.ResetLeveledGeneration,
-                static_cast<bool>(selectedPick),message.CurrentActorData.IsDead))
-                characterComponent.LeveledGeneration=NextLeveledGeneration(retired->second.Generation);
-            else selectedPick=retired->second.Pick;
-            m_retiredLeveledPicks.erase(retired);
+            const auto& prior=retired->second;
+            characterComponent.LeveledGeneration=prior.Generation;
+            const bool reset=CanAcceptLeveledReset(prior.Generation,message.ResetLeveledGeneration,
+                !prior.Pick || static_cast<bool>(selectedPick),message.CurrentActorData.IsDead);
+            if (reset) characterComponent.LeveledGeneration=NextLeveledGeneration(prior.Generation);
+            else
+            {
+                // Both observations must refer to the same native corpse,
+                // not an alive actor, different leveled base or reset.
+                if (prior.CorpseInventory && CanRestoreCorpseInventory(
+                    message.CurrentActorData.IsDead,message.HasNativeInventory,
+                    prior.Pick==selectedPick,message.ResetLeveledGeneration))
+                    retainedInventory=std::move(retired->second.CorpseInventory);
+                if (prior.Pick) selectedPick=prior.Pick;
+            }
+            m_retiredPlacedActors.erase(retired);
         }
-        else if (selectedPick) characterComponent.LeveledGeneration=1;
+        else characterComponent.LeveledGeneration=1;
     }
     if (selectedPick) characterComponent.LeveledNpcPickId=FormIdComponent(selectedPick);
 
@@ -1004,7 +1023,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.SetPlayerSummon(message.IsPlayerSummon);
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
-    inventoryComponent.Content = message.CurrentActorData.InitialInventory;
+    inventoryComponent.Content = retainedInventory ? std::move(*retainedInventory) : message.CurrentActorData.InitialInventory;
+    inventoryComponent.NativeInventoryKnown = retainedInventory.has_value() || message.HasNativeInventory;
 
     auto& actorValuesComponent = m_world.emplace<ActorValuesComponent>(cEntity);
     actorValuesComponent.CurrentActorValues = message.CurrentActorData.InitialActorValues;
@@ -1034,6 +1054,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     AssignCharacterResponse response{};
     response.Cookie = message.Cookie;
     response.Owner = true;
+    response.RestoredCorpseInventory = retainedInventory.has_value();
     PopulateAssignmentResponse(cEntity, response);
 
     pServer->Send(acMessage.pPlayer->GetConnectionId(), response);
