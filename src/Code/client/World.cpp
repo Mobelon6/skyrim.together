@@ -16,6 +16,7 @@
 #include <Services/InventoryService.h>
 #include <Services/LiveDropClient.h>
 #include <Services/NativeTrade.h>
+#include <Messages/NotifyTrade.h>
 #include <Services/MagicService.h>
 #include <Services/CommandService.h>
 #include <Services/CalendarService.h>
@@ -52,6 +53,7 @@ World::World()
     ctx().emplace<PartyService>(*this, m_dispatcher, m_transport);
     ctx().emplace<ActorValueService>(*this, m_dispatcher, m_transport);
     ctx().emplace<InventoryService>(*this, m_dispatcher, m_transport);
+    m_dispatcher.sink<NotifyTrade>().connect<&NativeTrade::OnMessage>();
     ctx().emplace<MagicService>(*this, m_dispatcher, m_transport);
     ctx().emplace<CommandService>(*this, m_transport, m_dispatcher);
     ctx().emplace<PlayerService>(*this, m_dispatcher, m_transport);
@@ -147,7 +149,7 @@ void World::Update() noexcept
         m_transport.Update(); // drain cancelled DNS without dispatching gameplay packets
         return;
     }
-    NativeTrade::RecoverIdleEscrow(*this);
+    NativeTrade::Update(*this);
     m_dispatcher.trigger(PreUpdateEvent(cDeltaSeconds));
 
     // Force run this before so we get the tasks scheduled to run

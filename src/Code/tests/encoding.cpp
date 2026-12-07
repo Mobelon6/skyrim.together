@@ -20,6 +20,8 @@
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/RequestTrade.h>
+#include <Messages/NotifyTrade.h>
 #include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include "../common/PeerHudLayout.h"
@@ -1313,4 +1315,22 @@ TEST_CASE("STM saved corpse evidence and recovery notification roundtrip","[enco
     Buffer b2(1024);Buffer::Writer w2(&b2);recovery.SerializeRaw(w2);
     Buffer::Reader r2(&b2);read.DeserializeRaw(r2);
     REQUIRE(read==recovery);
+}
+
+
+TEST_CASE("STM trade wire preserves exact item and short-lived transfer ID","[encoding.stm.trade]")
+{
+    RequestTrade sent{},received{};
+    sent.Trade.Op=TradeWire::Deposit;sent.Trade.Session=12;sent.Trade.Nonce=7;
+    sent.Trade.Item.BaseId=GameId(1,0x1234);sent.Trade.Item.Count=3;
+    sent.Trade.Item.ExtraChargePresent=true;sent.Trade.Item.ExtraHealth=1.5f;
+    Buffer b(4096);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
+    REQUIRE(TradeWire::Supported(sent.Trade.Item));
+    auto protectedItem=sent.Trade.Item;protectedItem.IsQuestItem=true;
+    REQUIRE_FALSE(TradeWire::Supported(protectedItem));
+    NotifyTrade stock{},read{};stock.Trade.Op=TradeWire::Stock;stock.Trade.Session=12;
+    stock.Trade.Nonce=7;stock.Contents.Entries.push_back(sent.Trade.Item);
+    Buffer b2(4096);Buffer::Writer w2(&b2);stock.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);read.DeserializeRaw(r2);REQUIRE(read==stock);
 }

@@ -10,6 +10,19 @@
 #include <Interface/UI.h>
 #include <Games/Overrides.h>
 #include <Utils.h>
+#include <Messages/RequestTrade.h>
+#include <Messages/NotifyTrade.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Components.h>
+#include <Interface/IMenu.h>
+#include <VersionDb.h>
+#include <ExtraData/ExtraDataList.h>
+#include <SharedContainerDelta.h>
+#include <algorithm>
+#include <optional>
+#include <chrono>
+#include <cstring>
+#include <Windows.h>
 
 namespace NativeTrade
 {
@@ -94,18 +107,500 @@ ReturnResult ReturnEscrow(World& world) noexcept
     return ReturnResult::Complete;
 }
 
-void RequestIdleRecovery() noexcept { recoverIdle=true; }
+
+namespace
+{
+using Clock=std::chrono::steady_clock;
+using namespace std::chrono_literals;
+using namespace TradeWire;
+struct ActiveTrade
+{
+    uint32_t Session{},Peer{},NextRequest{},PendingNonce{},LastGrant{},LastDebit{};
+    bool Incoming{},Open{},MenuSeen{},RequestPending{};
+    Clock::time_point Deadline{};
+    Inventory Stock{};
+};
+ActiveTrade trade{}; // game thread only; no saved history
+template<class T>T* Address(uint64_t id) {return reinterpret_cast<T*>(VersionDb::Get().FindAddressById(id));}
+bool SupportedRuntime(){return VersionDb::Get().GetLoadedVersionString()=="1.6.1170.0";}
+bool IsDisplay(const TESObjectREFR* ref)
+{
+    return ref && (ref->formID&0xfffu)==DisplayRef && IsServiceContainer(ref);
+}
+bool MenuOpen()
+{
+    if (!SupportedRuntime()) return false;
+    auto* ui=UI::Get();
+    auto* handle=Address<uint32_t>(405962);
+    return ui && handle && *handle && ui->GetMenuOpen(BSFixedString("ContainerMenu")) &&
+        IsDisplay(TESObjectREFR::GetByHandle(*handle));
+}
+void Hide()
+{
+    if (!MenuOpen()) return;
+    auto** queue=Address<void*>(400445);
+    auto* add=Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
+    if (queue && *queue && add) add(*queue,BSFixedString("ContainerMenu"),3,nullptr);
+}
+bool Send(Event event)
+{
+    if (!World::Exists()) return false;
+    RequestTrade request{};request.Trade=std::move(event);
+    return World::Get().GetTransport().Send(request);
+}
+void Finish(bool notify)
+{
+    if (notify && trade.Session) Send({Close,trade.Session});
+    Hide();
+    trade={};
+    recoverIdle=true;
+}
+void MarkPending(uint32_t nonce)
+{
+    trade.RequestPending=true;trade.PendingNonce=nonce;trade.Deadline=Clock::now()+10s;
+}
+void PublishPlayerInventory(World& world,PlayerCharacter& player)
+{
+    auto view=world.view<FormIdComponent,LocalComponent>();
+    for (auto entity:view)
+        if (view.get<FormIdComponent>(entity).Id==player.formID)
+        {
+            const auto& local=view.get<LocalComponent>(entity);
+            RequestInventorySnapshot request{};
+            request.ServerId=local.Id;request.OwnershipEpoch=local.OwnershipEpoch;
+            request.CurrentInventory=player.GetActorInventory();
+            const auto* changes=player.GetContainerChanges();
+            request.HasNativeInventory=changes && changes->entries;
+            world.GetTransport().Send(request);
+            player.UpdateItemList(nullptr);
+            return;
+        }
+}
+bool ReadyPlayer()
+{
+    auto* player=PlayerCharacter::Get();auto* ui=UI::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    return player && !player->IsDead() && !player->actorState.IsBleedingOut() &&
+        !player->IsStillLoading() && player->GetNiNode() && cell && cell->IsAttached() &&
+        ui && !ui->IsUnpausedMenuOpen() && !ui->GetMenuOpen(BSFixedString("ContainerMenu"));
+}
+uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr)
+{
+    auto* player=PlayerCharacter::Get();
+    if (!player) return 0;
+    auto view=world.view<PlayerComponent,FormIdComponent>();
+    for (auto e:view)
+    {
+        const auto id=view.get<PlayerComponent>(e).Id;
+        if (!id || id==world.GetTransport().GetLocalPlayerId() || (!target && id!=trade.Peer)) continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(e).Id));
+        if (!actor || actor==player || (target && actor!=target) || actor->IsDead() ||
+            actor->actorState.IsBleedingOut() || actor->IsStillLoading() || !actor->GetNiNode()) continue;
+        auto* a=player->GetParentCellEx();auto* b=actor->GetParentCellEx();
+        if (!a || !b || !a->IsAttached() || !b->IsAttached() ||
+            (a!=b && (!a->worldspace || a->worldspace!=b->worldspace))) continue;
+        if (glm::distance(static_cast<const glm::vec3&>(player->position),
+            static_cast<const glm::vec3&>(actor->position))<=350.f) return id;
+    }
+    return 0;
+}
+bool ResolveItem(const Inventory::Entry& item)
+{
+    if (!Supported(item)) return false;
+    auto& mods=World::Get().GetModSystem();
+    if (!Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(item.BaseId)))) return false;
+    if (item.ExtraEnchantId.ModId==0xffffffffu)
+    {
+        for (const auto& effect:item.EnchantData.Effects)
+            if (!TESForm::GetById(mods.GetGameId(effect.EffectId))) return false;
+    }
+    else if (item.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(item.ExtraEnchantId))) return false;
+    return !item.ExtraPoisonId || TESForm::GetById(mods.GetGameId(item.ExtraPoisonId));
+}
+bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item)
+{
+    if (!extra) return true;
+    bool valid=true;unsigned n=0;
+    extra->lock.LockForRead();
+    for (auto* p=extra->data;p;p=p->next)
+    {
+        if (++n>128) {valid=false;break;}
+        switch(p->GetType())
+        {
+            case ExtraDataType::Count:case ExtraDataType::Health:case ExtraDataType::Charge:
+            case ExtraDataType::Enchantment:case ExtraDataType::Poison:case ExtraDataType::Soul:break;
+            default:valid=false;break;
+        }
+        if(!valid)break;
+    }
+    extra->lock.UnlockRead();
+    if(!valid)return false;
+    TESObjectREFR::GetItemFromExtraData(item,extra);
+    return !item.IsQuestItem && !item.IsWorn();
+}
+bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32_t count,Inventory::Entry& item)
+{
+    if (!base || count<=0 || !World::Get().GetModSystem().GetServerModId(base->formID,item.BaseId)) return false;
+    item.Count=1;
+    if (auto* changes=from.GetContainerChanges();changes && changes->entries)
+        for (auto* row:*changes->entries)
+            if (row && row->form==base)
+            {
+                if (row->IsQuestObject()) return false;
+                if (!extra && row->dataList)
+                    for (auto* list:*row->dataList) if(list)return false;
+            }
+    if (!ReadExtra(extra,item)) return false;
+    item.Count=count;
+    return ResolveItem(item);
+}
+int64_t Count(TESObjectREFR& ref,const Inventory::Entry& key)
+{
+    int64_t total=0;
+    auto inv=ref.GetInventory();
+    for (const auto& entry:inv.Entries)
+        if (entry.Count>0 && entry.CanBeMerged(key)) total+=entry.Count;
+    return total;
+}
+struct Exact {ExtraDataList* List{};int32_t Count{};};
+std::optional<Exact> FindExact(TESObjectREFR& ref,TESBoundObject* base,const Inventory::Entry& key)
+{
+    bool lists=false;
+    if (auto* changes=ref.GetContainerChanges();changes && changes->entries)
+        for (auto* row:*changes->entries)
+        {
+            if (!row || row->form!=base) continue;
+            if (row->IsQuestObject()) return {};
+            if (!row->dataList) continue;
+            for (auto* extra:*row->dataList)
+            {
+                if(!extra)continue;
+                lists=true;Inventory::Entry actual{};actual.BaseId=key.BaseId;actual.Count=1;
+                if(ReadExtra(extra,actual)&&actual.Count>0&&actual.CanBeMerged(key))
+                    return Exact{extra,std::min(actual.Count,key.Count)};
+            }
+        }
+    if (!lists && !key.ContainsExtraData()) return Exact{nullptr,key.Count};
+    return {};
+}
+int32_t MoveEscrow(const Inventory::Entry& wanted,TESObjectREFR* destination)
+{
+    auto* escrow=Escrow();
+    auto* base=Cast<TESBoundObject>(TESForm::GetById(World::Get().GetModSystem().GetGameId(wanted.BaseId)));
+    if (!escrow || !base || !ResolveItem(wanted)) return 0;
+    auto item=wanted;int32_t moved=0;
+    ScopedInventoryOverride guard;
+    while(item.Count>0)
+    {
+        const auto native=FindExact(*escrow,base,item);
+        if(!native || native->Count<=0) break;
+        const auto before=Count(*escrow,item);
+        const auto received=destination?Count(*destination,item):0;
+        if(before<native->Count)break;
+        escrow->RemoveItem(base,native->Count,destination?ITEM_REMOVE_REASON::kStoreInContainer:
+            ITEM_REMOVE_REASON::kRemove,native->List,destination);
+        const auto debit=before-Count(*escrow,item);
+        const auto credit=destination?Count(*destination,item)-received:debit;
+        if(debit<=0 || debit>native->Count || debit!=credit)break;
+        moved+=static_cast<int32_t>(debit);item.Count-=static_cast<int32_t>(debit);
+        if(debit!=native->Count)break;
+    }
+    return moved;
+}
+int32_t Credit(PlayerCharacter& player,const Inventory::Entry& item)
+{
+    if (!ResolveItem(item))return 0;
+    auto* base=Cast<TESBoundObject>(TESForm::GetById(World::Get().GetModSystem().GetGameId(item.BaseId)));
+    auto* extra=TESObjectREFR::GetExtraDataFromItem(item);
+    Inventory::Entry actual{};actual.BaseId=item.BaseId;actual.Count=1;
+    if(!ReadExtra(extra,actual) || !actual.CanBeMerged(item))
+    {
+        // Do not admit an unrepresentable copy or delete the original.
+        if(extra) Memory::Delete(extra);
+        return 0;
+    }
+    const auto before=Count(player,item);
+    {ScopedInventoryOverride guard;player.AddObjectToContainer(base,extra,item.Count,nullptr);}
+    const auto credited=Count(player,item)-before;
+    return credited>0 && credited<=item.Count?static_cast<int32_t>(credited):0;
+}
+bool RefreshDisplay(const Inventory& stock)
+{
+    auto* ref=Display();
+    auto* vm=GameVM::Get();
+    if (!ref || !vm || !vm->virtualMachine || stock.Entries.size()>MaxStacks ||
+        !World::Get().ctx().at<PapyrusService>().Get("ObjectReference","RemoveAllItems") ||
+        !std::all_of(stock.Entries.begin(),stock.Entries.end(),ResolveItem)) return false;
+    // Only the verified scratch projection can be rebuilt.
+    ref->SetInventory(stock);
+    auto actual=ref->GetInventory();auto expected=stock;
+    MatchSharedStacks(actual,expected);
+    if (!SharedStacksMatched(actual,expected)) return false;
+    ref->UpdateItemList(nullptr);
+    if(MenuOpen())
+    {
+        struct InventoryUpdate {uint64_t Base[2];uint32_t Ref,Pad;const TESBoundObject* Item;};
+        static_assert(sizeof(InventoryUpdate)==0x20);
+        auto** queue=Address<void*>(400445);
+        auto* create=Address<InventoryUpdate*(void*,const BSFixedString&)>(82169);
+        auto* add=Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
+        if (!queue || !*queue || !create || !add) return false;
+        auto* data=create(*queue,BSFixedString("InventoryUpdateData"));
+        if(!data)return false;
+        data->Ref=ref->GetHandle().handle.iBits;data->Item=nullptr;
+        add(*queue,BSFixedString("ContainerMenu"),UIMessage::kInventoryUpdate,data);
+    }
+    return true;
+}
+// PlayerCharacter overrides the two inventory virtuals, so the existing
+// reference detour is not sufficient. Reuse inspected AE donor slots.
+using RemoveFn=BSPointerHandle<TESObjectREFR>*(TESObjectREFR*,BSPointerHandle<TESObjectREFR>*,
+    TESBoundObject*,int32_t,ITEM_REMOVE_REASON,ExtraDataList*,TESObjectREFR*,const NiPoint3*,const NiPoint3*);
+using AddFn=void(TESObjectREFR*,TESBoundObject*,ExtraDataList*,int32_t,TESObjectREFR*);
+RemoveFn* oldRemove{};AddFn* oldAdd{};void** playerTable{};
+BSPointerHandle<TESObjectREFR>* PlayerRemove(TESObjectREFR* from,BSPointerHandle<TESObjectREFR>* result,
+    TESBoundObject* item,int32_t count,ITEM_REMOVE_REASON reason,ExtraDataList* extra,TESObjectREFR* to,
+    const NiPoint3* drop,const NiPoint3* rotate)
+{
+    if(InterceptRemove(from,to,item,count,extra))
+    {if(result)result->handle.iBits=0;return result;}
+    return oldRemove(from,result,item,count,reason,extra,to,drop,rotate);
+}
+void PlayerAdd(TESObjectREFR* to,TESBoundObject* item,ExtraDataList* extra,int32_t count,TESObjectREFR* from)
+{if(!BlockAdd(to,from))oldAdd(to,item,extra,count,from);}
+bool GuardPlayer()
+{
+    auto* player=PlayerCharacter::Get();if(!player)return false;
+    auto** table=*reinterpret_cast<void***>(player);
+    if(!table)return false;
+    if(playerTable)return playerTable==table && table[0x56]==reinterpret_cast<void*>(&PlayerRemove) &&
+        table[0x5A]==reinterpret_cast<void*>(&PlayerAdd);
+    if(!table[0x56]||!table[0x5A])return false;
+    DWORD prior{};
+    if(!VirtualProtect(table+0x56,5*sizeof(void*),PAGE_READWRITE,&prior))return false;
+    oldRemove=reinterpret_cast<RemoveFn*>(table[0x56]);oldAdd=reinterpret_cast<AddFn*>(table[0x5A]);
+    InterlockedExchangePointer(table+0x56,reinterpret_cast<void*>(&PlayerRemove));
+    InterlockedExchangePointer(table+0x5A,reinterpret_cast<void*>(&PlayerAdd));
+    playerTable=table;DWORD unused{};VirtualProtect(table+0x56,5*sizeof(void*),prior,&unused);
+    return true;
+}
+using Processor=FxDelegateHandler::CallbackProcessor;
+using Callback=FxDelegateHandler::CallbackFn;
+using AcceptFn=void(IMenu*,Processor*);
+AcceptFn* oldAccept{};Callback* oldTakeAll{};void** menuTable{};
+bool bulkRegistered{};
+void TakeAllCallback(const FxDelegateArgs* args)
+{
+    if(!MenuOpen()){if(oldTakeAll)oldTakeAll(args);return;}
+    if(!World::Exists() || !World::Get().IsGameThread() || !trade.Open || trade.RequestPending)return;
+    const auto nonce=++trade.NextRequest;
+    if(Send({TakeAll,trade.Session,0,nonce}))MarkPending(nonce);
+}
+class TradeCallbacks final:public Processor
+{
+public:
+    explicit TradeCallbacks(Processor& p):original(p){}
+    void Process(const void* method,Callback* fn) override
+    {
+        uintptr_t desc{};if(method)std::memcpy(&desc,method,sizeof(desc));
+        const auto* name=(desc&~uintptr_t(3))?reinterpret_cast<const char*>((desc&~uintptr_t(3))+0xC):nullptr;
+        if(name && std::strcmp(name,"TakeAllItems")==0 && fn && fn!=&TakeAllCallback)
+        {oldTakeAll=fn;original.Process(method,&TakeAllCallback);if(trade.Open)bulkRegistered=true;return;}
+        original.Process(method,fn);
+    }
+private:Processor& original;
+};
+void AcceptCallbacks(IMenu* menu,Processor* p)
+{if(!p){oldAccept(menu,p);return;}TradeCallbacks wrapper(*p);oldAccept(menu,&wrapper);}
+bool GuardBulk()
+{
+    auto** table=Address<void*>(215061);if(!table)return false;
+    if(menuTable)return menuTable==table && table[1]==reinterpret_cast<void*>(&AcceptCallbacks);
+    if(!table[1])return false;
+    MEMORY_BASIC_INFORMATION info{};
+    if(!VirtualQuery(table[1],&info,sizeof(info)) || info.State!=MEM_COMMIT ||
+        (info.Protect&(PAGE_GUARD|PAGE_NOACCESS)))return false;
+    const auto prot=info.Protect&0xff;
+    if(prot!=PAGE_EXECUTE && prot!=PAGE_EXECUTE_READ && prot!=PAGE_EXECUTE_READWRITE && prot!=PAGE_EXECUTE_WRITECOPY)return false;
+    DWORD prior{};if(!VirtualProtect(table+1,sizeof(void*),PAGE_READWRITE,&prior))return false;
+    oldAccept=reinterpret_cast<AcceptFn*>(table[1]);
+    InterlockedExchangePointer(table+1,reinterpret_cast<void*>(&AcceptCallbacks));
+    menuTable=table;DWORD unused{};VirtualProtect(table+1,sizeof(void*),prior,&unused);
+    return true;
+}
+bool OpenNative()
+{
+    if(!SupportedRuntime() || !ReadyPlayer() || !Escrow() || !Display() ||
+        !Address<uint32_t>(405962) || !Address<void*>(400445) || !Address<void>(13631) ||
+        !GuardPlayer() || !GuardBulk())return false;
+    auto* open=Address<void(const TESObjectREFR*,int32_t)>(51140);
+    if(!open || !Display()->GetHandle().handle.iBits || !RefreshDisplay({}))return false;
+    bulkRegistered=false;
+    trade.Open=true;trade.MenuSeen=false;trade.Deadline=Clock::now()+5s;
+    open(Display(),0);
+    return true;
+}
+}
+
+void RequestIdleRecovery() noexcept { trade={};recoverIdle=true; }
 void RecoverIdleEscrow(World& world) noexcept
 {
-    // Offline startup/load/disconnect only. Future active exchange
-    // closes will invoke ReturnEscrow explicitly after settling the buffer.
-    // Never force-load a cell, or retry a mutation that was not confirmed.
-    if (!recoverIdle || world.GetTransport().IsOnline() || world.IsLoadingSave()) return;
+    if (!recoverIdle || trade.Open || trade.Session || trade.RequestPending || world.IsLoadingSave()) return;
+    if (MenuOpen()) {Hide();return;}
     if (!ServiceMod()) return;
     const auto result=ReturnEscrow(world);
     if (result==ReturnResult::NotReady) return;
     recoverIdle=false;
     if (result==ReturnResult::Incomplete)
         Utils::ShowHudMessage("Не все вклады возвращены; остаток сохранён.");
+}
+
+bool BlockAdd(const TESObjectREFR* to,const TESObjectREFR* from) noexcept
+{
+    return !ScopedInventoryOverride::IsOverriden() && (IsDisplay(to)||IsDisplay(from));
+}
+bool InterceptRemove(TESObjectREFR* from,TESObjectREFR* to,TESBoundObject* base,int32_t count,ExtraDataList* extra) noexcept
+{
+    if(ScopedInventoryOverride::IsOverriden() || (!IsDisplay(from) && !IsDisplay(to)))return false;
+    if(!World::Exists() || !World::Get().IsGameThread() || !trade.Open ||
+        !MenuOpen() || !World::Get().GetTransport().IsOnline() || trade.RequestPending)return true;
+    auto& world=World::Get();auto* player=PlayerCharacter::Get();
+    auto* display=Display();
+    if(!player || !display || player->IsDead() || player->actorState.IsBleedingOut() || !base || count<=0)return true;
+    if(!((from==display && to==player)||(from==player && to==display)))return true;
+    Inventory::Entry item{};
+    if(!Capture(*from,base,extra,count,item))
+    {Utils::ShowHudMessage("Этот экземпляр нельзя безопасно передать.");return true;}
+    const auto nonce=++trade.NextRequest;
+    if(from==display)
+    {
+        if(Send({Take,trade.Session,0,nonce,item}))MarkPending(nonce);
+        return true;
+    }
+    auto* escrow=Escrow();if(!escrow){Finish(true);return true;}
+    const auto before=Count(*player,item),old=Count(*escrow,item);
+    if(before<count)return true;
+    {ScopedInventoryOverride guard;player->RemoveItem(base,count,ITEM_REMOVE_REASON::kStoreInContainer,extra,escrow);}
+    const auto debit=before-Count(*player,item);
+    const auto credit=Count(*escrow,item)-old;
+    if(debit!=0 || credit!=0)PublishPlayerInventory(world,*player);
+    if(debit<=0 || debit!=credit || debit>count)
+    {Finish(true);return true;}
+    item.Count=static_cast<int32_t>(debit);
+    if(Send({Deposit,trade.Session,0,nonce,item}))MarkPending(nonce);
+    else Finish(true);
+    return true;
+}
+bool TryActivate(TESObjectREFR* target) noexcept
+{
+    if(!World::Exists() || !target || !World::Get().IsGameThread())return false;
+    auto& world=World::Get();
+    if(!world.GetTransport().IsOnline() || world.IsLoadingSave() || !SupportedRuntime())return false;
+    const auto peer=NearPeer(world,target);if(!peer)return false;
+    if(!ReadyPlayer())return true;
+    if(trade.Session)
+    {
+        if(trade.Incoming && !trade.Open && trade.Peer==peer)
+        {
+            if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
+            {Finish(true);Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
+            trade.Incoming=false;
+            if(!Send({Accept,trade.Session}))Finish(true);
+        }
+        return true;
+    }
+    if(trade.RequestPending)return true;
+    if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
+    {Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
+    if(Send({Invite,0,peer}))
+    {trade.Peer=peer;trade.RequestPending=true;trade.Deadline=Clock::now()+20s;}
+    return true;
+}
+void OnMessage(const NotifyTrade& message) noexcept
+{
+    if(!World::Exists())return;
+    auto& world=World::Get();
+    if(!world.GetTransport().IsOnline() || world.IsLoadingSave())return;
+    const auto& e=message.Trade;
+    if(e.Op==Close)
+    {
+        if(e.Session==trade.Session || (!e.Session && trade.RequestPending && !trade.Session))
+            Finish(false);
+        return;
+    }
+    if(e.Op==Invited || e.Op==Offer)
+    {
+        if(!e.Session || !e.Peer || trade.Open || trade.Session ||
+            (trade.RequestPending && trade.Peer!=e.Peer))
+        {if(e.Session)Send({Close,e.Session});return;}
+        trade={};trade.Session=e.Session;trade.Peer=e.Peer;trade.Incoming=e.Op==Offer;
+        trade.Deadline=Clock::now()+20s;
+        Utils::ShowHudMessage(trade.Incoming?"Предложен обмен. Активируйте другого игрока, чтобы принять.":"Предложение обмена отправлено.");
+        return;
+    }
+    if(!trade.Session || e.Session!=trade.Session)return;
+    if(e.Op==Open)
+    {
+        if(trade.Open)return;
+        if(e.Peer!=trade.Peer || !OpenNative())
+        {Finish(true);Utils::ShowHudMessage("Не удалось открыть штатное меню обмена.");}
+        return;
+    }
+    if(!trade.Open)return;
+    if(e.Op==Stock)
+    {
+        trade.Stock=message.Contents;
+        if(!RefreshDisplay(trade.Stock)){Finish(true);return;}
+        if(e.Nonce && e.Nonce==trade.PendingNonce)
+        {trade.RequestPending=false;trade.PendingNonce=0;}
+        return;
+    }
+    auto* player=PlayerCharacter::Get();
+    if(e.Op==Grant)
+    {
+        if(!e.Nonce || e.Nonce<=trade.LastGrant)return;
+        trade.LastGrant=e.Nonce;
+        auto item=e.Item;int32_t n=0;
+        if(trade.RequestPending && trade.PendingNonce && player && !player->IsDead() &&
+            !player->actorState.IsBleedingOut() && MenuOpen() && ResolveItem(item))
+        {
+            n=e.Peer==world.GetTransport().GetLocalPlayerId()?MoveEscrow(item,player):Credit(*player,item);
+            if(n>0)PublishPlayerInventory(world,*player);
+        }
+        item.Count=n;
+        if(!Send({Received,trade.Session,0,e.Nonce,item}))Finish(true);
+        else trade.Deadline=Clock::now()+10s;
+        return;
+    }
+    if(e.Op==Debit)
+    {
+        if(!e.Nonce || e.Nonce<=trade.LastDebit)return;
+        trade.LastDebit=e.Nonce;
+        if(MoveEscrow(e.Item,nullptr)!=e.Item.Count)
+        {Utils::ShowHudMessage("Передача не полностью подтверждена; остаток сохранён.");Finish(true);}
+    }
+}
+void Update(World& world) noexcept
+{
+    if(world.IsLoadingSave())return;
+    const auto now=Clock::now();
+    if(trade.Session || trade.RequestPending)
+    {
+        auto* player=PlayerCharacter::Get();
+        if(!world.GetTransport().IsOnline() || !player || player->IsDead() ||
+            player->actorState.IsBleedingOut() || (trade.Peer && !NearPeer(world)) ||
+            ((!trade.Open || trade.RequestPending || !trade.MenuSeen) && now>=trade.Deadline))
+            Finish(true);
+        else if(trade.Open)
+        {
+            if(MenuOpen())
+            {
+                trade.MenuSeen=true;
+                if(!bulkRegistered){Finish(true);Utils::ShowHudMessage("Штатные действия меню обмена недоступны.");}
+            }
+            else if(trade.MenuSeen)Finish(true);
+        }
+    }
+    RecoverIdleEscrow(world);
 }
 }

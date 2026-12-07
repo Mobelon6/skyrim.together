@@ -1041,6 +1041,9 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         World::Get().ctx().at<ObjectService>().TryBeginWorkbench(apThis,aUnk1,aDefaultProcessing!=0))
         return false;
 
+    if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
+        !apObjectToGet && aCount==1 && NativeTrade::TryActivate(apThis)) return true;
+
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 
     // A placed quest original has its own confirmed-pickup relay.
@@ -1122,6 +1125,7 @@ struct ContainerCountObservation
 }
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    if (NativeTrade::BlockAdd(apThis,apOldOwner)) return;
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
     ContainerCountObservation observed(apThis,apItem,apExtraData);
     if (!IsObservedCommonContainer(apThis,apItem) && apItem && !ScopedInventoryOverride::IsOverriden() &&
@@ -1151,6 +1155,11 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
 BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
+    if (NativeTrade::InterceptRemove(apThis,apMoveToRef,apItem,aCount,apExtraList))
+    {
+        if (apResult) apResult->handle.iBits=0;
+        return apResult;
+    }
     if (apItem) QuestRewardInventoryTouched(apThis,apItem->formID);
     ContainerCountObservation observed(apThis,apItem,apExtraList);
     // Actor::DropObject observes the actual native handle/debit. Do not

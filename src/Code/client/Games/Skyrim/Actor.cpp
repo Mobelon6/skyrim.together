@@ -1,5 +1,6 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/LiveDropClient.h>
+#include <Services/NativeTrade.h>
 #include <Services/QuestOriginal.h>
 #include <Services/QuestService.h>
 #include <Messages/ActivateRequest.h>
@@ -1119,6 +1120,7 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    if (NativeTrade::BlockAdd(apThis,apOldOwner)) return;
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
     if (!ScopedInventoryOverride::IsOverriden() &&
         !(apItem&&IsNestedOriginalPickup(apThis->formID,apItem->formID)))
