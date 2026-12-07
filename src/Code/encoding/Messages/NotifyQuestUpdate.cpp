@@ -17,7 +17,7 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     }
     aWriter.WriteBits(RewardCandidate,1);
     aWriter.WriteBits(LocalStage,1);
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
         RewardItem.Serialize(aWriter);
@@ -29,6 +29,12 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
         aWriter.WriteBits(HomeIndex,16);
     }
     if (Status==HomeResidentPurchased) aWriter.WriteBits(HomeIndex,16);
+    if (Status==HomeLumberBalance)
+    {
+        TiltedPhoques::Serialization::WriteVarInt(aWriter,HomeTicket);
+        TiltedPhoques::Serialization::WriteVarInt(aWriter,HomeSequence);
+        TiltedPhoques::Serialization::WriteVarInt(aWriter,HomeBalance);
+    }
 }
 
 void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -61,7 +67,7 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     aReader.ReadBits(tmp,1);
     LocalStage=tmp!=0;
     RewardToken=RewardPlayer=0; RewardItem={};
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance)
     {
         RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
         RewardItem.Deserialize(aReader);
@@ -76,5 +82,12 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     if (Status==HomeResidentPurchased)
     {
         aReader.ReadBits(tmp,16); HomeIndex=tmp&0xffff;
+    }
+    HomeTicket=HomeSequence=HomeBalance=0;
+    if (Status==HomeLumberBalance)
+    {
+        HomeTicket=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
+        HomeSequence=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
+        HomeBalance=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
     }
 }

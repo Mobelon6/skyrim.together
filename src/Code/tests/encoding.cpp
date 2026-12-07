@@ -37,6 +37,7 @@
 #include <Messages/NotifyDialogue.h>
 #include <Messages/RequestQuestUpdate.h>
 #include "../common/CityHouseBinding.h"
+#include "../common/LumberSync.h"
 #include <Messages/NotifyQuestUpdate.h>
 #include <Messages/RequestFollowerState.h>
 #include <Messages/NotifyFollowerState.h>
@@ -1131,6 +1132,45 @@ TEST_CASE("STM steward assignment preserves native alias identity","[encoding.st
     sent.Status=NotifyQuestUpdate::HomeStewardChanged;
     Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
+TEST_CASE("STM native lumber pool complements saved balances and applies actual changes","[encoding.stm.home]")
+{
+    using namespace LumberSync;
+    Pool p;p.SetMembers(2,1);
+    REQUIRE(p.Observe(1,7,30));REQUIRE_FALSE(p.Ready());
+    REQUIRE(p.Observe(2,8,50));REQUIRE(p.Ready());REQUIRE(p.BothKnown());REQUIRE(p.Balance==50);
+    REQUIRE(p.Change(1,7,1,Spend,12));REQUIRE(p.Balance==38);
+    REQUIRE(p.Change(1,7,1,Spend,12));REQUIRE(p.Balance==38);
+    REQUIRE_FALSE(p.Change(1,7,3,Add,1));REQUIRE_FALSE(p.Change(2,7,1,Add,20));
+    REQUIRE(p.Change(2,8,1,Add,20));REQUIRE(p.Balance==58);
+    REQUIRE(p.Observe(1,9,99));REQUIRE(p.Balance==58);
+    REQUIRE_FALSE(p.Change(1,7,2,Add,20));
+    REQUIRE(p.Change(1,9,1,Spend,100));REQUIRE(p.Balance==0);
+    REQUIRE(Target(30,5,-12)==23);REQUIRE(Target(4,0,-12)==0);
+    p.SetMembers(1,3);REQUIRE_FALSE(p.Balance);
+    REQUIRE(p.Observe(1,10,std::nullopt));REQUIRE(p.Observe(3,11,0));
+    REQUIRE(p.Ready());REQUIRE(p.Balance==0);REQUIRE_FALSE(p.BothKnown());
+    REQUIRE(p.Change(3,11,1,Add,20));
+    REQUIRE(p.Observe(1,10,40));REQUIRE(p.Balance==40);REQUIRE(p.BothKnown());
+}
+TEST_CASE("STM native lumber observation and balance wire","[encoding.stm.home]")
+{
+    RequestQuestUpdate report{},received{};
+    report.Id=GameId(3,LumberSync::Logs);report.Status=RequestQuestUpdate::HomeLumberReport;
+    report.Stage=LumberSync::Known;report.HomeTicket=9;report.HomeBalance=70000;
+    Buffer rb(256);Buffer::Writer rw(&rb);report.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==report);
+    RequestQuestUpdate change{},readChange{};
+    change.Id=report.Id;change.Status=RequestQuestUpdate::HomeLumberDelta;
+    change.Stage=LumberSync::Spend;change.HomeTicket=9;change.HomeSequence=4;change.HomeBalance=25;
+    Buffer cb(256);Buffer::Writer cw(&cb);change.SerializeRaw(cw);
+    Buffer::Reader cr(&cb);readChange.DeserializeRaw(cr);REQUIRE(readChange==change);
+    NotifyQuestUpdate notice{},read{};
+    notice.Id=report.Id;notice.Status=NotifyQuestUpdate::HomeLumberBalance;
+    notice.Stage=2;notice.HomeTicket=9;notice.HomeSequence=4;notice.HomeBalance=69975;
+    Buffer nb(256);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
 }
 
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")

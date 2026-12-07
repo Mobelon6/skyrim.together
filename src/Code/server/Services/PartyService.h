@@ -2,6 +2,7 @@
 
 #include <Events/PacketEvent.h>
 #include <chrono>
+#include <LumberSync.h>
 
 struct World;
 struct UpdateEvent;
@@ -47,6 +48,7 @@ struct PartyService
         };
         Vector<RewardStage> RewardStages{};
         uint32_t NextRewardToken{};
+        LumberSync::Pool Lumber{};
     };
 
     PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;

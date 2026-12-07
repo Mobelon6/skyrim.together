@@ -13,6 +13,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
+#include <LumberSync.h>
 #include <Games/Memory.h>
 #include <Games/Overrides.h>
 #include <ExtraData/ExtraContainerChanges.h>
@@ -39,7 +40,7 @@ TCompareVariables* RealCompareVariables = nullptr;
 namespace
 {
 thread_local NativeRewardContext s_rewardContext{};
-thread_local uint32_t s_cityCharge{};
+thread_local uint32_t s_cityCharge{},s_plotStarter{};
 thread_local NativeHomePurchase::ResidentPurchase s_residentCharge{};
 #ifdef TP_SKYRIM_1_6_1170
 TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFunctionBase,
@@ -951,12 +952,12 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     struct Restore
     {
         NativeRewardContext Previous;
-        uint32_t City;
+        uint32_t City,Starter;
         NativeHomePurchase::ResidentPurchase Resident;
-        ~Restore(){s_rewardContext=Previous;s_cityCharge=City;s_residentCharge=Resident;}
-    } restore{s_rewardContext,s_cityCharge,s_residentCharge};
+        ~Restore(){s_rewardContext=Previous;s_cityCharge=City;s_plotStarter=Starter;s_residentCharge=Resident;}
+    } restore{s_rewardContext,s_cityCharge,s_plotStarter,s_residentCharge};
     s_rewardContext={};
-    s_cityCharge=0;
+    s_cityCharge=s_plotStarter=0;
     s_residentCharge={};
     if (apThis==s_removeItemNative.load(std::memory_order_acquire))
     {
@@ -968,6 +969,17 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         auto* stack=*static_cast<RewardStack**>(stackArgument);
         auto* frame=stack?stack->Top:nullptr;
         auto* caller=frame?frame->Previous:nullptr;
+        // CityCharge matches the exact original player/BuyProperty/QF stack.
+        const auto plot=CityCharge(stackArgument);
+        if (RuntimePlot(plot))
+        {
+            const auto* arg=HomeFrameArg(frame,0);
+            const auto* count=HomeFrameArg(frame,1);
+            const auto id=NativeHomePurchase::LumberForm();
+            if (id&&arg&&count&&count->type==BSScript::Variable::kInteger&&count->data.i==20&&
+                HomeForm(vm,*arg,32)==TESForm::GetById(id))
+                s_plotStarter=plot;
+        }
         if (frame&&frame->Parent&&caller&&caller->Parent&&caller->Function)
         {
             auto* gameVM=GameVM::Get();
@@ -1001,6 +1013,25 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         if (piece.Piece.Plot) tokenScope.emplace();
         result=TiltedPhoques::ThisCall(s_nativeCall,apThis,stackArgument,logger,vm,flag);
     }
+    if (s_plotStarter&&result==BSScript::CallResult::kCompleted)
+    {
+        NativeHomePurchase::LumberChanged();
+        // Ownership/stage alone can precede the original starter grant.
+        NativeHomePurchase::PendingWaivers.fetch_and(~OperationBit(s_plotStarter),std::memory_order_acq_rel);
+    }
+    if (apThis==s_stewardSetValueNative.load(std::memory_order_acquire)&&stackArgument&&
+        result==BSScript::CallResult::kCompleted)
+    {
+        auto* stack=*static_cast<RewardStack**>(stackArgument);
+        auto* frame=stack?stack->Top:nullptr;
+        auto* caller=frame?frame->Previous:nullptr;
+        auto* mods=ModManager::Get();
+        auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+        if (frame&&caller&&frame->Parent==caller->Parent&&dlc&&dlc->IsLoaded()&&
+            HomeFrameIs(caller,"BYOHHouseBuildingScript","UpdateLogCount",0)&&
+            HomeForm(vm,caller->Self,kQuestType)==TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)))
+            NativeHomePurchase::LumberChanged();
+    }
     if (piece.Piece.Plot&&result==BSScript::CallResult::kCompleted)
     {
         auto* chest=Cast<TESObjectREFR>(TESForm::GetById(piece.Chest));
@@ -1028,6 +1059,84 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+
+uint32_t NativeHomePurchase::LumberForm() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (dlc&&dlc->IsLoaded()&&!dlc->IsLite())
+    {
+        const auto id=dlc->GetFormId(LumberSync::Logs);
+        auto* form=TESForm::GetById(id);
+        if (form&&static_cast<uint32_t>(form->formType)==32) return id;
+    }
+#endif
+    return 0;
+}
+std::optional<uint32_t> NativeHomePurchase::ReadLumber() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* player=PlayerCharacter::Get();
+    const auto id=LumberForm();
+    auto* item=id?Cast<TESBoundObject>(TESForm::GetById(id)):nullptr;
+    if (!World::Exists()||World::Get().IsLoadingSave()||!player||!player->GetParentCellEx()||
+        !player->GetNiNode()||!item||!player->GetContainer()) return {};
+    auto* changes=player->GetContainerChanges();
+    if (!changes||!changes->entries) return {}; // unknown, never assume zero
+    const auto count=static_cast<int64_t>(player->GetItemCountInInventory(item));
+    if (count>=0&&count<=LumberSync::Max) return static_cast<uint32_t>(count);
+#endif
+    return {};
+}
+bool NativeHomePurchase::ApplyLumber(uint32_t count) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (count>LumberSync::Max) return false;
+    const auto before=ReadLumber();
+    if (!before) return false;
+    if (*before==count) return true;
+    auto* player=PlayerCharacter::Get();
+    auto* item=Cast<TESBoundObject>(TESForm::GetById(LumberForm()));
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* master=dlc?Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster))):nullptr;
+    const auto h=HouseHandle(vm,master);
+    HomeBoundScript bound;
+    if (!item||!h||master->IsStopped()||
+        !vm->FindBoundObject(h,"BYOHHouseBuildingScript",bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=h||
+        HomePropertyForm(vm,bound,"BYOHMaterialLog",32)!=item) return false;
+    auto* storage=Memory::Allocate(sizeof(EmptyHomeArguments));
+    if (!storage) return false;
+    {
+        ScopedInventoryOverride scope;
+        if (count>*before) player->AddObjectToContainer(item,nullptr,static_cast<int32_t>(count-*before),nullptr);
+        else player->RemoveItem(item,static_cast<int32_t>(*before-count),ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+    }
+    const auto actual=ReadLumber();
+    BSFixedString script("BYOHHouseBuildingScript"),method("UpdateLogCount");
+    void* callback=nullptr;
+    const bool dispatched=vm->DispatchMethodCall2(h,script,method,::new(storage) EmptyHomeArguments,callback);
+    return dispatched&&actual&&*actual==count;
+#else
+    return false;
+#endif
+}
+bool NativeHomePurchase::SkipMirroredStarter(uint32_t item,int32_t count) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!s_plotStarter||count!=20||item!=LumberForm()||!ShareEnabled()||
+        !LumberSynchronized()||!World::Exists()||World::Get().IsLoadingSave()||
+        !World::Get().GetTransport().IsOnline()) return false;
+    const auto bit=OperationBit(s_plotStarter);
+    return bit&&(PendingWaivers.load(std::memory_order_acquire)&bit);
+#else
+    return false;
+#endif
+}
 
 bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
 {
@@ -1527,7 +1636,8 @@ bool NativeHomePurchase::Waive(uint32_t cellId) noexcept
 void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
-    if (World::Exists()&&!World::Get().IsLoadingSave())
+    // Plot waiver ends at the exact native starter call, not early stage readback.
+    if (!RuntimePlot(cellId)&&World::Exists()&&!World::Get().IsLoadingSave())
         NativeHomePurchase::PendingWaivers.fetch_and(~OperationBit(cellId),std::memory_order_acq_rel);
 #endif
 }

@@ -7,6 +7,7 @@
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
 #include <CityHouseBinding.h>
+#include <LumberSync.h>
 
 #include <Setting.h>
 namespace
@@ -27,7 +28,36 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeStewardChanged) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeLumberDelta) return;
+    if (message.Status==RequestQuestUpdate::HomeLumberReport||message.Status==RequestQuestUpdate::HomeLumberDelta)
+    {
+        if (pParty->Members.size()!=2||message.Id.BaseId!=LumberSync::Logs||message.Repeat||
+            message.Id.ModId==0xffffffffu||!message.HomeTicket||message.HomeBalance>LumberSync::Max) return;
+        auto& pool=pParty->Lumber;
+        pool.SetMembers(pParty->Members[0]->GetId(),pParty->Members[1]->GetId());
+        const auto sender=pPlayer->GetId();
+        if (message.Status==RequestQuestUpdate::HomeLumberReport)
+        {
+            if (message.HomeSequence||(message.Stage!=LumberSync::Known&&
+                (message.Stage!=LumberSync::Unknown||message.HomeBalance))) return;
+            if (!pool.Observe(sender,message.HomeTicket,message.Stage==LumberSync::Known?
+                std::optional<uint32_t>{message.HomeBalance}:std::nullopt)) return;
+        }
+        else if (!pool.Change(sender,message.HomeTicket,message.HomeSequence,message.Stage,message.HomeBalance)) return;
+        if (!pool.Ready()) return;
+        for (auto* peer:pParty->Members)
+        {
+            const auto* known=pool.Find(peer->GetId());
+            if (!known||!known->Ticket||!known->Count) continue;
+            NotifyQuestUpdate notice{};
+            notice.Id=message.Id;notice.Status=NotifyQuestUpdate::HomeLumberBalance;
+            notice.Stage=pool.BothKnown()?2:1;
+            notice.HomeTicket=known->Ticket;notice.HomeSequence=known->Sequence;
+            notice.HomeBalance=*pool.Balance;
+            peer->Send(notice);
+        }
+        return;
+    }
     if (message.Status==RequestQuestUpdate::HomeStewardChanged)
     {
         if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||message.HomeIndex||

@@ -22,6 +22,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
+#include <LumberSync.h>
 #include <Components/BGSKeywordForm.h>
 #include <Forms/BGSKeyword.h>
 #include <Forms/TESBoundObject.h>
@@ -464,6 +465,18 @@ struct PendingStewardAlias {NativeHomePurchase::StewardChange Change;StageClock:
 std::map<uint32_t,PendingStewardAlias> s_observedAliases,s_incomingAliases;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
+std::atomic_bool s_lumberDirty{true},s_lumberSynchronized{};
+struct LumberNotice {uint32_t Balance{},Sequence{};bool BothKnown{};};
+struct LocalLumber
+{
+    uint32_t Ticket{},Sequence{};
+    bool Reported{},Known{},HaveBalance{};
+    std::optional<uint32_t> LastNative;
+    int64_t Pending{},InFlight{};
+    std::optional<LumberNotice> Notice;
+};
+LocalLumber s_lumber;
+uint32_t s_nextLumberTicket{};
 
 void ClearNativeStages()
 {
@@ -474,6 +487,11 @@ void ClearNativeStages()
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
     s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
     s_observedAliases.clear();s_incomingAliases.clear();
+    s_lumberSynchronized.store(false,std::memory_order_release);
+    s_lumberDirty.store(true,std::memory_order_release);
+    s_lumber={};
+    if (!++s_nextLumberTicket) ++s_nextLumberTicket;
+    s_lumber.Ticket=s_nextLumberTicket;
 }
 bool RefreshNativeStages(World& world)
 {
@@ -497,6 +515,68 @@ bool RefreshNativeStages(World& world)
     const bool valid=own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
     s_homeEnabled.store(valid,std::memory_order_release);
     return valid;
+}
+// Observe one native item only on native mutations, UpdateLogCount,
+// first readiness or an incoming balance. No world scan or ledger.
+void PumpLumber(World& world)
+{
+    auto& local=s_lumber;
+    if (!local.Ticket) return;
+    const auto form=NativeHomePurchase::LumberForm();
+    if (!form) return;
+    GameId id{};
+    if (!world.GetModSystem().GetServerModId(form,id)||!id) return;
+    const bool dirty=s_lumberDirty.exchange(false,std::memory_order_acq_rel);
+    std::optional<uint32_t> current;
+    if (dirty||!local.Known||local.Notice)
+        current=NativeHomePurchase::ReadLumber();
+    if (!local.Reported||(!local.Known&&current))
+    {
+        RequestQuestUpdate packet{};
+        packet.Id=id;packet.Status=RequestQuestUpdate::HomeLumberReport;
+        packet.HomeTicket=local.Ticket;
+        packet.Stage=current?LumberSync::Known:LumberSync::Unknown;
+        packet.HomeBalance=current.value_or(0);
+        if (!world.GetTransport().Send(packet))
+        {s_lumberDirty.store(true,std::memory_order_release);return;}
+        local.Reported=true;
+        local.Known=current.has_value();
+        local.LastNative=current;
+    }
+    else if (current&&local.LastNative)
+    {
+        local.Pending+=int64_t(*current)-*local.LastNative;
+        local.LastNative=current;
+    }
+    else if (dirty&&!current)
+        s_lumberDirty.store(true,std::memory_order_release);
+    if (local.Notice&&local.Known&&current)
+    {
+        const auto notice=*local.Notice;
+        local.Notice.reset();
+        if (notice.Sequence==local.Sequence) local.InFlight=0;
+        const auto target=LumberSync::Target(notice.Balance,local.Pending,local.InFlight);
+        const bool applied=*current==target||NativeHomePurchase::ApplyLumber(target);
+        // Do not publish a failed/partial network adjustment as acquisition.
+        local.LastNative=NativeHomePurchase::ReadLumber();
+        local.HaveBalance=applied&&local.LastNative.has_value();
+        s_lumberSynchronized.store(local.HaveBalance&&notice.BothKnown,std::memory_order_release);
+        if (!local.HaveBalance)
+            Utils::ShowHudMessage("Не удалось подтвердить общий остаток пиломатериалов; местный остаток сохранён.");
+    }
+    if (!local.HaveBalance||!local.Known||local.InFlight||!local.Pending||local.Sequence==UINT32_MAX) return;
+    const auto delta=std::clamp(local.Pending,-LumberSync::Max,LumberSync::Max);
+    RequestQuestUpdate packet{};
+    packet.Id=id;packet.Status=RequestQuestUpdate::HomeLumberDelta;
+    packet.HomeTicket=local.Ticket;packet.HomeSequence=local.Sequence+1;
+    packet.Stage=delta>0?LumberSync::Add:LumberSync::Spend;
+    packet.HomeBalance=static_cast<uint32_t>(delta>0?delta:-delta);
+    if (world.GetTransport().Send(packet))
+    {
+        local.Sequence=packet.HomeSequence;
+        local.InFlight=delta;
+        local.Pending-=delta;
+    }
 }
 void PumpCityPurchases(World& world)
 {
@@ -729,6 +809,10 @@ void PumpCityPurchases(World& world)
     }
 }
 }
+void NativeHomePurchase::LumberChanged() noexcept
+{s_lumberDirty.store(true,std::memory_order_release);}
+bool NativeHomePurchase::LumberSynchronized() noexcept
+{return s_lumberSynchronized.load(std::memory_order_acquire);}
 void NativeHomePurchase::ObservedStewardChange(const StewardChange& e) noexcept
 {
     if (!e.Plot||!e.Actor||!ShareEnabled()||!World::Exists()) return;
@@ -906,6 +990,7 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
     if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
     if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
         m_heldStages.clear();
+    PumpLumber(m_world);
     PumpCityPurchases(m_world);
     if (m_heldStages.empty())
         return;
@@ -1424,6 +1509,15 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeLumberBalance)
+    {
+        if (RefreshNativeStages(m_world)&&s_lumber.Reported&&s_lumber.Known&&
+            aUpdate.HomeTicket==s_lumber.Ticket&&aUpdate.HomeSequence<=s_lumber.Sequence&&
+            aUpdate.HomeBalance<=LumberSync::Max&&(aUpdate.Stage==1||aUpdate.Stage==2)&&
+            m_world.GetModSystem().GetGameId(aUpdate.Id)==NativeHomePurchase::LumberForm())
+            s_lumber.Notice=LumberNotice{aUpdate.HomeBalance,aUpdate.HomeSequence,aUpdate.Stage==2};
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeStewardChanged)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&

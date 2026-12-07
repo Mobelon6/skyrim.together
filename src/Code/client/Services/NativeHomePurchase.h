@@ -8,6 +8,13 @@ struct TESObjectREFR;
 namespace NativeHomePurchase
 {
 bool IsConstructionStation(const TESObjectREFR*) noexcept;
+// The original BYOHMaterialLog inventory item is the persisted balance.
+uint32_t LumberForm() noexcept;
+std::optional<uint32_t> ReadLumber() noexcept;
+bool ApplyLumber(uint32_t count) noexcept;
+void LumberChanged() noexcept;
+bool LumberSynchronized() noexcept;
+bool SkipMirroredStarter(uint32_t item,int32_t count) noexcept;
 // Actual loaded-world state, NOT the runner's network task generation:
 // a disconnect invalidates queued network work while an accepted Papyrus
 // fragment can continue in the same ESS. Clear only on a real world load.

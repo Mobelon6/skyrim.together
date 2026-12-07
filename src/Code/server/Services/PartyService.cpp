@@ -394,6 +394,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         party.NativeQuestRuns.clear();
         party.RewardStages.clear();
         party.QuestStages.clear();
+        party.Lumber={};
 
         if (members.empty())
         {
