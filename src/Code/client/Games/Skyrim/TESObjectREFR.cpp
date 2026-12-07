@@ -4,6 +4,7 @@
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/NativePersonalStorage.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
 #include <TiltedOnlinePCH.h>
@@ -1043,6 +1044,8 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         World::Get().ctx().at<ObjectService>().TryBeginWorkbench(apThis,aUnk1,aDefaultProcessing!=0))
         return false;
 
+    if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
+        !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
     if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
         !apObjectToGet && aCount==1 && NativeTrade::TryActivate(apThis)) return true;
 

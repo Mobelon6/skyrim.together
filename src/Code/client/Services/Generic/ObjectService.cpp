@@ -1,5 +1,6 @@
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/PapyrusService.h>
 #include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestOriginal.h>
@@ -127,6 +128,41 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     default:
         return true;
     }
+}
+
+// Initial positively identified residence case. Faction/quest/inn
+// rights will use their native evidence rather than treating every
+// faction-owned or merely non-hostile container as private.
+bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
+{
+    auto* player=PlayerCharacter::Get();
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    if (m_world.IsLoadingSave()||!player||!cell||!cell->IsAttached()||
+        cell!=player->GetParentCellEx()||!(cell->cellFlags&1)||
+        !ref->baseForm||ref->baseForm->formType!=FormType::Container||
+        ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()||ref->IsStillLoading()||
+        !ref->GetNiNode()||!ShouldSyncObject(ref,GetPlayerStashContainers())||
+        (ref->GetExtraDataList()&&ref->GetExtraDataList()->HasQuestObjectAlias())) return false;
+    if (auto* lock=ref->GetLock();lock&&lock->IsLocked()) return false;
+    auto* manager=ModManager::Get();
+    if (!manager) return false;
+    for (const auto* faction:manager->factions)
+        if (faction&&faction->merchantContainer==ref) return false;
+    auto* vm=GameVM::Get();
+    if (!vm||vm->inactive||!vm->virtualMachine) return false;
+    auto& papyrus=m_world.ctx().at<PapyrusService>();
+    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
+    const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
+    const auto* cellActorOwner=papyrus.Get("Cell","GetActorOwner");
+    const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
+    if (!actorOwner||!factionOwner||!cellActorOwner||!cellFactionOwner) return false;
+    const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(ref);
+    if (PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(ref)) return false;
+    if (owner&&owner!=player->baseForm) return false;
+    // Explicit player-owned interior, not an arbitrary player-owned item
+    // in someone else's house. Missing ownership never proves residence.
+    return !PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell)&&
+        PapyrusFunction<TESForm*,TESObjectCELL>(cellActorOwner)(cell)==player->baseForm;
 }
 
 void ObjectService::ResetWorldTracking() noexcept
@@ -642,7 +678,7 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
     if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(formId));
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary() ||
-        NativeHomePurchase::IsConstructionHoldingContainer(ref)) return;
+        NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref)) return;
     const auto seen=m_observedGenerations.find(formId);
     GameId id{};
     if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
@@ -731,7 +767,7 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
     if (reset!=m_nativeResets.end()) return;
     const auto seen=m_observedGenerations.find(form);
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
-    if (NativeHomePurchase::IsConstructionHoldingContainer(ref))
+    if (NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref))
     {
         m_pendingInventories.erase(id);
         m_snapshotRequests.erase(id);
@@ -761,7 +797,7 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         const auto form=m_world.GetModSystem().GetGameId(data.Id);
         if (!form) continue;
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
-        if (NativeHomePurchase::IsConstructionHoldingContainer(ref))
+        if (NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref))
         {
             m_pendingInventories.erase(data.Id);
             m_observedGenerations.erase(form);
@@ -838,7 +874,8 @@ entt::entity ObjectService::CreateObjectEntity(uint32_t formId,uint32_t serverId
 
 void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 {
-    if (!acEvent.pObject||!acEvent.pObject->baseForm||!acEvent.pActivator) return;
+    if (!acEvent.pObject||!acEvent.pObject->baseForm||!acEvent.pActivator||
+        NativeTrade::IsServiceContainer(acEvent.pObject)) return;
     if (acEvent.ActivateFlag)
     {
         acEvent.pObject->Activate(acEvent.pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
@@ -918,7 +955,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         return;
     }
 
-    if (!pObject->baseForm) return;
+    if (!pObject->baseForm||NativeTrade::IsServiceContainer(pObject)) return;
     const bool protectedOriginal=!pObject->IsTemporary()&&
         IsInventoryPickupFormType(static_cast<uint8_t>(pObject->baseForm->formType))&&
         pObject->GetExtraDataList()&&pObject->GetExtraDataList()->HasQuestObjectAlias();

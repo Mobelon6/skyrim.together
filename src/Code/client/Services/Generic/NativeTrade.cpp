@@ -1,5 +1,8 @@
 #include <TiltedOnlinePCH.h>
 #include <Services/NativeTrade.h>
+#include <Services/NativePersonalStorage.h>
+#include <Services/ObjectService.h>
+#include <Forms/BGSListForm.h>
 #include <World.h>
 #include <Services/PapyrusService.h>
 #include <Services/TransportService.h>
@@ -35,6 +38,7 @@ namespace
 {
 constexpr uint32_t DisplayRef=0x812,DisplayBase=0x810;
 constexpr uint32_t EscrowRef=0x837,EscrowBase=0x836;
+constexpr uint32_t PersonalRef=0x839,PersonalBase=0x838,PersonalBindings=0x83a;
 constexpr uint32_t ServiceCell=0x811;
 bool recoverIdle=true; // only rearmed by the actual world/session boundary
 Mod* ServiceMod() noexcept
@@ -75,10 +79,11 @@ bool IsServiceContainer(const TESObjectREFR* ref) noexcept
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container) return false;
     // Most reference hooks never need to look up our plugin.
     const auto low=ref->formID&0xfffu;
-    if (low!=DisplayRef && low!=EscrowRef) return false;
+    if (low!=DisplayRef && low!=EscrowRef && low!=PersonalRef) return false;
     auto* mod=ServiceMod();
     return mod && (ref->formID==mod->GetFormId(DisplayRef) ||
-                   ref->formID==mod->GetFormId(EscrowRef));
+                   ref->formID==mod->GetFormId(EscrowRef) ||
+                   ref->formID==mod->GetFormId(PersonalRef));
 }
 
 ReturnResult ReturnEscrow(World& world) noexcept
@@ -776,5 +781,88 @@ void Update(World& world) noexcept
         }
     }
     RecoverIdleEscrow(world);
+}
+}
+
+// Reuse the already packaged native service-cell resolver and inspected
+// ContainerMenu ABI, without sharing any trade session or projection state.
+namespace NativePersonalStorage
+{
+namespace
+{
+uint32_t menuPoint{}; // transient UI origin only, never persisted
+BGSListForm* Bindings() noexcept
+{
+    auto* mod=NativeTrade::ServiceMod();
+    auto* form=mod?TESForm::GetById(mod->GetFormId(NativeTrade::PersonalBindings)):nullptr;
+    return form&&static_cast<uint32_t>(form->formType)==0x5B?
+        static_cast<BGSListForm*>(form):nullptr;
+}
+bool Ready() noexcept
+{
+    auto* vm=GameVM::Get();
+    return NativeTrade::SupportedRuntime()&&World::Exists()&&World::Get().IsGameThread()&&
+        !World::Get().IsLoadingSave()&&!World::Get().GetTransport().AtTitle()&&
+        vm&&!vm->inactive&&vm->virtualMachine;
+}
+}
+TESObjectREFR* Storage() noexcept
+{
+    return NativeTrade::Resolve(NativeTrade::PersonalRef,NativeTrade::PersonalBase);
+}
+std::optional<bool> Assigned(TESObjectREFR* point) noexcept
+{
+    if (!Ready()||!point||point->IsTemporary()||point->IsDeleted()||
+        !point->baseForm||point->baseForm->formType!=FormType::Container||
+        NativeTrade::IsServiceContainer(point)) return {};
+    auto* list=Bindings();
+    const auto* has=World::Get().ctx().at<PapyrusService>().Get("FormList","HasForm");
+    if (!list||!has) return {};
+    return PapyrusFunction<bool,BGSListForm,TESForm*>(has)(list,point);
+}
+bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
+{
+    const auto before=Assigned(point);
+    if (!before) return false;
+    if (*before==assigned) return true;
+    if (assigned&&(!Storage()||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point))) return false;
+    auto* list=Bindings();
+    const auto* change=World::Get().ctx().at<PapyrusService>().Get("FormList",assigned?"AddForm":"RemoveAddedForm");
+    if (!list||!change) return false;
+    // Only the native FormList changes. No inventory operation is issued
+    // on either the visible common chest or the persistent personal stock.
+    PapyrusFunction<void,BGSListForm,TESForm*>(change)(list,point);
+    return Assigned(point)==std::optional<bool>{assigned};
+}
+bool TryActivate(TESObjectREFR* point) noexcept
+{
+    if (Assigned(point)!=std::optional<bool>{true}) return false;
+    // Lost native residence rights / a locked point never grants access.
+    if (!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return false;
+    auto* storage=Storage();
+    auto* open=NativeTrade::Address<void(const TESObjectREFR*,int32_t)>(51140);
+    if (!storage||!NativeTrade::ReadyPlayer()||!open||
+        !NativeTrade::Address<uint32_t>(405962)||!storage->GetHandle().handle.iBits)
+    {
+        Utils::ShowHudMessage("Личное хранилище недоступно; содержимое сохранено.");
+        return true;
+    }
+    menuPoint=point->formID;
+    open(storage,0);
+    return true;
+}
+TESObjectREFR* MenuPoint() noexcept
+{
+    if (!Ready()) return nullptr;
+    auto* ui=UI::Get();
+    auto* handle=NativeTrade::Address<uint32_t>(405962);
+    auto* storage=Storage();
+    if (!ui||!handle||!*handle||!storage||!ui->GetMenuOpen(BSFixedString("ContainerMenu"))||
+        TESObjectREFR::GetByHandle(*handle)!=storage)
+    {
+        menuPoint=0;return nullptr;
+    }
+    auto* point=menuPoint?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):nullptr;
+    return Assigned(point)==std::optional<bool>{true}?point:nullptr;
 }
 }
