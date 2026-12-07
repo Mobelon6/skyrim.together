@@ -115,143 +115,219 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    m_observedGenerations.clear();
+    m_nativeResets.clear();
+    m_pendingInventories.clear();
     const auto view=m_world.view<ObjectComponent>();
     Vector<entt::entity> objects(view.begin(),view.end());
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
 }
 
-void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
+namespace
 {
-    if (!m_transport.IsConnected())
-        return;
+bool IsReadyContainer(TESObjectREFR* ref) noexcept
+{
+    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container ||
+        ref->IsTemporary() || ref->IsDeleted() || ref->IsStillLoading()) return false;
+    auto* cell=ref->GetParentCellEx();
+    return cell && cell->IsAttached();
+}
+bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory) noexcept
+{
+    if (!IsReadyContainer(ref)) return false;
+    auto* changes=ref->GetContainerChanges();
+    if (!changes || !changes->entries) return false; // unknown, not an empty inventory
+    inventory=ref->GetInventory();
+    return true;
+}
+}
 
-    PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    TESObjectCELL* pCell = pPlayer->parentCell;
-
-    // Player homes should not be synced, so that chest contents,
-    // which are often used as storage, are never accidentally wiped.
-    if (!World::Get().GetServerSettings().SyncPlayerHomes && IsPlayerHome(pCell))
-        return;
-
-    GameId cellId{};
-    if (!m_world.GetModSystem().GetServerModId(pCell->formID, cellId))
+bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
+{
+    if (!ref || !ref->baseForm) return false;
+    auto* cell=ref->GetParentCellEx();
+    if (!cell) return false;
+    auto& mods=m_world.GetModSystem();
+    if (!mods.GetServerModId(ref->formID,data.Id) || !mods.GetServerModId(cell->formID,data.CellId)) return false;
+    if (auto* space=ref->GetWorldSpace();space && !mods.GetServerModId(space->formID,data.WorldSpaceId)) return false;
+    data.CurrentCoords=GridCellCoords::CalculateGridCellCoords(ref->position.x,ref->position.y);
+    if (auto* lock=ref->GetLock())
     {
-        spdlog::error("Server cell id not found for cell form id {:X}", pCell->formID);
-        return;
+        data.CurrentLockData.IsLocked=lock->IsLocked();
+        data.CurrentLockData.LockLevel=lock->lockLevel;
     }
-
-    GameId worldSpaceId{};
-    if (TESWorldSpace* pWorldSpace = pPlayer->GetWorldSpace())
+    if (ref->baseForm->formType==FormType::Container)
     {
-        if (!m_world.GetModSystem().GetServerModId(pWorldSpace->formID, worldSpaceId))
+        if (ref->IsTemporary()) return false; // no canonical cross-client identity
+        data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory);
+        if (const auto seen=m_observedGenerations.find(ref->formID);seen!=m_observedGenerations.end())
+            data.InventoryGeneration=seen->second;
+        if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end() &&
+            !reset->second.Sent && data.HasInventory)
         {
-            spdlog::error("Server world space id not found for world space form id {:X}", pWorldSpace->formID);
-            return;
+            data.NativeReset=true;
+            data.InventoryGeneration=reset->second.Generation;
         }
     }
+    return true;
+}
 
-    Vector<FormType> formTypes = {FormType::Container, FormType::Door};
-    // Door seemed to be at the wrong form id (29, now 32), verify this.
-    Vector<TESObjectREFR*> objects = pCell->GetRefsByFormTypes(formTypes);
+void ObjectService::SendAssignment(AssignObjectsRequest& request) noexcept
+{
+    if (request.Objects.empty() || !m_transport.Send(request)) return;
+    for (const auto& data:request.Objects)
+        if (data.NativeReset)
+        {
+            const auto form=m_world.GetModSystem().GetGameId(data.Id);
+            if (auto it=m_nativeResets.find(form);it!=m_nativeResets.end() &&
+                it->second.Generation==data.InventoryGeneration) it->second.Sent=true;
+        }
+}
 
+void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
+{
+    if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(formId));
+    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary()) return;
+    const auto seen=m_observedGenerations.find(formId);
+    if (seen!=m_observedGenerations.end())
+        m_nativeResets.try_emplace(formId,NativeReset{seen->second,false});
+}
+
+void ObjectService::FlushNativeResets() noexcept
+{
+    if (m_nativeResets.empty() || !m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    if (!cell || (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell))) return;
+    const auto stashes=GetPlayerStashContainers();
     AssignObjectsRequest request{};
-
-    const Set<const TESObjectREFR*> playerStashContainers = GetPlayerStashContainers();
-
-    for (TESObjectREFR* pObject : objects)
+    for (const auto& [form,reset]:m_nativeResets)
     {
-        if (!ShouldSyncObject(pObject, playerStashContainers))
-        {
-            spdlog::warn("Excluding sync for {:X}", pObject->formID);
-            continue;
-        }
-
-        ObjectData objectData{};
-        objectData.CellId = cellId;
-        objectData.WorldSpaceId = worldSpaceId;
-        objectData.CurrentCoords = GridCellCoords::CalculateGridCellCoords(pObject->position.x, pObject->position.y);
-
-        if (!m_world.GetModSystem().GetServerModId(pObject->formID, objectData.Id))
-        {
-            spdlog::error("Server form id not found for object with form id {:X}", pObject->formID);
-            continue;
-        }
-
-        if (Lock* pLock = pObject->GetLock())
-        {
-            objectData.CurrentLockData.IsLocked = pLock->IsLocked();
-            objectData.CurrentLockData.LockLevel = pLock->lockLevel;
-        }
-
-        if (pObject->baseForm->formType == FormType::Container)
-            objectData.CurrentInventory = pObject->GetInventory();
-
-        request.Objects.push_back(objectData);
+        if (reset.Sent) continue;
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+        ObjectData data{};
+        if (!ref || ref->GetParentCellEx()!=cell || !ShouldSyncObject(ref,stashes) ||
+            !MakeObjectData(ref,data) || !data.NativeReset) continue;
+        request.Objects.push_back(std::move(data));
     }
-
-    m_transport.Send(request);
+    SendAssignment(request);
 }
 
-void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessage) noexcept
+void ObjectService::OnCellChange(const CellChangeEvent&) noexcept
 {
-    for (const ObjectData& objectData : acMessage.Objects)
+    if (!m_transport.IsConnected() || m_world.IsLoadingSave()) return;
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    if (!cell || (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell))) return;
+    Vector<FormType> types={FormType::Container,FormType::Door};
+    const auto stashes=GetPlayerStashContainers();
+    AssignObjectsRequest request{};
+    for (auto* ref:cell->GetRefsByFormTypes(types))
     {
-        const uint32_t cObjectId = World::Get().GetModSystem().GetGameId(objectData.Id);
-        TESObjectREFR* pObject = Cast<TESObjectREFR>(TESForm::GetById(cObjectId));
-        if (!pObject)
+        if (!ShouldSyncObject(ref,stashes)) continue;
+        ObjectData data{};
+        if (MakeObjectData(ref,data)) request.Objects.push_back(std::move(data));
+    }
+    SendAssignment(request);
+}
+
+bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept
+{
+    if (!data.HasInventory || !data.InventoryGeneration || !IsReadyContainer(ref) ||
+        !ShouldSyncObject(ref,GetPlayerStashContainers())) return false;
+    auto& mods=m_world.GetModSystem();
+    auto* cell=ref->GetParentCellEx();
+    if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell)) return false;
+    if (mods.GetGameId(data.CellId)!=cell->formID) return false;
+    // Do not turn an incomplete snapshot into a destructive native clear.
+    for (const auto& entry:data.CurrentInventory.Entries)
+        if (entry.Count<=0 || !entry.BaseId || !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
+    Inventory current{};
+    if (!ReadContainerInventory(ref,current)) return false;
+    if (!std::is_permutation(current.Entries.begin(),current.Entries.end(),
+                            data.CurrentInventory.Entries.begin(),data.CurrentInventory.Entries.end()))
+    {
+        if (current.ContainsQuestItems())
+            ref->SetInventoryRetainingQuestItems(current,data.CurrentInventory);
+        else ref->SetInventory(data.CurrentInventory);
+    }
+    m_observedGenerations.insert_or_assign(ref->formID,data.InventoryGeneration);
+    return true;
+}
+
+void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message) noexcept
+{
+    if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    for (const auto& data:message.Objects)
+    {
+        const auto form=m_world.GetModSystem().GetGameId(data.Id);
+        if (!form) continue;
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+        const auto seen=m_observedGenerations.find(form);
+        if (data.HasInventory && seen!=m_observedGenerations.end() &&
+            data.InventoryGeneration<seen->second) continue;
+        if (data.InventoryOnly)
         {
-            spdlog::error("Object not found for form id {:X}", objectData.Id);
+            if (seen!=m_observedGenerations.end() && !m_nativeResets.contains(form) &&
+                ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
+            else m_pendingInventories.insert_or_assign(data.Id,data);
             continue;
         }
-
-        CreateObjectEntity(pObject->formID, objectData.ServerId);
-
-        if (objectData.IsSenderFirst)
-            continue;
-
-        if (objectData.CurrentLockData != LockData{})
+        if (ref) CreateObjectEntity(form,data.ServerId);
+        if (auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Sent)
         {
-            Lock* pLock = pObject->GetLock();
-
-            if (!pLock)
+            const bool rejected=data.InventoryGeneration<=reset->second.Generation;
+            m_nativeResets.erase(reset);
+            if (rejected && data.HasInventory)
             {
-                pLock = pObject->CreateLock();
-                if (!pLock)
-                    continue;
+                m_observedGenerations.erase(form);
+                m_pendingInventories.insert_or_assign(data.Id,data);
+                spdlog::warn("STM container {:X}: native reset conflicts with current shared cycle",form);
+                continue; // preserve local native state on an ambiguous reset
             }
-
-            pLock->lockLevel = objectData.CurrentLockData.LockLevel;
-            pLock->SetLock(objectData.CurrentLockData.IsLocked);
-            pObject->LockChange();
         }
-
-        if (pObject->baseForm->formType == FormType::Container)
+        if (data.IsSenderFirst)
         {
-            Inventory currentInventory = pObject->GetInventory();
-
-            if (currentInventory.ContainsQuestItems())
-                pObject->SetInventoryRetainingQuestItems(currentInventory, objectData.CurrentInventory);
-            else
-                pObject->SetInventory(objectData.CurrentInventory);
+            if (data.HasInventory)
+            {
+                m_observedGenerations.insert_or_assign(form,data.InventoryGeneration);
+                m_pendingInventories.erase(data.Id);
+            }
+            continue;
+        }
+        if (ref && data.CurrentLockData!=LockData{})
+        {
+            auto* lock=ref->GetLock();
+            if (!lock) lock=ref->CreateLock();
+            if (lock)
+            {
+                lock->lockLevel=data.CurrentLockData.LockLevel;
+                lock->SetLock(data.CurrentLockData.IsLocked);
+                ref->LockChange();
+            }
+        }
+        if (data.HasInventory)
+        {
+            if (ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
+            else m_pendingInventories.insert_or_assign(data.Id,data);
         }
     }
 }
 
-entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const uint32_t acServerId) noexcept
+entt::entity ObjectService::CreateObjectEntity(uint32_t formId,uint32_t serverId) noexcept
 {
-    const auto view = m_world.view<FormIdComponent, ObjectComponent>();
-
-    auto it = std::find_if(view.begin(), view.end(), [acServerId, view](entt::entity entity) { return view.get<ObjectComponent>(entity).Id == acServerId; });
-
-    if (it != view.end())
-        return *it;
-
-    entt::entity entity = m_world.create();
-    spdlog::info("Created object entity, server id: {:X}, form id {:X}", acServerId, acFormId);
-
-    m_world.emplace<FormIdComponent>(entity, acFormId);
-    m_world.emplace<ObjectComponent>(entity, acServerId);
-
+    auto view=m_world.view<FormIdComponent,ObjectComponent>();
+    // A placed object receives a new ECS ID when its cell is reopened.
+    for (auto entity:view)
+        if (view.get<FormIdComponent>(entity).Id==formId)
+        {
+            view.get<ObjectComponent>(entity).Id=serverId;
+            return entity;
+        }
+    const auto entity=m_world.create();
+    m_world.emplace<FormIdComponent>(entity,formId);
+    m_world.emplace<ObjectComponent>(entity,serverId);
     return entity;
 }
 

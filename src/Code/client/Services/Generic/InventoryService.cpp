@@ -229,9 +229,12 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     }
 
     TESObjectREFR* pObject = Utils::GetByServerId<TESObjectREFR>(acMessage.ServerId);
-    if (!pObject)
-        return;
-
+    if (!pObject || !pObject->baseForm || pObject->IsDeleted()) return;
+    if (pObject->baseForm->formType==FormType::Container)
+    {
+        auto* cell=pObject->GetParentCellEx();
+        if (!cell || !cell->IsAttached() || pObject->IsStillLoading()) return;
+    }
     ScopedInventoryOverride _;
     pObject->AddOrRemoveItem(acMessage.Item);
 }

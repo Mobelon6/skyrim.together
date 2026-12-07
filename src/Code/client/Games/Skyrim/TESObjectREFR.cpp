@@ -720,10 +720,12 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
 
     Inventory extraInventory{};
 
-    auto pExtraContChangesEntries = GetContainerChanges()->entries;
+    const auto* changes = GetContainerChanges();
+    if (!changes || !changes->entries) return inventory;
+    auto pExtraContChangesEntries = changes->entries;
     for (auto pGameEntry : *pExtraContChangesEntries)
     {
-        if (!pGameEntry)
+        if (!pGameEntry || !pGameEntry->form)
             continue;
 
         if (!aFilter(*pGameEntry->form))
@@ -733,6 +735,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
         modSystem.GetServerModId(pGameEntry->form->formID, entry.BaseId);
         entry.Count = pGameEntry->count;
 
+        if (pGameEntry->dataList)
         for (ExtraDataList* pExtraDataList : *pGameEntry->dataList)
         {
             if (!pExtraDataList)

@@ -3,6 +3,7 @@
 #include <Components.h>
 #include <World.h>
 #include <GameServer.h>
+#include <Services/ObjectService.h>
 
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
@@ -175,8 +176,13 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
     inventoryComponent.Content.AddOrRemoveEntry(message.Item);
 
+    const auto* container=m_world.try_get<ObjectComponent>(*it);
+    const bool sharedContainer=container&&container->InventoryGeneration;
     if (!message.UpdateClients && !isRemoteNpcInteraction)
+    {
+        if (sharedContainer) m_world.ctx().at<ObjectService>().PublishInventory(*it,acMessage.pPlayer,true);
         return;
+    }
 
     NotifyInventoryChanges notify;
     notify.ServerId = message.ServerId;
@@ -189,6 +195,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+    if (sharedContainer) m_world.ctx().at<ObjectService>().PublishInventory(cOrigin,acMessage.pPlayer);
 }
 
 void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySnapshot>& acMessage) noexcept

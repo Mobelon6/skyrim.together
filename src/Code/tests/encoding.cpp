@@ -16,6 +16,8 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/RequestInventoryChanges.h>
+#include <Messages/AssignObjectsResponse.h>
+#include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include "../common/PeerHudLayout.h"
@@ -1081,4 +1083,25 @@ TEST_CASE("STM custom enchantment matching uses resolved effects not temporary F
     b.EnchantData.IsWeapon=true;b.EnchantData.Effects.clear();
     REQUIRE_FALSE(a.CanBeMerged(b));
     REQUIRE_FALSE(b.CanBeMerged(b));
+}
+
+TEST_CASE("STM container snapshot distinguishes unknown and known empty in a native cycle","[encoding.stm.world]")
+{
+    AssignObjectsResponse sent{},read{};
+    ObjectData known{},unknown{};
+    known.Id=GameId(1,0x100);known.CellId=GameId(1,0x200);
+    known.HasInventory=true;known.InventoryGeneration=4;known.InventoryOnly=true;
+    unknown.Id=GameId(1,0x101);unknown.CellId=known.CellId;
+    sent.Objects.push_back(known);sent.Objects.push_back(unknown);
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read==sent);REQUIRE(read.Objects[0].HasInventory);
+    REQUIRE(read.Objects[0].CurrentInventory.Entries.empty());
+    REQUIRE_FALSE(read.Objects[1].HasInventory);
+    AssignObjectsRequest reset{},decoded{};
+    known.InventoryOnly=false;known.NativeReset=true;reset.Objects.push_back(known);
+    Buffer b2(1024);Buffer::Writer w2(&b2);reset.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);
+    REQUIRE(decoded==reset);REQUIRE(decoded.Objects[0].NativeReset);
+    REQUIRE(decoded.Objects[0].InventoryGeneration==4);
 }

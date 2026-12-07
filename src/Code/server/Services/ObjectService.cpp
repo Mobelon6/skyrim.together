@@ -6,6 +6,8 @@
 #include <Components.h>
 
 #include <Events/PlayerLeaveCellEvent.h>
+#include <Events/PlayerLeaveEvent.h>
+#include <limits>
 
 #include <Messages/ActivateRequest.h>
 #include <Messages/NotifyActivate.h>
@@ -19,6 +21,7 @@
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
+    m_leaveConnection = aDispatcher.sink<PlayerLeaveEvent>().connect<&ObjectService::OnPlayerLeave>(this);
     m_leaveCellConnection = aDispatcher.sink<PlayerLeaveCellEvent>().connect<&ObjectService::OnPlayerLeaveCellEvent>(this);
     m_assignObjectConnection = aDispatcher.sink<PacketEvent<AssignObjectsRequest>>().connect<&ObjectService::OnAssignObjectsRequest>(this);
     m_activateConnection = aDispatcher.sink<PacketEvent<ActivateRequest>>().connect<&ObjectService::OnActivate>(this);
@@ -52,70 +55,120 @@ void ObjectService::OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) 
 
     for (auto& entity : toDestroy)
     {
+        auto snapshot=Snapshot(entity);
+        if (snapshot.HasInventory && snapshot.Id.ModId!=0xffffffffu)
+            m_retiredInventories.insert_or_assign(snapshot.Id,std::move(snapshot));
         m_world.destroy(entity);
     }
 }
 
-// NOTE: this whole system kinda relies on all objects in a cell being static.
-// This is fine for containers and doors, but if this system is expanded, think of temporaries.
+void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
+{
+    for (auto* peer:m_world.GetPlayerManager())
+        if (peer && peer!=event.pPlayer) return;
+    m_retiredInventories.clear();
+    auto view=m_world.view<ObjectComponent>();
+    Vector<entt::entity> objects(view.begin(),view.end());
+    for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
+}
+
+ObjectData ObjectService::Snapshot(entt::entity entity) noexcept
+{
+    ObjectData result{};
+    if (!m_world.valid(entity)) return result;
+    const auto* object=m_world.try_get<ObjectComponent>(entity);
+    const auto* form=m_world.try_get<FormIdComponent>(entity);
+    const auto* location=m_world.try_get<CellIdComponent>(entity);
+    const auto* inventory=m_world.try_get<InventoryComponent>(entity);
+    if (!object || !form || !location || !inventory) return result;
+    result.Id=form->Id;
+    result.ServerId=World::ToInteger(entity);
+    result.CellId=location->Cell;
+    result.WorldSpaceId=location->WorldSpaceId;
+    result.CurrentCoords=location->CenterCoords;
+    result.CurrentLockData=object->CurrentLockData;
+    result.InventoryGeneration=object->InventoryGeneration;
+    result.HasInventory=result.InventoryGeneration!=0;
+    if (result.HasInventory) result.CurrentInventory=inventory->Content;
+    return result;
+}
+
+void ObjectService::PublishInventory(entt::entity entity, Player* origin, bool allPeers) noexcept
+{
+    auto snapshot=Snapshot(entity);
+    if (!snapshot.HasInventory) return;
+    snapshot.InventoryOnly=true;
+    const auto cell=snapshot.CellId;
+    AssignObjectsResponse response{};
+    response.Objects.push_back(std::move(snapshot));
+    // Keep STR's direct delta for nearby clients. Distant players receive
+    // canonical state, not an ECS ID that they may never have assigned.
+    for (auto* peer:m_world.GetPlayerManager())
+        if (peer && peer!=origin && (allPeers || peer->GetCellComponent().Cell!=cell))
+            peer->Send(response);
+}
+
 void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsRequest>& acMessage) noexcept
 {
-    auto view = m_world.view<FormIdComponent, ObjectComponent, InventoryComponent>();
-
-    AssignObjectsResponse response;
-
-    for (const ObjectData& object : acMessage.Packet.Objects)
+    auto view = m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>();
+    AssignObjectsResponse response{};
+    for (const ObjectData& object:acMessage.Packet.Objects)
     {
-        const auto iter = std::find_if(
-            std::begin(view), std::end(view),
-            [view, id = object.Id](auto entity)
+        if (!object.Id || !object.CellId || object.InventoryOnly) continue;
+        const auto iter=std::find_if(view.begin(),view.end(),[&](auto entity)
+        {return view.get<FormIdComponent>(entity).Id==object.Id;});
+        const bool existing=iter!=view.end();
+        const auto entity=existing?*iter:m_world.create();
+        if (!existing)
+        {
+            m_world.emplace<FormIdComponent>(entity,object.Id);
+            m_world.emplace<ObjectComponent>(entity,acMessage.pPlayer);
+            m_world.emplace<CellIdComponent>(entity,object.CellId,object.WorldSpaceId,object.CurrentCoords);
+            m_world.emplace<InventoryComponent>(entity);
+        }
+        auto& current=m_world.get<ObjectComponent>(entity);
+        auto& inventory=m_world.get<InventoryComponent>(entity).Content;
+        if (!existing)
+        {
+            current.CurrentLockData=object.CurrentLockData;
+            if (const auto retired=m_retiredInventories.find(object.Id);retired!=m_retiredInventories.end())
             {
-                const auto& formIdComponent = view.get<FormIdComponent>(entity);
-                return formIdComponent.Id == id;
-            });
-
-        if (iter != std::end(view))
-        {
-            ObjectData objectData;
-            objectData.ServerId = World::ToInteger(*iter);
-
-            auto& formIdComponent = view.get<FormIdComponent>(*iter);
-            objectData.Id = formIdComponent.Id;
-
-            auto& objectComponent = view.get<ObjectComponent>(*iter);
-            objectData.CurrentLockData = objectComponent.CurrentLockData;
-
-            auto& inventoryComponent = view.get<InventoryComponent>(*iter);
-            objectData.CurrentInventory = inventoryComponent.Content;
-
-            objectData.IsSenderFirst = false;
-
-            response.Objects.push_back(objectData);
+                current.InventoryGeneration=retired->second.InventoryGeneration;
+                inventory=std::move(retired->second.CurrentInventory);
+                m_retiredInventories.erase(retired);
+            }
         }
-        else
+        bool firstInventory=false;
+        if (object.HasInventory && object.Id.ModId!=0xffffffffu)
         {
-            const auto cEntity = m_world.create();
-
-            m_world.emplace<FormIdComponent>(cEntity, object.Id);
-
-            auto& objectComponent = m_world.emplace<ObjectComponent>(cEntity, acMessage.pPlayer);
-            objectComponent.CurrentLockData = object.CurrentLockData;
-
-            m_world.emplace<CellIdComponent>(cEntity, object.CellId, object.WorldSpaceId, object.CurrentCoords);
-            auto& inventoryComp = m_world.emplace<InventoryComponent>(cEntity);
-            inventoryComp.Content = object.CurrentInventory;
-
-            ObjectData objectData;
-            objectData.Id = object.Id;
-            objectData.ServerId = World::ToInteger(cEntity);
-            objectData.IsSenderFirst = true;
-
-            response.Objects.push_back(objectData);
+            if (!current.InventoryGeneration)
+            {
+                current.InventoryGeneration=1;
+                inventory=object.CurrentInventory;
+                firstInventory=true;
+            }
+            else if (object.NativeReset && object.InventoryGeneration==current.InventoryGeneration &&
+                     object.CellId==acMessage.pPlayer->GetCellComponent().Cell &&
+                     current.InventoryGeneration<std::numeric_limits<uint32_t>::max())
+            {
+                bool otherInCell=false;
+                for (auto* peer:m_world.GetPlayerManager())
+                    if (peer && peer!=acMessage.pPlayer && peer->GetCellComponent().Cell==object.CellId)
+                    {otherInCell=true;break;}
+                if (!otherInCell)
+                {
+                    ++current.InventoryGeneration;
+                    inventory=object.CurrentInventory;
+                    firstInventory=true;
+                }
+            }
         }
+        auto result=Snapshot(entity);
+        result.IsSenderFirst=firstInventory || (!existing && !result.HasInventory);
+        response.Objects.push_back(std::move(result));
+        if (firstInventory) PublishInventory(entity,acMessage.pPlayer,true);
     }
-
-    if (!response.Objects.empty())
-        acMessage.pPlayer->Send(response);
+    if (!response.Objects.empty()) acMessage.pPlayer->Send(response);
 }
 
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept

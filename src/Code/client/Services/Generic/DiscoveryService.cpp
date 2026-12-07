@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/DiscoveryService.h>
+#include <Services/ObjectService.h>
 #include <Games/TES.h>
 
 #include <Games/References.h>
@@ -283,9 +284,14 @@ void DiscoveryService::OnUpdate(const PreUpdateEvent& acUpdateEvent) noexcept
         resets.swap(m_nativeResets);
     }
     for (const auto& [form,ticket]:resets)
-        if (m_world.GetRunner().AllowsWorldTicket(ticket)) m_world.GetCharacterService().ObserveNativeReset(form);
+        if (m_world.GetRunner().AllowsWorldTicket(ticket))
+        {
+            m_world.GetCharacterService().ObserveNativeReset(form);
+            m_world.ctx().at<ObjectService>().ObserveNativeReset(form);
+        }
 
     VisitCell();
+    if (!resets.empty()) m_world.ctx().at<ObjectService>().FlushNativeResets();
     VisitForms();
 }
 
@@ -314,8 +320,10 @@ BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventD
 {
     const auto ticket=m_world.GetRunner().WorldTicket();
     const auto* ref=event?event->Object:nullptr;
-    if (!ref || ref->formType!=FormType::Character || ref->formID==0x14 || ref->formID>=0xff000000 ||
+    if (!ref || ref->formID==0x14 || ref->formID>=0xff000000 ||
         m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;
+    if (ref->formType!=FormType::Character &&
+        (!ref->baseForm || ref->baseForm->formType!=FormType::Container)) return BSTEventResult::kOk;
     std::lock_guard lock(m_resetMutex);
     if (!m_world.IsLoadingSave() && m_world.GetRunner().AllowsWorldTicket(ticket))
         m_nativeResets.emplace_back(ref->formID,ticket);
