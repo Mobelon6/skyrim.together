@@ -11,6 +11,8 @@
 #include <Games/PapyrusFunctions.h>
 #include <Forms/TESQuest.h>
 #include <Services/QuestRewardClient.h>
+#include <Services/QuestService.h>
+#include <StoryTravel.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
 #include <LumberSync.h>
@@ -47,6 +49,7 @@ TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFuncti
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TRewardNativeCall* s_nativeCall{};
 std::atomic<const void*> s_addItemNative{},s_removeItemNative{},s_cityFactionOwner{};
+std::array<std::atomic<const void*>,static_cast<size_t>(StoryTravel::Move::Count)> s_storyMoves{};
 std::atomic<const void*> s_roomEnable{},s_roomDisable{},s_stewardSetValueNative{},s_stewardSetValueAddress{};
 std::atomic_bool s_stewardSetValueLong{};
 std::atomic<const void*> s_stewardEnableAddress{};
@@ -489,6 +492,49 @@ const BSScript::Variable* HomeFrameArg(RewardFrame* frame,uint32_t index)
         index>=frame->Function->GetParamCount()) return nullptr;
     auto* args=reinterpret_cast<BSScript::StackFrame*>(frame);
     return args->GetStackFrameVariable(index,args->GetPageForFrame());
+}
+// Observe the actual native call stack, never execute a second MoveTo.
+// Only a bound generated quest fragment can enter the stage-order guard.
+// A standalone sleep event (Astrid or a mod) is not a QF.
+struct StoryMoveObservation {uint32_t Quest{},Instance{};uint16_t Stage{};};
+StoryMoveObservation ObserveStoryMove(const void* function,void* argument,BSScript::IVirtualMachine* vm)
+{
+    using namespace StoryTravel;
+    Move move=Move::None;
+    for (size_t i=1;i<s_storyMoves.size();++i)
+        if (function&&function==s_storyMoves[i].load(std::memory_order_acquire))
+        {move=static_cast<Move>(i);break;}
+    if (move==Move::None||!argument||!vm||!World::Exists()||World::Get().IsLoadingSave()) return {};
+    auto* player=PlayerCharacter::Get();
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    if (!player||!frame||!frame->Parent||!frame->Function) return {};
+    const bool local=move==Move::FastTravel||
+        HomeForm(vm,frame->Self,static_cast<uint32_t>(Actor::Type))==player||
+        HomeForm(vm,frame->Self,61)==player;
+    bool validTarget=true;
+    if (NeedsTarget(move))
+    {
+        const auto* arg=HomeFrameArg(frame,0);
+        auto* target=arg?static_cast<TESObjectREFR*>(HomeForm(vm,*arg,61)):nullptr;
+        validTarget=target&&!target->IsDeleted();
+    }
+    if (!local||!validTarget) return {};
+    // The nearest QF belongs to the actual bound quest; intermediate
+    // helper functions may be from any mod. Do not retain VM pointers.
+    for (auto* caller=frame->Previous;caller&&caller->Parent==frame->Parent;caller=caller->Previous)
+    {
+        if (!caller->Function) break;
+        const auto* script=caller->Function->GetObjectTypeName().AsAscii();
+        const auto* name=caller->Function->GetName().AsAscii();
+        if (!script||!name||!GeneratedQuestFragment(script,name,caller->Function->GetParamCount())) continue;
+        auto* quest=static_cast<TESQuest*>(HomeForm(vm,caller->Self,kQuestType));
+        if (!quest||quest->formType!=FormType::QuestItem||!quest->currentStage||
+            (quest->flags&TESQuest::AllowRepeatStages)||quest->GetStageItemCount(quest->currentStage)!=1||
+            !CanObserve(move,local,validTarget,true)) return {};
+        return {quest->formID,quest->currentInstanceID,quest->currentStage};
+    }
+    return {};
 }
 struct StewardPieceObservation {NativeHomePurchase::StewardPiece Piece{};uint32_t Chest{};};
 StewardPieceObservation ObserveStewardPiece(const void* function,void* argument)
@@ -1560,6 +1606,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
             }
         }
     }
+    const auto storyMove=ObserveStoryMove(apThis,stackArgument,vm);
     const auto room=ObserveRoom(apThis,stackArgument);
     bool stewardCompleted=false;
     const auto steward=ObserveStewardFlag(apThis,stackArgument,stewardCompleted);
@@ -1577,6 +1624,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         if (piece.Piece.Plot) tokenScope.emplace();
         result=TiltedPhoques::ThisCall(s_nativeCall,apThis,stackArgument,logger,vm,flag);
     }
+    if (storyMove.Quest&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
+        QuestService::ObserveStoryTravel(storyMove.Quest,storyMove.Instance,storyMove.Stage);
     if (s_plotStarter&&result==BSScript::CallResult::kCompleted)
     {
         NativeHomePurchase::LumberChanged();
@@ -2412,6 +2461,12 @@ void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
 #ifdef TP_SKYRIM_1_6_1170
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii())
+    {
+        const auto move=StoryTravel::NativeMove(apFunction->typeName.AsAscii(),apFunction->functionName.AsAscii());
+        if (move!=StoryTravel::Move::None)
+            s_storyMoves[static_cast<size_t>(move)].store(apFunction,std::memory_order_release);
+    }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"AddItem"))

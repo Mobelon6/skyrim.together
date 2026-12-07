@@ -1767,13 +1767,32 @@ TEST_CASE("STM retained party travel wire round trip","[encoding.stm.travel]")
 #include "../common/StoryTravel.h"
 TEST_CASE("STM story travel waits only on proven latent native fragments","[stm.quest]")
 {
-    using StoryTravel::WaitForFragment;
-    REQUIRE(WaitForFragment(0x4E4E1,200));
-    REQUIRE(WaitForFragment(0x4E4E1,300));
-    REQUIRE(WaitForFragment(0x4E4E1,450));
-    REQUIRE(WaitForFragment(0x4E4E1,500));
-    REQUIRE_FALSE(WaitForFragment(0x4E4E1,410));
-    REQUIRE_FALSE(WaitForFragment(0x50F2E,30)); // Astrid sleep registration
-    REQUIRE_FALSE(WaitForFragment(0x1EA51,200));
-    REQUIRE_FALSE(WaitForFragment(0x1234,200));
+    using StoryTravel::EarlyFallback;
+    REQUIRE(EarlyFallback(0x4E4E1,200));
+    REQUIRE(EarlyFallback(0x4E4E1,300));
+    REQUIRE(EarlyFallback(0x4E4E1,450));
+    REQUIRE(EarlyFallback(0x4E4E1,500));
+    REQUIRE_FALSE(EarlyFallback(0x4E4E1,410));
+    REQUIRE_FALSE(EarlyFallback(0x50F2E,30)); // Astrid sleep registration
+    REQUIRE_FALSE(EarlyFallback(0x1EA51,200));
+    REQUIRE_FALSE(EarlyFallback(0x1234,200));
+}
+
+TEST_CASE("STM generic native story travel admission is not a quest allowlist","[stm.quest]")
+{
+    using namespace StoryTravel;
+    REQUIRE(NativeMove("ObjectReference","MoveTo")==Move::MoveTo);
+    REQUIRE(NativeMove("objectreference","translateto")==Move::TranslateTo);
+    REQUIRE(NativeMove("Game","FastTravel")==Move::FastTravel);
+    REQUIRE(NativeMove("Game","DisablePlayerControls")==Move::None);
+    REQUIRE(NativeMove("ObjectReference","GetPositionX")==Move::None);
+    REQUIRE(GeneratedQuestFragment("QF_AnyModQuest_08001234","Fragment_99",0));
+    REQUIRE_FALSE(GeneratedQuestFragment("pDBEntranceQuestScript","OnSleepStart",2));
+    REQUIRE_FALSE(GeneratedQuestFragment("TIF_00012345","Fragment_0",1));
+    REQUIRE(CanObserve(Move::MoveTo,true,true,true));
+    REQUIRE_FALSE(CanObserve(Move::MoveTo,false,true,true));
+    REQUIRE_FALSE(CanObserve(Move::MoveTo,true,false,true));
+    REQUIRE_FALSE(CanObserve(Move::MoveTo,true,true,false));
+    REQUIRE(CanObserve(Move::TranslateTo,true,false,true));
+    REQUIRE(CanObserve(Move::FastTravel,false,true,true));
 }

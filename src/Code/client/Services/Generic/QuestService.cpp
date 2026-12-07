@@ -1040,6 +1040,40 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     pEventList->topicInfoEvent.RegisterSink(this);
 }
 
+void QuestService::ObserveStoryTravel(uint32_t form,uint32_t instance,uint16_t stage) noexcept
+{
+    if (!World::Exists()||World::Get().IsLoadingSave()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    runner.Queue([form,instance,stage,ticket]{
+        auto& world=World::Get();
+        auto& self=world.ctx().at<QuestService>();
+        const auto own=s_stageOwn,peer=s_stagePeer;
+        const auto oldTicket=s_stageWorldTicket;
+        if (!world.GetRunner().AllowsWorldTicket(ticket)||!RefreshNativeStages(world)) return;
+        if (own!=s_stageOwn||peer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
+            self.m_heldStages.clear();
+        auto* quest=Cast<TESQuest>(TESForm::GetById(form));
+        // Current native stage is only useful while still the same stage
+        // and instance. Ambiguous multi-entry/repeat runs stay native.
+        if (!quest||quest->IsStopped()||quest->currentInstanceID!=instance||
+            quest->currentStage!=stage||!quest->IsStageReached(stage)||
+            quest->GetStageItemCount(stage)!=1||IsRepeatQuest(quest)||
+            IsNonSyncableQuest(quest)) return;
+        auto& held=self.m_heldStages[form];
+        if (held.Instance!=instance||held.WorldTicket!=ticket) held={};
+        held.Instance=instance;held.WorldTicket=ticket;
+        // The same fragment can translate, move and return more than once.
+        // One native completion event, one pending item. No new queue.
+        if (std::find(held.PendingItems.begin(),held.PendingItems.end(),stage)==held.PendingItems.end())
+        {
+            held.PendingItems.push_back(stage);
+            if (held.Deadline==StageClock::time_point{})
+                held.Deadline=StageClock::now()+std::chrono::seconds(60);
+        }
+    });
+}
+
 void QuestService::OnConnected(const ConnectedEvent&) noexcept
 {
     // TODO: this should be followed with whatever the quest leader selected
@@ -1225,7 +1259,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                     if (!quest->IsStageReached(stageId)) return;
                     // The local native stage may be followed by a peer's
                     // later stage before its latent travel fragment finishes.
-                    if (StoryTravel::WaitForFragment(formId,stageId)&&
+                    if (StoryTravel::EarlyFallback(formId,stageId)&&
                         RefreshNativeStages(m_world))
                     {
                         const auto count=quest->GetStageItemCount(stageId);
@@ -1540,7 +1574,7 @@ static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
     // Only the stage which actually releases a native waiting scene needs
     // the STR fragment-completion safeguard. Ordinary stages do not enter it.
     const bool waitForFragment=IsCheckedByPlayingScene(quest,stage)||
-        StoryTravel::WaitForFragment(quest->formID,stage);
+        StoryTravel::EarlyFallback(quest->formID,stage);
     ScopedQuestOverride _;
     if (!quest->ScriptSetStage(stage))
     {
@@ -1791,7 +1825,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // or geometry classification for ordinary stage packets.
     if (GetHeldStages(formId,pQuest)||IsCheckedByPlayingScene(pQuest,aUpdate.Stage))
         HoldStage(pQuest,aUpdate.Stage);
-    else if (StoryTravel::WaitForFragment(formId,aUpdate.Stage))
+    else if (StoryTravel::EarlyFallback(formId,aUpdate.Stage))
     {
         // Use the ordinary original QF, immediately. Only subsequent
         // incoming stages wait for its real completion notification.

@@ -48,6 +48,8 @@ public:
     static bool IsNonSyncableQuest(TESQuest* apQuest);
     static void DebugDumpQuests();
     static bool StopQuest(uint32_t aformId);
+    // Called by the original native Papyrus movement observation.
+    static void ObserveStoryTravel(uint32_t quest,uint32_t instance,uint16_t stage) noexcept;
 
     struct HeldStages
     {
