@@ -611,7 +611,7 @@ void PumpCityPurchases(World& world)
     bool structureInFlight=false;
     for (auto it=s_incomingBuilds.begin();it!=s_incomingBuilds.end();)
     {
-        if (it->Piece.Slot==CityHouseBinding::StructureSlot&&structureInFlight) {++it;continue;}
+        if (CityHouseBinding::UsesBuildMaster(it->Piece.Slot)&&structureInFlight) {++it;continue;}
         if (!workingPlots.insert(it->Piece.Plot).second) {++it;continue;}
         using B=CityHouseBinding::BuildState;
         const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece);
@@ -636,7 +636,7 @@ void PumpCityPurchases(World& world)
             }
             it->Dispatched=true;
         }
-        if (it->Dispatched&&it->Piece.Slot==CityHouseBinding::StructureSlot) structureInFlight=true;
+        if (it->Dispatched&&CityHouseBinding::UsesBuildMaster(it->Piece.Slot)) structureInFlight=true;
         ++it;
     }
     // Only the confirmed resulting marker pair is sent, not each native
@@ -1592,7 +1592,9 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
                 const auto duplicate=std::find_if(s_incomingBuilds.begin(),s_incomingBuilds.end(),[&](const auto& p){
                     return p.Piece.Plot==plot&&p.Piece.Slot==piece.Slot&&p.Piece.Index==piece.Index;
                 });
-                if (duplicate==s_incomingBuilds.end())
+                // A -> B -> A is a legitimate sequence of layout choices.
+                // The native readback makes repeated selections idempotent.
+                if (piece.Slot==CityHouseBinding::LayoutSlot||duplicate==s_incomingBuilds.end())
                     s_incomingBuilds.push_back({piece,StageClock::now()+std::chrono::seconds(30),false});
             }
         }

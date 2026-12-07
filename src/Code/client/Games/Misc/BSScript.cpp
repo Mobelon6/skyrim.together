@@ -721,6 +721,9 @@ struct BuildPieceBinding
     bool Structure{},Effects{},CanBuild{};
     uint64_t TokenHandle{};
     bool Remodel{},Remodeled{};
+    bool Layout{};
+    TESBoundObject* LayoutToken{};
+    BGSListForm *LayoutRecipes{},*LayoutTokens{};
 };
 std::optional<uint32_t> HomeInteger(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
 {
@@ -751,7 +754,8 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     const auto hh=HouseHandle(vm,house),mh=HouseHandle(vm,master);
     const auto th=token?policy->GetHandleForObject(32,token):0;
     HomeBoundScript estate,building,recipe;
-    const bool structure=e.Slot==CityHouseBinding::StructureSlot;
+    const bool structure=CityHouseBinding::UsesBuildMaster(e.Slot);
+    const bool layoutChoice=e.Slot==CityHouseBinding::LayoutSlot;
     const bool remodel=e.Slot==CityHouseBinding::RemodelSlot;
     const bool interior=e.Slot&&!structure&&!remodel;
     const auto* recipeScript=remodel?"BYOHBuildingRemodelEntryScript":structure?"BYOHBuildingObjectScript":
@@ -778,6 +782,8 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     TESObjectREFR* marker=nullptr;
     uint32_t finish=0,start=0;
     bool effects=false,canBuild=false,remodeled=false;
+    TESBoundObject* layoutToken=nullptr;
+    BGSListForm *layoutRecipes=nullptr,*layoutTokens=nullptr;
     if (remodel)
     {
         const auto last=HomeInteger(vm,estate,"Room1MaxIndex");
@@ -801,13 +807,39 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     {
         const auto f=HomeInteger(vm,recipe,"finishRoomID"),s=HomeInteger(vm,recipe,"startRoomID");
         const auto layout=HomeBoolean(vm,recipe,"bDisableAdditionLayouts");
-        if (!f||!s||*f>12||*s>12||!layout||*layout) return false;
-        // Repeatable layout/toggle operations also replace/remove tokens.
-        // They are not permanent additions and must have their own route.
+        if (!f||!s||*f>12||*s>12||!layout||*layout!=layoutChoice) return false;
+        if (layoutChoice)
+        {
+            // The original master replaces a layout recipe with its paired
+            // saved TOKEN. Never add the crafted recipe again on this path.
+            if (*f||*s) return false;
+            layoutRecipes=static_cast<BGSListForm*>(HomePropertyForm(vm,building,"BYOHHouseBuildingAdditionLayoutList",0x5B));
+            layoutTokens=static_cast<BGSListForm*>(HomePropertyForm(vm,building,"BYOHHouseBuildingAdditionLayoutTOKENList",0x5B));
+            if (!layoutRecipes||!layoutTokens||layoutRecipes->iScriptAddedFormCount||layoutTokens->iScriptAddedFormCount||
+                !layoutRecipes->ArrayOfForms.data||!layoutTokens->ArrayOfForms.data||
+                !layoutRecipes->ArrayOfForms.length||layoutRecipes->ArrayOfForms.length>1024||
+                layoutRecipes->ArrayOfForms.length!=layoutTokens->ArrayOfForms.length) return false;
+            for (uint32_t i=0;i<layoutRecipes->ArrayOfForms.length;++i)
+                if (layoutRecipes->ArrayOfForms[i]==token)
+                {
+                    if (layoutToken) return false;
+                    layoutToken=Cast<TESBoundObject>(layoutTokens->ArrayOfForms[i]);
+                }
+            if (!layoutToken||static_cast<uint32_t>(layoutToken->formType)!=32) return false;
+        }
+        // Permanent builds cannot remove reciprocal recipe tokens. Layout
+        // removal is already performed by the original master for both lists.
         for (const auto* name:{"RemoveItem","RemoveItem2"})
         {
             BSScript::Variable value;
-            if (!vm->GetPropertyValue(recipe.Value,name,value)||value.GetObject()) return false;
+            if (!vm->GetPropertyValue(recipe.Value,name,value)) return false;
+            if (!value.GetObject()) continue;
+            if (!layoutChoice) return false;
+            const auto* removed=HomeForm(vm,value,32);
+            bool listed=false;
+            for (uint32_t i=0;i<layoutRecipes->ArrayOfForms.length;++i)
+                if (layoutRecipes->ArrayOfForms[i]==removed||layoutTokens->ArrayOfForms[i]==removed) listed=true;
+            if (!removed||!listed) return false;
         }
         finish=*f;start=*s;
         bool all=true,missingEnable=false;
@@ -846,7 +878,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         if (!remodeled||*remodeled!=(e.Slot==2)) return false;
     }
     out={vm,hh,mh,house,master,token,marker,nullptr,location,*part,false,
-        finish,start,structure,effects,canBuild,th,remodel,remodeled};
+        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens};
     if (!storage) return true;
     if (structure)
     {
@@ -915,10 +947,11 @@ std::optional<int64_t> BuildCount(TESObjectREFR* holder,TESBoundObject* token)
 }
 std::optional<int64_t> BuildTokens(const BuildPieceBinding& b)
 {
-    const auto chest=BuildCount(b.Holding,b.Token);
+    auto* token=b.Layout?b.LayoutToken:b.Token;
+    const auto chest=BuildCount(b.Holding,token);
     if (!chest) return {};
     if (!b.InTrigger) return chest;
-    const auto player=BuildCount(PlayerCharacter::Get(),b.Token);
+    const auto player=BuildCount(PlayerCharacter::Get(),token);
     if (!player) return {};
     return *chest+*player;
 }
@@ -929,6 +962,7 @@ bool StructureStages(const BuildPieceBinding& b)
 }
 CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t tokens)
 {
+    if (b.Layout) return CityHouseBinding::ClassifyLayout(b.Effects&&StructureStages(b),tokens);
     if (b.Remodel) return CityHouseBinding::ClassifyRemodel(b.Remodeled,b.Effects,b.CanBuild,tokens);
     if (!b.Structure) return CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),tokens);
     return CityHouseBinding::ClassifyStructure(b.Effects,StructureStages(b),b.CanBuild,
@@ -973,7 +1007,7 @@ NativeHomePurchase::BuildPiece ObserveStructure(const void* function,void* argum
         !part||part->type!=BSScript::Variable::kInteger||part->data.i<0||
         !finish||finish->type!=BSScript::Variable::kInteger||finish->data.i<0||finish->data.i>12||
         !start||start->type!=BSScript::Variable::kInteger||start->data.i<0||start->data.i>12||
-        !layout||layout->type!=BSScript::Variable::kBoolean||layout->data.b) return {};
+        !layout||layout->type!=BSScript::Variable::kBoolean) return {};
     const auto mh=HouseHandle(vm,q);
     HomeBoundScript building;
     if (!mh||!vm->FindBoundObject(mh,"BYOHHouseBuildingScript",building.Value)||
@@ -985,7 +1019,8 @@ NativeHomePurchase::BuildPiece ObserveStructure(const void* function,void* argum
     for (uint16_t i=0;i<list->ArrayOfForms.length;++i)
     {
         if (list->ArrayOfForms[i]!=token) continue;
-        NativeHomePurchase::BuildPiece e{house->formID,token->formID,CityHouseBinding::StructureSlot,i};
+        NativeHomePurchase::BuildPiece e{house->formID,token->formID,
+            layout->data.b?CityHouseBinding::LayoutSlot:CityHouseBinding::StructureSlot,i};
         BuildPieceBinding b;
         if (!ResolveBuildPiece(e,b,false)||b.Location!=static_cast<uint32_t>(location->data.i)||
             b.Part!=static_cast<uint32_t>(part->data.i)||b.Finish!=static_cast<uint32_t>(finish->data.i)||
@@ -999,9 +1034,10 @@ struct StructureArguments final:BSScript::IFunctionArguments
     BSScript::IVirtualMachine* Vm;
     uint64_t TokenHandle;
     int32_t Location,Part,Finish,Start;
+    bool Layout;
     explicit StructureArguments(const BuildPieceBinding& b):
         Vm(b.Vm),TokenHandle(b.TokenHandle),Location(static_cast<int32_t>(b.Location)),
-        Part(static_cast<int32_t>(b.Part)),Finish(static_cast<int32_t>(b.Finish)),Start(static_cast<int32_t>(b.Start)){}
+        Part(static_cast<int32_t>(b.Part)),Finish(static_cast<int32_t>(b.Finish)),Start(static_cast<int32_t>(b.Start)),Layout(b.Layout){}
     static void operator delete(void* p) noexcept {Memory::Free(p);}
     bool Prepare(Statement& out) const noexcept override
     {
@@ -1019,7 +1055,7 @@ struct StructureArguments final:BSScript::IFunctionArguments
         out.vars[2].Clear();
         out.vars[2].type=static_cast<BSScript::Variable::Type>(type);
         out.vars[2].data.pObj=bound.Value;bound.Value=nullptr;
-        out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(false);
+        out.vars[3].Set(Finish);out.vars[4].Set(Start);out.vars[5].Set(Layout);
         return true;
     }
 };
@@ -1588,6 +1624,12 @@ bool NativeHomePurchase::ConfirmBuiltPiece(const BuildPiece& e) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     BuildPieceBinding b;
+    if (e.Slot==CityHouseBinding::LayoutSlot)
+    {
+        if (!ResolveBuildPiece(e,b,true)) return false;
+        const auto tokens=BuildTokens(b);
+        return tokens&&BuildReadback(b,*tokens)==CityHouseBinding::BuildState::Complete;
+    }
     return ResolveBuildPiece(e,b,false)&&(b.Remodel?b.Remodeled&&b.Effects:
         b.Structure?b.Effects&&StructureStages(b):!b.Marker->IsDisabled());
 #else
@@ -1624,6 +1666,19 @@ bool NativeHomePurchase::DispatchBuildPiece(const BuildPiece& e) noexcept
     }
     if (b.Structure)
     {
+        // Native layout replacement also clears the player's layout lists.
+        // Outside the target trigger those tokens may belong to another
+        // plot; do not dispatch the destructive native call in that case.
+        if (b.Layout&&!b.InTrigger)
+        {
+            for (auto* list:{b.LayoutRecipes,b.LayoutTokens})
+                for (uint32_t i=0;i<list->ArrayOfForms.length;++i)
+                {
+                    auto* token=Cast<TESBoundObject>(list->ArrayOfForms[i]);
+                    const auto n=BuildCount(PlayerCharacter::Get(),token);
+                    if (!n||*n) return false;
+                }
+        }
         auto* memory=Memory::Allocate(sizeof(StructureArguments));
         if (!memory) return false;
         // Native master owns all structural effects including stage
@@ -1648,6 +1703,11 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
 #ifdef TP_SKYRIM_1_6_1170
     BuildPieceBinding b;
     if (!ResolveBuildPiece(e,b,true)) return false;
+    if (b.Layout)
+    {
+        const auto tokens=BuildTokens(b);
+        return tokens&&BuildReadback(b,*tokens)==CityHouseBinding::BuildState::Complete;
+    }
     if (b.Remodel?(!b.Remodeled||!b.Effects):
         b.Structure?(!b.Effects||!StructureStages(b)):b.Marker->IsDisabled()) return false;
     const auto tokens=BuildTokens(b);
