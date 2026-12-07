@@ -85,7 +85,8 @@ void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
         m_nextLocatorUpdate=cCurrentTick+500;
         for (auto& [partyId,party]:m_parties)
         {
-            UpdatePairedSave(party,cCurrentTick);
+            // TiltedPhoques::Map exposes const iterator values; use its mutable lookup.
+            UpdatePairedSave(m_parties[partyId],cCurrentTick);
             if (party.Members.size()!=2) continue;
             for (auto* sender:party.Members)
             {

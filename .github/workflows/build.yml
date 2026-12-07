@@ -132,7 +132,7 @@ jobs:
           printf '%s\n' 'Scriptname Quest extends Form' > ../mcm-build/import/Quest.psc
           printf '%s\n' 'Scriptname SKI_QuestBase extends Quest' > ../mcm-build/import/SKI_QuestBase.psc
           printf '%s\n' 'Scriptname SKI_ConfigBase extends SKI_QuestBase' > ../mcm-build/import/SKI_ConfigBase.psc
-          printf '%s\n' 'Scriptname MCM_ConfigBase extends SKI_ConfigBase' 'Event OnSettingChange(String a_ID)' 'EndEvent' 'Event OnConfigOpen()' 'EndEvent' 'Event OnPageSelect(String a_page)' 'EndEvent' 'Function RefreshMenu() Native' > ../mcm-build/import/MCM_ConfigBase.psc
+          printf '%s\n' 'Scriptname MCM_ConfigBase extends SKI_ConfigBase Native' 'Event OnSettingChange(String a_ID)' 'EndEvent' 'Event OnConfigOpen()' 'EndEvent' 'Event OnPageSelect(String a_page)' 'EndEvent' 'Function RefreshMenu() Native' > ../mcm-build/import/MCM_ConfigBase.psc
           printf '%s\n' 'Flag Hidden 0 { Script Property }' 'Flag Conditional 1 { Script Variable }' > ../mcm-build/TESV_Papyrus_Flags.flg
           # Skyrim has no namespaces. Invoke the compiler from the actual
           # source directory with a bare script filename.

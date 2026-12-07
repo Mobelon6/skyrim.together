@@ -1,4 +1,4 @@
-Scriptname STMConfigMenu extends MCM_ConfigBase
+Scriptname STMConfigMenu extends MCM_ConfigBase Native
 
 Int Function ReadSharedSetting(Int key) Global Native
 Int Function SubmitSharedSetting(Int key, Int value) Global Native
