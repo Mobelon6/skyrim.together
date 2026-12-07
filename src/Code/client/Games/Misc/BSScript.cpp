@@ -39,6 +39,7 @@ TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFuncti
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TRewardNativeCall* s_nativeCall{};
 std::atomic<const void*> s_addItemNative{},s_removeItemNative{},s_cityFactionOwner{};
+std::atomic<const void*> s_roomEnable{},s_roomDisable{};
 std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches keep their exact payment waiver in the loaded
 // world; network queue invalidation is not an ESS boundary.
@@ -261,6 +262,40 @@ NativeHomePurchase::State ReadPlot(uint32_t id)
     return S::Unknown;
 }
 
+// Observe only original native dialogue -> adoption helper -> Enable/Disable.
+// A remote direct helper invocation lacks the INFO parent and cannot echo.
+struct RoomObservation {uint32_t Cell{};uint16_t Choice{};};
+RoomObservation ObserveRoom(const void* function,void* argument)
+{
+    if (!argument||!World::Exists()||World::Get().IsLoadingSave()||
+        (function!=s_roomEnable.load(std::memory_order_acquire)&&
+         function!=s_roomDisable.load(std::memory_order_acquire))) return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* native=stack?stack->Top:nullptr;
+    auto* helper=native?native->Previous:nullptr;
+    auto* topic=helper?helper->Previous:nullptr;
+    if (!native||!helper||!topic||!helper->Parent||native->Parent!=helper->Parent||
+        topic->Parent!=helper->Parent||!topic->Function||!helper->Function||
+        helper->Function->GetParamCount()!=0) return {};
+    auto* game=GameVM::Get();
+    auto* policy=game&&game->virtualMachine&&!game->inactive?
+        game->virtualMachine->GetObjectHandlePolicy():nullptr;
+    auto* info=topic->Self.GetObject();
+    const auto h=info?info->GetHandle():0;
+    if (!policy||!h||!policy->HandleIsType(kInfoType,h)||
+        !policy->IsHandleObjectAvailable(h)||!policy->GetObjectForHandle(kInfoType,h)||
+        !FrameIsHouseQuest(helper,policy)) return {};
+    const auto* script=helper->Function->GetObjectTypeName().AsAscii();
+    const auto* method=helper->Function->GetName().AsAscii();
+    if (!script||!method||_stricmp(script,CityHouseBinding::RoomScript)) return {};
+    for (const auto& room:CityHouseBinding::Rooms)
+    {
+        if (!_stricmp(method,room.ChildMethod)) return {room.Cell,CityHouseBinding::ChildRoom};
+        if (!_stricmp(method,room.AlternativeMethod)) return {room.Cell,CityHouseBinding::AlternativeRoom};
+    }
+    return {};
+}
+
 BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunctionBase,
     void* stackArgument,void* logger,BSScript::IVirtualMachine* vm,bool flag)
 {
@@ -298,13 +333,72 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
             }
         }
     }
-    return TiltedPhoques::ThisCall(s_nativeCall,apThis,stackArgument,logger,vm,flag);
+    const auto room=ObserveRoom(apThis,stackArgument);
+    const auto result=TiltedPhoques::ThisCall(s_nativeCall,apThis,stackArgument,logger,vm,flag);
+    if (room.Cell&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))
+        NativeHomePurchase::ObservedRoom(room.Cell,room.Choice);
+    return result;
 }
 #endif
 }
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+
+std::optional<uint8_t> NativeHomePurchase::ReadRoom(uint32_t cell) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    const auto* room=CityHouseBinding::FindRoom(cell);
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto handle=HouseHandle(vm,HouseQuest());
+    HomeBoundScript bound;
+    if (!room||!handle||!vm->FindBoundObject(handle,CityHouseBinding::RoomScript,bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=handle) return {};
+    auto* policy=vm->GetObjectHandlePolicy();
+    if (!policy) return {};
+    uint8_t bits=0,mask=1;
+    for (const auto* property:{room->ChildProperty,room->AlternativeProperty})
+    {
+        BSScript::Variable value;
+        if (!vm->GetPropertyValue(bound.Value,property,value)) return {};
+        auto* object=value.GetObject();
+        const auto h=object?object->GetHandle():0;
+        constexpr uint32_t refType=61;
+        if (!h||!policy->HandleIsType(refType,h)||!policy->IsHandleObjectAvailable(h)) return {};
+        const auto* ref=static_cast<TESObjectREFR*>(policy->GetObjectForHandle(refType,h));
+        if (!ref||static_cast<uint32_t>(ref->formType)!=refType||ref->IsDeleted()||ref->IsTemporary()) return {};
+        if (!ref->IsDisabled()) bits|=mask;
+        mask<<=1;
+    }
+    return bits;
+#else
+    return {};
+#endif
+}
+bool NativeHomePurchase::ReplayRoom(uint32_t cell,uint16_t choice) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!CityHouseBinding::ValidRoom(cell,choice)||Read(cell)!=State::Owned) return false;
+    const auto markers=ReadRoom(cell);
+    if (!markers||*markers==3||*markers==choice) return false;
+    const auto* room=CityHouseBinding::FindRoom(cell);
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto handle=HouseHandle(vm,HouseQuest());
+    HomeBoundScript bound;
+    if (!handle||!vm->FindBoundObject(handle,CityHouseBinding::RoomScript,bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=handle) return false;
+    auto* storage=Memory::Allocate(sizeof(EmptyHomeArguments));
+    if (!storage) return false;
+    BSFixedString scope(CityHouseBinding::RoomScript),method(
+        choice==CityHouseBinding::ChildRoom?room->ChildMethod:room->AlternativeMethod);
+    void* callback=nullptr;
+    return vm->DispatchMethodCall2(handle,scope,method,::new(storage) EmptyHomeArguments,callback);
+#else
+    return false;
+#endif
+}
 bool NativeHomePurchase::IsFurniture(uint32_t id) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
@@ -463,6 +557,12 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"RemoveItem"))
         s_removeItemNative.store(apFunction,std::memory_order_release);
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference"))
+    {
+        if (!_stricmp(apFunction->functionName.AsAscii(),"Enable")) s_roomEnable.store(apFunction,std::memory_order_release);
+        if (!_stricmp(apFunction->functionName.AsAscii(),"Disable")) s_roomDisable.store(apFunction,std::memory_order_release);
+    }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"Cell")&&
         !_stricmp(apFunction->functionName.AsAscii(),"GetFactionOwner")&&apFunction->usesLongSignature<=1)

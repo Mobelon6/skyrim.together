@@ -93,6 +93,33 @@ constexpr const Plot* FindPlot(uint32_t localQuest) noexcept
     for (const auto& plot:Plots) if (plot.Quest==localQuest) return &plot;
     return nullptr;
 }
+// Replaceable rooms: installed adoption helper properties resolve the actual
+// native markers; no static marker list and no repeated paid TIF.
+struct Room
+{
+    uint32_t Cell;
+    const char* ChildProperty;
+    const char* AlternativeProperty;
+    const char* ChildMethod;
+    const char* AlternativeMethod;
+};
+inline constexpr char RoomScript[]="BYOHRelationshipAdoptionHousePurchase";
+inline constexpr std::array<Room,3> Rooms{{
+    {91560,"WhiterunPlayerHouseChildBedroom","WhiterunPlayerHouseAlchemyLaboratory",
+        "Whiterun_EnableChildBedroom","Whiterun_EnableChildBedroomAlternative"},
+    {93149,"RiftenPlayerHouseDecorateChildRoom","RiftenPlayerHouseDecorateEnchanting",
+        "Riften_EnableChildBedroom","Riften_EnableChildBedroomAlternative"},
+    {93690,"MarkarthPlayerHouseDecorateChildRoom","MarkarthPlayerHouseDecorateAlchemy",
+        "Markarth_EnableChildBedroom","Markarth_EnableChildBedroomAlternative"}
+}};
+constexpr const Room* FindRoom(uint32_t cell) noexcept
+{
+    for (const auto& room:Rooms) if (room.Cell==cell) return &room;
+    return nullptr;
+}
+inline constexpr uint16_t ChildRoom=1,AlternativeRoom=2;
+constexpr bool ValidRoom(uint32_t cell,uint16_t choice) noexcept
+{return FindRoom(cell)&&(choice==ChildRoom||choice==AlternativeRoom);}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);

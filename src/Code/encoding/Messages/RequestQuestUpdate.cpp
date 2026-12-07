@@ -17,7 +17,7 @@ void RequestQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
     }
     aWriter.WriteBits(RewardCandidate,1);
     aWriter.WriteBits(LocalStage,1);
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
         RewardItem.Serialize(aWriter);
@@ -55,7 +55,7 @@ void RequestQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
     aReader.ReadBits(tmp,1);
     LocalStage=tmp!=0;
     RewardToken=RewardPlayer=0; RewardItem={};
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged)
     {
         RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
         RewardItem.Deserialize(aReader);

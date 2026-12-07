@@ -985,6 +985,23 @@ TEST_CASE("STM paid Hearthfire stage has distinct plot identity","[encoding.stm.
     REQUIRE(read.Stage==0);
 }
 
+TEST_CASE("STM replaceable rooms preserve native house and chosen room","[encoding.stm.home]")
+{
+    REQUIRE(CityHouseBinding::ValidRoom(91560,CityHouseBinding::ChildRoom));
+    REQUIRE(CityHouseBinding::ValidRoom(93149,CityHouseBinding::AlternativeRoom));
+    REQUIRE_FALSE(CityHouseBinding::ValidRoom(91560,3));
+    REQUIRE_FALSE(CityHouseBinding::ValidRoom(92678,1));
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(1,93690); request.Status=RequestQuestUpdate::HomeRoomChanged;
+    request.Stage=CityHouseBinding::AlternativeRoom;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.Status=NotifyQuestUpdate::HomeRoomChanged;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

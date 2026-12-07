@@ -450,6 +450,8 @@ struct PaidHouse { bool FragmentDone{}; StageClock::time_point Deadline{}; };
 struct IncomingHouse { bool Dispatched{}; StageClock::time_point Deadline{}; };
 std::map<uint32_t,PaidHouse> s_paidHouses;
 std::map<uint32_t,IncomingHouse> s_incomingHouses;
+struct RoomChange {uint16_t Choice{};bool Dispatched{};StageClock::time_point Deadline{};};
+std::map<uint32_t,RoomChange> s_observedRooms,s_incomingRooms;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 
@@ -459,6 +461,7 @@ void ClearNativeStages()
     s_homeEnabled.store(false,std::memory_order_release);
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
+    s_observedRooms.clear(); s_incomingRooms.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -487,6 +490,49 @@ void PumpCityPurchases(World& world)
 {
     using S=NativeHomePurchase::State;
     const auto now=StageClock::now();
+    // Only the confirmed resulting marker pair is sent, not each native
+    // Enable/Disable call or the paid dialogue itself.
+    for (auto it=s_observedRooms.begin();it!=s_observedRooms.end();)
+    {
+        const auto state=NativeHomePurchase::ReadRoom(it->first);
+        if (state&&*state==it->second.Choice&&NativeHomePurchase::Read(it->first)==S::Owned)
+        {
+            RequestQuestUpdate packet{};
+            if (world.GetModSystem().GetServerModId(it->first,packet.Id))
+            {
+                packet.Status=RequestQuestUpdate::HomeRoomChanged;
+                packet.Stage=it->second.Choice;
+                world.GetTransport().Send(packet);
+            }
+            it=s_observedRooms.erase(it);
+        }
+        else if (now>=it->second.Deadline) it=s_observedRooms.erase(it);
+        else ++it;
+    }
+    for (auto it=s_incomingRooms.begin();it!=s_incomingRooms.end();)
+    {
+        const auto cell=it->first;
+        auto& pending=it->second;
+        const auto state=NativeHomePurchase::ReadRoom(cell);
+        if (state&&*state==pending.Choice)
+        {it=s_incomingRooms.erase(it);continue;}
+        if (now>=pending.Deadline)
+        {
+            Utils::ShowHudMessage("Не удалось подтвердить смену комнаты дома.");
+            it=s_incomingRooms.erase(it);continue;
+        }
+        if (!pending.Dispatched&&state&&*state!=3&&!s_observedRooms.contains(cell)&&
+            NativeHomePurchase::Read(cell)==S::Owned)
+        {
+            if (!NativeHomePurchase::ReplayRoom(cell,pending.Choice))
+            {
+                Utils::ShowHudMessage("Не удалось воспроизвести смену комнаты дома.");
+                it=s_incomingRooms.erase(it);continue;
+            }
+            pending.Dispatched=true;
+        }
+        ++it;
+    }
     for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
     {
         const auto cell=it->first;
@@ -543,6 +589,19 @@ void PumpCityPurchases(World& world)
         ++it;
     }
 }
+}
+void NativeHomePurchase::ObservedRoom(uint32_t cell,uint16_t choice) noexcept
+{
+    if (!CityHouseBinding::ValidRoom(cell,choice)||!s_homeEnabled.load(std::memory_order_acquire)||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([cell,choice,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
+        s_observedRooms[cell]={choice,false,StageClock::now()+std::chrono::seconds(30)};
+    });
 }
 void NativeHomePurchase::ObservedDebit(uint32_t cell) noexcept
 {
@@ -1135,6 +1194,26 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeRoomChanged)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat)
+        {
+            const auto cell=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            if (CityHouseBinding::ValidRoom(cell,aUpdate.Stage))
+            {
+                // Don't dispatch a second replacement over an in-flight
+                // native helper. Concurrent conflicting choices remain local.
+                auto [it,inserted]=s_incomingRooms.try_emplace(cell,RoomChange{
+                    aUpdate.Stage,false,StageClock::now()+std::chrono::seconds(30)});
+                if (!inserted&&it->second.Choice!=aUpdate.Stage)
+                {
+                    if (!it->second.Dispatched) it->second={aUpdate.Stage,false,StageClock::now()+std::chrono::seconds(30)};
+                    else Utils::ShowHudMessage("Смена комнаты уже выполняется; получен другой выбор.");
+                }
+            }
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomePurchased||aUpdate.Status==NotifyQuestUpdate::HomeFurnished||
         aUpdate.Status==NotifyQuestUpdate::HomePlotPurchased)
     {

@@ -28,7 +28,8 @@ struct NotifyQuestUpdate final : ServerMessage
         RewardRemove,
         HomePurchased,
         HomeFurnished,
-        HomePlotPurchased
+        HomePlotPurchased,
+        HomeRoomChanged
     };
 
     GameId Id;

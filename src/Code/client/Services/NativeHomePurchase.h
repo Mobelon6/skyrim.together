@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <atomic>
+#include <optional>
 
 namespace NativeHomePurchase
 {
@@ -21,4 +22,7 @@ bool Replay(uint32_t cell) noexcept;
 bool Waive(uint32_t cell) noexcept;
 void FinishReplay(uint32_t cell) noexcept;
 void ObservedDebit(uint32_t cell) noexcept;
+std::optional<uint8_t> ReadRoom(uint32_t cell) noexcept;
+bool ReplayRoom(uint32_t cell,uint16_t choice) noexcept;
+void ObservedRoom(uint32_t cell,uint16_t choice) noexcept;
 }
