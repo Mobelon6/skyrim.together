@@ -1,4 +1,8 @@
 #include <Services/ObjectService.h>
+#include <Services/QuestOriginal.h>
+#include <ExtraData/ExtraDataList.h>
+#include <Games/Overrides.h>
+#include <climits>
 
 #include <World.h>
 #include <Events/DisconnectedEvent.h>
@@ -322,6 +326,34 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         spdlog::error("Failed to retrieve object to activate.");
         return;
     }
+
+    if (!pObject->baseForm) return;
+    const bool protectedOriginal=!pObject->IsTemporary()&&pObject->GetExtraDataList()&&
+        pObject->GetExtraDataList()->HasQuestObjectAlias();
+    if (acMessage.QuestId)
+    {
+        if (!protectedOriginal||!m_world.GetPartyService().IsInParty()||m_world.IsLoadingSave()||
+            !pActor->GetExtension()||!pActor->GetExtension()->IsRemotePlayer()||
+            pObject->IsDisabled()||pObject->IsDeleted()||!pObject->GetNiNode()||
+            !acMessage.PickupCount||acMessage.PickupCount>INT32_MAX) return;
+        auto* player=PlayerCharacter::Get();
+        auto* cell=pObject->GetParentCellEx();
+        if (!player||!cell||!cell->IsAttached()||player->GetParentCellEx()!=cell||
+            pActor->GetParentCellEx()!=cell) return;
+        const auto evidence=DescribeQuestOriginal(pObject);
+        auto& mods=m_world.GetModSystem();
+        if (!evidence||evidence.Quest!=mods.GetGameId(acMessage.QuestId)||
+            evidence.Item!=mods.GetGameId(acMessage.QuestItem)||evidence.Alias!=acMessage.QuestAlias||
+            evidence.Stage!=acMessage.QuestStage||
+            player->GetItemCountInInventory(pObject->baseForm)>0) return;
+        // Retain STR's native placed-object path, but the actor here is
+        // the actual recipient's replica, never the local player. Do not
+        // re-emit its inventory change. Do not force Disable/RemoveItem.
+        ScopedInventoryOverride inventory;
+        pObject->Activate(pActor,0,nullptr,static_cast<int32_t>(acMessage.PickupCount),0);
+        return;
+    }
+    if (protectedOriginal) return; // no proof of a shared native pickup
 
     if (pObject->baseForm->formType == FormType::Door)
     {

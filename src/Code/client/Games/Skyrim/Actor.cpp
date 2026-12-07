@@ -1,4 +1,9 @@
 #include <Services/QuestRewardClient.h>
+#include <Services/QuestOriginal.h>
+#include <Services/QuestService.h>
+#include <Messages/ActivateRequest.h>
+#include <Utils.h>
+#include <climits>
 #include <cmath>
 #include <VersionDb.h>
 #include <Games/References.h>
@@ -1114,7 +1119,8 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (!ScopedInventoryOverride::IsOverriden() &&
+        !(apItem&&IsNestedOriginalPickup(apThis->formID,apItem->formID)))
     {
         auto& modSystem = World::Get().GetModSystem();
 
@@ -1131,9 +1137,146 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
 }
 
+namespace
+{
+// Read-only native SE layouts from the donor's original pickup route.
+struct OriginalAliasPrefix
+{
+    void* Vtable;
+    void* Name;
+    TESQuest* Owner;
+    uint32_t Id,Flags;
+};
+static_assert(offsetof(OriginalAliasPrefix,Id)==0x18);
+static_assert(offsetof(OriginalAliasPrefix,Flags)==0x1C);
+struct OriginalAliasInstance
+{
+    TESQuest* Quest;
+    const OriginalAliasPrefix* Alias;
+    const void* Packages;
+};
+static_assert(sizeof(OriginalAliasInstance)==0x18);
+struct OriginalAliasArray : BSExtraData
+{
+    GameArray<OriginalAliasInstance*> Aliases;
+    BSReadWriteLock Lock;
+};
+static_assert(sizeof(OriginalAliasArray)==0x30);
+struct OriginalReadGuard
+{
+    BSReadWriteLock& Lock;
+    explicit OriginalReadGuard(BSReadWriteLock& lock):Lock(lock){Lock.LockForRead();}
+    ~OriginalReadGuard(){Lock.UnlockRead();}
+};
+}
+
+QuestOriginal DescribeQuestOriginal(TESObjectREFR* ref) noexcept
+{
+    if (!ref||!ref->baseForm||ref->IsTemporary()||ref->IsDeleted()||
+        !World::Exists()||World::Get().IsLoadingSave()||
+        ScopedExtraDataOverride::IsOverriden()) return {};
+    auto* extra=ref->GetExtraDataList();
+    if (!extra||!extra->HasQuestObjectAlias()) return {};
+    uint32_t questId{},aliasId{};
+    {
+        OriginalReadGuard read(extra->lock);
+        ScopedExtraDataOverride scope;
+        auto* raw=extra->GetByType(ExtraDataType::AliasInstanceArray);
+        if (!raw) return {};
+        auto* array=static_cast<OriginalAliasArray*>(raw);
+        OriginalReadGuard aliases(array->Lock);
+        if (!array->Aliases.data||array->Aliases.length>array->Aliases.capacity||
+            array->Aliases.length>128) return {};
+        for (const auto* instance:array->Aliases)
+        {
+            if (!instance||!instance->Quest||!instance->Alias) continue;
+            const auto* alias=instance->Alias;
+            if (alias->Owner!=instance->Quest||!(alias->Flags&4u)||instance->Quest->IsStopped()) continue;
+            const auto id=instance->Quest->formID;
+            if (!id) continue;
+            if (questId&&(questId!=id||aliasId!=alias->Id)) return {};
+            questId=id;aliasId=alias->Id;
+        }
+    }
+    auto* quest=questId?Cast<TESQuest>(TESForm::GetById(questId)):nullptr;
+    if (!quest||quest->IsStopped()||!(quest->flags&TESQuest::RunOnce)||
+        (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))||
+        QuestService::IsNonSyncableQuest(quest)||quest->GetAliasedRef(aliasId)!=ref) return {};
+    auto* player=PlayerCharacter::Get();
+    bool objective=false;
+    if (player)
+        for (const auto& entry:player->objectives)
+            if (entry.instance&&entry.instance->quest==quest) {objective=true;break;}
+    if (!objective) return {};
+    return {questId,ref->formID,ref->baseForm->formID,aliasId,quest->currentInstanceID,quest->currentStage};
+}
+
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
     if (apObject&&apObject->baseForm) QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
+    // Do not publish a requested activation as a completed pickup. This
+    // path is restricted to the protected placed original and the actual
+    // local player; the original engine call is always executed once.
+    if (apThis==PlayerCharacter::Get()&&apObject&&apObject->baseForm&&aCount>0&&
+        World::Exists()&&!World::Get().IsLoadingSave()&&World::Get().GetTransport().IsOnline()&&
+        World::Get().GetPartyService().IsInParty()&&
+        !apObject->IsTemporary()&&!ScopedInventoryOverride::IsOverriden()&&
+        apObject->GetExtraDataList()&&apObject->GetExtraDataList()->HasQuestObjectAlias())
+    {
+        auto& world=World::Get();
+        auto* base=apObject->baseForm;
+        const auto evidence=DescribeQuestOriginal(apObject);
+        Inventory::Entry item{};
+        const bool mapped=world.GetModSystem().GetServerModId(base->formID,item.BaseId);
+        item.Count=aCount;
+        apThis->GetItemFromExtraData(item,apObject->GetExtraDataList());
+        // Ensure this native protected reference cannot turn into a
+        // synthetic AddItem on the real player through the replica path.
+        item.IsQuestItem=true;
+        ActivateRequest notice{};
+        auto* cell=apObject->GetParentCellEx();
+        const bool identified=evidence&&cell&&
+            world.GetModSystem().GetServerModId(evidence.Reference,notice.Id)&&
+            world.GetModSystem().GetServerModId(evidence.Item,notice.QuestItem)&&
+            world.GetModSystem().GetServerModId(evidence.Quest,notice.QuestId)&&
+            world.GetModSystem().GetServerModId(cell->formID,notice.CellId);
+        const auto before=apThis->GetItemCountInInventory(base);
+        void* result{};
+        {
+            OriginalPickupScope nested(apThis->formID,base->formID);
+            result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+        }
+        const auto delta=apThis->GetItemCountInInventory(base)-before;
+        if (mapped&&delta>0&&delta<=aCount&&delta<=INT32_MAX)
+        {
+            item.Count=static_cast<int32_t>(delta);
+            QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),false,false));
+            if (identified)
+            {
+                notice.QuestAlias=evidence.Alias; notice.QuestStage=evidence.Stage;
+                notice.PickupCount=static_cast<uint32_t>(delta);
+                notice.PreActivationOpenState=TESObjectREFR::kNone;
+                // Queue values, not the native reference pointer after pickup.
+                world.GetRunner().Queue([notice,evidence]() mutable {
+                    auto& w=World::Get();
+                    if (!w.GetTransport().IsOnline()||!w.GetPartyService().IsInParty()||w.IsLoadingSave()) return;
+                    auto* q=Cast<TESQuest>(TESForm::GetById(evidence.Quest));
+                    auto* p=PlayerCharacter::Get();
+                    if (!q||!p||q->currentInstanceID!=evidence.Instance) return;
+                    for (auto entity:w.view<FormIdComponent>())
+                    {
+                        if (w.get<FormIdComponent>(entity).Id!=p->formID) continue;
+                        const auto server=Utils::GetServerId(entity);
+                        if (!server) return;
+                        notice.ActivatorId=*server;
+                        w.GetTransport().Send(notice);
+                        return;
+                    }
+                });
+            }
+        }
+        return result;
+    }
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();

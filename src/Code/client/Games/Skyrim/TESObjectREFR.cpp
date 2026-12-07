@@ -1,4 +1,5 @@
 #include <Services/QuestRewardClient.h>
+#include <Services/QuestOriginal.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
@@ -1014,7 +1015,12 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 
-    if (pActivator && apThis->baseForm->formType != FormType::Book)
+    // A placed quest original has its own confirmed-pickup relay.
+    // Unknown or personal originals stay native rather than being moved
+    // by an unconfirmed generic activation on the other client.
+    const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
+        apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
+    if (pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal)
     {
         auto openState = TESObjectREFR::kNone;
         if (apThis->baseForm->formType == FormType::Door)
@@ -1031,7 +1037,8 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
-    if (!ScopedInventoryOverride::IsOverriden())
+    if (!ScopedInventoryOverride::IsOverriden() &&
+        !(apItem&&IsNestedOriginalPickup(apThis->formID,apItem->formID)))
     {
         auto& modSystem = World::Get().GetModSystem();
 

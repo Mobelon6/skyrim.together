@@ -1,3 +1,5 @@
+#include <Messages/ActivateRequest.h>
+#include <Messages/NotifyActivate.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
@@ -927,4 +929,30 @@ TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item",
     sent.RewardToken=request.RewardToken; sent.RewardItem=request.RewardItem; sent.RewardPlayer=7;
     Buffer nb(1024); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
+TEST_CASE("STM placed quest original activation carries exact native alias evidence","[encoding.stm.quest]")
+{
+    ActivateRequest request{},received{};
+    request.Id=GameId(1,0x100); request.CellId=GameId(1,0x200);
+    request.ActivatorId=42; request.QuestId=GameId(1,0x300);
+    request.QuestItem=GameId(2,0x400); request.QuestAlias=0;
+    request.QuestStage=20; request.PickupCount=1;
+    Buffer rb(1024); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyActivate sent{},read{};
+    sent.Id=request.Id; sent.ActivatorId=request.ActivatorId; sent.QuestId=request.QuestId;
+    sent.QuestItem=request.QuestItem; sent.QuestAlias=request.QuestAlias;
+    sent.QuestStage=request.QuestStage; sent.PickupCount=request.PickupCount;
+    Buffer nb(1024); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+TEST_CASE("STM ordinary activation remains free of quest pickup evidence","[encoding.stm.quest]")
+{
+    ActivateRequest request{},received{};
+    request.Id=GameId(1,0x100); request.CellId=GameId(1,0x200); request.ActivatorId=42;
+    received.QuestId=GameId(1,0x300); received.QuestItem=GameId(2,0x400);
+    received.QuestAlias=5; received.QuestStage=20; received.PickupCount=1;
+    Buffer rb(1024); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
 }
