@@ -25,6 +25,7 @@ code=r"""
 #include <thread>
 #include <cassert>
 #include <cstdint>
+#include <Services/SavedInventoryEvidence.h>
 thread_local uint32_t threadId=1;
 uint32_t GetCurrentThreadId(){return threadId;}
 struct Transport {
@@ -53,21 +54,28 @@ for name in ('void World::BeginSaveLoad()', 'void World::EndSaveLoad()', 'void W
 code+=r"""
 int main(){
     World w;
+    SavedInventoryEvidence::Remember(0x1234);
     w.BeginSaveLoad();assert(w.IsLoadingSave()&&w.m_transport.suspended&&w.m_transport.closes==1&&w.resets==1);
+    assert(!SavedInventoryEvidence::Known(0x1234));
+    SavedInventoryEvidence::Remember(0x5678);
     w.BeginSaveLoad();w.NoteWorldLoaded();assert(w.m_transport.closes==1&&!w.m_lateReset);
+    assert(SavedInventoryEvidence::Known(0x5678));
     w.EndSaveLoad();assert(w.IsLoadingSave());
     w.EndSaveLoad();assert(!w.IsLoadingSave());
     World worker;
     std::thread loader([&]{threadId=2;worker.BeginSaveLoad();assert(worker.IsLoadingSave());worker.EndSaveLoad();});loader.join();
     assert(worker.m_lateReset&&worker.m_transport.suspended&&!worker.resets&&!worker.m_transport.closes&&!worker.IsLoadingSave());
+    assert(!SavedInventoryEvidence::Known(0x5678));
     World nested;nested.m_inWorldFrame=true;nested.BeginSaveLoad();nested.EndSaveLoad();
     assert(nested.m_lateReset&&!nested.resets&&!nested.m_transport.closes);
-    World event;event.NoteWorldLoaded();assert(event.m_lateReset&&event.m_transport.suspended);
+    World event;SavedInventoryEvidence::Remember(0x4321);
+    event.NoteWorldLoaded();assert(event.m_lateReset&&event.m_transport.suspended);
+    assert(!SavedInventoryEvidence::Known(0x4321));
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)/"test.cpp";path.write_text(code)
     exe=Path(tmp)/"test"
-    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(path),"-o",str(exe)],check=True)
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(root.resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS early/nested/worker/native-event load boundaries; native load never gated")
