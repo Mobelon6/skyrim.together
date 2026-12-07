@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
+#include <CityHouseBinding.h>
 
 namespace NativeHomePurchase
 {
@@ -33,4 +34,11 @@ enum class StewardState:uint8_t {Unknown,Ready,Ordered};
 StewardState ReadStewardOrder(uint32_t plot,uint16_t room) noexcept;
 bool ApplyStewardOrder(uint32_t plot,uint16_t room) noexcept;
 void ObservedStewardOrder(uint32_t flag) noexcept;
+// Actual installed EnableRoomFurniture effect, never a guessed furniture
+// list or a synthetic elapsed-time grant.
+struct StewardPiece {uint32_t Plot{},Token{};uint16_t Room{},Index{};};
+bool ShareEnabled() noexcept;
+CityHouseBinding::PieceState ReadStewardPiece(const StewardPiece&) noexcept;
+bool ApplyStewardPiece(const StewardPiece&) noexcept;
+void ObservedStewardPiece(const StewardPiece&) noexcept;
 }

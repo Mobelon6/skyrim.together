@@ -126,6 +126,19 @@ inline constexpr uint32_t StewardMaster=0x305D;
 inline constexpr uint16_t StewardRoomCount=12;
 constexpr bool ValidStewardOrder(uint32_t localPlot,uint16_t room) noexcept
 {return FindPlot(localPlot)&&room>=1&&room<=StewardRoomCount;}
+// Index is the actual room enable/master array index, not a crafted item ID.
+inline constexpr uint16_t StewardPartLimit=128;
+constexpr bool ValidStewardPart(uint32_t plot,uint16_t room,uint16_t index) noexcept
+{return ValidStewardOrder(plot,room)&&index<StewardPartLimit;}
+enum class PieceState:uint8_t {Unknown,Ready,Complete};
+constexpr PieceState ClassifyStewardPiece(bool ordered,bool disabled,int64_t tokens) noexcept
+{
+    // Do not infer completion from an enabled marker alone. Preserve
+    // existing tokens; never manufacture a second one or delete a surplus.
+    if (!disabled&&tokens>0) return PieceState::Complete;
+    if (ordered&&disabled&&(tokens==0||tokens==1)) return PieceState::Ready;
+    return PieceState::Unknown;
+}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);

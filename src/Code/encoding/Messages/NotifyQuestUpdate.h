@@ -15,7 +15,7 @@ struct NotifyQuestUpdate final : ServerMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const NotifyQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && JournalQuest==acRhs.JournalQuest && Repeat==acRhs.Repeat && Instance==acRhs.Instance && Targets==acRhs.Targets && LocalStage==acRhs.LocalStage && RewardCandidate==acRhs.RewardCandidate && RewardToken==acRhs.RewardToken && RewardItem==acRhs.RewardItem && RewardPlayer==acRhs.RewardPlayer; }
+    bool operator==(const NotifyQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && JournalQuest==acRhs.JournalQuest && Repeat==acRhs.Repeat && Instance==acRhs.Instance && Targets==acRhs.Targets && LocalStage==acRhs.LocalStage && RewardCandidate==acRhs.RewardCandidate && RewardToken==acRhs.RewardToken && RewardItem==acRhs.RewardItem && RewardPlayer==acRhs.RewardPlayer && HomePart==acRhs.HomePart && HomeIndex==acRhs.HomeIndex; }
 
     enum StatusCode : uint8_t
     {
@@ -30,7 +30,8 @@ struct NotifyQuestUpdate final : ServerMessage
         HomeFurnished,
         HomePlotPurchased,
         HomeRoomChanged,
-        HomeStewardOrdered
+        HomeStewardOrdered,
+        HomeStewardPiece
     };
 
     GameId Id;
@@ -46,4 +47,6 @@ struct NotifyQuestUpdate final : ServerMessage
     uint32_t RewardToken{};
     GameId RewardItem{};
     uint32_t RewardPlayer{};
+    GameId HomePart{};
+    uint16_t HomeIndex{};
 };

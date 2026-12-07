@@ -1019,6 +1019,30 @@ TEST_CASE("STM steward order preserves native plot and RoomDoneFlags index","[en
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM gradual furnishing carries exact native room token and index","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ValidStewardPart(0x305E,1,0));
+    REQUIRE_FALSE(ValidStewardPart(0x305E,1,128));
+    REQUIRE_FALSE(ValidStewardPart(0x305E,0,0));
+    REQUIRE(ClassifyStewardPiece(true,true,0)==PieceState::Ready);
+    REQUIRE(ClassifyStewardPiece(true,true,1)==PieceState::Ready);
+    REQUIRE(ClassifyStewardPiece(false,true,1)==PieceState::Unknown);
+    REQUIRE(ClassifyStewardPiece(true,false,0)==PieceState::Unknown);
+    REQUIRE(ClassifyStewardPiece(true,false,1)==PieceState::Complete);
+    REQUIRE(ClassifyStewardPiece(true,true,2)==PieceState::Unknown);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x305E); request.Status=RequestQuestUpdate::HomeStewardPiece;
+    request.Stage=2; request.HomePart=GameId(3,0x2345); request.HomeIndex=17;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.Status=NotifyQuestUpdate::HomeStewardPiece;
+    sent.HomePart=request.HomePart; sent.HomeIndex=request.HomeIndex;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

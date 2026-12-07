@@ -453,6 +453,8 @@ std::map<uint32_t,IncomingHouse> s_incomingHouses;
 struct RoomChange {uint16_t Choice{};bool Dispatched{};StageClock::time_point Deadline{};};
 std::map<uint32_t,RoomChange> s_observedRooms,s_incomingRooms;
 std::map<std::pair<uint32_t,uint16_t>,StageClock::time_point> s_incomingSteward;
+struct PendingStewardPiece {NativeHomePurchase::StewardPiece Piece;StageClock::time_point Deadline;};
+std::map<std::tuple<uint32_t,uint16_t,uint16_t>,PendingStewardPiece> s_incomingPieces;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 
@@ -462,7 +464,7 @@ void ClearNativeStages()
     s_homeEnabled.store(false,std::memory_order_release);
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
-    s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();
+    s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -554,6 +556,24 @@ void PumpCityPurchases(World& world)
         }
         ++it;
     }
+    for (auto it=s_incomingPieces.begin();it!=s_incomingPieces.end();)
+    {
+        const auto state=NativeHomePurchase::ReadStewardPiece(it->second.Piece);
+        using P=CityHouseBinding::PieceState;
+        if (state==P::Complete) {it=s_incomingPieces.erase(it);continue;}
+        if (state==P::Ready)
+        {
+            if (!NativeHomePurchase::ApplyStewardPiece(it->second.Piece))
+                Utils::ShowHudMessage("Не удалось полностью применить обстановку управляющего.");
+            it=s_incomingPieces.erase(it);continue;
+        }
+        if (now>=it->second.Deadline)
+        {
+            Utils::ShowHudMessage("Не удалось синхронизировать обстановку управляющего.");
+            it=s_incomingPieces.erase(it);continue;
+        }
+        ++it;
+    }
     for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
     {
         const auto cell=it->first;
@@ -610,6 +630,28 @@ void PumpCityPurchases(World& world)
         ++it;
     }
 }
+}
+bool NativeHomePurchase::ShareEnabled() noexcept
+{return s_homeEnabled.load(std::memory_order_acquire);}
+void NativeHomePurchase::ObservedStewardPiece(const StewardPiece& piece) noexcept
+{
+    if (!piece.Plot||!piece.Token||!ShareEnabled()||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([piece,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)||
+            NativeHomePurchase::ReadStewardPiece(piece)!=CityHouseBinding::PieceState::Complete) return;
+        RequestQuestUpdate packet{};
+        if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||
+            !world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)) return;
+        packet.Status=RequestQuestUpdate::HomeStewardPiece;
+        packet.Stage=piece.Room;
+        packet.HomeIndex=piece.Index;
+        world.GetTransport().Send(packet);
+    });
 }
 void NativeHomePurchase::ObservedStewardOrder(uint32_t flag) noexcept
 {
@@ -1233,6 +1275,22 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeStewardPiece)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&
+            CityHouseBinding::ValidStewardPart(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
+        {
+            auto& mods=m_world.GetModSystem();
+            const auto plot=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            if (NativeHomePurchase::IsPlotQuest(plot)&&token)
+            {
+                const auto key=std::tuple{plot,aUpdate.Stage,aUpdate.HomeIndex};
+                s_incomingPieces.try_emplace(key,PendingStewardPiece{
+                    {plot,token,aUpdate.Stage,aUpdate.HomeIndex},StageClock::now()+std::chrono::seconds(30)});
+            }
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeStewardOrdered)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
