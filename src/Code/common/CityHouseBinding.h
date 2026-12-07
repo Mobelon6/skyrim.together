@@ -134,8 +134,9 @@ constexpr bool ValidStewardPart(uint32_t plot,uint16_t room,uint16_t index) noex
 enum class PieceState:uint8_t {Unknown,Ready,Complete};
 // Slot zero is the independent exterior list. The remaining slots are
 // the original 13 room lists (one-based on the wire).
-inline constexpr uint16_t StructureSlot=StewardRoomCount+1,RemodelSlot=StructureSlot+1,LayoutSlot=RemodelSlot+1;
-constexpr bool UsesBuildMaster(uint16_t slot) noexcept {return slot==StructureSlot||slot==LayoutSlot;}
+inline constexpr uint16_t StructureSlot=StewardRoomCount+1,RemodelSlot=StructureSlot+1,LayoutSlot=RemodelSlot+1,BenchSlot=LayoutSlot+1;
+constexpr bool UsesBuildMaster(uint16_t slot) noexcept {return slot==StructureSlot||slot==LayoutSlot||slot==BenchSlot;}
+constexpr bool ReversibleBuild(uint16_t slot) noexcept {return slot==LayoutSlot||slot==BenchSlot;}
 constexpr bool ValidBuildPiece(uint32_t plot,uint16_t slot,uint16_t index) noexcept
 {return FindPlot(plot)&&((slot<=StewardRoomCount&&index<StewardPartLimit)||
     ((UsesBuildMaster(slot)||slot==RemodelSlot)&&index<1024));}
@@ -170,6 +171,15 @@ constexpr BuildState ClassifyLayout(bool effects,int64_t tokens) noexcept
     if (tokens<0) return BuildState::Unknown;
     if (tokens>1) return BuildState::Conflict;
     return effects&&tokens==1?BuildState::Complete:BuildState::Ready;
+}
+// Only a known reciprocal native recipe can authorize a bench switch.
+constexpr BuildState ClassifyBench(bool effects,int64_t selected,int64_t opposite) noexcept
+{
+    if (selected<0||opposite<0) return BuildState::Unknown;
+    if (selected>1||opposite>1) return BuildState::Conflict;
+    if (effects) return selected==1&&opposite==0?BuildState::Complete:
+        opposite==1?BuildState::NeedsToken:BuildState::Unknown;
+    return selected==0&&opposite==1?BuildState::Ready:BuildState::Conflict;
 }
 constexpr BuildState ClassifyRemodel(bool remodeled,bool effects,bool ready,int64_t tokens) noexcept
 {

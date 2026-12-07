@@ -1594,7 +1594,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
                 });
                 // A -> B -> A is a legitimate sequence of layout choices.
                 // The native readback makes repeated selections idempotent.
-                if (piece.Slot==CityHouseBinding::LayoutSlot||duplicate==s_incomingBuilds.end())
+                if (CityHouseBinding::ReversibleBuild(piece.Slot)||duplicate==s_incomingBuilds.end())
                     s_incomingBuilds.push_back({piece,StageClock::now()+std::chrono::seconds(30),false});
             }
         }

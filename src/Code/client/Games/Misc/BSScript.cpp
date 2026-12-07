@@ -724,6 +724,7 @@ struct BuildPieceBinding
     bool Layout{};
     TESBoundObject* LayoutToken{};
     BGSListForm *LayoutRecipes{},*LayoutTokens{};
+    TESBoundObject* OppositeBenchToken{};
 };
 std::optional<uint32_t> HomeInteger(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
 {
@@ -756,6 +757,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     HomeBoundScript estate,building,recipe;
     const bool structure=CityHouseBinding::UsesBuildMaster(e.Slot);
     const bool layoutChoice=e.Slot==CityHouseBinding::LayoutSlot;
+    const bool benchChoice=e.Slot==CityHouseBinding::BenchSlot;
     const bool remodel=e.Slot==CityHouseBinding::RemodelSlot;
     const bool interior=e.Slot&&!structure&&!remodel;
     const auto* recipeScript=remodel?"BYOHBuildingRemodelEntryScript":structure?"BYOHBuildingObjectScript":
@@ -784,6 +786,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     bool effects=false,canBuild=false,remodeled=false;
     TESBoundObject* layoutToken=nullptr;
     BGSListForm *layoutRecipes=nullptr,*layoutTokens=nullptr;
+    TESBoundObject* oppositeBenchToken=nullptr;
     if (remodel)
     {
         const auto last=HomeInteger(vm,estate,"Room1MaxIndex");
@@ -827,22 +830,54 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
                 }
             if (!layoutToken||static_cast<uint32_t>(layoutToken->formType)!=32) return false;
         }
-        // Permanent builds cannot remove reciprocal recipe tokens. Layout
-        // removal is already performed by the original master for both lists.
+        // A reciprocal bench recipe must identify exactly one opposite
+        // native recipe; do not generalize arbitrary RemoveItem effects.
         for (const auto* name:{"RemoveItem","RemoveItem2"})
         {
             BSScript::Variable value;
             if (!vm->GetPropertyValue(recipe.Value,name,value)) return false;
             if (!value.GetObject()) continue;
-            if (!layoutChoice) return false;
-            const auto* removed=HomeForm(vm,value,32);
-            bool listed=false;
-            for (uint32_t i=0;i<layoutRecipes->ArrayOfForms.length;++i)
-                if (layoutRecipes->ArrayOfForms[i]==removed||layoutTokens->ArrayOfForms[i]==removed) listed=true;
-            if (!removed||!listed) return false;
+            const auto* removed=static_cast<TESForm*>(HomeForm(vm,value,32));
+            if (!removed||removed==token) return false;
+            if (benchChoice)
+            {
+                if (oppositeBenchToken) return false;
+                oppositeBenchToken=Cast<TESBoundObject>(const_cast<TESForm*>(removed));
+                if (!oppositeBenchToken) return false;
+            }
+            else
+            {
+                if (!layoutChoice) return false;
+                bool listed=false;
+                for (uint32_t i=0;i<layoutRecipes->ArrayOfForms.length;++i)
+                    if (layoutRecipes->ArrayOfForms[i]==removed||layoutTokens->ArrayOfForms[i]==removed) listed=true;
+                if (!listed) return false;
+            }
+        }
+        uint32_t oppositeIndex=UINT32_MAX;
+        if (benchChoice)
+        {
+            if (*f||*s||!oppositeBenchToken) return false;
+            for (uint32_t i=0;i<list->ArrayOfForms.length;++i)
+                if (list->ArrayOfForms[i]==oppositeBenchToken)
+                {if (oppositeIndex!=UINT32_MAX) return false;oppositeIndex=i;}
+            const auto oh=policy->GetHandleForObject(32,oppositeBenchToken);
+            HomeBoundScript other;
+            if (oppositeIndex==UINT32_MAX||!ExactHandle(policy,32,oh,oppositeBenchToken)||
+                !vm->FindBoundObject(oh,"BYOHBuildingObjectScript",other.Value)||!other.Value||
+                other.Value->GetHandle()!=oh||HomePropertyForm(vm,other,"myself",32)!=oppositeBenchToken||
+                HomePropertyForm(vm,other,"BYOHHouseBuilding",kQuestType)!=master||
+                HomeInteger(vm,other,"finishRoomID")!=0u||HomeInteger(vm,other,"startRoomID")!=0u||
+                HomeBoolean(vm,other,"bDisableAdditionLayouts")!=false) return false;
+            BSScript::Variable first,second;
+            if (!vm->GetPropertyValue(other.Value,"RemoveItem",first)||
+                !vm->GetPropertyValue(other.Value,"RemoveItem2",second)||
+                !((HomeForm(vm,first,32)==token&&!second.GetObject())||
+                  (HomeForm(vm,second,32)==token&&!first.GetObject()))) return false;
         }
         finish=*f;start=*s;
         bool all=true,missingEnable=false;
+        TESObjectREFR *benchEnable=nullptr,*benchDisable=nullptr,*otherEnable=nullptr,*otherDisable=nullptr;
         for (const auto* name:{"EnableList","EnableList2","EnableList3","EnableList4","DisableList","DisableList2"})
         {
             // Validate the actual array and index; None is a legitimate
@@ -853,14 +888,49 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
             const auto* bytes=reinterpret_cast<const uint8_t*>(array.data.pObj);
             uint32_t size{};std::memcpy(&size,bytes+0x10,sizeof(size));
             if (size>1024||e.Index>=size) return false;
-            const auto& value=reinterpret_cast<const BSScript::Variable*>(bytes+0x20)[e.Index];
+            const auto* entries=reinterpret_cast<const BSScript::Variable*>(bytes+0x20);
+            if (benchChoice)
+            {
+                if (oppositeIndex>=size) return false;
+                const auto& other=entries[oppositeIndex];
+                if (other.GetObject())
+                {
+                    auto* ref=static_cast<TESObjectREFR*>(HomeForm(vm,other,61));
+                    auto*& dest=name[0]=='D'?otherDisable:otherEnable;
+                    if (!ref||dest) return false;
+                    dest=ref;
+                }
+            }
+            const auto& value=entries[e.Index];
             if (!value.GetObject()) continue;
             auto* ref=static_cast<TESObjectREFR*>(HomeForm(vm,value,61));
             if (!ref||ref->IsDeleted()||ref->IsTemporary()) return false;
             const bool disable=name[0]=='D';
+            if (benchChoice)
+            {
+                auto*& dest=disable?benchDisable:benchEnable;
+                if (dest) return false;
+                dest=ref;
+            }
             if (!disable&&!marker) marker=ref;
             if (ref->IsDisabled()!=disable) all=false;
             if (!disable&&ref->IsDisabled()) missingEnable=true;
+        }
+        if (benchChoice)
+        {
+            // Exact inverse enable/disable of one real interior workbench.
+            // No inference from unrelated geometry or recipe display names.
+            if (benchEnable==benchDisable||benchEnable!=otherDisable||benchDisable!=otherEnable||
+                (benchEnable&&benchDisable)) return false;
+            marker=benchEnable?benchEnable:benchDisable;
+            if (!marker->baseForm||static_cast<uint32_t>(marker->baseForm->formType)!=40) return false;
+            const auto bh=policy->GetHandleForObject(61,marker);
+            HomeBoundScript bench;
+            if (!ExactHandle(policy,61,bh,marker)||!vm->FindBoundObject(bh,"BYOHWorkbenchScript",bench.Value)||
+                !bench.Value||bench.Value->GetHandle()!=bh||
+                HomePropertyForm(vm,bench,"BYOHHouseBuilding",kQuestType)!=master) return false;
+            const auto room=HomeInteger(vm,bench,"roomID");
+            if (!room||!*room||*room>12||!house->IsStageReached(CityHouseBinding::FinishStage(*room))) return false;
         }
         if (!marker) return false;
         effects=all;
@@ -878,7 +948,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         if (!remodeled||*remodeled!=(e.Slot==2)) return false;
     }
     out={vm,hh,mh,house,master,token,marker,nullptr,location,*part,false,
-        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens};
+        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens,oppositeBenchToken};
     if (!storage) return true;
     if (structure)
     {
@@ -945,15 +1015,18 @@ std::optional<int64_t> BuildCount(TESObjectREFR* holder,TESBoundObject* token)
     const auto n=holder->GetItemCountInInventory(token);
     return n>=0?std::optional<int64_t>{n}:std::nullopt;
 }
-std::optional<int64_t> BuildTokens(const BuildPieceBinding& b)
+std::optional<int64_t> BuildTokenCount(const BuildPieceBinding& b,TESBoundObject* token)
 {
-    auto* token=b.Layout?b.LayoutToken:b.Token;
     const auto chest=BuildCount(b.Holding,token);
     if (!chest) return {};
     if (!b.InTrigger) return chest;
     const auto player=BuildCount(PlayerCharacter::Get(),token);
     if (!player) return {};
     return *chest+*player;
+}
+std::optional<int64_t> BuildTokens(const BuildPieceBinding& b)
+{
+    return BuildTokenCount(b,b.Layout?b.LayoutToken:b.Token);
 }
 bool StructureStages(const BuildPieceBinding& b)
 {
@@ -962,6 +1035,11 @@ bool StructureStages(const BuildPieceBinding& b)
 }
 CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t tokens)
 {
+    if (b.OppositeBenchToken)
+    {
+        const auto opposite=BuildTokenCount(b,b.OppositeBenchToken);
+        return CityHouseBinding::ClassifyBench(b.Effects,tokens,opposite.value_or(-1));
+    }
     if (b.Layout) return CityHouseBinding::ClassifyLayout(b.Effects&&StructureStages(b),tokens);
     if (b.Remodel) return CityHouseBinding::ClassifyRemodel(b.Remodeled,b.Effects,b.CanBuild,tokens);
     if (!b.Structure) return CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),tokens);
@@ -1022,7 +1100,13 @@ NativeHomePurchase::BuildPiece ObserveStructure(const void* function,void* argum
         NativeHomePurchase::BuildPiece e{house->formID,token->formID,
             layout->data.b?CityHouseBinding::LayoutSlot:CityHouseBinding::StructureSlot,i};
         BuildPieceBinding b;
-        if (!ResolveBuildPiece(e,b,false)||b.Location!=static_cast<uint32_t>(location->data.i)||
+        if (!ResolveBuildPiece(e,b,false))
+        {
+            if (layout->data.b) return {};
+            e.Slot=CityHouseBinding::BenchSlot;
+            if (!ResolveBuildPiece(e,b,false)) return {};
+        }
+        if (b.Location!=static_cast<uint32_t>(location->data.i)||
             b.Part!=static_cast<uint32_t>(part->data.i)||b.Finish!=static_cast<uint32_t>(finish->data.i)||
             b.Start!=static_cast<uint32_t>(start->data.i)||!b.Effects||!StructureStages(b)) return {};
         return e;
@@ -1624,7 +1708,7 @@ bool NativeHomePurchase::ConfirmBuiltPiece(const BuildPiece& e) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     BuildPieceBinding b;
-    if (e.Slot==CityHouseBinding::LayoutSlot)
+    if (CityHouseBinding::ReversibleBuild(e.Slot))
     {
         if (!ResolveBuildPiece(e,b,true)) return false;
         const auto tokens=BuildTokens(b);
@@ -1711,6 +1795,13 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
     if (b.Remodel?(!b.Remodeled||!b.Effects):
         b.Structure?(!b.Effects||!StructureStages(b)):b.Marker->IsDisabled()) return false;
     const auto tokens=BuildTokens(b);
+    if (b.OppositeBenchToken)
+    {
+        const auto opposite=BuildTokenCount(b,b.OppositeBenchToken);
+        if (!tokens||!opposite||*tokens>1||*opposite!=1) return false;
+        // Credit the new native recipe token first, with the original
+        // holding-chest transfer (never simulate a fresh craft).
+    }
     if (!tokens||*tokens>1) return false;
     if (!*tokens)
     {
@@ -1730,6 +1821,24 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
         if (BuildCount(player,b.Token)!=1||BuildCount(b.Holding,b.Token)!=0) return false;
     }
     if (BuildTokens(b)!=1) return false;
+    if (b.OppositeBenchToken)
+    {
+        // Only the confirmed counterpart in this plot is removed. Never
+        // touch a token in the player's bag outside the matching trigger.
+        const auto chest=BuildCount(b.Holding,b.OppositeBenchToken);
+        if (!chest||*chest>1) return false;
+        auto* from=b.Holding;
+        if (!*chest)
+        {
+            if (!b.InTrigger) return false;
+            from=PlayerCharacter::Get();
+        }
+        if (BuildCount(from,b.OppositeBenchToken)!=1) return false;
+        ScopedInventoryOverride guard;
+        from->RemoveItem(b.OppositeBenchToken,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+        return BuildCount(from,b.OppositeBenchToken)==0&&BuildTokens(b)==1&&
+            BuildTokenCount(b,b.OppositeBenchToken)==0;
+    }
     // The master's original completion helper increments native counters.
     // Only run it once after our own accepted lower replay, never merely
     // because a preexisting enabled marker needed its token restored.
