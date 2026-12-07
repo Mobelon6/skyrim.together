@@ -43,7 +43,7 @@ std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches may finish after disconnection. Never revoke the
 // exact gold waiver merely because a timeout or party change occurred.
 std::atomic<uint64_t> s_homeWorld{};
-std::atomic<uint32_t> s_homeWaivers{};
+std::atomic<uint64_t> s_homeWaivers{};
 // The donor's read-only native SE 1.6.1170 stack layout.
 struct RewardFrame
 {
@@ -74,10 +74,20 @@ const CityHouseBinding::Decoration* RuntimeDecoration(uint32_t info)
             if (d.Hearthfire&&hearthfire->GetFormId(d.Info)==info) return &d;
     return nullptr;
 }
-uint32_t OperationBit(uint32_t id)
+const CityHouseBinding::Plot* RuntimePlot(uint32_t quest)
+{
+    auto* manager=ModManager::Get();
+    auto* hearthfire=manager?manager->GetByName("HearthFires.esm"):nullptr;
+    if (hearthfire&&hearthfire->IsLoaded())
+        for (const auto& plot:CityHouseBinding::Plots)
+            if (hearthfire->GetFormId(plot.Quest)==quest) return &plot;
+    return nullptr;
+}
+uint64_t OperationBit(uint32_t id)
 {
     if (const auto bit=CityHouseBinding::Bit(id)) return bit;
-    return CityHouseBinding::DecorationBit(RuntimeDecoration(id));
+    if (const auto bit=CityHouseBinding::DecorationBit(RuntimeDecoration(id))) return bit;
+    return CityHouseBinding::PlotBit(RuntimePlot(id));
 }
 struct DecorRefs {TESObjectREFR* Marker{}; TESObjectREFR* Old{};};
 DecorRefs GetDecorRefs(const CityHouseBinding::Decoration& d)
@@ -135,6 +145,24 @@ uint32_t CityCharge(void* stackArgument)
     const auto* script=caller->Function->GetObjectTypeName().AsAscii();
     const auto* method=caller->Function->GetName().AsAscii();
     if (!script||!method) return 0;
+    // Only the exact native paid plot QF calling BuyProperty can be a
+    // Hearthfire acquisition, not every stage of a land quest.
+    if (!_stricmp(script,"BYOHHouseScript")&&!_stricmp(method,"BuyProperty")&&
+        caller->Function->GetParamCount()==0)
+    {
+        const auto* prior=caller->Previous;
+        auto* object=caller->Self.GetObject();
+        auto* fragment=prior?prior->Self.GetObject():nullptr;
+        const auto h=object?object->GetHandle():0;
+        if (!prior||prior->Parent!=caller->Parent||!prior->Function||!fragment||!h||
+            fragment->GetHandle()!=h||!policy->HandleIsType(kQuestType,h)||
+            !policy->IsHandleObjectAvailable(h)) return 0;
+        const auto* quest=static_cast<const TESQuest*>(policy->GetObjectForHandle(kQuestType,h));
+        const auto* plot=quest&&quest->formType==FormType::QuestItem?RuntimePlot(quest->formID):nullptr;
+        const auto* f=prior->Function->GetObjectTypeName().AsAscii();
+        const auto* m=prior->Function->GetName().AsAscii();
+        return plot&&f&&m&&!_stricmp(f,plot->Script)&&!_stricmp(m,plot->Fragment)?quest->formID:0;
+    }
     // The donor's simple TIFs have one speaker argument and a direct gold
     // debit. Match the actual bound INFO and script, not dialogue text.
     if (auto* object=caller->Self.GetObject();object&&caller->Function->GetParamCount()==1&&
@@ -213,6 +241,27 @@ uint64_t HouseHandle(BSScript::IVirtualMachine* vm,TESQuest* quest)
     const auto handle=policy&&quest?policy->GetHandleForObject(kQuestType,quest):0;
     return ExactHandle(policy,kQuestType,handle,quest)?handle:0;
 }
+NativeHomePurchase::State ReadPlot(uint32_t id)
+{
+    using S=NativeHomePurchase::State;
+    auto* quest=Cast<TESQuest>(TESForm::GetById(id));
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!RuntimePlot(id)||!quest||quest->IsStopped()||!vm||
+        !s_nativeCall||!s_removeItemNative.load(std::memory_order_acquire)||
+        quest->GetStageItemCount(CityHouseBinding::PlotPurchaseStage)!=1) return S::Unknown;
+    const auto handle=HouseHandle(vm,quest);
+    HomeBoundScript object;
+    if (!handle||!vm->FindBoundObject(handle,"BYOHHouseScript",object.Value)||
+        !object.Value||object.Value->GetHandle()!=handle) return S::Unknown;
+    BSScript::Variable value;
+    if (!vm->GetPropertyValue(object.Value,"bOwnProperty",value)||
+        value.type!=BSScript::Variable::kBoolean) return S::Unknown;
+    const bool stage=quest->IsStageReached(CityHouseBinding::PlotPurchaseStage);
+    if (value.data.b&&stage) return S::Owned;
+    if (!value.data.b&&!stage) return S::Unowned;
+    return S::Unknown;
+}
 
 BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunctionBase,
     void* stackArgument,void* logger,BSScript::IVirtualMachine* vm,bool flag)
@@ -266,10 +315,19 @@ bool NativeHomePurchase::IsFurniture(uint32_t id) noexcept
     return false;
 #endif
 }
+bool NativeHomePurchase::IsPlotQuest(uint32_t quest) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    return RuntimePlot(quest)!=nullptr;
+#else
+    return false;
+#endif
+}
 NativeHomePurchase::State NativeHomePurchase::Read(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     using S=State;
+    if (RuntimePlot(cellId)) return ReadPlot(cellId);
     if (const auto* d=RuntimeDecoration(cellId)) return ReadDecor(*d);
     const auto* house=CityHouseBinding::Find(cellId);
     auto* quest=HouseQuest();
@@ -303,6 +361,30 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     if (!World::Exists()||World::Get().IsLoadingSave()||Read(cellId)!=State::Unowned) return false;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (!runner.AllowsWorldTicket(ticket)) return false;
+    if (s_homeWorld.load(std::memory_order_acquire)!=ticket)
+    {
+        s_homeWaivers.store(0,std::memory_order_release);
+        s_homeWorld.store(ticket,std::memory_order_release);
+    }
+    const auto bit=OperationBit(cellId);
+    // Check an earlier accepted dispatch before even considering the TIF
+    // marker fallback: a missing bound script is not proof of failure.
+    if (!bit||(s_homeWaivers.load(std::memory_order_acquire)&bit)) return false;
+    if (RuntimePlot(cellId))
+    {
+        auto* quest=Cast<TESQuest>(TESForm::GetById(cellId));
+        if (!quest||ReadPlot(cellId)!=State::Unowned) return false;
+        // The native paid stage owns charter/aliases, map/site, objectives
+        // and the original 20-log grant. Do not separately grant logs or
+        // invent a stage result. Only the matching native gold call is waived.
+        s_homeWaivers.fetch_or(bit,std::memory_order_acq_rel);
+        if (!quest->ScriptSetStage(CityHouseBinding::PlotPurchaseStage))
+            spdlog::warn("STM plot {:X}: native stage did not report acceptance; await actual ownership",cellId);
+        return true; // attempted once; never blindly replay an uncertain stage
+    }
     const auto* house=CityHouseBinding::Find(cellId);
     const auto* decor=RuntimeDecoration(cellId);
     auto* game=GameVM::Get();
@@ -336,16 +418,6 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
         // child room, adoption, steward or a rejected/started VM call.
         return decor&&ApplyKnownDecoration(*decor);
     }
-    auto& runner=World::Get().GetRunner();
-    const auto ticket=runner.WorldTicket();
-    if (!runner.AllowsWorldTicket(ticket)) return false;
-    if (s_homeWorld.load(std::memory_order_acquire)!=ticket)
-    {
-        s_homeWaivers.store(0,std::memory_order_release);
-        s_homeWorld.store(ticket,std::memory_order_release);
-    }
-    const auto bit=OperationBit(cellId);
-    if (!bit||(s_homeWaivers.load(std::memory_order_acquire)&bit)) return false;
     BSScript::IFunctionArguments* args{};
     if (decor)
     {

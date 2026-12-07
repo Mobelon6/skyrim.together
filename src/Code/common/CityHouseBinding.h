@@ -25,9 +25,9 @@ constexpr const House* Find(uint32_t cell) noexcept
     for (const auto& house:Houses) if (house.Cell==cell) return &house;
     return nullptr;
 }
-constexpr uint32_t Bit(uint32_t cell) noexcept
+constexpr uint64_t Bit(uint32_t cell) noexcept
 {
-    for (uint32_t i=0;i<Houses.size();++i) if (Houses[i].Cell==cell) return 1u<<i;
+    for (uint32_t i=0;i<Houses.size();++i) if (Houses[i].Cell==cell) return uint64_t{1}<<i;
     return 0;
 }
 
@@ -73,11 +73,31 @@ constexpr const Decoration* FindDecoration(uint32_t info,bool hearthfire) noexce
     for (const auto& d:Furniture) if (d.Info==info&&d.Hearthfire==hearthfire) return &d;
     return nullptr;
 }
-constexpr uint32_t DecorationBit(const Decoration* d) noexcept
+constexpr uint64_t DecorationBit(const Decoration* d) noexcept
 {
-    static_assert(Houses.size()+Furniture.size()<=32);
     for (uint32_t i=0;i<Furniture.size();++i)
-        if (&Furniture[i]==d) return 1u<<(Houses.size()+i);
+        if (&Furniture[i]==d) return uint64_t{1}<<(Houses.size()+i);
+    return 0;
+}
+// Original HearthFires.esm land purchase QUST/QF identities. Each plot's
+// one paid native stage invokes BYOHHouseScript.BuyProperty, not a city QF.
+inline constexpr uint16_t PlotPurchaseStage=100;
+struct Plot { uint32_t Quest; const char* Script; const char* Fragment; };
+inline constexpr std::array<Plot,3> Plots{{
+    {0x305E,"BYOH_QF_BYOHHouseFalkreath_0100305E","Fragment_1"},
+    {0xBE09,"BYOH_QF_BYOHHouseHjaalmarch_0100BE09","Fragment_1"},
+    {0x10BEE,"BYOH_QF_BYOHHousePale_01010BEE","Fragment_1"}
+}};
+constexpr const Plot* FindPlot(uint32_t localQuest) noexcept
+{
+    for (const auto& plot:Plots) if (plot.Quest==localQuest) return &plot;
+    return nullptr;
+}
+constexpr uint64_t PlotBit(const Plot* plot) noexcept
+{
+    static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);
+    for (uint32_t i=0;i<Plots.size();++i)
+        if (&Plots[i]==plot) return uint64_t{1}<<(Houses.size()+Furniture.size()+i);
     return 0;
 }
 }

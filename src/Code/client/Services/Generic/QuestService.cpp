@@ -495,8 +495,9 @@ void PumpCityPurchases(World& world)
             RequestQuestUpdate packet{};
             if (world.GetModSystem().GetServerModId(cell,packet.Id))
             {
-                packet.Status=NativeHomePurchase::IsFurniture(cell)?
-                    RequestQuestUpdate::HomeFurnished:RequestQuestUpdate::HomePurchased;
+                packet.Status=NativeHomePurchase::IsPlotQuest(cell)?RequestQuestUpdate::HomePlotPurchased:
+                    NativeHomePurchase::IsFurniture(cell)?RequestQuestUpdate::HomeFurnished:
+                    RequestQuestUpdate::HomePurchased;
                 world.GetTransport().Send(packet);
             }
             it=s_paidHouses.erase(it);
@@ -522,7 +523,8 @@ void PumpCityPurchases(World& world)
             // Do not retry an accepted native fragment, refund guessed gold,
             // or revoke the waiver while the VM could still be executing it.
             spdlog::warn("STM house {:X}: shared purchase not confirmed locally",cell);
-            Utils::ShowHudMessage(NativeHomePurchase::IsFurniture(cell)?
+            Utils::ShowHudMessage(NativeHomePurchase::IsPlotQuest(cell)?
+                "Не удалось подтвердить совместную покупку участка.":NativeHomePurchase::IsFurniture(cell)?
                 "Не удалось подтвердить совместное обустройство дома.":"Не удалось подтвердить совместную покупку дома.");
             it=s_incomingHouses.erase(it);continue;
         }
@@ -531,7 +533,8 @@ void PumpCityPurchases(World& world)
             if (!NativeHomePurchase::Replay(cell))
             {
                 spdlog::warn("STM house {:X}: native QF unavailable or rejected",cell);
-                Utils::ShowHudMessage(NativeHomePurchase::IsFurniture(cell)?
+                Utils::ShowHudMessage(NativeHomePurchase::IsPlotQuest(cell)?
+                    "Не удалось воспроизвести покупку участка.":NativeHomePurchase::IsFurniture(cell)?
                     "Не удалось воспроизвести обустройство дома.":"Не удалось воспроизвести покупку дома.");
                 it=s_incomingHouses.erase(it);continue;
             }
@@ -543,7 +546,8 @@ void PumpCityPurchases(World& world)
 }
 void NativeHomePurchase::ObservedDebit(uint32_t cell) noexcept
 {
-    if ((!CityHouseBinding::Find(cell)&&!NativeHomePurchase::IsFurniture(cell))||
+    if ((!CityHouseBinding::Find(cell)&&!NativeHomePurchase::IsFurniture(cell)&&
+         !NativeHomePurchase::IsPlotQuest(cell))||
         !s_homeEnabled.load(std::memory_order_acquire)||!World::Exists()) return;
     auto& runner=World::Get().GetRunner();
     const auto ticket=runner.WorldTicket();
@@ -692,6 +696,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
             [this, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type, instance=pQuest->currentInstanceID]()
             {
                 if (!m_world.GetPartyService().IsInParty()) return;
+                // A start packet must not accidentally execute a paid plot stage.
+                if (stageId==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(formId)) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
                 if (!quest || quest->currentInstanceID!=instance) return;
                 GameId Id;
@@ -718,6 +724,10 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
+    // Stage 100 is a real paid BuyProperty fragment for these three quests.
+    // Send only the separately observed actual paid native purchase result.
+    if (apEvent->stageId==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(apEvent->formId))
+        return BSTEventResult::kOk;
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
@@ -796,7 +806,11 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
         {
             if (hasQuest&&questFormId==CityHouseBinding::Quest&&stage==CityHouseBinding::PurchaseStage&&
                 RefreshNativeStages(m_world))
-                for (auto& [cell,paid]:s_paidHouses) paid.FragmentDone=true;
+                for (auto& [cell,paid]:s_paidHouses)
+                    if (CityHouseBinding::Find(cell)) paid.FragmentDone=true;
+            if (hasQuest&&stage==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(questFormId)&&
+                RefreshNativeStages(m_world))
+                if (auto it=s_paidHouses.find(questFormId);it!=s_paidHouses.end()) it->second.FragmentDone=true;
             if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end()||!hasQuest||it.value().Instance!=instance||
@@ -1121,14 +1135,16 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
-    if (aUpdate.Status==NotifyQuestUpdate::HomePurchased||aUpdate.Status==NotifyQuestUpdate::HomeFurnished)
+    if (aUpdate.Status==NotifyQuestUpdate::HomePurchased||aUpdate.Status==NotifyQuestUpdate::HomeFurnished||
+        aUpdate.Status==NotifyQuestUpdate::HomePlotPurchased)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)
         {
             const auto id=m_world.GetModSystem().GetGameId(aUpdate.Id);
-            if (aUpdate.Status==NotifyQuestUpdate::HomePurchased?
-                CityHouseBinding::Find(id)!=nullptr:NativeHomePurchase::IsFurniture(id))
-                s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
+            const bool known=aUpdate.Status==NotifyQuestUpdate::HomePlotPurchased?NativeHomePurchase::IsPlotQuest(id):
+                aUpdate.Status==NotifyQuestUpdate::HomePurchased?CityHouseBinding::Find(id)!=nullptr:
+                NativeHomePurchase::IsFurniture(id);
+            if (known) s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
         }
         return;
     }
@@ -1140,6 +1156,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         m_heldStages.clear();
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
+    if (aUpdate.Stage==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(formId)) return;
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(formId));
     if (!pQuest)
     {

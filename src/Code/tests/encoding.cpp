@@ -965,6 +965,24 @@ TEST_CASE("STM furniture uses exact INFO identity and separate native operation"
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM paid Hearthfire stage has distinct plot identity","[encoding.stm.home]")
+{
+    const auto* plot=CityHouseBinding::FindPlot(0x10BEE);
+    REQUIRE(plot);
+    REQUIRE(CityHouseBinding::PlotPurchaseStage==100);
+    REQUIRE(CityHouseBinding::PlotBit(plot)>UINT32_MAX);
+    REQUIRE(CityHouseBinding::FindPlot(100)==nullptr);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x10BEE); request.Status=RequestQuestUpdate::HomePlotPurchased;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Status=NotifyQuestUpdate::HomePlotPurchased;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+    REQUIRE(read.Stage==0);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};
