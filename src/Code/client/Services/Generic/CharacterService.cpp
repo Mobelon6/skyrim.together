@@ -676,7 +676,10 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         }
         else if (acMessage.RestoredCorpseInventory)
             spdlog::warn("STM corpse {:X}: native state changed or is not ready; retaining local state",pActor->formID);
-        if (!SameInventory(currentInventory,acMessage.CurrentInventory))
+        // An unsuccessful or ambiguous corpse restoration must not
+        // replace the known shared corpse with an old or unready local
+        // snapshot. Ordinary owner synchronization stays unchanged.
+        if (!acMessage.RestoredCorpseInventory && !SameInventory(currentInventory,acMessage.CurrentInventory))
         {
             spdlog::info("Inventory of local actor {:X} differs from assignment, sending actual native state to server", pActor->formID);
 

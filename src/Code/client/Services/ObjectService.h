@@ -4,6 +4,7 @@
 #include <Games/Events.h>
 #include <Structs/ObjectData.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 
 struct ServerTimeSettings;
@@ -12,6 +13,7 @@ struct World;
 struct ActivateEvent;
 struct TransportService;
 struct NotifyActivate;
+struct NotifyInventoryChanges;
 struct LockChangeEvent;
 struct NotifyLockChange;
 struct CellChangeEvent;
@@ -34,6 +36,7 @@ public:
     void FlushNativeResets() noexcept;
     void ResetWorldTracking() noexcept;
     GameId SharedContainerId(TESObjectREFR* ref) noexcept;
+    void OnSharedInventoryDelta(const NotifyInventoryChanges&) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
 
 private:
@@ -49,6 +52,7 @@ private:
     bool MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept;
     bool ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept;
     void SendAssignment(AssignObjectsRequest& request) noexcept;
+    void RequestSharedSnapshot(const GameId& id) noexcept;
     void OnActivate(const ActivateEvent&) noexcept;
     void OnActivateNotify(const NotifyActivate&) noexcept;
     void OnLockChange(const LockChangeEvent&) noexcept;
@@ -71,10 +75,11 @@ private:
     WorkbenchUse m_workbench{};
     uint32_t m_vendorForm{}; // actual native BarterMenu stock observed this frame
     uint32_t m_nextWorkbenchNonce{};
-    struct NativeReset {uint32_t Generation{};bool Sent{};};
+    struct NativeReset {uint32_t Generation{};bool Sent{},Conflicted{};};
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;
     std::unordered_map<uint32_t,NativeReset> m_nativeResets;
     std::unordered_map<GameId,ObjectData> m_pendingInventories;
+    std::unordered_set<GameId> m_snapshotRequests;
     std::unordered_map<uint32_t,bool> m_nativeObservations; // form -> cell assignment required
     World& m_world;
     TransportService& m_transport;

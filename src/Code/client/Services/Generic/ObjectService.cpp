@@ -2,6 +2,10 @@
 #include <Services/QuestOriginal.h>
 #include <Games/ActorExtension.h>
 #include <ExtraData/ExtraDataList.h>
+#include <SharedContainerDelta.h>
+#include <Messages/NotifyInventoryChanges.h>
+#include <optional>
+#include <cmath>
 #include <Games/Overrides.h>
 #include <climits>
 
@@ -126,6 +130,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_observedGenerations.clear();
     m_nativeResets.clear();
     m_pendingInventories.clear();
+    m_snapshotRequests.clear();
     m_nativeObservations.clear();
     m_workbench={};
     m_vendorForm=0;
@@ -228,17 +233,73 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeV
     return true;
 }
 
-// The native menu has live inventory references. Reconcile only exact
-// stack differences, never RemoveAllItems while a barter menu is active.
-bool ApplyVendorStock(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired) noexcept
+// Unknown extra data (custom names, ownership, aliases, etc.) is not
+// evidence of an interchangeable stack. Only remove from an actual native
+// list whose represented properties can be matched; never manufacture a
+// removal ExtraDataList or clear/rebuild the whole container.
+struct NativeRemoval {ExtraDataList* Extra{};int32_t Count{};};
+std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject* base,
+                                              const Inventory::Entry& wanted) noexcept
+{
+    auto* changes=ref->GetContainerChanges();
+    if (!changes || !changes->entries || !base || wanted.Count<=0) return {};
+    bool hasLists=false;
+    for (auto* change:*changes->entries)
+    {
+        if (!change || change->form!=base || !change->dataList) continue;
+        for (auto* extra:*change->dataList)
+        {
+            if (!extra) continue;
+            hasLists=true;
+            bool supported=true;
+            unsigned count=0;
+            extra->lock.LockForRead();
+            for (auto* p=extra->data;p;p=p->next)
+            {
+                if (++count>128) {supported=false;break;}
+                switch (p->GetType())
+                {
+                    case ExtraDataType::Count: case ExtraDataType::Health:
+                    case ExtraDataType::Charge: case ExtraDataType::Enchantment:
+                    case ExtraDataType::Poison: case ExtraDataType::Soul: break;
+                    default: supported=false;break;
+                }
+                if (!supported) break;
+            }
+            extra->lock.UnlockRead();
+            if (!supported) continue;
+            Inventory::Entry actual{};
+            actual.BaseId=wanted.BaseId;
+            actual.Count=1;
+            TESObjectREFR::GetItemFromExtraData(actual,extra);
+            if (!actual.IsQuestItem && actual.Count>0 && actual.CanBeMerged(wanted))
+                return NativeRemoval{extra,std::min(wanted.Count,actual.Count)};
+        }
+    }
+    // A null native list is safe only when this base has no native
+    // extra-data siblings that could be selected instead.
+    if (!hasLists && !wanted.ContainsExtraData()) return NativeRemoval{nullptr,wanted.Count};
+    return {};
+}
+int64_t MatchingCount(const Inventory& inventory,const Inventory::Entry& item) noexcept
+{
+    int64_t total=0;
+    for (const auto& entry:inventory.Entries)
+        if (entry.Count>0 && entry.CanBeMerged(item)) total+=entry.Count;
+    return total;
+}
+bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired) noexcept
 {
     auto& mods=world.GetModSystem();
     const auto supported=[&](const Inventory::Entry& entry)
     {
-        if (entry.IsQuestItem) return true; // preserve native quest originals
+        if (entry.IsQuestItem) return true; // preserve local native originals
         if (!entry.BaseId || entry.Count<=0 || entry.IsWorn() ||
-            !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
-        if (entry.ExtraPoisonId && !TESForm::GetById(mods.GetGameId(entry.ExtraPoisonId))) return false;
+            !std::isfinite(entry.ExtraCharge) || entry.ExtraCharge<0 ||
+            !std::isfinite(entry.ExtraHealth) || entry.ExtraHealth<0 ||
+            !Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId)))) return false;
+        if (entry.ExtraPoisonId && (entry.ExtraPoisonId.ModId==0xffffffffu ||
+            !TESForm::GetById(mods.GetGameId(entry.ExtraPoisonId)))) return false;
         if (entry.ExtraEnchantId.ModId==0xffffffffu)
         {
             if (!entry.HasResolvedEnchantEffects()) return false;
@@ -246,54 +307,58 @@ bool ApplyVendorStock(World& world,TESObjectREFR* ref,const Inventory& current,c
                 if (!TESForm::GetById(mods.GetGameId(effect.EffectId))) return false;
         }
         else if (entry.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(entry.ExtraEnchantId))) return false;
-        return true;
+        return entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5;
     };
     if (!std::all_of(current.Entries.begin(),current.Entries.end(),supported) ||
         !std::all_of(desired.Entries.begin(),desired.Entries.end(),supported)) return false;
-    auto before=current.Entries;
-    auto after=desired.Entries;
-    for (auto& have:before)
+    auto before=current;
+    auto after=desired;
+    before.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    after.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    MatchSharedStacks(before,after);
+    if (SharedStacksMatched(before,after)) return true;
+
+    // Check that every requested removal has at least one safe native
+    // candidate before modifying anything. No pointer is kept across a
+    // native inventory mutation.
+    for (const auto& entry:before.Entries)
+        if (entry.Count>0 && !FindNativeRemoval(ref,
+            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry)) return false;
+
+    ScopedInventoryOverride inventory;
+    for (auto entry:before.Entries)
     {
-        if (have.IsQuestItem) continue;
-        for (auto& want:after)
+        if (entry.Count<=0) continue;
+        auto* base=Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId)));
+        // A native call either consumes a positive part of this finite
+        // remainder or exits. Never retry a failed or ambiguous debit.
+        while (entry.Count>0)
         {
-            if (have.Count<=0) break;
-            if (want.IsQuestItem || want.Count<=0 || !have.CanBeMerged(want)) continue;
-            const auto matched=std::min(have.Count,want.Count);
-            have.Count-=matched;want.Count-=matched;
+            const auto removal=FindNativeRemoval(ref,base,entry);
+            if (!removal || removal->Count<=0) return false;
+            const auto count=MatchingCount(ref->GetInventory(),entry);
+            if (count<removal->Count) return false;
+            ref->RemoveItem(base,removal->Count,ITEM_REMOVE_REASON::kRemove,removal->Extra,nullptr);
+            ref->UpdateItemList(nullptr);
+            if (MatchingCount(ref->GetInventory(),entry)!=count-removal->Count) return false;
+            entry.Count-=removal->Count;
         }
     }
-    ScopedInventoryOverride inventory;
-    for (auto entry:before)
-        if (!entry.IsQuestItem && entry.Count>0)
-        {
-            entry.Count=-entry.Count;
-            ref->AddOrRemoveItem(entry);
-        }
-    for (const auto& entry:after)
-        if (!entry.IsQuestItem && entry.Count>0) ref->AddOrRemoveItem(entry);
-    // AddOrRemoveItem invokes the existing native UpdateItemList wrapper.
-    // Readback is required; don't report an unobserved successful result.
+    for (const auto& entry:after.Entries)
+        if (entry.Count>0) ref->AddOrRemoveItem(entry);
     auto actual=ref->GetInventory();
     auto expected=desired;
-    actual.RemoveByFilter([](const auto& entry){return entry.IsQuestItem;});
-    expected.RemoveByFilter([](const auto& entry){return entry.IsQuestItem;});
-    // Native stacks can be grouped differently. Match counts, not vector order.
-    for (auto& have:actual.Entries)
-        for (auto& want:expected.Entries)
-        {
-            if (have.Count<=0) break;
-            if (want.Count<=0 || !have.CanBeMerged(want)) continue;
-            const auto matched=std::min(have.Count,want.Count);
-            have.Count-=matched;want.Count-=matched;
-        }
-    return std::all_of(actual.Entries.begin(),actual.Entries.end(),[](const auto& e){return e.Count==0;}) &&
-           std::all_of(expected.Entries.begin(),expected.Entries.end(),[](const auto& e){return e.Count==0;});
+    actual.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    expected.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    MatchSharedStacks(actual,expected);
+    return SharedStacksMatched(actual,expected);
 }
 }
 
 GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 {
+    if (ref)
+        if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end()) return {};
     const bool nativeVendor=ref && (ref->formID==m_vendorForm || CurrentVendorContainer()==ref);
     if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
     if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) return {};
@@ -420,7 +485,16 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     for (const auto& [form,force]:observed)
     {
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
-        const auto id=SharedContainerId(ref);
+        const bool resetting=m_nativeResets.contains(form);
+        if (resetting && m_nativeResets.at(form).Conflicted) continue;
+        GameId id{};
+        if (resetting)
+        {
+            if (!ref || !IsReadyContainer(ref) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
+                (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) ||
+                !m_world.GetModSystem().GetServerModId(form,id)) continue;
+        }
+        else id=SharedContainerId(ref);
         if (!id) continue;
         if (!force && m_observedGenerations.contains(form) && !m_pendingInventories.contains(id) &&
             !m_nativeResets.contains(form)) continue;
@@ -486,6 +560,8 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(formId));
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary()) return;
     const auto seen=m_observedGenerations.find(formId);
+    GameId id{};
+    if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
     if (seen!=m_observedGenerations.end())
         m_nativeResets.try_emplace(formId,NativeReset{seen->second,false});
 }
@@ -543,24 +619,46 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     auto* cell=ref->GetParentCellEx();
     if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell)) return false;
     if (mods.GetGameId(data.CellId)!=cell->formID) return false;
-    // Do not turn an incomplete snapshot into a destructive native clear.
-    for (const auto& entry:data.CurrentInventory.Entries)
-        if (entry.Count<=0 || !entry.BaseId || !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
     Inventory current{};
-    if (!ReadContainerInventory(ref,current,nativeVendor)) return false;
-    if (!std::is_permutation(current.Entries.begin(),current.Entries.end(),
-                            data.CurrentInventory.Entries.begin(),data.CurrentInventory.Entries.end()))
-    {
-        if (data.VendorInventory)
-        {
-            if (!ApplyVendorStock(m_world,ref,current,data.CurrentInventory)) return false;
-        }
-        else if (current.ContainsQuestItems())
-            ref->SetInventoryRetainingQuestItems(current,data.CurrentInventory);
-        else ref->SetInventory(data.CurrentInventory);
-    }
+    if (!ReadContainerInventory(ref,current,nativeVendor) ||
+        !ApplyNativeSharedInventory(m_world,ref,current,data.CurrentInventory)) return false;
     m_observedGenerations.insert_or_assign(ref->formID,data.InventoryGeneration);
     return true;
+}
+
+void ObjectService::RequestSharedSnapshot(const GameId& id) noexcept
+{
+    if (!id || m_snapshotRequests.contains(id) || !m_transport.IsOnline()) return;
+    AssignObjectsRequest request{};
+    ObjectData query{};
+    query.Id=id;
+    query.InventoryOnly=true; // read-only request for an already-known record
+    request.Objects.push_back(query);
+    if (m_transport.Send(request)) m_snapshotRequests.insert(id);
+}
+
+void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message) noexcept
+{
+    const auto& id=message.ContainerId;
+    if (!id || !message.ContainerGeneration || message.Item.IsQuestItem) return;
+    const auto form=m_world.GetModSystem().GetGameId(id);
+    if (!form) return;
+    const auto reset=m_nativeResets.find(form);
+    if (reset!=m_nativeResets.end()) return;
+    const auto seen=m_observedGenerations.find(form);
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+    Inventory current{};
+    if (seen==m_observedGenerations.end() || seen->second!=message.ContainerGeneration ||
+        m_pendingInventories.contains(id) || !SharedContainerId(ref) ||
+        !ReadContainerInventory(ref,current))
+    {
+        RequestSharedSnapshot(id);
+        return;
+    }
+    auto desired=current;
+    if (ApplySharedContainerDelta(desired,message.Item)!=message.Item.Count ||
+        !ApplyNativeSharedInventory(m_world,ref,current,desired))
+        RequestSharedSnapshot(id);
 }
 
 void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message) noexcept
@@ -568,31 +666,43 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
     if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
     for (const auto& data:message.Objects)
     {
+        m_snapshotRequests.erase(data.Id);
         const auto form=m_world.GetModSystem().GetGameId(data.Id);
         if (!form) continue;
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
         const auto seen=m_observedGenerations.find(form);
         if (data.HasInventory && seen!=m_observedGenerations.end() &&
             data.InventoryGeneration<seen->second) continue;
+        if (const auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Conflicted)
+            continue; // a rejected reset is not permission to overwrite the new native cycle
         if (data.InventoryOnly)
         {
+            if (!data.HasInventory) continue; // read-only query found no known baseline
             if (seen!=m_observedGenerations.end() && !m_nativeResets.contains(form) &&
                 ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
-            else m_pendingInventories.insert_or_assign(data.Id,data);
+            else
+            {
+                m_pendingInventories.insert_or_assign(data.Id,data);
+                // Only an actual ready local reference can ask for normal
+                // assignment. No forced loading and no retry loop.
+                if (seen==m_observedGenerations.end() && !m_nativeResets.contains(form) &&
+                    SharedContainerId(ref)) m_nativeObservations.try_emplace(form,false);
+            }
             continue;
         }
         if (ref) CreateObjectEntity(form,data.ServerId);
         if (auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Sent)
         {
             const bool rejected=data.InventoryGeneration<=reset->second.Generation;
-            m_nativeResets.erase(reset);
             if (rejected && data.HasInventory)
             {
+                reset->second.Conflicted=true;
                 m_observedGenerations.erase(form);
-                m_pendingInventories.insert_or_assign(data.Id,data);
+                m_pendingInventories.erase(data.Id);
                 spdlog::warn("STM container {:X}: native reset conflicts with current shared cycle",form);
-                continue; // preserve local native state on an ambiguous reset
+                continue; // preserve native state for this disputed reference
             }
+            m_nativeResets.erase(reset);
         }
         if (data.IsSenderFirst)
         {

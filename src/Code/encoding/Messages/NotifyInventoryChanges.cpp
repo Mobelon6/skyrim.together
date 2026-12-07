@@ -8,6 +8,8 @@ void NotifyInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     Item.Serialize(aWriter);
     Serialization::WriteBool(aWriter, Drop);
     Ground.Serialize(aWriter);
+    ContainerId.Serialize(aWriter);
+    Serialization::WriteVarInt(aWriter,ContainerGeneration);
 }
 
 void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -19,4 +21,6 @@ void NotifyInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     Item.Deserialize(aReader);
     Drop = Serialization::ReadBool(aReader);
     Ground.Deserialize(aReader);
+    ContainerId.Deserialize(aReader);
+    ContainerGeneration=Serialization::ReadVarInt(aReader)&0xffffffffu;
 }

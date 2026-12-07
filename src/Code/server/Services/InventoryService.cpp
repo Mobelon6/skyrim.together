@@ -218,6 +218,11 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     notify.ServerId = World::ToInteger(entity);
     notify.OwnershipEpoch = message.OwnershipEpoch;
     notify.Item = appliedItem;
+    if (sharedContainer)
+    {
+        notify.ContainerId=m_world.get<FormIdComponent>(entity).Id;
+        notify.ContainerGeneration=container->InventoryGeneration;
+    }
 
     notify.Drop=publishDrop;
     if (publishDrop) notify.Ground=ground;
@@ -250,6 +255,9 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
     }
 
     auto& inventory=view.get<InventoryComponent>(*it);
+    if (const auto* character=m_world.try_get<CharacterComponent>(*it);
+        character && !character->IsPlayer() && character->IsDead() &&
+        inventory.NativeInventoryKnown && !message.HasNativeInventory) return;
     inventory.Content = message.CurrentInventory;
     inventory.NativeInventoryKnown=message.HasNativeInventory;
 

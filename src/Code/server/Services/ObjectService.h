@@ -7,6 +7,7 @@
 struct World;
 struct PlayerLeaveCellEvent;
 struct PlayerLeaveEvent;
+struct PlayerJoinEvent;
 struct Player;
 struct ActivateRequest;
 struct LockChangeRequest;
@@ -26,6 +27,7 @@ public:
 private:
     void OnPlayerLeaveCellEvent(const PlayerLeaveCellEvent& acEvent) noexcept;
     void OnPlayerLeave(const PlayerLeaveEvent&) noexcept;
+    void OnPlayerJoin(const PlayerJoinEvent&) noexcept;
     ObjectData Snapshot(entt::entity entity) noexcept;
     void OnAssignObjectsRequest(const PacketEvent<AssignObjectsRequest>&) noexcept;
     void OnActivate(const PacketEvent<ActivateRequest>&) const noexcept;
@@ -40,6 +42,7 @@ private:
     // Only current state of a placed container; removed when its ECS entity returns.
     std::unordered_map<GameId,ObjectData> m_retiredInventories;
     entt::scoped_connection m_leaveConnection;
+    entt::scoped_connection m_joinConnection;
     entt::scoped_connection m_leaveCellConnection;
     entt::scoped_connection m_assignObjectConnection;
     entt::scoped_connection m_activateConnection;

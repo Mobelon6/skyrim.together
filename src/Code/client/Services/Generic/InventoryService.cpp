@@ -166,6 +166,11 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
     if (m_world.IsLoadingSave()||!m_transport.IsOnline()) return;
+    if (acMessage.ContainerId)
+    {
+        m_world.ctx().at<ObjectService>().OnSharedInventoryDelta(acMessage);
+        return;
+    }
     if (acMessage.Ground.Token&&!acMessage.Drop&&!acMessage.ServerId&&!acMessage.OwnershipEpoch&&!acMessage.Item.Count)
     {
         if (acMessage.Ground.Motion!=LiveDropWire::None)

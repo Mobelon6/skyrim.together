@@ -32,3 +32,24 @@ inline int32_t ApplySharedContainerDelta(Inventory& inventory,const Inventory::E
     }
     return item.Count+remaining;
 }
+
+// Match positive counts across split native stacks. Callers retain the
+// unmatched portions. This is not a max-merge of live inventories.
+inline void MatchSharedStacks(Inventory& left,Inventory& right) noexcept
+{
+    for (auto& a:left.Entries)
+        for (auto& b:right.Entries)
+        {
+            if (a.Count<=0) break;
+            if (b.Count<=0 || !a.CanBeMerged(b)) continue;
+            const auto count=std::min(a.Count,b.Count);
+            a.Count-=count;
+            b.Count-=count;
+        }
+}
+inline bool SharedStacksMatched(const Inventory& left,const Inventory& right) noexcept
+{
+    const auto empty=[](const auto& entry){return entry.Count==0;};
+    return std::all_of(left.Entries.begin(),left.Entries.end(),empty) &&
+           std::all_of(right.Entries.begin(),right.Entries.end(),empty);
+}

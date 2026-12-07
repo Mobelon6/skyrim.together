@@ -1212,3 +1212,31 @@ TEST_CASE("STM native merchant container uses canonical inventory snapshot","[en
     REQUIRE(received.Objects[0].VendorInventory);
     REQUIRE(received.Objects[0].CurrentInventory.Entries.empty());
 }
+
+TEST_CASE("STM container delta carries a canonical reference and native cycle","[encoding.stm.world]")
+{
+    NotifyInventoryChanges sent{},received{};
+    sent.ContainerId=GameId(1,0x1234);sent.ContainerGeneration=3;
+    sent.Item.BaseId=GameId(1,0x2345);sent.Item.Count=-2;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.ContainerGeneration==3);
+    REQUIRE(received.ContainerId==sent.ContainerId);
+}
+TEST_CASE("STM shared snapshot diff matches split stacks and retains distinct extras","[stm.world]")
+{
+    Inventory left{},right{};
+    Inventory::Entry plain{};plain.BaseId=GameId(1,0x1234);plain.Count=2;
+    auto tempered=plain;tempered.ExtraHealth=1.5f;
+    left.Entries={plain,plain,tempered};
+    plain.Count=3;right.Entries={plain,tempered};
+    MatchSharedStacks(left,right);
+    REQUIRE(left.Entries[0].Count==0);
+    REQUIRE(left.Entries[1].Count==1);
+    REQUIRE(left.Entries[2].Count==0);
+    REQUIRE(right.Entries[0].Count==0);
+    REQUIRE_FALSE(SharedStacksMatched(left,right));
+    left.Entries[1].Count=0;
+    REQUIRE(SharedStacksMatched(left,right));
+}

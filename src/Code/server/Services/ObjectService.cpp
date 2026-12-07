@@ -7,6 +7,7 @@
 
 #include <Events/PlayerLeaveCellEvent.h>
 #include <Events/PlayerLeaveEvent.h>
+#include <Events/PlayerJoinEvent.h>
 #include <limits>
 #include <SharedContainerDelta.h>
 
@@ -22,6 +23,7 @@
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
+    m_joinConnection=aDispatcher.sink<PlayerJoinEvent>().connect<&ObjectService::OnPlayerJoin>(this);
     m_leaveConnection = aDispatcher.sink<PlayerLeaveEvent>().connect<&ObjectService::OnPlayerLeave>(this);
     m_leaveCellConnection = aDispatcher.sink<PlayerLeaveCellEvent>().connect<&ObjectService::OnPlayerLeaveCellEvent>(this);
     m_assignObjectConnection = aDispatcher.sink<PacketEvent<AssignObjectsRequest>>().connect<&ObjectService::OnAssignObjectsRequest>(this);
@@ -80,6 +82,25 @@ void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
 }
 
+void ObjectService::OnPlayerJoin(const PlayerJoinEvent& event) noexcept
+{
+    if (!event.pPlayer) return;
+    // Authentication and mod mapping were sent before PlayerJoinEvent.
+    // Send only current known states, one existing snapshot per packet.
+    const auto send=[&](ObjectData data)
+    {
+        if (!data.HasInventory || !data.Id || data.Id.ModId==0xffffffffu) return;
+        data.InventoryOnly=true;
+        data.IsSenderFirst=false;
+        AssignObjectsResponse response{};
+        response.Objects.push_back(std::move(data));
+        event.pPlayer->Send(response);
+    };
+    for (auto entity:m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>())
+        send(Snapshot(entity));
+    for (const auto& [id,data]:m_retiredInventories) send(data);
+}
+
 ObjectData ObjectService::Snapshot(entt::entity entity) noexcept
 {
     ObjectData result{};
@@ -135,10 +156,25 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
     AssignObjectsResponse response{};
     for (const ObjectData& object:acMessage.Packet.Objects)
     {
-        if (!object.Id || !object.CellId || object.InventoryOnly) continue;
+        if (!object.Id) continue;
         const auto iter=std::find_if(view.begin(),view.end(),[&](auto entity)
         {return view.get<FormIdComponent>(entity).Id==object.Id;});
         const bool existing=iter!=view.end();
+        if (object.InventoryOnly)
+        {
+            // Read-only catch-up: an unknown ID cannot create an ECS record
+            // or be mistaken for an empty container.
+            ObjectData result{};
+            result.Id=object.Id;
+            if (existing) result=Snapshot(*iter);
+            else if (const auto retired=m_retiredInventories.find(object.Id);retired!=m_retiredInventories.end())
+                result=retired->second;
+            result.InventoryOnly=true;
+            result.IsSenderFirst=false;
+            response.Objects.push_back(std::move(result));
+            continue;
+        }
+        if (!object.CellId) continue;
         const auto entity=existing?*iter:m_world.create();
         if (!existing)
         {

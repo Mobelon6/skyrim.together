@@ -19,12 +19,14 @@ struct NotifyInventoryChanges final : ServerMessage
 
     bool operator==(const NotifyInventoryChanges& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && Ground==acRhs.Ground;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && Item == acRhs.Item && Drop == acRhs.Drop && Ground==acRhs.Ground && ContainerId==acRhs.ContainerId && ContainerGeneration==acRhs.ContainerGeneration;
     }
 
     uint32_t ServerId{};
     uint32_t OwnershipEpoch{};
     Inventory::Entry Item{};
     LiveDropWire Ground{};
+    GameId ContainerId{};
+    uint32_t ContainerGeneration{};
     bool Drop = false;
 };
