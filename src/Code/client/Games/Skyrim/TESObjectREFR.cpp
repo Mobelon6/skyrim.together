@@ -1,5 +1,6 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestOriginal.h>
+#include <Services/LiveDropClient.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
@@ -1021,7 +1022,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
         apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
-    if (pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal)
+    if (pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal && !LiveDropClient::DescribePickup(apThis).Token)
     {
         auto openState = TESObjectREFR::kNone;
         if (apThis->baseForm->formType == FormType::Door)
@@ -1062,7 +1063,10 @@ BSPointerHandle<TESObjectREFR>*
 TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate)
 {
     if (apItem) QuestRewardInventoryTouched(apThis,apItem->formID);
-    if (!ScopedInventoryOverride::IsOverriden())
+    // Actor::DropObject observes the actual native handle/debit. Do not
+    // also publish the outer requested RemoveItem for the same drop.
+    if (!ScopedInventoryOverride::IsOverriden()&&!(aReason==ITEM_REMOVE_REASON::kDropping&&
+        apThis==PlayerCharacter::Get()&&World::Exists()&&World::Get().GetTransport().IsOnline()&&!World::Get().IsLoadingSave()))
     {
         auto& modSystem = World::Get().GetModSystem();
 

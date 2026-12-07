@@ -1,4 +1,5 @@
 #include <Services/QuestRewardClient.h>
+#include <Services/LiveDropClient.h>
 #include <Services/QuestOriginal.h>
 #include <Services/QuestService.h>
 #include <Messages/ActivateRequest.h>
@@ -1213,7 +1214,8 @@ QuestOriginal DescribeQuestOriginal(TESObjectREFR* ref) noexcept
 
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
-    if (apObject&&apObject->baseForm) QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
+    if (!apObject||!apObject->baseForm||aCount<=0) return nullptr;
+    QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
     // Do not publish a requested activation as a completed pickup. This
     // path is restricted to the protected placed original and the actual
     // local player; the original engine call is always executed once.
@@ -1292,6 +1294,28 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         // The inventory change event should always be sent to the server, otherwise the server inventory won't be updated.
         bool shouldUpdateClients = apObject->IsTemporary() && !ScopedActivateOverride::IsOverriden();
 
+        if (apThis==PlayerCharacter::Get()&&World::Exists()&&World::Get().GetTransport().IsOnline()&&
+            !World::Get().IsLoadingSave()&&apObject->IsTemporary()&&!item.IsQuestItem)
+        {
+            auto* base=apObject->baseForm;
+            const auto wire=LiveDropClient::DescribePickup(apObject);
+            const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(base));
+            void* result{};
+            {
+                OriginalPickupScope nested(apThis->formID,base->formID);
+                result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+            }
+            const auto credit=static_cast<int64_t>(apThis->GetItemCountInInventory(base))-before;
+            if (item.BaseId&&credit>0&&credit<=INT32_MAX)
+            {
+                item.Count=static_cast<int32_t>(credit);
+                InventoryChangeEvent event(apThis->formID,std::move(item),false,shouldUpdateClients||wire.Token);
+                event.Ground=wire;
+                LiveDropClient::ObservedPickup(wire.Token,static_cast<uint32_t>(credit));
+                QueueActorInventoryChange(std::move(event));
+            }
+            return result;
+        }
         QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item), false, shouldUpdateClients));
     }
 
@@ -1305,26 +1329,52 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
-    if (apObject) QuestRewardInventoryTouched(apThis,apObject->formID);
-    auto& modSystem = World::Get().GetModSystem();
-
+    if (!apResult||!apObject||aCount<=0) return nullptr;
+    if (ScopedInventoryOverride::IsOverriden()||!World::Exists()||World::Get().IsLoadingSave()||
+        !World::Get().GetTransport().IsOnline())
+        return TiltedPhoques::ThisCall(RealDropObject,apThis,apResult,apObject,apExtraData,aCount,apLocation,apRotation);
+    QuestRewardInventoryTouched(apThis,apObject->formID);
+    auto& mods=World::Get().GetModSystem();
     Inventory::Entry item{};
-    modSystem.GetServerModId(apObject->formID, item.BaseId);
-    item.Count = -aCount;
-
-    if (apExtraData)
-        apThis->GetItemFromExtraData(item, apExtraData);
-
-    QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item), true));
-
-    ScopedInventoryOverride _;
-
-    return TiltedPhoques::ThisCall(RealDropObject, apThis, apResult, apObject, apExtraData, aCount, apLocation, apRotation);
+    const bool mapped=mods.GetServerModId(apObject->formID,item.BaseId);
+    if (apExtraData) apThis->GetItemFromExtraData(item,apExtraData);
+    item.Count=-aCount;
+    if (apThis==PlayerCharacter::Get())
+    {
+        const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(apObject));
+        void* result{};
+        {
+            ScopedInventoryOverride scope;
+            result=TiltedPhoques::ThisCall(RealDropObject,apThis,apResult,apObject,apExtraData,aCount,apLocation,apRotation);
+        }
+        const auto debit=before-static_cast<int64_t>(apThis->GetItemCountInInventory(apObject));
+        if (!mapped) return result;
+        // The native handle and count prove the physical result even when
+        // the surrounding RemoveItem call has not yet finished its debit.
+        const auto wire=LiveDropClient::ObserveLocal(static_cast<BSPointerHandle<TESObjectREFR>*>(apResult)->handle.iBits,
+            apObject->formID,static_cast<uint32_t>(aCount),item);
+        if (wire.Token)
+        {
+            item.Count=-static_cast<int32_t>(wire.Remaining);
+            InventoryChangeEvent event(apThis->formID,std::move(item),true);
+            event.Ground=wire;
+            QueueActorInventoryChange(std::move(event));
+        }
+        else if (debit>0&&debit<=aCount)
+        {
+            item.Count=-static_cast<int32_t>(debit);
+            QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),false));
+        }
+        return result;
+    }
+    if (mapped) QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),false));
+    ScopedInventoryOverride scope;
+    return TiltedPhoques::ThisCall(RealDropObject,apThis,apResult,apObject,apExtraData,aCount,apLocation,apRotation);
 }
 
-void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
+uint32_t Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
-    ExtraDataList* pExtraData = GetExtraDataFromItem(arEntry);
+    if (arEntry.Count>=0||arEntry.Count==INT32_MIN) return 0;
 
     ModSystem& modSystem = World::Get().GetModSystem();
 
@@ -1333,19 +1383,17 @@ void Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* apLoca
     if (!pObject)
     {
         spdlog::warn("Object to drop not found, {:X}:{:X}.", arEntry.BaseId.ModId, arEntry.BaseId.BaseId);
-        return;
+        return 0;
     }
-
-    if (arEntry.Count < 0)
-        DropObject(pObject, pExtraData, -arEntry.Count, apLocation, apRotation);
-    // TODO: pick up
+    return DropObject(pObject,GetExtraDataFromItem(arEntry),-arEntry.Count,apLocation,apRotation);
 }
 
-void Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
+uint32_t Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept
 {
     spdlog::debug("Dropping object, form id: {:X}, count: {}, actor: {:X}", apObject->formID, aCount, formID);
     BSPointerHandle<TESObjectREFR> result{};
     TiltedPhoques::ThisCall(RealDropObject, this, &result, apObject, apExtraData, aCount, apLocation, apRotation);
+    return result.handle.iBits;
 }
 
 TP_THIS_FUNCTION(TUpdateDetectionState, void, ActorKnowledge, void*);

@@ -133,7 +133,13 @@ jobs:
           printf '%s\n' 'Scriptname SKI_ConfigBase extends SKI_QuestBase' > ../mcm-build/import/SKI_ConfigBase.psc
           printf '%s\n' 'Scriptname MCM_ConfigBase extends SKI_ConfigBase' > ../mcm-build/import/MCM_ConfigBase.psc
           : > ../mcm-build/TESV_Papyrus_Flags.flg
-          "$caprica" --game skyrim --import "$(cygpath -w ../mcm-build/import)" --flags "$(cygpath -w ../mcm-build/TESV_Papyrus_Flags.flg)" --output "$(cygpath -w GameFiles/Skyrim/scripts)" "$(cygpath -w GameFiles/Skyrim/scripts/source/STMConfigMenu.psc)"
+          # Skyrim has no namespaces. Invoke the compiler from the actual
+          # source directory with a bare script filename.
+          caprica="$(realpath "$caprica")"
+          imports="$(cygpath -aw ../mcm-build/import)"
+          flags="$(cygpath -aw ../mcm-build/TESV_Papyrus_Flags.flg)"
+          output="$(cygpath -aw GameFiles/Skyrim/scripts)"
+          (cd GameFiles/Skyrim/scripts/source && "$caprica" --game skyrim --import "$imports" --flags "$flags" --output "$output" STMConfigMenu.psc)
           test -s GameFiles/Skyrim/scripts/STMConfigMenu.pex
       - name: Assemble clean foundation (development only; not for gameplay)
         run: |

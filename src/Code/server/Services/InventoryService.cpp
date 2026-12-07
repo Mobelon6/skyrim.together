@@ -1,0 +1,247 @@
+#include "InventoryService.h"
+
+#include <Components.h>
+#include <World.h>
+#include <GameServer.h>
+
+#include <Messages/NotifyObjectInventoryChanges.h>
+#include <Messages/RequestInventoryChanges.h>
+#include <Messages/NotifyInventoryChanges.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Messages/NotifyInventorySnapshot.h>
+#include <Messages/RequestEquipmentChanges.h>
+#include <Messages/NotifyEquipmentChanges.h>
+#include <Messages/DrawWeaponRequest.h>
+
+#include <Setting.h>
+#include <Events/PlayerLeaveEvent.h>
+#include <climits>
+namespace
+{
+Console::Setting bEnableItemDrops{"Gameplay:bEnableItemDrops", "Syncs native dropped items by players", true};
+}
+
+InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher)
+    : m_world(aWorld)
+{
+    m_leaveConnection=aDispatcher.sink<PlayerLeaveEvent>().connect<&InventoryService::OnPlayerLeave>(this);
+    m_inventoryChangeConnection = aDispatcher.sink<PacketEvent<RequestInventoryChanges>>().connect<&InventoryService::OnInventoryChanges>(this);
+    m_inventorySnapshotConnection = aDispatcher.sink<PacketEvent<RequestInventorySnapshot>>().connect<&InventoryService::OnInventorySnapshot>(this);
+    m_equipmentChangeConnection = aDispatcher.sink<PacketEvent<RequestEquipmentChanges>>().connect<&InventoryService::OnEquipmentChanges>(this);
+    m_drawWeaponConnection = aDispatcher.sink<PacketEvent<DrawWeaponRequest>>().connect<&InventoryService::OnWeaponDrawnRequest>(this);
+}
+
+void InventoryService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
+{
+    bool another=false;
+    for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=event.pPlayer) {another=true;break;}
+    if (!another) m_liveDrops.clear();
+}
+
+void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
+{
+    auto& message = acMessage.Packet;
+
+    auto view = m_world.view<InventoryComponent>();
+
+    const auto it = view.find(static_cast<entt::entity>(message.ServerId));
+
+    if (it == view.end())
+        return;
+
+    bool isRemoteNpcInteraction = false;
+
+    const auto* pOwnerComponent = m_world.try_get<OwnerComponent>(*it);
+    if (pOwnerComponent)
+    {
+        const auto* pOwner = pOwnerComponent->GetOwner();
+        if (pOwnerComponent->OwnershipEpoch != message.OwnershipEpoch)
+        {
+            const uint32_t ownerId = pOwner ? pOwner->GetId() : 0;
+            spdlog::debug(
+                "Rejected inventory change from player {:X} for actor {:X} at stale epoch {}; current owner is {:X} at epoch {}",
+                acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch, ownerId, pOwnerComponent->OwnershipEpoch);
+            return;
+        }
+
+        if (pOwner != acMessage.pPlayer)
+        {
+            const auto* pCharacterComponent = m_world.try_get<CharacterComponent>(*it);
+            const auto* pCellComponent = m_world.try_get<CellIdComponent>(*it);
+            // A non-owner may still change an NPC's inventory through normal gameplay interactions
+            // such as pickpocketing or looting. The epoch and range checks keep the interaction tied
+            // to the currently visible incarnation of that NPC.
+            isRemoteNpcInteraction = pOwner && pCharacterComponent && pCellComponent && !pCharacterComponent->IsPlayer()
+                && acMessage.pPlayer->GetCellComponent().IsInRange(*pCellComponent, pCharacterComponent->IsDragon());
+
+            if (!isRemoteNpcInteraction)
+            {
+                const uint32_t ownerId = pOwner ? pOwner->GetId() : 0;
+                spdlog::debug(
+                    "Rejected inventory change from player {:X} for actor {:X} because it is owned by player {:X}", acMessage.pPlayer->GetId(), message.ServerId, ownerId);
+                return;
+            }
+        }
+    }
+    else if (message.OwnershipEpoch != 0)
+    {
+        spdlog::warn(
+            "Rejected inventory change from player {:X} because object {:X} unexpectedly carried ownership epoch {}",
+            acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
+        return;
+    }
+
+    if (!message.Item.BaseId||!message.Item.Count||message.Item.Count==INT32_MIN) return;
+    const auto* character=m_world.try_get<CharacterComponent>(*it);
+    const bool ownPlayer=character&&character->IsPlayer()&&pOwnerComponent&&
+        pOwnerComponent->GetOwner()==acMessage.pPlayer;
+    const auto& ground=message.Ground;
+    const auto& location=acMessage.pPlayer->GetCellComponent();
+    const auto sameSpace=[&](const LiveDropWire& placement)
+    {
+        return placement.World==location.WorldSpaceId&&
+            (placement.World||placement.Cell==location.Cell);
+    };
+    bool publishDrop=false;
+    if (bEnableItemDrops&&ownPlayer&&ground.Token&&!message.Item.IsQuestItem)
+    {
+        if (message.Drop&&message.Item.Count<0&&ground.ValidPlacement()&&sameSpace(ground)&&
+            ground.Cell==location.Cell&&(ground.Token>>32)==acMessage.pPlayer->GetId()&&
+            ground.Remaining==static_cast<uint32_t>(-message.Item.Count))
+        {
+            if (m_liveDrops.contains(ground.Token)) return;
+            if (m_liveDrops.size()<65536)
+                publishDrop=m_liveDrops.emplace(ground.Token,LiveStack{message.Item.BaseId,ground}).second;
+        }
+        else if (!message.Drop&&message.Item.Count>0)
+        {
+            const auto it=m_liveDrops.find(ground.Token);
+            if (it!=m_liveDrops.end()&&it->second.Base==message.Item.BaseId&&sameSpace(it->second.Ground))
+            {
+                auto& stack=it->second.Ground;
+                const auto count=static_cast<uint32_t>(message.Item.Count);
+                stack.Remaining=count>=stack.Remaining?0:stack.Remaining-count;
+                NotifyInventoryChanges status{};
+                status.Ground=stack;
+                // Status can retire a saved reference outside the picker grid;
+                // it never adds items to anyone's inventory.
+                for (auto* peer:m_world.GetPlayerManager()) if (peer) peer->Send(status);
+            }
+        }
+    }
+    // Preserve actual native credits; never guess which backpack item to
+    // remove in the event of concurrent acquisition.
+    auto& inventoryComponent = view.get<InventoryComponent>(*it);
+    inventoryComponent.Content.AddOrRemoveEntry(message.Item);
+
+    if (!message.UpdateClients && !isRemoteNpcInteraction)
+        return;
+
+    NotifyInventoryChanges notify;
+    notify.ServerId = message.ServerId;
+    notify.OwnershipEpoch = message.OwnershipEpoch;
+    notify.Item = message.Item;
+
+    notify.Drop=publishDrop;
+    if (publishDrop) notify.Ground=ground;
+
+    const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
+    if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
+        spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+}
+
+void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySnapshot>& acMessage) noexcept
+{
+    auto& message = acMessage.Packet;
+
+    auto view = m_world.view<InventoryComponent, OwnerComponent>();
+
+    const auto it = view.find(static_cast<entt::entity>(message.ServerId));
+
+    if (it == view.end())
+        return;
+
+    const auto& ownerComponent = view.get<OwnerComponent>(*it);
+    if (!ownerComponent.IsCurrentOwner(acMessage.pPlayer, message.OwnershipEpoch))
+    {
+        const uint32_t ownerId = ownerComponent.GetOwner() ? ownerComponent.GetOwner()->GetId() : 0;
+        spdlog::debug(
+            "Rejected inventory snapshot from player {:X} for actor {:X}; current owner is {:X} and requested epoch {} does not match {}",
+            acMessage.pPlayer->GetId(), message.ServerId, ownerId, message.OwnershipEpoch, ownerComponent.OwnershipEpoch);
+        return;
+    }
+
+    view.get<InventoryComponent>(*it).Content = message.CurrentInventory;
+
+    NotifyInventorySnapshot notify;
+    notify.ServerId = message.ServerId;
+    notify.OwnershipEpoch = message.OwnershipEpoch;
+    notify.CurrentInventory = message.CurrentInventory;
+
+    if (!GameServer::Get()->SendToPlayersInRange(notify, *it, acMessage.GetSender()))
+        spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+}
+
+void InventoryService::OnEquipmentChanges(const PacketEvent<RequestEquipmentChanges>& acMessage) noexcept
+{
+    auto& message = acMessage.Packet;
+
+    auto view = m_world.view<InventoryComponent>();
+
+    const auto it = view.find(static_cast<entt::entity>(message.ServerId));
+
+    if (it == view.end())
+        return;
+
+    const auto* pOwnerComponent = m_world.try_get<OwnerComponent>(*it);
+    if (pOwnerComponent)
+    {
+        if (pOwnerComponent->GetOwner() != acMessage.pPlayer || pOwnerComponent->OwnershipEpoch != message.OwnershipEpoch)
+        {
+            const uint32_t ownerId = pOwnerComponent->GetOwner() ? pOwnerComponent->GetOwner()->GetId() : 0;
+            spdlog::debug(
+                "Rejected equipment change from player {:X} for actor {:X}; current owner is {:X} and requested epoch {} does not match {}",
+                acMessage.pPlayer->GetId(), message.ServerId, ownerId, message.OwnershipEpoch, pOwnerComponent->OwnershipEpoch);
+            return;
+        }
+    }
+    else if (message.OwnershipEpoch != 0)
+    {
+        spdlog::warn(
+            "Rejected equipment change from player {:X} because object {:X} unexpectedly carried ownership epoch {}",
+            acMessage.pPlayer->GetId(), message.ServerId, message.OwnershipEpoch);
+        return;
+    }
+
+    auto& inventoryComponent = view.get<InventoryComponent>(*it);
+    inventoryComponent.Content.UpdateEquipment(message.CurrentInventory);
+
+    NotifyEquipmentChanges notify;
+    notify.ServerId = message.ServerId;
+    notify.OwnershipEpoch = message.OwnershipEpoch;
+    notify.ItemId = message.ItemId;
+    notify.EquipSlotId = message.EquipSlotId;
+    notify.Count = message.Count;
+    notify.Unequip = message.Unequip;
+    notify.IsSpell = message.IsSpell;
+    notify.IsShout = message.IsShout;
+
+    const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
+    if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
+        spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
+}
+
+void InventoryService::OnWeaponDrawnRequest(const PacketEvent<DrawWeaponRequest>& acMessage) noexcept
+{
+    auto& message = acMessage.Packet;
+
+    auto characterView = m_world.view<CharacterComponent, OwnerComponent>();
+    const auto it = characterView.find(static_cast<entt::entity>(message.Id));
+
+    if (it != std::end(characterView) && characterView.get<OwnerComponent>(*it).GetOwner() == acMessage.pPlayer)
+    {
+        auto& characterComponent = characterView.get<CharacterComponent>(*it);
+        characterComponent.SetWeaponDrawn(message.IsWeaponDrawn);
+        spdlog::debug("Updating weapon drawn state {:x}:{}", message.Id, message.IsWeaponDrawn);
+    }
+}

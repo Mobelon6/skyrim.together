@@ -15,6 +15,8 @@
 #include <catch2/catch.hpp>
 
 #include <Messages/ClientMessageFactory.h>
+#include <Messages/RequestInventoryChanges.h>
+#include <Messages/NotifyInventoryChanges.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include "../common/PeerHudLayout.h"
 #include <Messages/ActivateRequest.h>
@@ -1012,4 +1014,23 @@ TEST_CASE("STM party locator snapshot is distinct from a normal cell change","[e
     Buffer b2(1024);Buffer::Writer w2(&b2);message.SerializeRaw(w2);
     Buffer::Reader r2(&b2);received.DeserializeRaw(r2);REQUIRE(received==message);
     REQUIRE_FALSE(received.HasPosition);
+}
+
+TEST_CASE("STM physical drop token and placement roundtrip independently of base id","[encoding.stm.drop]")
+{
+    RequestInventoryChanges sent{},received{};
+    sent.ServerId=12;sent.OwnershipEpoch=3;sent.Drop=true;
+    sent.Item.BaseId=GameId(1,0x1234);sent.Item.Count=-2;sent.Item.ExtraHealth=1.5f;
+    sent.Item.ExtraCharge=13.f;
+    sent.Ground.Token=(uint64_t{7}<<32)|19;
+    sent.Ground.Cell=GameId(1,0x2345);sent.Ground.Position=glm::vec3(100,-240,30);
+    sent.Ground.X=.1f;sent.Ground.Y=.5f;sent.Ground.Z=2.f;sent.Ground.Remaining=2;
+    REQUIRE(sent.Ground.ValidPlacement());
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
+    NotifyInventoryChanges status{},read{};
+    status.Ground=sent.Ground;status.Ground.Remaining=0;
+    Buffer b2(1024);Buffer::Writer w2(&b2);status.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);read.DeserializeRaw(r2);REQUIRE(read==status);
+    REQUIRE(read.ServerId==0);REQUIRE(read.Item.Count==0);
 }

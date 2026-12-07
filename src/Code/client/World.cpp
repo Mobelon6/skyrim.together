@@ -13,6 +13,7 @@
 #include <Services/QuestService.h>
 #include <Services/ActorValueService.h>
 #include <Services/InventoryService.h>
+#include <Services/LiveDropClient.h>
 #include <Services/MagicService.h>
 #include <Services/CommandService.h>
 #include <Services/CalendarService.h>
@@ -106,6 +107,7 @@ void World::ResetWorldTracking() noexcept
     clear<LocalComponent>();
     clear(); // ECS only, not a request to delete native objects
     ctx().at<DiscoveryService>().ResetWorldTracking();
+    LiveDropClient::Clear();
     m_dispatcher.clear();
 }
 
