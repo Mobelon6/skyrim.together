@@ -1714,3 +1714,19 @@ TEST_CASE("STM personal chest HUD only captures its own complete click","[stm.ho
     REQUIRE(toggle);
     REQUIRE_FALSE(press.Down(0,inside));
 }
+
+TEST_CASE("STM personal chest switches only after native close and confirms new target","[stm.home]")
+{
+    using namespace PersonalStorageHud;
+    using P=SwitchPhase;using A=SwitchAction;
+    REQUIRE(DecideSwitch(P::Closing,true,true,10,10,20,false,false)==A::Wait);
+    REQUIRE(DecideSwitch(P::Closing,true,false,0,10,20,false,false)==A::Wait);
+    REQUIRE(DecideSwitch(P::Closing,true,false,0,10,20,true,false)==A::Open);
+    REQUIRE(DecideSwitch(P::Closing,true,true,30,10,20,false,false)==A::Cancel);
+    REQUIRE(DecideSwitch(P::Closing,false,false,0,10,20,true,false)==A::Cancel);
+    REQUIRE(DecideSwitch(P::Closing,true,true,10,10,20,false,true)==A::Cancel);
+    REQUIRE(DecideSwitch(P::Opening,true,false,0,10,20,true,false)==A::Wait);
+    REQUIRE(DecideSwitch(P::Opening,true,true,20,10,20,false,false)==A::Complete);
+    REQUIRE(DecideSwitch(P::Opening,true,true,30,10,20,false,false)==A::Cancel);
+    REQUIRE(DecideSwitch(P::Opening,true,false,0,10,20,true,true)==A::Cancel);
+}

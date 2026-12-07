@@ -797,6 +797,16 @@ uint32_t menuPoint{}; // transient UI origin only, never persisted
 bool personalMenuSeen{};
 std::atomic<uint64_t> hudFrame{}; // high word: menu generation, low word: mode
 uint32_t hudPoint{},hudGeneration{}; // game thread only
+// One native menu transition, not an inventory transaction. A target
+// change inside the live GFx ItemList has not been established for AE.
+struct MenuSwitch
+{
+    uint32_t Point{},Cell{},OldTarget{},NewTarget{};
+    bool WasAssigned{};
+    PersonalStorageHud::SwitchPhase Phase{};
+    std::chrono::steady_clock::time_point Deadline{};
+};
+MenuSwitch switching{};
 BGSListForm* Bindings() noexcept
 {
     auto* mod=NativeTrade::ServiceMod();
@@ -842,6 +852,8 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
 }
 bool TryActivate(TESObjectREFR* point) noexcept
 {
+    // A real new activation supersedes a pending automatic menu change.
+    switching={};
     if (Assigned(point)!=std::optional<bool>{true}) return false;
     // Lost native residence rights / a locked point never grants access.
     if (!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return false;
@@ -910,20 +922,75 @@ void Toggle(uint64_t expected) noexcept
     const auto assigned=Assigned(point);
     const auto mode=static_cast<uint32_t>(expected);
     if (!assigned||mode!=(*assigned?Personal:Common)) return;
-    // Resolve the native close route before changing any designation.
+    if (switching.Phase!=SwitchPhase::Idle) return;
+    auto* stock=Storage();
+    auto* cell=point->GetParentCellEx();
+    auto* from=*assigned?stock:point;
+    auto* to=*assigned?point:stock;
     auto** queue=NativeTrade::Address<void*>(400445);
     auto* add=NativeTrade::Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
-    if (!queue||!*queue||!add) return;
-    if (!SetAssigned(point,!*assigned))
+    auto* open=NativeTrade::Address<void(const TESObjectREFR*,int32_t)>(51140);
+    auto* handle=NativeTrade::Address<uint32_t>(405962);
+    if (!stock||!cell||!from||!to||!to->GetHandle().handle.iBits||
+        !queue||!*queue||!add||!open||!handle||TESObjectREFR::GetByHandle(*handle)!=from) return;
+    // Do not change the FormList until the previous native menu has
+    // actually gone away; its displayed rows still belong to "from".
+    switching={point->formID,cell->formID,from->formID,to->formID,*assigned,
+        SwitchPhase::Closing,std::chrono::steady_clock::now()+std::chrono::seconds(3)};
+    hudFrame.store(0);
+    add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
+}
+// Rebuild the native menu once after observed close, using the existing
+// open function. Never write the global target handle, fake inventory
+// rows or alter inventory in order to change the view.
+void AdvanceSwitch() noexcept
+{
+    if (switching.Phase==SwitchPhase::Idle) return;
+    const auto pending=switching;
+    auto* ui=UI::Get();
+    auto* player=PlayerCharacter::Get();
+    auto* point=Cast<TESObjectREFR>(TESForm::GetById(pending.Point));
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    auto* handle=NativeTrade::Address<uint32_t>(405962);
+    auto* visible=ui&&handle&&*handle&&ui->GetMenuOpen(BSFixedString("ContainerMenu"))?
+        TESObjectREFR::GetByHandle(*handle):nullptr;
+    const bool menuOpen=ui&&ui->GetMenuOpen(BSFixedString("ContainerMenu"));
+    const bool valid=ui&&player&&cell&&cell->formID==pending.Cell&&point&&
+        !World::Get().GetOverlayService().GetActive()&&
+        World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point);
+    const auto decision=DecideSwitch(pending.Phase,valid,menuOpen,visible?visible->formID:0,
+        pending.OldTarget,pending.NewTarget,!menuOpen&&NativeTrade::ReadyPlayer(),
+        std::chrono::steady_clock::now()>=pending.Deadline);
+    if (decision==SwitchAction::Wait) return;
+    if (decision==SwitchAction::Cancel)
     {
+        switching={};
+        if (valid) Utils::ShowHudMessage(pending.Phase==SwitchPhase::Opening?
+            "Режим изменён; не удалось автоматически обновить меню.":
+            "Не удалось переключить режим сундука.");
+        return;
+    }
+    if (decision==SwitchAction::Complete)
+    {
+        switching={};return;
+    }
+    // Closed, still the same point/cell and no other menu blocks the
+    // normal open. Revalidate actual designation and resolved target.
+    auto* target=pending.WasAssigned?point:Storage();
+    auto* open=NativeTrade::Address<void(const TESObjectREFR*,int32_t)>(51140);
+    if (!target||target->formID!=pending.NewTarget||!target->GetHandle().handle.iBits||!open||
+        Assigned(point)!=std::optional<bool>{pending.WasAssigned}||
+        !SetAssigned(point,!pending.WasAssigned))
+    {
+        switching={};
         Utils::ShowHudMessage("Не удалось изменить назначение сундука.");
         return;
     }
-    hudFrame.store(0);
-    // Close the old native menu; next activation selects the new target.
-    // Never swap the inventory underneath a quantity dialog or item move.
-    add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
-    Utils::ShowHudMessage(*assigned?"Сундук общий. Откройте его снова.":"Сундук личный. Откройте его снова.");
+    menuPoint=pending.WasAssigned?0:pending.Point;
+    personalMenuSeen=false;
+    switching.Phase=SwitchPhase::Opening;
+    switching.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    open(target,0);
 }
 using MessageFn=UI_MESSAGE_RESULTS(IMenu*,UIMessage&);
 MessageFn* previousMessage{};
@@ -992,8 +1059,13 @@ void UpdateHud() noexcept
 {
     if (!Ready())
     {
-        menuPoint=0;personalMenuSeen=false;hudPoint=0;hudFrame.store(0);return;
+        switching={};menuPoint=0;personalMenuSeen=false;hudPoint=0;hudFrame.store(0);return;
     }
+    AdvanceSwitch();
+    if (switching.Phase!=SwitchPhase::Idle)
+    {hudFrame.store(0);return;}
+    // Observe personal menu closure even when no ContainerMenu is open.
+    if (personalMenuSeen) (void)MenuPoint();
     auto* point=CurrentPoint();
     if (!point||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)||
         !Storage()||!Cursor()||!GuardHud())

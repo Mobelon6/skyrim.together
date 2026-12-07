@@ -5,6 +5,23 @@
 namespace PersonalStorageHud
 {
 enum Mode:uint32_t {Hidden,Common,Personal};
+enum class SwitchPhase:uint8_t {Idle,Closing,Opening};
+enum class SwitchAction:uint8_t {Wait,Open,Complete,Cancel};
+// Only the native menu lifecycle authorizes the next single open.
+constexpr SwitchAction DecideSwitch(SwitchPhase phase,bool valid,bool menuOpen,
+    uint32_t visible,uint32_t oldTarget,uint32_t newTarget,bool ready,bool expired) noexcept
+{
+    if (!valid||phase==SwitchPhase::Idle) return SwitchAction::Cancel;
+    if (phase==SwitchPhase::Opening&&menuOpen&&visible==newTarget) return SwitchAction::Complete;
+    if (expired) return SwitchAction::Cancel;
+    if (menuOpen)
+    {
+        if (phase==SwitchPhase::Closing&&visible==oldTarget) return SwitchAction::Wait;
+        // A different menu target must never be replaced by a stale click.
+        return SwitchAction::Cancel;
+    }
+    return phase==SwitchPhase::Closing&&ready?SwitchAction::Open:SwitchAction::Wait;
+}
 inline constexpr float Left=.815f,Top=.937f,Right=.985f,Bottom=.982f;
 struct Point {float X{},Y{};};
 inline bool Valid(Point p) noexcept
