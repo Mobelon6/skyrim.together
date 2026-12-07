@@ -1406,6 +1406,22 @@ TEST_CASE("STM ordinary workbench reservation is distinct from an activation","[
     REQUIRE(read.WorkbenchNonce==7);
 }
 
+TEST_CASE("STM Hearthfire reservation conflicts across the group but not ordinary crafting","[encoding.stm.home]")
+{
+    REQUIRE(ActivateRequest::WorkbenchConflict(true,false,false,false));
+    REQUIRE(ActivateRequest::WorkbenchConflict(false,true,true,true));
+    REQUIRE_FALSE(ActivateRequest::WorkbenchConflict(false,true,true,false));
+    REQUIRE_FALSE(ActivateRequest::WorkbenchConflict(false,true,false,true));
+    REQUIRE_FALSE(ActivateRequest::WorkbenchConflict(false,false,true,true));
+    REQUIRE_FALSE(ActivateRequest::WorkbenchConflict(false,false,false,true));
+    ActivateRequest request{},received{};
+    request.Id=GameId(1,0x1234);request.CellId=GameId(1,0x5678);
+    request.WorkbenchOp=ActivateRequest::ReserveConstructionWorkbench;request.WorkbenchNonce=9;
+    Buffer b(1024);Buffer::Writer w(&b);request.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==request);
+    REQUIRE(received.WorkbenchOp==ActivateRequest::ReserveConstructionWorkbench);
+}
+
 TEST_CASE("STM native merchant container uses canonical inventory snapshot","[encoding.stm.world]")
 {
     AssignObjectsResponse sent{},received{};

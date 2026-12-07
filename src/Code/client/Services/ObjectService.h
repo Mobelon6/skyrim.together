@@ -69,9 +69,9 @@ private:
     struct WorkbenchUse
     {
         GameId Id{},Cell{};
-        uint32_t Form{},PlayerCell{},Nonce{};
+        uint32_t Form{},PlayerCell{},Nonce{},Peer{};
         uint8_t Unk{};
-        bool Processing{},Started{},Observed{};
+        bool Processing{},Started{},Observed{},Construction{};
         std::chrono::steady_clock::time_point Deadline{};
     };
     WorkbenchUse m_workbench{};

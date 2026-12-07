@@ -1,5 +1,6 @@
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestOriginal.h>
 #include <Games/ActorExtension.h>
@@ -134,7 +135,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_pendingInventories.clear();
     m_snapshotRequests.clear();
     m_nativeObservations.clear();
-    m_workbench={};
+    ReleaseWorkbench();
     m_vendorForm=0;
 }
 
@@ -161,9 +162,9 @@ bool IsNativeWorkbench(const TESObjectREFR* ref) noexcept
     return false;
 #endif
 }
-bool WorkbenchContext(PlayerCharacter* player,TESObjectREFR* ref) noexcept
+bool WorkbenchContext(PlayerCharacter* player,TESObjectREFR* ref,bool construction=false) noexcept
 {
-    if (!player || !IsNativeWorkbench(ref) || ref->IsTemporary() || ref->IsDeleted() ||
+    if (!player || !ref || (!construction&&!IsNativeWorkbench(ref)) || ref->IsTemporary() || ref->IsDeleted() ||
         ref->IsDisabled() || ref->IsStillLoading() || player->IsDead()) return false;
     auto* a=player->GetParentCellEx();
     auto* b=ref->GetParentCellEx();
@@ -396,9 +397,12 @@ void ObjectService::OnNativeContainerObserved(const NativeContainerObservedEvent
 bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept
 {
     if (!m_transport.IsOnline() || !m_world.GetPartyService().IsInParty() ||
-        m_world.IsLoadingSave() || !IsNativeWorkbench(ref)) return false;
+        m_world.IsLoadingSave()) return false;
+    const bool construction=NativeHomePurchase::IsConstructionStation(ref)&&
+        m_world.GetPartyService().GetPartyMembers().size()==2;
+    if (!construction&&!IsNativeWorkbench(ref)) return false;
     auto* player=PlayerCharacter::Get();
-    if (!WorkbenchContext(player,ref)) return false; // native game owns normal admission
+    if (!WorkbenchContext(player,ref,construction)) return false; // native game owns normal admission
     if (m_workbench.Nonce) return true;
     auto& mods=m_world.GetModSystem();
     GameId id{},cell{};
@@ -408,9 +412,17 @@ bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool proces
     ActivateRequest request{};
     request.Id=id;
     request.CellId=cell;
-    request.WorkbenchOp=ActivateRequest::ReserveWorkbench;
+    request.WorkbenchOp=construction?ActivateRequest::ReserveConstructionWorkbench:ActivateRequest::ReserveWorkbench;
     request.WorkbenchNonce=m_nextWorkbenchNonce;
-    if (!m_transport.Send(request)) return false;
+    if (!m_transport.Send(request))
+    {
+        if (construction&&m_transport.IsOnline())
+        {
+            Utils::ShowHudMessage("Не удалось запросить строительный станок. Повторите активацию.");
+            return true;
+        }
+        return false;
+    }
     m_workbench.Id=id;
     m_workbench.Cell=cell;
     m_workbench.Form=ref->formID;
@@ -418,6 +430,10 @@ bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool proces
     m_workbench.Nonce=request.WorkbenchNonce;
     m_workbench.Unk=unk;
     m_workbench.Processing=processing;
+    m_workbench.Construction=construction;
+    if (construction)
+        for (auto id:m_world.GetPartyService().GetPartyMembers())
+            if (id!=m_transport.GetLocalPlayerId()) m_workbench.Peer=id;
     m_workbench.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     return true; // defer just this native interaction until the reply
 }
@@ -439,7 +455,11 @@ void ObjectService::StartWorkbench(bool coordinated) noexcept
 {
     auto* player=PlayerCharacter::Get();
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(m_workbench.Form));
-    if (!WorkbenchContext(player,ref) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell ||
+    if (!WorkbenchContext(player,ref,m_workbench.Construction) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell ||
+        (m_workbench.Construction&&(!m_transport.IsOnline()||
+            m_world.GetPartyService().GetPartyMembers().size()!=2||
+            std::find(m_world.GetPartyService().GetPartyMembers().begin(),m_world.GetPartyService().GetPartyMembers().end(),
+                m_workbench.Peer)==m_world.GetPartyService().GetPartyMembers().end())) ||
         ((player->actorState.flags1>>14)&15u)!=0)
     {ReleaseWorkbench();return;}
     const auto use=m_workbench;
@@ -461,8 +481,9 @@ void ObjectService::OnWorkbenchReply(const NotifyActivate& reply) noexcept
         reply.Id!=m_workbench.Id || reply.WorkbenchNonce!=m_workbench.Nonce) return;
     if (reply.WorkbenchOp==NotifyActivate::WorkbenchBusy)
     {
+        const bool construction=m_workbench.Construction;
         ReleaseWorkbench();
-        Utils::ShowHudMessage("Станок пока занят другим игроком.");
+        Utils::ShowHudMessage(construction?"Другой игрок уже использует строительный станок.":"Станок пока занят другим игроком.");
         return;
     }
     if (reply.WorkbenchOp==NotifyActivate::WorkbenchGranted) StartWorkbench(true);
@@ -473,14 +494,31 @@ void ObjectService::UpdateWorkbench() noexcept
     auto* player=PlayerCharacter::Get();
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(m_workbench.Form));
     if (!m_transport.IsOnline() || !m_world.GetPartyService().IsInParty() || m_world.IsLoadingSave() ||
-        !WorkbenchContext(player,ref) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell)
+        !WorkbenchContext(player,ref,m_workbench.Construction) || player->GetParentCellEx()->formID!=m_workbench.PlayerCell)
     {ReleaseWorkbench();return;}
+    if (m_workbench.Construction)
+    {
+        const auto& members=m_world.GetPartyService().GetPartyMembers();
+        if (members.size()!=2||std::find(members.begin(),members.end(),m_workbench.Peer)==members.end())
+        {ReleaseWorkbench();return;}
+    }
     const auto now=std::chrono::steady_clock::now();
     if (!m_workbench.Started)
     {
         // A missing response cannot leave ordinary native crafting blocked.
         // Fall back once, only while the original local context still exists.
-        if (now>=m_workbench.Deadline) StartWorkbench(false);
+        if (now>=m_workbench.Deadline)
+        {
+            // The agreed construction lock is group-wide, including
+            // different estates. Do not silently bypass it online.
+            // Solo/disconnected play continues via ordinary native activation.
+            if (m_workbench.Construction)
+            {
+                ReleaseWorkbench();
+                Utils::ShowHudMessage("Не получено разрешение на строительный станок. Повторите активацию.");
+            }
+            else StartWorkbench(false);
+        }
         return;
     }
     if (ObservedWorkbenchUse(player,ref)) m_workbench.Observed=true;

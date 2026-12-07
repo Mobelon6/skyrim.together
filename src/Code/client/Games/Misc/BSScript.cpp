@@ -1029,6 +1029,34 @@ NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
 
+bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!ref||!ref->baseForm||static_cast<uint32_t>(ref->baseForm->formType)!=40||
+        ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()) return false;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!dlc||!dlc->IsLoaded()) return false;
+    // Original drafting table may be activated before its script binds.
+    // Other construction furniture is recognized by the actual bound
+    // native workbench or trophy script and its real master property.
+    if (ref->baseForm->formID==dlc->GetFormId(0x305B)) return true;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    const auto h=policy?policy->GetHandleForObject(61,ref):0;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)));
+    if (!master||!ExactHandle(policy,61,h,ref)) return false;
+    for (const auto* script:{"BYOHWorkbenchScript","BYOHHouseTrophyBaseScript"})
+    {
+        HomeBoundScript bound;
+        if (vm->FindBoundObject(h,script,bound.Value)&&bound.Value&&bound.Value->GetHandle()==h&&
+            HomePropertyForm(vm,bound,"BYOHHouseBuilding",kQuestType)==master) return true;
+    }
+#endif
+    return false;
+}
+
 CityHouseBinding::ResidentState NativeHomePurchase::ReadStewardChange(const StewardChange& e) noexcept
 {
     using R=CityHouseBinding::ResidentState;

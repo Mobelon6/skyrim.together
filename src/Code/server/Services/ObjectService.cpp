@@ -287,25 +287,42 @@ void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) co
                 found->second.Nonce==request.WorkbenchNonce) m_workbenches.erase(found);
             return;
         }
-        if (request.WorkbenchOp!=ActivateRequest::ReserveWorkbench) return;
+        const bool construction=request.WorkbenchOp==ActivateRequest::ReserveConstructionWorkbench;
+        if (!construction&&request.WorkbenchOp!=ActivateRequest::ReserveWorkbench) return;
         const auto party=sender->GetParty().JoinedPartyId;
         if (!party || !sender->GetCharacter() || request.CellId!=sender->GetCellComponent().Cell) return;
-        if (found!=m_workbenches.end())
+        if (construction)
         {
-            const auto& reservation=found->second;
+            const auto* group=m_world.GetPartyService().GetPlayerParty(sender);
+            if (!group||group->Members.size()!=2) return;
+        }
+        // Reuse the same transient reservation map and cleanup rules.
+        // A group construction reservation conflicts across ALL stations,
+        // not just the same ref/cell; ordinary crafting stays per ref.
+        std::erase_if(m_workbenches,[&](const auto& entry)
+        {
+            const auto& reservation=entry.second;
             const auto* owner=m_world.GetPlayerManager().GetById(reservation.PlayerId);
-            if (!owner || !owner->GetParty().JoinedPartyId ||
-                *owner->GetParty().JoinedPartyId!=reservation.PartyId ||
-                owner->GetCellComponent().Cell!=reservation.Cell)
-            {m_workbenches.erase(found);found=m_workbenches.end();}
+            return !owner||!owner->GetParty().JoinedPartyId||
+                *owner->GetParty().JoinedPartyId!=reservation.PartyId||
+                owner->GetCellComponent().Cell!=reservation.Cell;
+        });
+        bool busy=false;
+        for (const auto& [id,reservation]:m_workbenches)
+        {
+            if (reservation.PlayerId==sender->GetId()) continue;
+            if (ActivateRequest::WorkbenchConflict(id==request.Id,reservation.Construction,construction,
+                reservation.PartyId==*party)) {busy=true;break;}
         }
         NotifyActivate reply{};
         reply.Id=request.Id;reply.WorkbenchNonce=request.WorkbenchNonce;
         reply.WorkbenchOp=NotifyActivate::WorkbenchBusy;
-        if (found==m_workbenches.end() || found->second.PlayerId==sender->GetId())
+        if (!busy)
         {
+            // One active reservation per player, exactly like the client.
+            std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==sender->GetId();});
             m_workbenches.insert_or_assign(request.Id,WorkbenchReservation{
-                sender->GetId(),*party,request.WorkbenchNonce,request.CellId});
+                sender->GetId(),*party,request.WorkbenchNonce,request.CellId,construction});
             reply.WorkbenchOp=NotifyActivate::WorkbenchGranted;
         }
         sender->Send(reply);

@@ -4,8 +4,10 @@
 #include <optional>
 namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; enum class ResidentState:uint8_t; }
 
+struct TESObjectREFR;
 namespace NativeHomePurchase
 {
+bool IsConstructionStation(const TESObjectREFR*) noexcept;
 // Actual loaded-world state, NOT the runner's network task generation:
 // a disconnect invalidates queued network work while an accepted Papyrus
 // fragment can continue in the same ESS. Clear only on a real world load.
