@@ -1687,6 +1687,36 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
     return false;
 #endif
 }
+bool NativeHomePurchase::IsConstructionHoldingContainer(const TESObjectREFR* ref) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!ref||!ref->baseForm||ref->baseForm->formType!=FormType::Container||
+        ref->IsTemporary()||ref->IsDeleted()) return false;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    // Native estate holders are placed by HearthFires. Do not query
+    // the VM on each ordinary Skyrim/container inventory operation.
+    if (!dlc||!dlc->IsLoaded()||dlc->IsLite()||
+        dlc->GetFormId(ref->formID&0xFFFFFFu)!=ref->formID) return false;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!vm) return false;
+    for (const auto& plot:CityHouseBinding::Plots)
+    {
+        auto* quest=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(plot.Quest)));
+        const auto h=HouseHandle(vm,quest);
+        HomeBoundScript bound;
+        if (!h||!vm->FindBoundObject(h,"BYOHHouseScript",bound.Value)||
+            !bound.Value||bound.Value->GetHandle()!=h) continue;
+        // These are the game's existing recipe holders. Never classify
+        // a real player chest by cell, encounter zone, or ownership.
+        if (HomePropertyForm(vm,bound,"HouseHoldingChest",61)==ref) return true;
+        for (uint32_t i=0;i<CityHouseBinding::StewardRoomCount;++i)
+            if (HomeArrayEntry(vm,bound,"RoomHoldingChests",i,61)==ref) return true;
+    }
+#endif
+    return false;
+}
 bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170

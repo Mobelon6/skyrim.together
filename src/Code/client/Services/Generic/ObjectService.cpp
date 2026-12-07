@@ -113,7 +113,8 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     if (!apObject)
         return false;
 
-    if (NativeTrade::IsServiceContainer(apObject) || acPlayerStashContainers.contains(apObject))
+    if (NativeTrade::IsServiceContainer(apObject) || acPlayerStashContainers.contains(apObject) ||
+        NativeHomePurchase::IsConstructionHoldingContainer(apObject))
         return false;
 
     // Quest chests that take the player's whole inventory without going through faction crime data.
@@ -336,6 +337,30 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
             Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry,corpse)) return false;
 
     ScopedInventoryOverride inventory;
+    // Credit every missing stack before debiting anything. Verify the
+    // actual intermediate inventory contains the original common stacks
+    // AND the requested additions. A rejected/partial native add leaves
+    // the original property intact rather than proceeding to removals.
+    auto credited=current;
+    if (corpse) NormalizeCorpseItems(credited);
+    credited.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    for (const auto& entry:after.Entries)
+    {
+        if (entry.Count<=0) continue;
+        const auto count=MatchingCount(ref->GetInventory(),entry,corpse);
+        ref->AddOrRemoveItem(entry);
+        if (MatchingCount(ref->GetInventory(),entry,corpse)!=count+entry.Count) return false;
+        credited.Entries.push_back(entry);
+    }
+    auto actualCredit=ref->GetInventory();
+    if (corpse) NormalizeCorpseItems(actualCredit);
+    actualCredit.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    if (!SharedCreditConfirmed(actualCredit,credited)) return false;
+
+    // Revalidate after the adds: a native ExtraDataList may have changed.
+    for (const auto& entry:before.Entries)
+        if (entry.Count>0 && !FindNativeRemoval(ref,
+            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry,corpse)) return false;
     for (auto entry:before.Entries)
     {
         if (entry.Count<=0) continue;
@@ -354,8 +379,6 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
             entry.Count-=removal->Count;
         }
     }
-    for (const auto& entry:after.Entries)
-        if (entry.Count>0) ref->AddOrRemoveItem(entry);
     auto actual=ref->GetInventory();
     auto expected=desired;
     if (corpse) {NormalizeCorpseItems(actual);NormalizeCorpseItems(expected);}
@@ -618,7 +641,8 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
 {
     if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(formId));
-    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary()) return;
+    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary() ||
+        NativeHomePurchase::IsConstructionHoldingContainer(ref)) return;
     const auto seen=m_observedGenerations.find(formId);
     GameId id{};
     if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
@@ -707,6 +731,13 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
     if (reset!=m_nativeResets.end()) return;
     const auto seen=m_observedGenerations.find(form);
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+    if (NativeHomePurchase::IsConstructionHoldingContainer(ref))
+    {
+        m_pendingInventories.erase(id);
+        m_snapshotRequests.erase(id);
+        m_observedGenerations.erase(form);
+        return;
+    }
     Inventory current{};
     if (seen==m_observedGenerations.end() || seen->second!=message.ContainerGeneration ||
         m_pendingInventories.contains(id) || !SharedContainerId(ref) ||
@@ -730,6 +761,13 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         const auto form=m_world.GetModSystem().GetGameId(data.Id);
         if (!form) continue;
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+        if (NativeHomePurchase::IsConstructionHoldingContainer(ref))
+        {
+            m_pendingInventories.erase(data.Id);
+            m_observedGenerations.erase(form);
+            m_nativeResets.erase(form);
+            continue;
+        }
         const auto seen=m_observedGenerations.find(form);
         if (data.HasInventory && seen!=m_observedGenerations.end() &&
             data.InventoryGeneration<seen->second) continue;

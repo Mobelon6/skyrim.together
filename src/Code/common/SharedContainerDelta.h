@@ -54,6 +54,15 @@ inline bool SharedStacksMatched(const Inventory& left,const Inventory& right) no
            std::all_of(right.Entries.begin(),right.Entries.end(),empty);
 }
 
+// Confirm all original common stacks plus additions before any deletion.
+// Compare split stacks and exact represented extra data, not base totals.
+// This is an intermediate readback, not a transaction or permanent merge.
+inline bool SharedCreditConfirmed(Inventory actual,Inventory credited) noexcept
+{
+    MatchSharedStacks(actual,credited);
+    return SharedStacksMatched(actual,credited);
+}
+
 // Only used for a genuine conflict of known saved common inventories.
 // Exact compatible counts are matched across split stacks. Append only
 // the unmatched incoming count, not the sum of both saves. Local quest

@@ -1547,6 +1547,24 @@ TEST_CASE("STM shared snapshot diff matches split stacks and retains distinct ex
     REQUIRE(SharedStacksMatched(left,right));
 }
 
+TEST_CASE("STM destructive reconciliation requires all original stacks and additions first","[stm.world]")
+{
+    Inventory original{},credited{},actual{};
+    Inventory::Entry plain{};plain.BaseId=GameId(1,0x1234);plain.Count=2;
+    auto tempered=plain;tempered.ExtraHealth=1.5f;tempered.Count=1;
+    auto added=plain;added.BaseId=GameId(1,0x5678);added.Count=3;
+    original.Entries={plain,tempered};credited=original;
+    credited.Entries.push_back(added);
+    REQUIRE_FALSE(SharedCreditConfirmed(original,credited)); // add failed
+    actual=credited;actual.Entries.back().Count=2;
+    REQUIRE_FALSE(SharedCreditConfirmed(actual,credited)); // partial add
+    actual=credited;actual.Entries.erase(actual.Entries.begin()+1);
+    REQUIRE_FALSE(SharedCreditConfirmed(actual,credited)); // missing original
+    REQUIRE(SharedCreditConfirmed(credited,credited));
+    actual=credited;actual.Entries.front().Count=1;
+    plain.Count=1;actual.Entries.push_back(plain);
+    REQUIRE(SharedCreditConfirmed(actual,credited)); // native split stacks
+}
 TEST_CASE("STM D-12 saved conflict keeps maximum counts and different instances","[stm.world]")
 {
     Inventory a{},b{};

@@ -8,6 +8,8 @@ struct TESObjectREFR;
 namespace NativeHomePurchase
 {
 bool IsConstructionStation(const TESObjectREFR*) noexcept;
+// Exact native hidden recipe holders only, not ordinary house storage.
+bool IsConstructionHoldingContainer(const TESObjectREFR*) noexcept;
 // The original BYOHMaterialLog inventory item is the persisted balance.
 uint32_t LumberForm() noexcept;
 std::optional<uint32_t> ReadLumber() noexcept;
