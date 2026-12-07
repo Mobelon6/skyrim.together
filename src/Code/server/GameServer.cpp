@@ -34,12 +34,11 @@ Console::Setting bAnnounceServer{"LiveServices:bAnnounceServer", "Whether to lis
 // Gameplay
 // TODO: to make this easier for users, use game names for difficulty instead of int
 Console::Setting uDifficulty{"Gameplay:uDifficulty", "Difficulty for all players: 0 Novice, 1 Apprentice, 2 Adept, 3 Expert, 4 Master, 5 Legendary", 4u};
-Console::Setting bEnableGreetings{"Gameplay:bEnableGreetings", "Enables NPC greetings (disabled by default since they can be spammy with dialogue sync)", false};
+Console::Setting bEnableGreetings{"Gameplay:bEnableGreetings", "Enables native NPC greetings", false};
 Console::Setting bEnablePvp{"Gameplay:bEnablePvp", "Enables pvp", false};
-Console::Setting bSyncPlayerHomes{"Gameplay:bSyncPlayerHomes", "Sync chests and displays in player homes and other NoResetZones", true};
 Console::Setting bEnableDeathSystem{"Gameplay:bEnableDeathSystem", "Enables the custom multiplayer death system. Only disable it if you use another mod that replaces death", true};
 Console::Setting uTimeScale{"Gameplay:uTimeScale", "How many seconds pass ingame for every real second (0 to 1000). Changing this can make the game unstable", 20u};
-Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Syncs up all player calendars to be the same day, month, and year. This uses the date of the player with the furthest ahead date at connection.", false};
+Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Share calendar dates; time of day and elapsed rest time remain synchronized when false.", true};
 Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automatically, as long as there is only one party in the server", true};
 Console::Setting bAllowConsoleCommands{"Gameplay:bAllowConsoleCommands", "Lets players run console commands they type while connected. Turn it off to stop console trolling such as spawning enemies or killing NPCs. The console still opens for reading ids, and mods can still run commands", true};
 // ModPolicy Stuff
@@ -126,11 +125,6 @@ constexpr char kMopoRecordsMissing[]{"Failed to start: ModPolicy's ModCheck is e
                                      "to join! Please create a Data/ directory, and put a \"loadorder.txt\" file in there."
                                      "Check the wiki, which can be found on skyrim-together.com, for more details."};
 
-constexpr char kCalendarSyncWarning[]{"Calendar sync is enabled. We generally do not recommend that you use this feature."
-                                      "Calendar sync can cause the calendar to jump ahead or behind, which might mess up the timing of quests."
-                                      "If you disable this feature again (which is the default setting), the days will still progress, but the"
-                                      "exact date will differ slightly between clients (which has no impact on gameplay)."};
-
 static uint16_t GetUserTickRate()
 {
     return bPremiumTickrate ? 60 : 30;
@@ -147,7 +141,8 @@ ServerSettings GetSettings()
     settings.Difficulty = uDifficulty.value_as<uint8_t>();
     settings.GreetingsEnabled = bEnableGreetings;
     settings.PvpEnabled = bEnablePvp;
-    settings.SyncPlayerHomes = bSyncPlayerHomes;
+    // D-15: ordinary shared storage is always shared. Retain the existing wire field.
+    settings.SyncPlayerHomes = true;
     settings.DeathSystemEnabled = bEnableDeathSystem;
     settings.SyncPlayerCalendar = bSyncPlayerCalendar;
     settings.AutoPartyJoin = bAutoPartyJoin;
@@ -227,8 +222,6 @@ void GameServer::Initialize()
     if (!CheckMoPo())
         return;
 
-    if (bSyncPlayerCalendar)
-        spdlog::warn(kCalendarSyncWarning);
 
     BindServerCommands();
     m_pWorld->GetScriptService().Initialize(*m_pResources);

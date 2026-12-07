@@ -92,7 +92,9 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
         if (auto* pWorldEncountersEnabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1))) pWorldEncountersEnabled->f=1.f;
     }
     // A replacement world is not modified using the old player's state.
-    if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=150.f;
+    if (m_previousGreetDistance)
+        if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=*m_previousGreetDistance;
+    m_previousGreetDistance.reset();
     m_isDeathSystemEnabled=false;
     m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
     m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=m_nativeBrawl=false;
@@ -108,10 +110,18 @@ void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) n
     PlayerCharacter::Get()->SetDifficulty(acSettings.Difficulty);
     m_serverDifficulty = acSettings.Difficulty;
 
-    if (!acSettings.GreetingsEnabled)
+    if (auto* greetDistance=Settings::GetGreetDistance())
     {
-        float* greetDistance = Settings::GetGreetDistance();
-        *greetDistance = 0.f;
+        if(!acSettings.GreetingsEnabled)
+        {
+            if(!m_previousGreetDistance) m_previousGreetDistance=*greetDistance;
+            *greetDistance=0.f;
+        }
+        else if(m_previousGreetDistance)
+        {
+            *greetDistance=*m_previousGreetDistance;
+            m_previousGreetDistance.reset();
+        }
     }
 
     ToggleDeathSystem(acSettings.DeathSystemEnabled);

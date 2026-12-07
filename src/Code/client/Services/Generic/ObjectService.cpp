@@ -65,25 +65,6 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     EventDispatcherManager::Get()->activateEvent.RegisterSink(this);
 }
 
-bool IsPlayerHome(const TESObjectCELL* pCell) noexcept
-{
-    if (pCell && pCell->loadedCellData && pCell->loadedCellData->encounterZone)
-    {
-        // Only return true if cell has the NoResetZone encounter zone
-        if (pCell->loadedCellData->encounterZone->formID == 0xf90b1)
-        {
-            switch (pCell->formID)
-            {
-            case 0xeec55: // one known exception: Sinderion's Field Lab
-                return false;
-            default: return true;
-            }
-        }
-    }
-
-    return false;
-}
-
 // Find each loaded faction's containers for a jailed player's belongings and stolen items.
 // Do not sync them: each player's items must stay separate (#700).
 // Only compare the container pointers; never read through them.
@@ -572,7 +553,6 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end()) return {};
     const bool nativeVendor=ref && (ref->formID==m_vendorForm || CurrentVendorContainer()==ref);
     if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
-    if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) return {};
     GameId id{};
     if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
     return id;
@@ -739,7 +719,6 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         if (resetting)
         {
             if (!ref || !IsReadyContainer(ref) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
-                (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) ||
                 !m_world.GetModSystem().GetServerModId(form,id)) continue;
         }
         else id=SharedContainerId(ref);
@@ -822,7 +801,7 @@ void ObjectService::FlushNativeResets() noexcept
     if (m_nativeResets.empty() || !m_transport.IsOnline() || m_world.IsLoadingSave()) return;
     auto* player=PlayerCharacter::Get();
     auto* cell=player?player->GetParentCellEx():nullptr;
-    if (!cell || (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell))) return;
+    if (!cell) return;
     const auto stashes=GetPlayerStashContainers();
     AssignObjectsRequest request{};
     for (const auto& [form,reset]:m_nativeResets)
@@ -842,7 +821,7 @@ void ObjectService::OnCellChange(const CellChangeEvent&) noexcept
     if (!m_transport.IsConnected() || m_world.IsLoadingSave()) return;
     auto* player=PlayerCharacter::Get();
     auto* cell=player?player->GetParentCellEx():nullptr;
-    if (!cell || (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell))) return;
+    if (!cell) return;
     Vector<FormType> types={FormType::Container,FormType::Door};
     const auto stashes=GetPlayerStashContainers();
     AssignObjectsRequest request{};
@@ -868,7 +847,6 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
         !ShouldSyncObject(ref,GetPlayerStashContainers())) return false;
     auto& mods=m_world.GetModSystem();
     auto* cell=ref->GetParentCellEx();
-    if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(cell)) return false;
     if (mods.GetGameId(data.CellId)!=cell->formID) return false;
     Inventory current{};
     if (!ReadContainerInventory(ref,current,nativeVendor) ||

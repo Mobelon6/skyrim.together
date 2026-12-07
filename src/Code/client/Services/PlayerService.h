@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 struct World;
 struct PlayerCharacter;
 struct TransportService;
@@ -72,6 +74,7 @@ private:
     std::chrono::steady_clock::time_point m_respawnDeadline;
     int32_t m_serverDifficulty = 6;
     int32_t m_previousDifficulty = 6;
+    std::optional<float> m_previousGreetDistance;
 
     bool m_isDeathSystemEnabled = false;
     bool m_respawnTimerStarted=false;

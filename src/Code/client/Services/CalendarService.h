@@ -37,7 +37,7 @@ private:
     entt::scoped_connection m_disconnectedConnection;
 
     DateTime m_onlineTime;
-    DateTime m_localTime; // preserve the ordinary STR nonshared date setting outside a party
+    DateTime m_localTime; // local date when calendar synchronization is disabled, including in a party
     TimeModel m_restStart{};
     float m_restStartDays{};
     uint32_t m_revision{},m_restRevision{};

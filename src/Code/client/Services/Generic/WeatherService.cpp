@@ -90,9 +90,9 @@ void WeatherService::RefreshScope() noexcept
     uint32_t peer{};
     for(auto id:members)if(id!=own)peer=id;
     if(!peer){ResetWeather();return;}
-    const bool near=NearbyPeer(m_world,player,peer);
+    const bool peerNearby=NearbyPeer(m_world,player,peer);
     const bool leader=party.IsLeader();
-    const auto follower=(!leader&&near&&peer==party.GetLeaderPlayerId())?peer:0u;
+    const auto follower=(!leader&&peerNearby&&peer==party.GetLeaderPlayerId())?peer:0u;
     const auto cell=player->GetParentCellEx()->formID;
     auto* space=player->GetWorldSpace();
     const auto world=space?space->formID:0u;
@@ -105,10 +105,10 @@ void WeatherService::RefreshScope() noexcept
         m_cachedWeatherId=0;
     }
     if(!follower)ReleaseOverride();
-    if(leader&&(m_scopeCell!=cell||m_scopeWorld!=world||near!=m_nearbyPeer))
+    if(leader&&(m_scopeCell!=cell||m_scopeWorld!=world||peerNearby!=m_nearbyPeer))
         m_cachedWeatherId=0;
     const bool entered=follower&&follower!=m_followingLeader;
-    m_followingLeader=follower;m_publishing=leader;m_nearbyPeer=near;
+    m_followingLeader=follower;m_publishing=leader;m_nearbyPeer=peerNearby;
     m_scopeCell=cell;m_scopeWorld=world;
     if(entered)m_transport.Send(RequestCurrentWeather());
 }

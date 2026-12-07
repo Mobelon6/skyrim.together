@@ -175,8 +175,15 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& msg) noexcept
         m_localTime.m_timeModel.Time+=static_cast<float>(hours);m_localTime.Update(0);
     }
     m_onlineTime=DateTime(msg.timeModel);m_revision=msg.Revision;
-    m_localTime.m_timeModel.TimeScale=msg.timeModel.TimeScale;
-    m_localTime.m_timeModel.Time=msg.timeModel.Time;
+    if(m_world.GetServerSettings().SyncPlayerCalendar)
+        m_localTime=m_onlineTime;
+    else
+    {
+        // Date stays local. Only actual elapsed rest advances the local date;
+        // an absolute server date or a clock correction must not replace it.
+        m_localTime.m_timeModel.TimeScale=msg.timeModel.TimeScale;
+        m_localTime.m_timeModel.Time=msg.timeModel.Time;
+    }
     m_lastTick=m_world.GetTick();
     if(msg.RestAdvance||wasLocked)m_fadeTimer=kTransitionSpeed;
 }
@@ -219,7 +226,7 @@ void CalendarService::HandleUpdate(const UpdateEvent& event) noexcept
     if(!m_lastTick||now<m_lastTick)m_lastTick=now;
     const auto delta=now-m_lastTick;m_lastTick=now;
     m_onlineTime.Update(delta);
-    const bool shared=m_world.GetServerSettings().SyncPlayerCalendar||m_world.GetPartyService().IsInParty();
+    const bool shared=m_world.GetServerSettings().SyncPlayerCalendar;
     if(shared)m_localTime=m_onlineTime;
     else m_localTime.Update(delta);
     t->TimeScale->f=m_onlineTime.m_timeModel.TimeScale;
