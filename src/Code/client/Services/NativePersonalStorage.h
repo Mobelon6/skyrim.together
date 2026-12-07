@@ -18,4 +18,5 @@ void UpdateHud() noexcept;
 void ResetSession() noexcept;
 void OnOwner(const NotifyActivate&) noexcept;
 uint32_t HudMode() noexcept;
+uint32_t IndicatorMode() noexcept;
 }

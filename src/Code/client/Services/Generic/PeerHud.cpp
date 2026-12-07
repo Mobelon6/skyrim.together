@@ -310,6 +310,27 @@ void OverlayService::DrawPeerHud() noexcept
             draw->AddText(font,pixels,{(lo.x+hi.x-text.x)/2.f,(lo.y+hi.y-text.y)/2.f},IM_COL32(249,248,239,255),label);
         }
     }
+    // Separate read-only indicator, including automatic rental access.
+    // Draw only the actual home storage mode, never item provenance.
+    if (const auto mode=NativePersonalStorage::IndicatorMode())
+    {
+        const auto size=ImGui::GetIO().DisplaySize;
+        if (size.x>80.f&&size.y>80.f)
+        {
+            const float scale=std::clamp(size.y/1080.f,.65f,3.f);
+            const ImVec2 center{size.x*.94f,size.y*.14f};
+            auto* draw=ImGui::GetForegroundDrawList();
+            const auto at=[&](float x,float y){return ImVec2(center.x+x*scale,center.y+y*scale);};
+            draw->AddRectFilled(at(-22,-18),at(22,18),IM_COL32(19,20,23,230),5.f*scale);
+            const auto person=[&](float x)
+            {
+                draw->AddCircleFilled(at(x,-7),4.f*scale,IM_COL32(249,248,239,255));
+                draw->AddRectFilled(at(x-6,-1),at(x+6,10),IM_COL32(249,248,239,255),4.f*scale);
+            };
+            if (mode==PersonalStorageHud::Personal) person(0);
+            else {person(-9);person(9);}
+        }
+    }
     PeerHudFrame frame;
     {std::lock_guard lock(m_peerHudMutex);frame=m_peerHud;}
     if (!frame.Visible) return;

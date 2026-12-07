@@ -5,6 +5,14 @@
 namespace PersonalStorageHud
 {
 enum Mode:uint32_t {Hidden,Common,Personal};
+enum class AccessAction:uint8_t {Wait,Open,Busy,Cancel};
+constexpr AccessAction DecideAccess(bool valid,bool online,uint32_t owner,uint32_t self,bool expired) noexcept
+{
+    if (!valid||expired) return AccessAction::Cancel;
+    if (!online) return AccessAction::Open;
+    if (!owner||!self) return AccessAction::Wait;
+    return owner==self?AccessAction::Open:AccessAction::Busy;
+}
 enum class SwitchPhase:uint8_t {Idle,Claiming,Closing,Opening};
 enum class SwitchAction:uint8_t {Wait,Open,Complete,Cancel};
 // Only the native menu lifecycle authorizes the next single open.

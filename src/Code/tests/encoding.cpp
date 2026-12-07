@@ -1738,3 +1738,14 @@ TEST_CASE("STM personal point operations do not alias workbench operations","[st
     REQUIRE(ActivateRequest::PersonalReset!=ActivateRequest::PersonalRelease);
     REQUIRE(NotifyActivate::PersonalOwner>NotifyActivate::WorkbenchBusy);
 }
+
+TEST_CASE("STM saved personal access requires the live claim while connected","[stm.home]")
+{
+    using namespace PersonalStorageHud;
+    REQUIRE(DecideAccess(true,true,0,1,false)==AccessAction::Wait);
+    REQUIRE(DecideAccess(true,true,1,1,false)==AccessAction::Open);
+    REQUIRE(DecideAccess(true,true,2,1,false)==AccessAction::Busy);
+    REQUIRE(DecideAccess(false,true,1,1,false)==AccessAction::Cancel);
+    REQUIRE(DecideAccess(true,true,0,1,true)==AccessAction::Cancel);
+    REQUIRE(DecideAccess(true,false,0,0,false)==AccessAction::Open);
+}
