@@ -16,6 +16,7 @@
 
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/RequestInventoryChanges.h>
+#include <SharedContainerDelta.h>
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -1133,4 +1134,32 @@ TEST_CASE("STM native owner inventory snapshot carries initialization evidence",
     Buffer::Reader r(&b);read.DeserializeRaw(r);
     REQUIRE(read==sent);
     REQUIRE(read.HasNativeInventory);
+}
+
+TEST_CASE("STM placed container delta addresses native reference independently of ECS id","[encoding.stm.world]")
+{
+    RequestInventoryChanges sent{},received{};
+    sent.ContainerId=GameId(1,0x1234);
+    sent.Item.BaseId=GameId(1,0x2345);sent.Item.Count=-2;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.ContainerId==sent.ContainerId);
+    REQUIRE(received.ServerId==0);
+}
+TEST_CASE("STM shared container remainder cannot become negative or consume different properties","[stm.world]")
+{
+    Inventory inventory{};
+    Inventory::Entry item{};item.BaseId=GameId(1,0x1234);item.Count=-3;
+    REQUIRE(ApplySharedContainerDelta(inventory,item)==0);
+    REQUIRE(inventory.Entries.empty());
+    item.Count=2;REQUIRE(ApplySharedContainerDelta(inventory,item)==2);
+    auto tempered=item;tempered.ExtraHealth=1.5f;
+    REQUIRE(ApplySharedContainerDelta(inventory,tempered)==2);
+    item.Count=-3;REQUIRE(ApplySharedContainerDelta(inventory,item)==-2);
+    REQUIRE(inventory.Entries.size()==1);
+    REQUIRE(inventory.Entries.front()==tempered);
+    REQUIRE(ApplySharedContainerDelta(inventory,item)==0);
+    tempered.Count=-2;REQUIRE(ApplySharedContainerDelta(inventory,tempered)==-2);
+    REQUIRE(inventory.Entries.empty());
 }

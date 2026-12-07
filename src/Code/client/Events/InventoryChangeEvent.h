@@ -40,3 +40,6 @@ struct InventoryChangeEvent
     // The item moved to or from the local player, e.g. looting or pickpocketing an actor owned by someone else
     bool IsPlayerTransfer = false;
 };
+
+// Native interaction has returned; inspect readiness on the game thread.
+struct NativeContainerObservedEvent { uint32_t FormId{}; };

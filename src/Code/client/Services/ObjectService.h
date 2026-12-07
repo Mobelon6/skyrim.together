@@ -18,6 +18,8 @@ struct ScriptAnimationEvent;
 struct AssignObjectsResponse;
 struct AssignObjectsRequest;
 struct TESObjectREFR;
+struct NativeContainerObservedEvent;
+struct UpdateEvent;
 struct NotifyScriptAnimation;
 
 /**
@@ -29,9 +31,13 @@ public:
     ObjectService(World&, entt::dispatcher&, TransportService&);
     void ObserveNativeReset(uint32_t formId) noexcept;
     void FlushNativeResets() noexcept;
+    void ResetWorldTracking() noexcept;
+    GameId SharedContainerId(TESObjectREFR* ref) noexcept;
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;
+    void OnNativeContainerObserved(const NativeContainerObservedEvent&) noexcept;
+    void OnUpdate(const UpdateEvent&) noexcept;
     void OnCellChange(const CellChangeEvent&) noexcept;
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     bool MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept;
@@ -52,10 +58,13 @@ private:
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;
     std::unordered_map<uint32_t,NativeReset> m_nativeResets;
     std::unordered_map<GameId,ObjectData> m_pendingInventories;
+    std::unordered_map<uint32_t,bool> m_nativeObservations; // form -> cell assignment required
     World& m_world;
     TransportService& m_transport;
 
     entt::scoped_connection m_disconnectedConnection;
+    entt::scoped_connection m_nativeObservationConnection;
+    entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_cellChangeConnection;
     entt::scoped_connection m_onActivateConnection;
     entt::scoped_connection m_activateConnection;

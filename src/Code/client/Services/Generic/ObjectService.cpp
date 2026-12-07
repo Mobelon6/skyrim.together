@@ -8,6 +8,7 @@
 #include <World.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/UpdateEvent.h>
+#include <Events/InventoryChangeEvent.h>
 #include <Events/CellChangeEvent.h>
 #include <Events/ActivateEvent.h>
 #include <Events/LockChangeEvent.h>
@@ -35,6 +36,8 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     : m_world(aWorld)
     , m_transport(aTransport)
 {
+    m_nativeObservationConnection=aDispatcher.sink<NativeContainerObservedEvent>().connect<&ObjectService::OnNativeContainerObserved>(this);
+    m_updateConnection=aDispatcher.sink<UpdateEvent>().connect<&ObjectService::OnUpdate>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&ObjectService::OnDisconnected>(this);
     m_cellChangeConnection = aDispatcher.sink<CellChangeEvent>().connect<&ObjectService::OnCellChange>(this);
     m_onActivateConnection = aDispatcher.sink<ActivateEvent>().connect<&ObjectService::OnActivate>(this);
@@ -113,11 +116,17 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     }
 }
 
-void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
+void ObjectService::ResetWorldTracking() noexcept
 {
     m_observedGenerations.clear();
     m_nativeResets.clear();
     m_pendingInventories.clear();
+    m_nativeObservations.clear();
+}
+
+void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
+{
+    ResetWorldTracking();
     const auto view=m_world.view<ObjectComponent>();
     Vector<entt::entity> objects(view.begin(),view.end());
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
@@ -140,6 +149,46 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory) noexcept
     inventory=ref->GetInventory();
     return true;
 }
+}
+
+GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
+{
+    if (!IsReadyContainer(ref) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
+    if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) return {};
+    GameId id{};
+    if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
+    return id;
+}
+
+void ObjectService::OnNativeContainerObserved(const NativeContainerObservedEvent& event) noexcept
+{
+    if (m_transport.IsOnline() && !m_world.IsLoadingSave())
+        m_nativeObservations.try_emplace(event.FormId,false);
+}
+
+void ObjectService::OnUpdate(const UpdateEvent&) noexcept
+{
+    if (m_nativeObservations.empty()) return;
+    // Consume actual observations once, after RunnerService drains native
+    // change events. No periodic scan and no forced inventory generation.
+    auto observed=std::move(m_nativeObservations);
+    m_nativeObservations.clear();
+    if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    AssignObjectsRequest request{};
+    for (const auto& [form,force]:observed)
+    {
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+        const auto id=SharedContainerId(ref);
+        if (!id) continue;
+        if (!force && m_observedGenerations.contains(form) && !m_pendingInventories.contains(id) &&
+            !m_nativeResets.contains(form)) continue;
+        ObjectData data{};
+        if (!MakeObjectData(ref,data) || (!force && !data.HasInventory)) continue;
+        // The server returns its latest shared state, not an old client
+        // pending snapshot; first native results are admitted normally.
+        request.Objects.push_back(std::move(data));
+    }
+    SendAssignment(request);
 }
 
 bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
@@ -226,6 +275,12 @@ void ObjectService::OnCellChange(const CellChangeEvent&) noexcept
     for (auto* ref:cell->GetRefsByFormTypes(types))
     {
         if (!ShouldSyncObject(ref,stashes)) continue;
+        if (ref->baseForm && ref->baseForm->formType==FormType::Container)
+        {
+            // First read after the frame's queued deltas have been sent.
+            m_nativeObservations.insert_or_assign(ref->formID,true);
+            continue;
+        }
         ObjectData data{};
         if (MakeObjectData(ref,data)) request.Objects.push_back(std::move(data));
     }
@@ -561,18 +616,11 @@ void ObjectService::OnNotifyScriptAnimation(const NotifyScriptAnimation& acMessa
     }
 }
 
-BSTEventResult ObjectService::OnEvent(const TESActivateEvent* acEvent, const EventDispatcher<TESActivateEvent>* aDispatcher)
+BSTEventResult ObjectService::OnEvent(const TESActivateEvent* event,const EventDispatcher<TESActivateEvent>*)
 {
-#if ENVIRONMENT_DEBUG
-    auto view = m_world.view<ObjectComponent>();
-
-    const auto itor = std::find_if(std::begin(view), std::end(view), [id = acEvent->object->formID, view](entt::entity entity) { return view.get<ObjectComponent>(entity).Id == id; });
-
-    if (itor == std::end(view))
-    {
-        AddObjectComponent(acEvent->object);
-    }
-#endif
-
+    const auto* ref=event?event->object:nullptr;
+    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
+        !ref->IsTemporary() && m_transport.IsOnline() && !m_world.IsLoadingSave())
+        m_world.GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
     return BSTEventResult::kOk;
 }

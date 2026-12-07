@@ -44,6 +44,14 @@ extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager*
 namespace
 {
 // AI updates run on job threads, so ownership is resolved when the runner hands the event to the main thread
+void ObserveNativeContainer(TESObjectREFR* ref) noexcept
+{
+    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
+        !ref->IsTemporary() && !ScopedInventoryOverride::IsOverriden() &&
+        World::Exists() && World::Get().GetTransport().IsOnline() && !World::Get().IsLoadingSave())
+        World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
+}
+
 void QueueReferenceInventoryChange(InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference)
 {
     aEvent.IsPlayerTransfer = apTransferReference && apTransferReference == PlayerCharacter::Get();
@@ -1063,12 +1071,15 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         if (apExtraData)
             apThis->GetItemFromExtraData(item, apExtraData);
 
+        // ExtraCount is a stack size, not the amount of this operation.
+        if (apThis->baseForm && apThis->baseForm->formType==FormType::Container) item.Count=aCount;
         QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
     spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
 
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
+    ObserveNativeContainer(apThis);
 }
 
 BSPointerHandle<TESObjectREFR>*
@@ -1100,7 +1111,9 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
     ScopedEquipOverride _;
 
-    return TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
+    ObserveNativeContainer(apThis);
+    return result;
 }
 
 void TP_MAKE_THISCALL(HookRotateX, TESObjectREFR, float aAngle)

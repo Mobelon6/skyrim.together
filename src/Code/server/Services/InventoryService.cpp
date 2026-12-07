@@ -4,6 +4,7 @@
 #include <World.h>
 #include <GameServer.h>
 #include <Services/ObjectService.h>
+#include <SharedContainerDelta.h>
 
 #include <Messages/NotifyObjectInventoryChanges.h>
 #include <Messages/RequestInventoryChanges.h>
@@ -49,7 +50,24 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
 
     auto view = m_world.view<InventoryComponent>();
 
-    const auto it = view.find(static_cast<entt::entity>(message.ServerId));
+    auto entity=static_cast<entt::entity>(message.ServerId);
+    if (message.ContainerId)
+    {
+        if (message.ContainerId.ModId==0xffffffffu || message.OwnershipEpoch || message.Drop ||
+            message.Ground.Token || message.Ground.Motion!=LiveDropWire::None) return;
+        auto objects=m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>();
+        const auto found=std::find_if(objects.begin(),objects.end(),[&](auto candidate)
+        {return objects.get<FormIdComponent>(candidate).Id==message.ContainerId;});
+        if (found==objects.end())
+        {
+            m_world.ctx().at<ObjectService>().ApplyRetiredInventoryDelta(message.ContainerId,message.Item,acMessage.pPlayer);
+            return;
+        }
+        entity=*found;
+        if (!objects.get<ObjectComponent>(entity).InventoryGeneration) return;
+    }
+
+    const auto it = view.find(entity);
 
     if (it == view.end())
         return;
@@ -174,10 +192,15 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     // Preserve actual native credits; never guess which backpack item to
     // remove in the event of concurrent acquisition.
     auto& inventoryComponent = view.get<InventoryComponent>(*it);
-    inventoryComponent.Content.AddOrRemoveEntry(message.Item);
-
     const auto* container=m_world.try_get<ObjectComponent>(*it);
     const bool sharedContainer=container&&container->InventoryGeneration;
+    auto appliedItem=message.Item;
+    if (sharedContainer)
+    {
+        appliedItem.Count=ApplySharedContainerDelta(inventoryComponent.Content,message.Item);
+        if (!appliedItem.Count) return;
+    }
+    else inventoryComponent.Content.AddOrRemoveEntry(message.Item);
     if (!message.UpdateClients && !isRemoteNpcInteraction)
     {
         if (sharedContainer) m_world.ctx().at<ObjectService>().PublishInventory(*it,acMessage.pPlayer,true);
@@ -185,14 +208,14 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
 
     NotifyInventoryChanges notify;
-    notify.ServerId = message.ServerId;
+    notify.ServerId = World::ToInteger(entity);
     notify.OwnershipEpoch = message.OwnershipEpoch;
-    notify.Item = message.Item;
+    notify.Item = appliedItem;
 
     notify.Drop=publishDrop;
     if (publishDrop) notify.Ground=ground;
 
-    const entt::entity cOrigin = static_cast<entt::entity>(message.ServerId);
+    const entt::entity cOrigin = entity;
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
     if (sharedContainer) m_world.ctx().at<ObjectService>().PublishInventory(cOrigin,acMessage.pPlayer);

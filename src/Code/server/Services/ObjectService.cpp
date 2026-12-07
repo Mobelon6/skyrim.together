@@ -8,6 +8,7 @@
 #include <Events/PlayerLeaveCellEvent.h>
 #include <Events/PlayerLeaveEvent.h>
 #include <limits>
+#include <SharedContainerDelta.h>
 
 #include <Messages/ActivateRequest.h>
 #include <Messages/NotifyActivate.h>
@@ -98,14 +99,25 @@ void ObjectService::PublishInventory(entt::entity entity, Player* origin, bool a
     auto snapshot=Snapshot(entity);
     if (!snapshot.HasInventory) return;
     snapshot.InventoryOnly=true;
-    const auto cell=snapshot.CellId;
+    const auto* location=m_world.try_get<CellIdComponent>(entity);
     AssignObjectsResponse response{};
     response.Objects.push_back(std::move(snapshot));
-    // Keep STR's direct delta for nearby clients. Distant players receive
-    // canonical state, not an ECS ID that they may never have assigned.
     for (auto* peer:m_world.GetPlayerManager())
-        if (peer && peer!=origin && (allPeers || peer->GetCellComponent().Cell!=cell))
+        if (peer && peer!=origin && (allPeers || !location ||
+            !location->IsInRange(peer->GetCellComponent(),false)))
             peer->Send(response);
+}
+
+void ObjectService::ApplyRetiredInventoryDelta(const GameId& id,const Inventory::Entry& item,Player* origin) noexcept
+{
+    const auto it=m_retiredInventories.find(id);
+    if (it==m_retiredInventories.end() || !it->second.HasInventory) return;
+    if (!ApplySharedContainerDelta(it->second.CurrentInventory,item)) return;
+    AssignObjectsResponse response{};
+    response.Objects.push_back(it->second);
+    response.Objects.back().InventoryOnly=true;
+    for (auto* peer:m_world.GetPlayerManager())
+        if (peer && peer!=origin) peer->Send(response);
 }
 
 void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsRequest>& acMessage) noexcept

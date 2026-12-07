@@ -1,5 +1,6 @@
 #include <Services/InventoryService.h>
 #include <Services/LiveDropClient.h>
+#include <Services/ObjectService.h>
 #include <climits>
 
 #include <Messages/RequestObjectInventoryChanges.h>
@@ -53,8 +54,21 @@ void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
 {
-    if (!m_transport.IsConnected())
+    if (!m_transport.IsConnected() || m_world.IsLoadingSave())
         return;
+
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
+    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container && !ref->IsTemporary())
+    {
+        const auto id=m_world.ctx().at<ObjectService>().SharedContainerId(ref);
+        if (!id) return;
+        RequestInventoryChanges request{};
+        request.ContainerId=id;
+        request.Item=acEvent.Item;
+        request.UpdateClients=acEvent.UpdateClients;
+        m_transport.Send(request);
+        return;
+    }
 
     auto view = m_world.view<FormIdComponent>();
 
