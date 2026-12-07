@@ -1107,6 +1107,32 @@ TEST_CASE("STM native resident purchases preserve exact plot and conditional sta
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM steward assignment preserves native alias identity","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ValidStewardChange(0x305E,StewardHire));
+    REQUIRE(ValidStewardChange(0xBE09,StewardDismiss));
+    REQUIRE_FALSE(ValidStewardChange(0,StewardHire));
+    REQUIRE_FALSE(ValidStewardChange(0x305E,0));
+    REQUIRE(ClassifySteward(0,false,12,StewardHire)==ResidentState::Ready);
+    REQUIRE(ClassifySteward(12,true,12,StewardHire)==ResidentState::Complete);
+    REQUIRE(ClassifySteward(13,true,12,StewardHire)==ResidentState::Conflict);
+    REQUIRE(ClassifySteward(12,false,12,StewardHire)==ResidentState::Unknown);
+    REQUIRE(ClassifySteward(12,true,12,StewardDismiss)==ResidentState::Ready);
+    REQUIRE(ClassifySteward(13,true,12,StewardDismiss)==ResidentState::Conflict);
+    REQUIRE(ClassifySteward(0,false,12,StewardDismiss)==ResidentState::Complete);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x305E); request.Status=RequestQuestUpdate::HomeStewardChanged;
+    request.Stage=StewardDismiss; request.HomePart=GameId(0,0x2345);
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.HomePart=request.HomePart;
+    sent.Status=NotifyQuestUpdate::HomeStewardChanged;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

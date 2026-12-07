@@ -17,13 +17,13 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     }
     aWriter.WriteBits(RewardCandidate,1);
     aWriter.WriteBits(LocalStage,1);
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
         RewardItem.Serialize(aWriter);
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardPlayer);
     }
-    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt)
+    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt||Status==HomeStewardChanged)
     {
         HomePart.Serialize(aWriter);
         aWriter.WriteBits(HomeIndex,16);
@@ -61,14 +61,14 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     aReader.ReadBits(tmp,1);
     LocalStage=tmp!=0;
     RewardToken=RewardPlayer=0; RewardItem={};
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged)
     {
         RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
         RewardItem.Deserialize(aReader);
         RewardPlayer=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
     }
     HomePart={}; HomeIndex=0;
-    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt)
+    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt||Status==HomeStewardChanged)
     {
         HomePart.Deserialize(aReader);
         aReader.ReadBits(tmp,16); HomeIndex=tmp&0xffff;

@@ -460,6 +460,8 @@ std::map<std::tuple<uint32_t,uint16_t,uint16_t>,PendingStewardPiece> s_incomingP
 std::map<uint32_t,NativeHomePurchase::Trophy> s_incomingTrophies;
 struct PendingResident {NativeHomePurchase::ResidentPurchase Purchase;StageClock::time_point Deadline;};
 std::map<std::pair<uint32_t,uint16_t>,PendingResident> s_incomingResidents;
+struct PendingStewardAlias {NativeHomePurchase::StewardChange Change;StageClock::time_point Deadline;};
+std::map<uint32_t,PendingStewardAlias> s_observedAliases,s_incomingAliases;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 
@@ -471,6 +473,7 @@ void ClearNativeStages()
     s_paidHouses.clear(); s_incomingHouses.clear();
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
     s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
+    s_observedAliases.clear();s_incomingAliases.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -631,6 +634,44 @@ void PumpCityPurchases(World& world)
         }
         ++it;
     }
+    // The native alias call occurs before bHaveSteward is assigned.
+    // Wait for the real resulting pair, never send a requested hire alone.
+    for (auto it=s_observedAliases.begin();it!=s_observedAliases.end();)
+    {
+        const auto& e=it->second.Change;
+        if (NativeHomePurchase::ReadStewardChange(e)==CityHouseBinding::ResidentState::Complete)
+        {
+            RequestQuestUpdate packet{};
+            if (world.GetModSystem().GetServerModId(e.Plot,packet.Id)&&
+                world.GetModSystem().GetServerModId(e.Actor,packet.HomePart))
+            {
+                packet.Status=RequestQuestUpdate::HomeStewardChanged;
+                packet.Stage=e.Action;
+                world.GetTransport().Send(packet);
+            }
+            it=s_observedAliases.erase(it);continue;
+        }
+        if (now>=it->second.Deadline) {it=s_observedAliases.erase(it);continue;}
+        ++it;
+    }
+    for (auto it=s_incomingAliases.begin();it!=s_incomingAliases.end();)
+    {
+        using R=CityHouseBinding::ResidentState;
+        const auto state=NativeHomePurchase::ReadStewardChange(it->second.Change);
+        if (state==R::Complete) {it=s_incomingAliases.erase(it);continue;}
+        if (state==R::Ready&&!s_observedAliases.count(it->first))
+        {
+            if (!NativeHomePurchase::ApplyStewardChange(it->second.Change))
+                Utils::ShowHudMessage("Не удалось применить смену управляющего.");
+            it=s_incomingAliases.erase(it);continue;
+        }
+        if (state==R::Conflict||now>=it->second.Deadline)
+        {
+            Utils::ShowHudMessage("Управляющий не синхронизирован; местные назначения сохранены.");
+            it=s_incomingAliases.erase(it);continue;
+        }
+        ++it;
+    }
     for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
     {
         const auto cell=it->first;
@@ -687,6 +728,19 @@ void PumpCityPurchases(World& world)
         ++it;
     }
 }
+}
+void NativeHomePurchase::ObservedStewardChange(const StewardChange& e) noexcept
+{
+    if (!e.Plot||!e.Actor||!ShareEnabled()||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([e,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
+        s_observedAliases[e.Plot]={e,StageClock::now()+std::chrono::seconds(30)};
+    });
 }
 void NativeHomePurchase::ObservedResidentDebit(const ResidentPurchase& e) noexcept
 {
@@ -1370,6 +1424,18 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeStewardChanged)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&
+            !aUpdate.HomeIndex&&CityHouseBinding::ValidStewardChange(aUpdate.Id.BaseId,aUpdate.Stage))
+        {
+            auto& mods=m_world.GetModSystem();
+            const auto plot=mods.GetGameId(aUpdate.Id),actor=mods.GetGameId(aUpdate.HomePart);
+            if (NativeHomePurchase::IsPlotQuest(plot)&&actor)
+                s_incomingAliases[plot]={{plot,actor,aUpdate.Stage},StageClock::now()+std::chrono::seconds(30)};
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeResidentPurchased)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.HomePart&&!aUpdate.Repeat&&

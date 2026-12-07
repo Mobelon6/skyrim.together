@@ -54,4 +54,10 @@ ResidentPurchase ResidentChargeContext() noexcept;
 CityHouseBinding::ResidentState ReadResident(const ResidentPurchase&) noexcept;
 bool ApplyResident(const ResidentPurchase&) noexcept;
 void ObservedResidentDebit(const ResidentPurchase&) noexcept;
+// Native plot-specific HouseStewards alias and bHaveSteward are the
+// authoritative pair. Dismissal identifies the actual former steward.
+struct StewardChange {uint32_t Plot{},Actor{};uint16_t Action{};};
+CityHouseBinding::ResidentState ReadStewardChange(const StewardChange&) noexcept;
+bool ApplyStewardChange(const StewardChange&) noexcept;
+void ObservedStewardChange(const StewardChange&) noexcept;
 }

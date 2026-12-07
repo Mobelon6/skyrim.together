@@ -52,6 +52,8 @@ std::atomic<const void*> s_stewardEnableAddress{};
 std::atomic_bool s_stewardEnableLong{};
 std::atomic<const void*> s_trophyLinked{},s_trophyPlace{},s_trophyDestroy{};
 std::atomic_bool s_trophyLinkedLong{},s_trophyPlaceLong{},s_trophyDestroyLong{};
+std::atomic<const void*> s_aliasGet{},s_aliasForce{},s_aliasClear{},s_aliasForceNative{},s_aliasClearNative{};
+std::atomic_bool s_aliasGetLong{},s_aliasForceLong{},s_aliasClearLong{};
 std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches keep their exact payment waiver in the loaded
 // world; network queue invalidation is not an ESS boundary.
@@ -745,6 +747,106 @@ NativeHomePurchase::Trophy ObserveTrophy(const void* function,void* argument)
     return e;
 }
 
+// ReferenceAlias VMTYPEID 140 (CommonLibSSE-NG, donor StewardForActor).
+// Only the actual installed master HouseStewards array may be edited.
+constexpr uint32_t kReferenceAliasType=140;
+struct StewardAliasBinding
+{
+    BSScript::IVirtualMachine* Vm{};
+    void* Alias{};
+    TESQuest* Plot{};
+};
+TESObjectREFR* StewardAliasRef(BSScript::IVirtualMachine* vm,void* alias)
+{
+    const auto* address=s_aliasGet.load(std::memory_order_acquire);
+    if (!address||!alias) return nullptr;
+    return s_aliasGetLong.load(std::memory_order_acquire)?
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address))(vm,0,alias):
+        reinterpret_cast<TESObjectREFR*(__fastcall*)(void*)>(const_cast<void*>(address))(alias);
+}
+bool BindStewardAlias(uint32_t plot,StewardAliasBinding& b)
+{
+    if (!RuntimePlot(plot)||ReadPlot(plot)!=NativeHomePurchase::State::Owned||
+        !s_aliasGet.load(std::memory_order_acquire)) return false;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!dlc||!dlc->IsLoaded()||!vm) return false;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)));
+    auto* house=Cast<TESQuest>(TESForm::GetById(plot));
+    const auto h=HouseHandle(vm,master);
+    HomeBoundScript building;
+    if (!house||!master||master->IsStopped()||!h||
+        !vm->FindBoundObject(h,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=h) return false;
+    void* found{};
+    for (uint32_t i=0;i<CityHouseBinding::Plots.size();++i)
+    {
+        if (HomeArrayEntry(vm,building,"HouseQuests",i,kQuestType)!=house) continue;
+        if (found) return false;
+        found=HomeArrayEntry(vm,building,"HouseStewards",i,kReferenceAliasType);
+        if (!found) return false;
+    }
+    if (!found) return false;
+    b={vm,found,house};
+    return true;
+}
+bool StewardProperty(const StewardAliasBinding& b,HomeBoundScript& bound,bool& have)
+{
+    const auto h=HouseHandle(b.Vm,b.Plot);
+    if (!h||!b.Vm->FindBoundObject(h,"BYOHHouseScript",bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=h) return false;
+    BSScript::Variable value;
+    if (!b.Vm->GetPropertyValue(bound.Value,"bHaveSteward",value)||value.type!=BSScript::Variable::kBoolean)
+        return false;
+    have=value.data.b;
+    return true;
+}
+bool ActualStewardActor(Actor* actor)
+{
+    return actor&&actor!=PlayerCharacter::Get()&&!actor->IsDeleted()&&!actor->IsTemporary()&&!actor->IsDead();
+}
+NativeHomePurchase::StewardChange ObserveStewardAlias(const void* function,void* argument)
+{
+    const bool hire=function==s_aliasForceNative.load(std::memory_order_acquire);
+    const bool dismiss=function==s_aliasClearNative.load(std::memory_order_acquire);
+    if ((!hire&&!dismiss)||!argument||!NativeHomePurchase::ShareEnabled()||
+        !World::Exists()||World::Get().IsLoadingSave()) return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    if (!HomeFrameIs(caller,"BYOHHouseBuildingScript",hire?"HireSteward":"DismissSteward",2)||
+        !frame||frame->Parent!=caller->Parent) return {};
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!vm||!dlc||!dlc->IsLoaded()||
+        HomeForm(vm,caller->Self,kQuestType)!=TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster))) return {};
+    const auto* index=HomeFrameArg(caller,0);
+    const auto* actorArg=HomeFrameArg(caller,1);
+    auto* actor=actorArg?static_cast<Actor*>(HomeForm(vm,*actorArg,static_cast<uint32_t>(Actor::Type))):nullptr;
+    if (!index||index->type!=BSScript::Variable::kInteger||index->data.i<0||
+        index->data.i>=static_cast<int32_t>(CityHouseBinding::Plots.size())||!ActualStewardActor(actor)) return {};
+    const auto plot=dlc->GetFormId(CityHouseBinding::Plots[index->data.i].Quest);
+    StewardAliasBinding b;
+    if (!BindStewardAlias(plot,b)||HomeForm(vm,frame->Self,kReferenceAliasType)!=b.Alias) return {};
+    if (hire)
+    {
+        const auto* arg=HomeFrameArg(frame,0);
+        if (!arg||HomeForm(vm,*arg,61)!=actor) return {};
+    }
+    HomeBoundScript bound;
+    bool have{};
+    if (!StewardProperty(b,bound,have)) return {};
+    const auto* current=StewardAliasRef(vm,b.Alias);
+    const auto action=hire?CityHouseBinding::StewardHire:CityHouseBinding::StewardDismiss;
+    if (CityHouseBinding::ClassifySteward(current?current->formID:0,have,actor->formID,action)!=
+        CityHouseBinding::ResidentState::Ready) return {};
+    return {plot,actor->formID,action};
+}
+
 // The original paid native resident methods have exactly two effects:
  // set the existing auto/conditional property, then debit the player's gold.
  // Do not spawn a bard, driver or animal, change their AI or duplicate aliases.
@@ -890,6 +992,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     const auto steward=ObserveStewardFlag(apThis,stackArgument,stewardCompleted);
     const auto piece=ObserveStewardPiece(apThis,stackArgument);
     const auto trophy=ObserveTrophy(apThis,stackArgument);
+    const auto alias=ObserveStewardAlias(apThis,stackArgument);
     BSScript::CallResult result;
     {
         // Exact native furnishing token only; its paired result travels
@@ -906,6 +1009,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
             chest->GetContainerChanges()->entries&&chest->GetItemCountInInventory(token)==1)
             NativeHomePurchase::ObservedStewardPiece(piece.Piece);
     }
+    if (alias.Plot&&result==BSScript::CallResult::kCompleted)
+        NativeHomePurchase::ObservedStewardChange(alias);
     if (trophy.Base&&result==BSScript::CallResult::kCompleted)
         NativeHomePurchase::ObservedTrophy(trophy);
     if (steward&&result==BSScript::CallResult::kCompleted)
@@ -924,6 +1029,85 @@ NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
 
+CityHouseBinding::ResidentState NativeHomePurchase::ReadStewardChange(const StewardChange& e) noexcept
+{
+    using R=CityHouseBinding::ResidentState;
+#ifdef TP_SKYRIM_1_6_1170
+    const auto* plot=RuntimePlot(e.Plot);
+    if (!plot||!CityHouseBinding::ValidStewardChange(plot->Quest,e.Action)||!e.Actor) return R::Unknown;
+    StewardAliasBinding b;
+    HomeBoundScript bound;
+    bool have{};
+    if (!BindStewardAlias(e.Plot,b)||!StewardProperty(b,bound,have)) return R::Unknown;
+    const auto* current=StewardAliasRef(b.Vm,b.Alias);
+    return CityHouseBinding::ClassifySteward(current?current->formID:0,have,e.Actor,e.Action);
+#else
+    return R::Unknown;
+#endif
+}
+bool NativeHomePurchase::ApplyStewardChange(const StewardChange& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (ReadStewardChange(e)!=CityHouseBinding::ResidentState::Ready) return false;
+    StewardAliasBinding b;
+    HomeBoundScript bound;
+    bool have{};
+    if (!BindStewardAlias(e.Plot,b)||!StewardProperty(b,bound,have)) return false;
+    const bool hire=e.Action==CityHouseBinding::StewardHire;
+    auto* current=StewardAliasRef(b.Vm,b.Alias);
+    if (CityHouseBinding::ClassifySteward(current?current->formID:0,have,e.Actor,e.Action)!=
+        CityHouseBinding::ResidentState::Ready) return false;
+    if (hire)
+    {
+        auto* actor=Cast<Actor>(TESForm::GetById(e.Actor));
+        const auto* address=s_aliasForce.load(std::memory_order_acquire);
+        if (!ActualStewardActor(actor)||!address) return false;
+        // Never run the original master DismissFollower on the other
+        // player's local follower. If the intended actor is actually this
+        // client's follower, the distinct ownership conflict stays open.
+        auto* followerQuest=Cast<TESQuest>(TESForm::GetById(0x750BA));
+        const auto* nullHandle=TESObjectREFR::GetNullHandle();
+        if (!followerQuest||!nullHandle) return false;
+        const auto handle=followerQuest->GetAliasedHandle(0);
+        if (handle&&handle!=*nullHandle)
+        {
+            auto* follower=TESObjectREFR::GetByHandle(handle);
+            if (!follower||follower==actor) return false;
+        }
+        // Do not steal an NPC from another estate's native alias.
+        auto* mods=ModManager::Get();
+        auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+        if (!dlc||!dlc->IsLoaded()) return false;
+        for (const auto& plot:CityHouseBinding::Plots)
+        {
+            const auto id=dlc->GetFormId(plot.Quest);
+            if (id==e.Plot) continue;
+            StewardAliasBinding other;
+            if (BindStewardAlias(id,other)&&StewardAliasRef(other.Vm,other.Alias)==actor) return false;
+        }
+        if (s_aliasForceLong.load(std::memory_order_acquire))
+            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*,TESObjectREFR*)>(const_cast<void*>(address))(b.Vm,0,b.Alias,actor);
+        else reinterpret_cast<void(__fastcall*)(void*,TESObjectREFR*)>(const_cast<void*>(address))(b.Alias,actor);
+        if (StewardAliasRef(b.Vm,b.Alias)!=actor) return false;
+    }
+    else
+    {
+        const auto* address=s_aliasClear.load(std::memory_order_acquire);
+        if (!address||!current||current->formID!=e.Actor) return false;
+        if (s_aliasClearLong.load(std::memory_order_acquire))
+            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address))(b.Vm,0,b.Alias);
+        else reinterpret_cast<void(__fastcall*)(void*)>(const_cast<void*>(address))(b.Alias);
+        if (StewardAliasRef(b.Vm,b.Alias)) return false;
+    }
+    BSScript::Variable value;value.Set(hire);
+    // Exact original auto-property consequence. Native alias package and
+    // quest behavior, and the initiating player's dismissal, remain native.
+    return b.Vm->SetPropertyValue(bound.Value,"bHaveSteward",value)&&
+        ReadStewardChange(e)==CityHouseBinding::ResidentState::Complete;
+#else
+    return false;
+#endif
+}
 NativeHomePurchase::ResidentPurchase NativeHomePurchase::ResidentChargeContext() noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
@@ -1360,6 +1544,30 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         {
             s_stewardEnableLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
             s_stewardEnableAddress.store(apFunction->functionAddress,std::memory_order_release);
+        }
+    }
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"ReferenceAlias")&&
+        apFunction->functionAddress&&apFunction->usesLongSignature<=1)
+    {
+        const bool longSignature=apFunction->usesLongSignature==1;
+        const auto* name=apFunction->functionName.AsAscii();
+        if (!_stricmp(name,"GetReference"))
+        {
+            s_aliasGetLong.store(longSignature,std::memory_order_release);
+            s_aliasGet.store(apFunction->functionAddress,std::memory_order_release);
+        }
+        if (!_stricmp(name,"ForceRefTo"))
+        {
+            s_aliasForceLong.store(longSignature,std::memory_order_release);
+            s_aliasForce.store(apFunction->functionAddress,std::memory_order_release);
+            s_aliasForceNative.store(apFunction,std::memory_order_release);
+        }
+        if (!_stricmp(name,"Clear"))
+        {
+            s_aliasClearLong.store(longSignature,std::memory_order_release);
+            s_aliasClear.store(apFunction->functionAddress,std::memory_order_release);
+            s_aliasClearNative.store(apFunction,std::memory_order_release);
         }
     }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&

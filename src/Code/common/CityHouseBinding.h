@@ -185,6 +185,18 @@ constexpr ResidentState ClassifyResident(uint16_t current,uint16_t confirmed) no
     if (uint32_t(current)+1==confirmed) return ResidentState::Ready;
     return ResidentState::Conflict;
 }
+inline constexpr uint16_t StewardHire=1,StewardDismiss=2;
+constexpr bool ValidStewardChange(uint32_t plot,uint16_t action) noexcept
+{return FindPlot(plot)&&(action==StewardHire||action==StewardDismiss);}
+constexpr ResidentState ClassifySteward(uint32_t current,bool have,uint32_t actor,uint16_t action) noexcept
+{
+    if (!actor||bool(current)!=have) return ResidentState::Unknown;
+    if (action==StewardHire)
+        return current==actor?ResidentState::Complete:current?ResidentState::Conflict:ResidentState::Ready;
+    if (action==StewardDismiss)
+        return !current?ResidentState::Complete:current==actor?ResidentState::Ready:ResidentState::Conflict;
+    return ResidentState::Unknown;
+}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);
