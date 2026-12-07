@@ -495,7 +495,8 @@ void PumpCityPurchases(World& world)
             RequestQuestUpdate packet{};
             if (world.GetModSystem().GetServerModId(cell,packet.Id))
             {
-                packet.Status=RequestQuestUpdate::HomePurchased;
+                packet.Status=NativeHomePurchase::IsFurniture(cell)?
+                    RequestQuestUpdate::HomeFurnished:RequestQuestUpdate::HomePurchased;
                 world.GetTransport().Send(packet);
             }
             it=s_paidHouses.erase(it);
@@ -521,7 +522,8 @@ void PumpCityPurchases(World& world)
             // Do not retry an accepted native fragment, refund guessed gold,
             // or revoke the waiver while the VM could still be executing it.
             spdlog::warn("STM house {:X}: shared purchase not confirmed locally",cell);
-            Utils::ShowHudMessage("Не удалось подтвердить совместную покупку дома.");
+            Utils::ShowHudMessage(NativeHomePurchase::IsFurniture(cell)?
+                "Не удалось подтвердить совместное обустройство дома.":"Не удалось подтвердить совместную покупку дома.");
             it=s_incomingHouses.erase(it);continue;
         }
         if (!it->second.Dispatched&&state==S::Unowned)
@@ -529,7 +531,8 @@ void PumpCityPurchases(World& world)
             if (!NativeHomePurchase::Replay(cell))
             {
                 spdlog::warn("STM house {:X}: native QF unavailable or rejected",cell);
-                Utils::ShowHudMessage("Не удалось воспроизвести покупку дома.");
+                Utils::ShowHudMessage(NativeHomePurchase::IsFurniture(cell)?
+                    "Не удалось воспроизвести обустройство дома.":"Не удалось воспроизвести покупку дома.");
                 it=s_incomingHouses.erase(it);continue;
             }
             it->second.Dispatched=true;
@@ -540,7 +543,8 @@ void PumpCityPurchases(World& world)
 }
 void NativeHomePurchase::ObservedDebit(uint32_t cell) noexcept
 {
-    if (!CityHouseBinding::Find(cell)||!s_homeEnabled.load(std::memory_order_acquire)||!World::Exists()) return;
+    if ((!CityHouseBinding::Find(cell)&&!NativeHomePurchase::IsFurniture(cell))||
+        !s_homeEnabled.load(std::memory_order_acquire)||!World::Exists()) return;
     auto& runner=World::Get().GetRunner();
     const auto ticket=runner.WorldTicket();
     const auto generation=s_homeGeneration.load(std::memory_order_acquire);
@@ -548,7 +552,10 @@ void NativeHomePurchase::ObservedDebit(uint32_t cell) noexcept
         auto& world=World::Get();
         if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
             generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
-        s_paidHouses.try_emplace(cell,PaidHouse{false,StageClock::now()+std::chrono::seconds(30)});
+        // For the exact marker-only TIFs the complete native effect
+        // readback is sufficient. There is no QF stage-item event.
+        s_paidHouses.try_emplace(cell,PaidHouse{NativeHomePurchase::IsFurniture(cell),
+            StageClock::now()+std::chrono::seconds(30)});
     });
 }
 
@@ -1114,13 +1121,14 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
-    if (aUpdate.Status==NotifyQuestUpdate::HomePurchased)
+    if (aUpdate.Status==NotifyQuestUpdate::HomePurchased||aUpdate.Status==NotifyQuestUpdate::HomeFurnished)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)
         {
-            const auto cell=m_world.GetModSystem().GetGameId(aUpdate.Id);
-            if (CityHouseBinding::Find(cell))
-                s_incomingHouses.try_emplace(cell,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
+            const auto id=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            if (aUpdate.Status==NotifyQuestUpdate::HomePurchased?
+                CityHouseBinding::Find(id)!=nullptr:NativeHomePurchase::IsFurniture(id))
+                s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
         }
         return;
     }

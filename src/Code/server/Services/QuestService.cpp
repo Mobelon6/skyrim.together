@@ -27,14 +27,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomePurchased) return;
-    if (message.Status==RequestQuestUpdate::HomePurchased)
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeFurnished) return;
+    if (message.Status==RequestQuestUpdate::HomePurchased||message.Status==RequestQuestUpdate::HomeFurnished)
     {
-        if (pParty->Members.size()!=2||message.Stage||message.Repeat||
-            !CityHouseBinding::Find(message.Id.BaseId)) return;
+        if (pParty->Members.size()!=2||message.Stage||message.Repeat) return;
+        const auto id=message.Id.BaseId;
+        if (message.Status==RequestQuestUpdate::HomePurchased?
+            !CityHouseBinding::Find(id):
+            !CityHouseBinding::FindDecoration(id,false)&&!CityHouseBinding::FindDecoration(id,true)) return;
         NotifyQuestUpdate notice{};
         notice.Id=message.Id;
-        notice.Status=NotifyQuestUpdate::HomePurchased;
+        notice.Status=message.Status==RequestQuestUpdate::HomePurchased?
+            NotifyQuestUpdate::HomePurchased:NotifyQuestUpdate::HomeFurnished;
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
     }

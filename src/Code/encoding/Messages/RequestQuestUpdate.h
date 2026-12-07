@@ -25,7 +25,8 @@ struct RequestQuestUpdate final : ClientMessage
         RewardObserved,
         RewardChoose,
         RewardKept,
-        HomePurchased
+        HomePurchased,
+        HomeFurnished
     };
 
     GameId Id;

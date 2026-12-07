@@ -30,4 +30,54 @@ constexpr uint32_t Bit(uint32_t cell) noexcept
     for (uint32_t i=0;i<Houses.size();++i) if (Houses[i].Cell==cell) return 1u<<i;
     return 0;
 }
+
+// Native non-replaceable furniture TIFs and their exact ordinary marker
+// effects, retained from the verified Skyrim/USSEP donor bindings.
+// This is NOT a catalog of interior references, recipes or construction.
+struct Decoration
+{
+    uint32_t Info,Parent,Marker,OldMarker;
+    const char* Script;
+    bool Hide,Hearthfire;
+};
+inline constexpr std::array<Decoration,26> Furniture{{
+    {0xC6E12,91560,814652,937699,"TIF__000C6E12",false,false},
+    {0xC6E15,91560,814651,0,"TIF__000C6E15",false,false},
+    {0xC6E1F,91560,937673,937713,"TIF__000C6E1F",false,false},
+    {0xC6E23,91560,814649,937723,"TIF__000C6E23",false,false},
+    {0x3DA7,91560,814650,937675,"BYOH_TIF__01003DA7",false,true},
+    {0xC896A,93149,818969,0,"TIF__000C896A",false,false},
+    {0xC9D9E,93149,818971,0,"TIF__000C9D9E",false,false},
+    {0xCAD07,93149,818974,0,"TIF__000CAD07",false,false},
+    {0xCAD05,93149,818973,0,"TIF__000CAD05",false,false},
+    {0x3D8B,93149,818968,0,"BYOH_TIF__01003D8B",false,true},
+    {0xE24EF,92678,927185,0,"TIF__000E24EF",false,false},
+    {0xE24D7,92678,927183,0,"TIF__000E24D7",false,false},
+    {0xE24DB,92678,927186,0,"TIF__000E24DB",false,false},
+    {0xE24DF,92678,927187,0,"TIF__000E24DF",false,false},
+    {0x3DDE,92678,927189,0,"BYOH_TIF__01003DDE",false,true},
+    {0xE4935,93690,929111,0,"TIF__000E4935",false,false},
+    {0xE4939,93690,929110,0,"TIF__000E4939",false,false},
+    {0xE4933,93690,929107,0,"TIF__000E4933",false,false},
+    {0xE4937,93690,929106,0,"TIF__000E4937",false,false},
+    {0xE67CA,92024,914575,0,"TIF__000E67CA",false,false},
+    {0xE67BE,92024,914576,0,"TIF__000E67BE",false,false},
+    {0xE67CC,92024,914577,0,"TIF__000E67CC",false,false},
+    {0xE67C6,92024,914574,0,"TIF__000E67C6",false,false},
+    {0xE67C2,92024,914573,0,"TIF__000E67C2",false,false},
+    {0xF726C,92024,914578,0,"TIF__000F726C",true,false},
+    {0x3D97,92024,914579,0,"BYOH_TIF__01003D97",false,true}
+}};
+constexpr const Decoration* FindDecoration(uint32_t info,bool hearthfire) noexcept
+{
+    for (const auto& d:Furniture) if (d.Info==info&&d.Hearthfire==hearthfire) return &d;
+    return nullptr;
+}
+constexpr uint32_t DecorationBit(const Decoration* d) noexcept
+{
+    static_assert(Houses.size()+Furniture.size()<=32);
+    for (uint32_t i=0;i<Furniture.size();++i)
+        if (&Furniture[i]==d) return 1u<<(Houses.size()+i);
+    return 0;
+}
 }

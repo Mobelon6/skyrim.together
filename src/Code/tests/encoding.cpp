@@ -946,6 +946,25 @@ TEST_CASE("STM exact city purchase identifies a native house instead of stage te
     REQUIRE(read.Stage==0); REQUIRE(read.Id.BaseId==91560);
 }
 
+TEST_CASE("STM furniture uses exact INFO identity and separate native operation","[encoding.stm.home]")
+{
+    const auto* base=CityHouseBinding::FindDecoration(0xC6E12,false);
+    const auto* dlc=CityHouseBinding::FindDecoration(0x3DA7,true);
+    REQUIRE(base); REQUIRE(dlc);
+    REQUIRE(base->Parent==91560); REQUIRE(base->Marker==814652);
+    REQUIRE(CityHouseBinding::FindDecoration(0x3DA7,false)==nullptr);
+    REQUIRE((CityHouseBinding::DecorationBit(base)&CityHouseBinding::Bit(base->Parent))==0);
+    REQUIRE(CityHouseBinding::DecorationBit(base)!=CityHouseBinding::DecorationBit(dlc));
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x3DA7); request.Status=RequestQuestUpdate::HomeFurnished;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Status=NotifyQuestUpdate::HomeFurnished;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

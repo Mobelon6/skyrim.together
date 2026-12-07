@@ -5,6 +5,8 @@ namespace NativeHomePurchase
 {
 enum class State:uint8_t { Unknown, Unowned, Owned };
 uint32_t ChargeContext() noexcept;
+// Runtime INFO identity, resolved from the actual HearthFires plugin slot.
+bool IsFurniture(uint32_t operation) noexcept;
 State Read(uint32_t cell) noexcept;
 bool Replay(uint32_t cell) noexcept;
 // Only the exact native purchase stack for a shared, accepted replay can

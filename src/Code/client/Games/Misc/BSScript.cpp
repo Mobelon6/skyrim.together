@@ -63,7 +63,51 @@ struct RewardStack {uint8_t Pad[0x60]; RewardFrame* Top;};
 static_assert(offsetof(RewardStack,Top)==0x60);
 
 constexpr auto kQuestType=static_cast<uint32_t>(FormType::QuestItem);
-constexpr uint32_t kCellType=60;
+constexpr uint32_t kCellType=60,kInfoType=0x4C;
+const CityHouseBinding::Decoration* RuntimeDecoration(uint32_t info)
+{
+    if (const auto* d=CityHouseBinding::FindDecoration(info,false)) return d;
+    auto* manager=ModManager::Get();
+    auto* hearthfire=manager?manager->GetByName("HearthFires.esm"):nullptr;
+    if (hearthfire&&hearthfire->IsLoaded())
+        for (const auto& d:CityHouseBinding::Furniture)
+            if (d.Hearthfire&&hearthfire->GetFormId(d.Info)==info) return &d;
+    return nullptr;
+}
+uint32_t OperationBit(uint32_t id)
+{
+    if (const auto bit=CityHouseBinding::Bit(id)) return bit;
+    return CityHouseBinding::DecorationBit(RuntimeDecoration(id));
+}
+struct DecorRefs {TESObjectREFR* Marker{}; TESObjectREFR* Old{};};
+DecorRefs GetDecorRefs(const CityHouseBinding::Decoration& d)
+{
+    auto get=[](uint32_t id)->TESObjectREFR*{
+        auto* ref=Cast<TESObjectREFR>(TESForm::GetById(id));
+        return ref&&ref->baseForm&&ref->baseForm->formID==0x3B&&
+            !ref->IsDeleted()&&!ref->IsTemporary()?ref:nullptr;
+    };
+    return {get(d.Marker),d.OldMarker?get(d.OldMarker):nullptr};
+}
+NativeHomePurchase::State ReadDecor(const CityHouseBinding::Decoration& d)
+{
+    using S=NativeHomePurchase::State;
+    if (NativeHomePurchase::Read(d.Parent)!=S::Owned) return S::Unknown;
+    const auto refs=GetDecorRefs(d);
+    if (!refs.Marker||(d.OldMarker&&!refs.Old)) return S::Unknown;
+    if (refs.Marker->IsDisabled()!=d.Hide) return S::Unowned;
+    if (refs.Old&&!refs.Old->IsDisabled()) return S::Unknown;
+    return S::Owned;
+}
+bool ApplyKnownDecoration(const CityHouseBinding::Decoration& d)
+{
+    if (ReadDecor(d)!=NativeHomePurchase::State::Unowned) return false;
+    const auto refs=GetDecorRefs(d);
+    if (!refs.Marker||(d.OldMarker&&!refs.Old)) return false;
+    if (d.Hide) refs.Marker->Disable(); else refs.Marker->Enable();
+    if (refs.Old&&!refs.Old->IsDisabled()) refs.Old->Disable();
+    return true;
+}
 TESQuest* HouseQuest()
 {return Cast<TESQuest>(TESForm::GetById(CityHouseBinding::Quest));}
 bool ExactHandle(BSScript::IObjectHandlePolicy* policy,uint32_t type,uint64_t handle,const void* expected)
@@ -87,10 +131,25 @@ uint32_t CityCharge(void* stackArgument)
     auto* self=frame?frame->Self.GetObject():nullptr;
     if (!frame||!frame->Parent||!caller||caller->Parent!=frame->Parent||
         !self||!ExactHandle(policy,static_cast<uint32_t>(Actor::Type),self->GetHandle(),PlayerCharacter::Get())||
-        !FrameIsHouseQuest(caller,policy)||caller->Size<4) return 0;
+        !caller->Function) return 0;
     const auto* script=caller->Function->GetObjectTypeName().AsAscii();
     const auto* method=caller->Function->GetName().AsAscii();
-    if (!script||!method||_stricmp(script,CityHouseBinding::Script)||
+    if (!script||!method) return 0;
+    // The donor's simple TIFs have one speaker argument and a direct gold
+    // debit. Match the actual bound INFO and script, not dialogue text.
+    if (auto* object=caller->Self.GetObject();object&&caller->Function->GetParamCount()==1&&
+        !_stricmp(method,"Fragment_1"))
+    {
+        const auto h=object->GetHandle();
+        if (h&&policy->HandleIsType(kInfoType,h)&&policy->IsHandleObjectAvailable(h))
+        {
+            auto* form=static_cast<const TESForm*>(policy->GetObjectForHandle(kInfoType,h));
+            if (form&&static_cast<uint32_t>(form->formType)==kInfoType)
+                if (const auto* d=RuntimeDecoration(form->formID);d&&!_stricmp(script,d->Script))
+                    return form->formID;
+        }
+    }
+    if (!FrameIsHouseQuest(caller,policy)||caller->Size<4||_stricmp(script,CityHouseBinding::Script)||
         _stricmp(method,"PurchaseHouse")||caller->Function->GetParamCount()!=4) return 0;
     auto* args=reinterpret_cast<BSScript::StackFrame*>(caller);
     auto* arg=args->GetStackFrameVariable(0,args->GetPageForFrame());
@@ -133,6 +192,19 @@ struct EmptyHomeArguments final:BSScript::IFunctionArguments
         static_assert(offsetof(Statement,vars)==8&&offsetof(Statement,size)==0x18);
         out.SetSize(0);
         return out.size==0;
+    }
+};
+// The verified simple decoration TIFs don't use the speaker after its
+// initial cast. Pack Papyrus None only for these exact known fragments.
+struct FurnitureArguments final:BSScript::IFunctionArguments
+{
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out) const noexcept override
+    {
+        out.SetSize(1);
+        if (!out.vars||out.size!=1||out.capacity<1) return false;
+        out.vars[0].Clear();
+        return true;
     }
 };
 uint64_t HouseHandle(BSScript::IVirtualMachine* vm,TESQuest* quest)
@@ -186,10 +258,19 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+bool NativeHomePurchase::IsFurniture(uint32_t id) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    return RuntimeDecoration(id)!=nullptr;
+#else
+    return false;
+#endif
+}
 NativeHomePurchase::State NativeHomePurchase::Read(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     using S=State;
+    if (const auto* d=RuntimeDecoration(cellId)) return ReadDecor(*d);
     const auto* house=CityHouseBinding::Find(cellId);
     auto* quest=HouseQuest();
     auto* game=GameVM::Get();
@@ -222,14 +303,39 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     if (!World::Exists()||World::Get().IsLoadingSave()||Read(cellId)!=State::Unowned) return false;
-    auto* quest=HouseQuest();
     const auto* house=CityHouseBinding::Find(cellId);
+    const auto* decor=RuntimeDecoration(cellId);
     auto* game=GameVM::Get();
     auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
-    const auto handle=HouseHandle(vm,quest);
+    if (!vm||(!house&&!decor)) return false;
+    auto* policy=vm->GetObjectHandlePolicy();
+    uint64_t handle{};
+    const char* script{};
+    const char* fragment{};
+    if (house)
+    {
+        handle=HouseHandle(vm,HouseQuest());
+        script=CityHouseBinding::Fragments;
+        fragment=house->Fragment;
+    }
+    else
+    {
+        auto* info=TESForm::GetById(cellId);
+        if (!info||static_cast<uint32_t>(info->formType)!=kInfoType) return false;
+        handle=policy?policy->GetHandleForObject(kInfoType,info):0;
+        if (!ExactHandle(policy,kInfoType,handle,info)) handle=0;
+        script=decor->Script;
+        fragment="Fragment_1";
+    }
     HomeBoundScript object;
-    if (!house||!handle||!vm->FindBoundObject(handle,CityHouseBinding::Fragments,object.Value)||
-        !object.Value||object.Value->GetHandle()!=handle) return false;
+    if (!handle||!vm->FindBoundObject(handle,script,object.Value)||
+        !object.Value||object.Value->GetHandle()!=handle)
+    {
+        // Only the donor's verified non-replaceable, marker-only TIFs have
+        // a native known-effect fallback. Never use this for a city purchase,
+        // child room, adoption, steward or a rejected/started VM call.
+        return decor&&ApplyKnownDecoration(*decor);
+    }
     auto& runner=World::Get().GetRunner();
     const auto ticket=runner.WorldTicket();
     if (!runner.AllowsWorldTicket(ticket)) return false;
@@ -238,12 +344,22 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
         s_homeWaivers.store(0,std::memory_order_release);
         s_homeWorld.store(ticket,std::memory_order_release);
     }
-    const auto bit=CityHouseBinding::Bit(cellId);
+    const auto bit=OperationBit(cellId);
     if (!bit||(s_homeWaivers.load(std::memory_order_acquire)&bit)) return false;
-    auto* storage=Memory::Allocate(sizeof(EmptyHomeArguments));
-    if (!storage) return false;
-    auto* args=::new(storage) EmptyHomeArguments;
-    BSFixedString scope(CityHouseBinding::Fragments),method(house->Fragment);
+    BSScript::IFunctionArguments* args{};
+    if (decor)
+    {
+        auto* storage=Memory::Allocate(sizeof(FurnitureArguments));
+        if (!storage) return false;
+        args=::new(storage) FurnitureArguments;
+    }
+    else
+    {
+        auto* storage=Memory::Allocate(sizeof(EmptyHomeArguments));
+        if (!storage) return false;
+        args=::new(storage) EmptyHomeArguments;
+    }
+    BSFixedString scope(script),method(fragment);
     void* callback=nullptr;
     // Install the exact waiver before the VM can execute the QF. On an
     // accepted call it survives a disconnect or readback timeout.
@@ -256,7 +372,7 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
 bool NativeHomePurchase::Waive(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
-    const auto bit=CityHouseBinding::Bit(cellId);
+    const auto bit=OperationBit(cellId);
     return bit&&s_cityCharge==cellId&&World::Exists()&&!World::Get().IsLoadingSave()&&
         World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire))&&
         (s_homeWaivers.load(std::memory_order_acquire)&bit);
@@ -268,7 +384,7 @@ void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     if (World::Exists()&&World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire)))
-        s_homeWaivers.fetch_and(~CityHouseBinding::Bit(cellId),std::memory_order_acq_rel);
+        s_homeWaivers.fetch_and(~OperationBit(cellId),std::memory_order_acq_rel);
 #endif
 }
 
