@@ -119,6 +119,7 @@ void World::ResetWorldTracking() noexcept
     ctx().at<ObjectService>().ResetWorldTracking();
     ctx().at<OverlayService>().ClearCarriage();
     ctx().at<CalendarService>().ResetClock();
+    ctx().at<WeatherService>().ResetWeather();
     LiveDropClient::Clear();
     NativeTrade::RequestIdleRecovery();
     m_dispatcher.clear();

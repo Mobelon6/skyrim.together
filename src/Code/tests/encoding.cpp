@@ -1800,12 +1800,21 @@ TEST_CASE("STM generic native story travel admission is not a quest allowlist","
 #include "../common/RestClock.h"
 TEST_CASE("STM rest clock uses actual latest arrival, not summed concurrent waits","[stm.time]")
 {
-    const auto days=[](uint32_t month){return month==1?28u:31u;};
+    const auto days=[](uint32_t month){
+        constexpr uint32_t lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+        return lengths[month];
+    };
     TimeModel start{},current{},arrival{};
     start.Year=current.Year=201;start.Month=current.Month=11;
     start.Day=current.Day=31;start.Time=22.f;current.Time=22.01f;
     arrival=start;arrival.Year=202;arrival.Month=0;arrival.Day=1;arrival.Time=6.f;
     REQUIRE(RestClock::HoursBetween(start,arrival,days)==8.);
+    auto april=start,may=arrival;
+    april.Year=may.Year=201;april.Month=3;april.Day=30;
+    may.Month=4;may.Day=1;
+    REQUIRE(RestClock::HoursBetween(april,may,days)==8.);
+    april.Day=31;
+    REQUIRE_FALSE(RestClock::Valid(april,days));
     REQUIRE(RestClock::Accept(start,arrival,current,days));
     current=arrival;
     REQUIRE_FALSE(RestClock::Accept(start,arrival,current,days)); // replay/same arrival

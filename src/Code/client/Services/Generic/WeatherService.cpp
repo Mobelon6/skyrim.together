@@ -1,213 +1,155 @@
+#include <TiltedOnlinePCH.h>
 #include <Services/WeatherService.h>
+#include <Services/PartyService.h>
+#include <Services/TransportService.h>
+#include <World.h>
+#include <PlayerCharacter.h>
+#include <Forms/TESObjectCELL.h>
+#include <Forms/TESWorldSpace.h>
+#include <Forms/TESWeather.h>
+#include <Sky/Sky.h>
+#include <Interface/UI.h>
+#include <Structs/GridCellCoords.h>
 
 #include <Events/UpdateEvent.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/PartyJoinedEvent.h>
 #include <Events/PartyLeftEvent.h>
-
 #include <Messages/RequestWeatherChange.h>
 #include <Messages/NotifyWeatherChange.h>
 #include <Messages/RequestCurrentWeather.h>
 
-#include <Sky/Sky.h>
-#include <Forms/TESWeather.h>
+namespace
+{
+bool NearbyPeer(World& world, PlayerCharacter* player, uint32_t peer) noexcept
+{
+    auto* cell=player->GetParentCellEx();
+    auto* space=player->GetWorldSpace();
+    for(auto entity:world.view<PlayerComponent,FormIdComponent>())
+    {
+        if(world.get<PlayerComponent>(entity).Id!=peer)continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(world.get<FormIdComponent>(entity).Id));
+        if(!actor||actor==player||actor->IsDisabled()||actor->IsDeleted()||
+            actor->IsStillLoading()||!actor->GetNiNode()||actor->GetWorldSpace()!=space)
+            return false;
+        if(!space)return actor->GetParentCellEx()==cell;
+        const auto origin=GridCellCoords::CalculateGridCellCoords(player->position.x,player->position.y);
+        const auto target=GridCellCoords::CalculateGridCellCoords(actor->position.x,actor->position.y);
+        return GridCellCoords::IsCellInGridCell(target,origin,false);
+    }
+    return false;
+}
+bool MapOpen() noexcept
+{
+    auto* ui=UI::Get();
+    return ui&&ui->GetMenuOpen(BSFixedString("MapMenu"));
+}
+}
 
 WeatherService::WeatherService(World& aWorld, TransportService& aTransport, entt::dispatcher& aDispatcher)
-    : m_world(aWorld)
-    , m_transport(aTransport)
+    :m_world(aWorld),m_transport(aTransport)
 {
-    m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&WeatherService::OnUpdate>(this);
-    m_disconnectConnection = aDispatcher.sink<DisconnectedEvent>().connect<&WeatherService::OnDisconnected>(this);
-    m_partyJoinedConnection = aDispatcher.sink<PartyJoinedEvent>().connect<&WeatherService::OnPartyJoinedEvent>(this);
-    m_partyLeftConnection = aDispatcher.sink<PartyLeftEvent>().connect<&WeatherService::OnPartyLeftEvent>(this);
-    m_playerAddedConnection = m_world.on_destroy<WaitingFor3D>().connect<&WeatherService::OnWaitingFor3DRemoved>(this);
-    m_playerRemovedConnection = m_world.on_destroy<PlayerComponent>().connect<&WeatherService::OnPlayerComponentRemoved>(this);
-    m_weatherChangeConnection = aDispatcher.sink<NotifyWeatherChange>().connect<&WeatherService::OnWeatherChange>(this);
+    m_updateConnection=aDispatcher.sink<UpdateEvent>().connect<&WeatherService::OnUpdate>(this);
+    m_disconnectConnection=aDispatcher.sink<DisconnectedEvent>().connect<&WeatherService::OnDisconnected>(this);
+    m_partyJoinedConnection=aDispatcher.sink<PartyJoinedEvent>().connect<&WeatherService::OnPartyJoinedEvent>(this);
+    m_partyLeftConnection=aDispatcher.sink<PartyLeftEvent>().connect<&WeatherService::OnPartyLeftEvent>(this);
+    m_weatherChangeConnection=aDispatcher.sink<NotifyWeatherChange>().connect<&WeatherService::OnWeatherChange>(this);
 }
 
-void WeatherService::OnUpdate(const UpdateEvent& acEvent) noexcept
+void WeatherService::ReleaseOverride() noexcept
 {
-    RunWeatherUpdates(acEvent.Delta);
-}
-
-void WeatherService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
-{
-    ToggleGameWeatherSystem(true);
-}
-
-void WeatherService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
-{
-    if (!acEvent.IsLeader)
+    if(!m_weatherOverride)return;
+    if(auto* sky=Sky::Get())
     {
-        // TODO: why is this loop here? Party should always have a leader.
-        auto view = m_world.view<PlayerComponent>();
-        const auto& partyService = m_world.GetPartyService();
-
-        for (auto entity : view)
-        {
-            const auto& playerComponent = view.get<PlayerComponent>(entity);
-            if (playerComponent.Id == partyService.GetLeaderPlayerId())
-            {
-                ToggleGameWeatherSystem(false);
-                break;
-            }
-        }
+        sky->ReleaseWeatherOverride();
+        m_weatherOverride=false;
     }
-    else
+}
+
+void WeatherService::ResetWeather() noexcept
+{
+    ReleaseOverride();
+    m_cachedWeatherId=m_followingLeader=m_scopeCell=m_scopeWorld=0;
+    m_publishing=m_nearbyPeer=false;
+}
+void WeatherService::OnDisconnected(const DisconnectedEvent&) noexcept {ResetWeather();}
+void WeatherService::OnPartyJoinedEvent(const PartyJoinedEvent&) noexcept {ResetWeather();}
+void WeatherService::OnPartyLeftEvent(const PartyLeftEvent&) noexcept {ResetWeather();}
+
+void WeatherService::RefreshScope() noexcept
+{
+    const auto& party=m_world.GetPartyService();
+    auto* player=PlayerCharacter::Get();
+    const auto& members=party.GetPartyMembers();
+    if(!m_transport.IsOnline()||m_world.IsLoadingSave()||!party.IsInParty()||
+        !player||!player->GetParentCellEx()||!player->GetParentCellEx()->IsAttached()||
+        members.size()!=2)
+    {ResetWeather();return;}
+
+    const auto own=m_transport.GetLocalPlayerId();
+    uint32_t peer{};
+    for(auto id:members)if(id!=own)peer=id;
+    if(!peer){ResetWeather();return;}
+    const bool near=NearbyPeer(m_world,player,peer);
+    const bool leader=party.IsLeader();
+    const auto follower=(!leader&&near&&peer==party.GetLeaderPlayerId())?peer:0u;
+    const auto cell=player->GetParentCellEx()->formID;
+    auto* space=player->GetWorldSpace();
+    const auto world=space?space->formID:0u;
+
+    // Existing frame weather observer also observes actual role/proximity
+    // transitions. No additional polling loop or persistent weather registry.
+    if(m_followingLeader!=follower||m_publishing!=leader)
     {
-        Sky* pSky = Sky::Get();
-        if (!pSky)
-            return;
+        ReleaseOverride();
+        m_cachedWeatherId=0;
+    }
+    if(!follower)ReleaseOverride();
+    if(leader&&(m_scopeCell!=cell||m_scopeWorld!=world||near!=m_nearbyPeer))
+        m_cachedWeatherId=0;
+    const bool entered=follower&&follower!=m_followingLeader;
+    m_followingLeader=follower;m_publishing=leader;m_nearbyPeer=near;
+    m_scopeCell=cell;m_scopeWorld=world;
+    if(entered)m_transport.Send(RequestCurrentWeather());
+}
 
-        TESWeather* pWeather = pSky->GetWeather();
-        if (!pWeather)
-        {
-            m_cachedWeatherId = 0;
-            return;
-        }
+void WeatherService::OnWeatherChange(const NotifyWeatherChange& msg) noexcept
+{
+    RefreshScope();
+    if(!m_followingLeader||!msg.Id)return;
+    const auto id=m_world.GetModSystem().GetGameId(msg.Id);
+    if(!id||id==0xA6858||!Cast<TESWeather>(TESForm::GetById(id)))return;
+    // The existing update path applies only in a live, non-map scope.
+    m_cachedWeatherId=id;
+}
 
-        // Potentially sets cached weather to map weather.
-        // When the player closes the map, it'll send out the proper weather on the next update.
-        m_cachedWeatherId = pWeather->formID;
-
-        // This is the map weather, should not be synced.
-        if (pWeather->formID == 0xA6858)
-            return;
-
+void WeatherService::OnUpdate(const UpdateEvent&) noexcept
+{
+    RefreshScope();
+    if(!m_publishing&&!m_followingLeader)return;
+    auto* sky=Sky::Get();
+    if(!sky||MapOpen())return;
+    auto* weather=sky->GetWeather();
+    if(weather&&weather->formID==0xA6858)return;
+    if(m_publishing)
+    {
+        if(!weather){m_cachedWeatherId=0;return;}
+        if(weather->formID==m_cachedWeatherId)return;
+        m_cachedWeatherId=weather->formID;
         RequestWeatherChange request{};
-
-        auto& modSystem = m_world.GetModSystem();
-        if (!modSystem.GetServerModId(pWeather->formID, request.Id))
-        {
-            spdlog::error(__FUNCTION__ ": weather server ID not found, form id: {:X}", pWeather->formID);
-            return;
-        }
-
-        m_transport.Send(request);
+        if(m_world.GetModSystem().GetServerModId(weather->formID,request.Id))
+            m_transport.Send(request);
     }
-}
-
-void WeatherService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
-{
-    ToggleGameWeatherSystem(true);
-}
-
-// TODO: OnPlayerComponentAdded() instead? Does PlayerComponent exist already by then?
-void WeatherService::OnWaitingFor3DRemoved(entt::registry& aRegistry, entt::entity aEntity) noexcept
-{
-    if (!m_transport.IsOnline()) return;
-    const auto* pPlayerComponent = m_world.try_get<PlayerComponent>(aEntity);
-    if (!pPlayerComponent)
-        return;
-
-    const auto& partyService = m_world.GetPartyService();
-    if (!partyService.IsInParty() || partyService.IsLeader())
-        return;
-
-    if (partyService.GetLeaderPlayerId() == pPlayerComponent->Id)
-        ToggleGameWeatherSystem(false);
-}
-
-void WeatherService::OnPlayerComponentRemoved(entt::registry& aRegistry, entt::entity aEntity) noexcept
-{
-    if (!m_transport.IsOnline()) return;
-    const auto& playerComponent = m_world.get<PlayerComponent>(aEntity);
-
-    const auto& partyService = m_world.GetPartyService();
-    if (!partyService.IsInParty() || partyService.IsLeader())
-        return;
-
-    if (partyService.GetLeaderPlayerId() == playerComponent.Id)
-        ToggleGameWeatherSystem(true);
-}
-
-void WeatherService::OnWeatherChange(const NotifyWeatherChange& acMessage) noexcept
-{
-    auto& modSystem = m_world.GetModSystem();
-    const uint32_t weatherId = modSystem.GetGameId(acMessage.Id);
-    TESWeather* pWeather = Cast<TESWeather>(TESForm::GetById(weatherId));
-
-    if (!pWeather)
-    {
-        spdlog::error(__FUNCTION__ ": weather not found, form id: {:X}", acMessage.Id.ModId + acMessage.Id.BaseId);
-        return;
-    }
-
-    Sky::Get()->ForceWeather(pWeather);
-
-    m_cachedWeatherId = weatherId;
-}
-
-void WeatherService::RunWeatherUpdates(const double acDelta) noexcept
-{
-    Sky* pSky = Sky::Get();
-    if (!pSky)
-        return;
-
-    TESWeather* pWeather = pSky->GetWeather();
-    if (!pWeather)
-    {
-        if (m_world.GetPartyService().IsLeader())
-            m_cachedWeatherId = 0;
-        else
-            SetCachedWeather();
-
-        return;
-    }
-
-    // This is the map weather, should not be synced.
-    if (pWeather->formID == 0xA6858)
-        return;
-
-    // Have to manually check each frame because there's no singular SetWeather being used in-game.
-    if (pWeather->formID == m_cachedWeatherId)
-        return;
-
-    if (m_world.GetPartyService().IsLeader())
-    {
-        m_cachedWeatherId = pWeather->formID;
-
-        RequestWeatherChange request{};
-
-        auto& modSystem = m_world.GetModSystem();
-        if (!modSystem.GetServerModId(pWeather->formID, request.Id))
-        {
-            spdlog::error(__FUNCTION__ ": weather server ID not found, form id: {:X}", pWeather->formID);
-            return;
-        }
-
-        m_transport.Send(request);
-    }
-    else
-    {
+    else if(!weather||weather->formID!=m_cachedWeatherId)
         SetCachedWeather();
-    }
-}
-
-void WeatherService::ToggleGameWeatherSystem(bool aToggle) noexcept
-{
-    if (aToggle)
-    {
-        if (auto* sky=Sky::Get()) sky->ReleaseWeatherOverride();
-    }
-    else
-        m_transport.Send(RequestCurrentWeather());
-
-    m_cachedWeatherId = 0;
 }
 
 void WeatherService::SetCachedWeather() noexcept
 {
-    if (m_cachedWeatherId == 0)
-        return;
-
-    TESWeather* pWeather = Cast<TESWeather>(TESForm::GetById(m_cachedWeatherId));
-
-    if (!pWeather)
-    {
-        spdlog::error(__FUNCTION__ ": weather not found, form id: {:X}", m_cachedWeatherId);
-        return;
-    }
-
-    Sky::Get()->ForceWeather(pWeather);
+    if(!m_followingLeader||!m_cachedWeatherId)return;
+    auto* sky=Sky::Get();
+    auto* weather=Cast<TESWeather>(TESForm::GetById(m_cachedWeatherId));
+    if(!sky||!weather)return;
+    sky->ForceWeather(weather);
+    m_weatherOverride=true;
 }

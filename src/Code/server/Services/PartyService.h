@@ -26,6 +26,7 @@ struct PartyService
         uint32_t LeaderPlayerId;
         Vector<Player*> Members;
         GameId CachedWeather{};
+        GameId CachedWeatherCell{},CachedWeatherWorld{};
         // Stages each quest reached since it started, as relayed to the party
         Map<GameId, TiltedPhoques::Set<uint16_t>> QuestStages{};
         // Only observed native repeat starts in the current party. Local
