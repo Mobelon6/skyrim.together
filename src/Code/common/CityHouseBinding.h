@@ -134,10 +134,10 @@ constexpr bool ValidStewardPart(uint32_t plot,uint16_t room,uint16_t index) noex
 enum class PieceState:uint8_t {Unknown,Ready,Complete};
 // Slot zero is the independent exterior list. The remaining slots are
 // the original 13 room lists (one-based on the wire).
-inline constexpr uint16_t StructureSlot=StewardRoomCount+1;
+inline constexpr uint16_t StructureSlot=StewardRoomCount+1,RemodelSlot=StructureSlot+1;
 constexpr bool ValidBuildPiece(uint32_t plot,uint16_t slot,uint16_t index) noexcept
 {return FindPlot(plot)&&((slot<=StewardRoomCount&&index<StewardPartLimit)||
-    (slot==StructureSlot&&index<1024));}
+    (slot==StructureSlot&&index<1024)||(slot==RemodelSlot&&index<1024));}
 constexpr bool StructureStage(uint16_t stage) noexcept
 {return stage==120||stage==130||(stage>=1010&&stage<=1120&&stage%10==0);}
 constexpr bool NativeEstateStage(uint16_t stage) noexcept
@@ -162,6 +162,13 @@ constexpr BuildState ClassifyStructure(bool effects,bool stages,bool canBuild,bo
     // Never re-run a room-completing operation once its stage exists.
     if (finishedRoom) return BuildState::Conflict;
     return canBuild?BuildState::Ready:BuildState::Unknown;
+}
+constexpr BuildState ClassifyRemodel(bool remodeled,bool effects,bool ready,int64_t tokens) noexcept
+{
+    if (tokens<0) return BuildState::Unknown;
+    if (tokens>1||(!remodeled&&tokens)) return BuildState::Conflict;
+    if (remodeled) return effects?(tokens?BuildState::Complete:BuildState::NeedsToken):BuildState::Unknown;
+    return ready?BuildState::Ready:BuildState::Unknown;
 }
 constexpr PieceState ClassifyStewardPiece(bool ordered,bool disabled,int64_t tokens) noexcept
 {

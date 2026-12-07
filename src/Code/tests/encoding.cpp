@@ -1142,7 +1142,13 @@ TEST_CASE("STM native exterior and interior builds preserve exact native recipe 
     REQUIRE(ValidBuildPiece(0xBE09,13,127));
     REQUIRE(ValidBuildPiece(0x305E,StructureSlot,223));
     REQUIRE_FALSE(ValidBuildPiece(0x305E,StructureSlot,1024));
-    REQUIRE_FALSE(ValidBuildPiece(0x305E,15,0));
+    REQUIRE(ValidBuildPiece(0x305E,RemodelSlot,24));
+    REQUIRE_FALSE(ValidBuildPiece(0x305E,16,0));
+    REQUIRE(ClassifyRemodel(false,false,true,0)==BuildState::Ready);
+    REQUIRE(ClassifyRemodel(true,false,true,0)==BuildState::Unknown);
+    REQUIRE(ClassifyRemodel(true,true,false,0)==BuildState::NeedsToken);
+    REQUIRE(ClassifyRemodel(true,true,false,1)==BuildState::Complete);
+    REQUIRE(ClassifyRemodel(false,false,true,1)==BuildState::Conflict);
     REQUIRE(NativeEstateStage(100));REQUIRE(StructureStage(120));REQUIRE(StructureStage(130));
     REQUIRE(StructureStage(1120));REQUIRE_FALSE(NativeEstateStage(110));
     REQUIRE_FALSE(StructureStage(1011));REQUIRE_FALSE(StructureStage(1130));
