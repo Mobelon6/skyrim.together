@@ -1,6 +1,7 @@
 #include <Services/InventoryService.h>
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
+#include <Services/NativeTrade.h>
 #include <climits>
 
 #include <Messages/RequestObjectInventoryChanges.h>
@@ -58,6 +59,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         return;
 
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
+    if (NativeTrade::IsServiceContainer(ref)) return;
     if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container && !ref->IsTemporary())
     {
         const auto id=m_world.ctx().at<ObjectService>().SharedContainerId(ref);

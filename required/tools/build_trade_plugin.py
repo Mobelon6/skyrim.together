@@ -1,4 +1,4 @@
-"""Create nonconstant save globals; preserve original escrow FormIDs 800–803."""
+"""Generate compatibility records and native local trade containers, preserving existing FormIDs."""
 import struct
 import sys
 from pathlib import Path
@@ -10,7 +10,7 @@ def group(kind,label,data):
     if isinstance(label,int):label=struct.pack('<I',label)
     return struct.pack('<4sI4sIII',b'GRUP',24+len(data),label,kind,0,0)+data
 def make():
-    header=sub(b'HEDR',struct.pack('<fII',1.7,61,0x836))+sub(b'CNAM',b'Skyrim Together\0')+sub(b'MAST',b'Skyrim.esm\0')+sub(b'DATA',bytes(8))
+    header=sub(b'HEDR',struct.pack('<fII',1.7,63,0x838))+sub(b'CNAM',b'Skyrim Together\0')+sub(b'MAST',b'Skyrim.esm\0')+sub(b'DATA',bytes(8))
     globals_=b''
     names=('STRTradeStreamLow','STRTradeStreamMiddle','STRTradeStreamHigh','STRTradeCursor',
            'STRCampaignCampaignLow','STRCampaignCampaignMiddle','STRCampaignCampaignHigh','STRCampaignCharacterLow','STRCampaignCharacterMiddle','STRCampaignCharacterHigh','STRCampaignRevisionLow','STRCampaignRevisionHigh','STRCampaignTagLow','STRCampaignTagMiddle','STRCampaignTagHigh','STRCampaignSchema')
@@ -29,8 +29,59 @@ def make():
     container=record(b'CONT',0,base,sub(b'EDID',b'STRTradeDisplayChest\0')+sub(b'OBND',bytes(12))+sub(b'FULL','Обмен'.encode('utf-8')+b'\0')+sub(b'COCT',bytes(4))+sub(b'DATA',struct.pack('<Bf',0,0.0)))
     room=record(b'CELL',0,cell,sub(b'EDID',b'STRTradeDisplayCell\0')+sub(b'DATA',b'\x01\x00'))
     chest=record(b'REFR',0x400,ref,sub(b'NAME',struct.pack('<I',base))+sub(b'DATA',bytes(24)))
-    children=group(6,cell,group(8,cell,chest))
+    # Separate actual contributions from the scratch menu projection.
+    # Persistent REFR, empty non-respawning CONT, same inaccessible cell.
+    escrow_base,escrow_ref=0x01000836,0x01000837
+    escrow=record(b'CONT',0,escrow_base,sub(b'EDID',b'STMTradeEscrowChest\0')+
+        sub(b'OBND',bytes(12))+sub(b'FULL','Вклады обмена'.encode('utf-8')+b'\0')+
+        sub(b'COCT',bytes(4))+sub(b'DATA',struct.pack('<Bf',0,0.0)))
+    escrow_ref_record=record(b'REFR',0x400,escrow_ref,sub(b'NAME',struct.pack('<I',escrow_base))+
+        sub(b'DATA',bytes(24)))
+    children=group(6,cell,group(8,cell,chest+escrow_ref_record))
     cells=group(0,b'CELL',group(2,(cell&0xffffff)%10,group(3,((cell&0xffffff)//10)%10,room+children)))
-    return record(b'TES4',0x200,0,header)+group(0,b'GLOB',globals_)+group(0,b'CONT',container)+cells
+    return record(b'TES4',0x200,0,header)+group(0,b'GLOB',globals_)+group(0,b'CONT',container+escrow)+cells
+def verify(data):
+    # Check generated group structure, unique forms, old display identity,
+    # and the distinct persistent escrow before packaging.
+    found={}
+    total=0
+    def visit(start,end,parents=()):
+        nonlocal total
+        while start<end:
+            assert start+24<=end
+            tag,size=struct.unpack_from('<4sI',data,start)
+            stop=start+(size if tag==b'GRUP' else size+24)
+            assert start+24<=stop<=end
+            if tag==b'GRUP':
+                total+=1
+                label,kind=struct.unpack_from('<II',data,start+8)
+                visit(start+24,stop,parents+((kind,label),))
+            elif tag!=b'TES4':
+                total+=1
+                flags,form=struct.unpack_from('<II',data,start+8)
+                assert form not in found
+                fields={}
+                pos=start+24
+                while pos<stop:
+                    name,length=struct.unpack_from('<4sH',data,pos)
+                    assert pos+6+length<=stop
+                    fields[name]=data[pos+6:pos+6+length]
+                    pos+=6+length
+                assert pos==stop
+                found[form]=(tag,flags,fields,parents)
+            start=stop
+        assert start==end
+    visit(0,len(data))
+    assert total==63
+    assert set(found)==set(range(0x01000800,0x01000838))
+    for base,ref in ((0x01000810,0x01000812),(0x01000836,0x01000837)):
+        b=found[base]
+        r=found[ref]
+        assert b[0]==b'CONT' and b[2][b'COCT']==bytes(4) and b[2][b'DATA']==struct.pack('<Bf',0,0.0)
+        assert r[0]==b'REFR' and r[1]&0x400 and r[2][b'NAME']==struct.pack('<I',base)
+        assert r[3][-2:]==((6,0x01000811),(8,0x01000811))
+    assert found[0x01000811][0]==b'CELL'
 if __name__=='__main__':
-    Path(sys.argv[1]).write_bytes(make())
+    data=make()
+    verify(data)
+    Path(sys.argv[1]).write_bytes(data)

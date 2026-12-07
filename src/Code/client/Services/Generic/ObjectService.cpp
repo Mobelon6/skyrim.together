@@ -1,4 +1,5 @@
 #include <Services/ObjectService.h>
+#include <Services/NativeTrade.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestOriginal.h>
 #include <Games/ActorExtension.h>
@@ -111,7 +112,7 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     if (!apObject)
         return false;
 
-    if (acPlayerStashContainers.contains(apObject))
+    if (NativeTrade::IsServiceContainer(apObject) || acPlayerStashContainers.contains(apObject))
         return false;
 
     // Quest chests that take the player's whole inventory without going through faction crime data.

@@ -204,7 +204,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
     else
     {
-        if (character && !character->IsPlayer() && character->IsDead() && !character->IsPlayerSummon() &&
+        const auto* placed=m_world.try_get<FormIdComponent>(entity);
+        if (placed && placed->Id && placed->Id.ModId!=0xffffffffu &&
+            character && !character->IsPlayer() && character->IsDead() && !character->IsPlayerSummon() &&
             inventoryComponent.NativeInventoryKnown && message.Item.Count)
         {
             NormalizeCorpseItems(inventoryComponent.Content);

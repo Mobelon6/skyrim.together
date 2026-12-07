@@ -1,4 +1,3 @@
-#include <Messages/NotifyInventorySnapshot.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
@@ -21,6 +20,7 @@
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/NotifyInventorySnapshot.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include "../common/PeerHudLayout.h"
 #include <Messages/ActivateRequest.h>

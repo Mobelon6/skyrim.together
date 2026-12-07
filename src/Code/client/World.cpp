@@ -15,6 +15,7 @@
 #include <Services/ActorValueService.h>
 #include <Services/InventoryService.h>
 #include <Services/LiveDropClient.h>
+#include <Services/NativeTrade.h>
 #include <Services/MagicService.h>
 #include <Services/CommandService.h>
 #include <Services/CalendarService.h>
@@ -112,6 +113,7 @@ void World::ResetWorldTracking() noexcept
     ctx().at<DiscoveryService>().ResetWorldTracking();
     ctx().at<ObjectService>().ResetWorldTracking();
     LiveDropClient::Clear();
+    NativeTrade::RequestIdleRecovery();
     m_dispatcher.clear();
 }
 
@@ -145,6 +147,7 @@ void World::Update() noexcept
         m_transport.Update(); // drain cancelled DNS without dispatching gameplay packets
         return;
     }
+    NativeTrade::RecoverIdleEscrow(*this);
     m_dispatcher.trigger(PreUpdateEvent(cDeltaSeconds));
 
     // Force run this before so we get the tasks scheduled to run

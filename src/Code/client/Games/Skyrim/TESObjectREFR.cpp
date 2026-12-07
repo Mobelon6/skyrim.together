@@ -3,6 +3,7 @@
 #include <Services/QuestOriginal.h>
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
+#include <Services/NativeTrade.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
@@ -49,7 +50,7 @@ namespace
 void ObserveNativeContainer(TESObjectREFR* ref) noexcept
 {
     if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
-        !ref->IsTemporary() && !ScopedInventoryOverride::IsOverriden() &&
+        !ref->IsTemporary() && !NativeTrade::IsServiceContainer(ref) && !ScopedInventoryOverride::IsOverriden() &&
         World::Exists() && World::Get().GetTransport().IsOnline() && !World::Get().IsLoadingSave())
         World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
 }
