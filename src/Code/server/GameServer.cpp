@@ -16,6 +16,8 @@
 #include <Messages/NotifyPlayerJoined.h>
 #include <Messages/NotifyPlayerLeft.h>
 #include <Messages/NotifySettingsChange.h>
+#include <Messages/RequestGameplaySetting.h>
+#include <GameplaySetting.h>
 #include <console/ConsoleRegistry.h>
 #include <resources/ResourceCollection.h>
 
@@ -147,6 +149,7 @@ ServerSettings GetSettings()
     settings.SyncPlayerCalendar = bSyncPlayerCalendar;
     settings.AutoPartyJoin = bAutoPartyJoin;
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
+    settings.TimeScale = uTimeScale.value_as<uint32_t>();
     return settings;
 }
 
@@ -284,6 +287,30 @@ void GameServer::BindMessageHandlers()
     {
         const auto pRealMessage = CastUnique<AuthenticationRequest>(std::move(apMessage));
         HandleAuthenticationRequest(aConnectionId, pRealMessage);
+    };
+
+    // The existing server admin session is the authority, never the party leader.
+    m_messageHandlers[RequestGameplaySetting::Opcode] = [this](UniquePtr<ClientMessage>& message,ConnectionId_t connection)
+    {
+        if(!m_pWorld->GetPlayerManager().GetByConnectionId(connection))return;
+        const auto request=CastUnique<RequestGameplaySetting>(std::move(message));
+        if(!m_adminSessions.contains(connection)||!GameplaySetting::Valid(request->Key,request->Value))
+        {SendGameplaySettings(connection);return;}
+        const auto value=request->Value;
+        using namespace GameplaySetting;
+        switch(request->Key)
+        {
+        case Difficulty:uDifficulty=value;break;
+        case Greetings:bEnableGreetings=value!=0;break;
+        case PvP:bEnablePvp=value!=0;break;
+        case Calendar:bSyncPlayerCalendar=value!=0;break;
+        case AutoJoin:bAutoPartyJoin=value!=0;break;
+        case ConsoleCommands:bAllowConsoleCommands=value!=0;break;
+        case TimeScale:uTimeScale=value;UpdateTimeScale();break;
+        default:return;
+        }
+        m_commands.MarkDirty();
+        UpdateSettings();
     };
 }
 
@@ -929,6 +956,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         spdlog::info("New player '{}' [{:x}] connected with {} mods\n\t: {}", pPlayer->GetUsername().c_str(), aConnectionId, acRequest->UserMods.ModList.size(), modList.c_str());
 
         serverResponse.Settings = GetSettings();
+        serverResponse.Settings.CanEditGameplay=m_adminSessions.contains(aConnectionId);
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
         Send(aConnectionId, serverResponse);
@@ -969,12 +997,18 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
     }
 }
 
-void GameServer::UpdateSettings()
+void GameServer::SendGameplaySettings(ConnectionId_t connection) const
 {
     NotifySettingsChange notify{};
-    notify.Settings = GetSettings();
+    notify.Settings=GetSettings();
+    notify.Settings.CanEditGameplay=m_adminSessions.contains(connection);
+    Send(connection,notify);
+}
 
-    SendToPlayers(notify);
+void GameServer::UpdateSettings()
+{
+    for(auto* player:m_pWorld->GetPlayerManager())
+        SendGameplaySettings(player->GetConnectionId());
 }
 
 GameServer::Uptime GameServer::GetUptime() const noexcept

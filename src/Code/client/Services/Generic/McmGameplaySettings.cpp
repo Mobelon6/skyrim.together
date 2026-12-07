@@ -1,0 +1,98 @@
+#include <TiltedOnlinePCH.h>
+#include <Services/McmGameplaySettings.h>
+#include <Services/TransportService.h>
+#include <Services/RunnerService.h>
+#include <World.h>
+#include <GameplaySetting.h>
+#include <Messages/RequestGameplaySetting.h>
+#include <Structs/ServerSettings.h>
+#include <Forms/TESQuest.h>
+#include <Misc/GameVM.h>
+#include <Misc/BSScript.h>
+#include <Games/TES.h>
+#include <Games/Memory.h>
+#include <Interface/UI.h>
+#include <atomic>
+
+namespace
+{
+// Transient confirmed server values for the Papyrus VM, never authorization.
+std::atomic<uint32_t> snapshot{};
+struct RefreshArguments final:BSScript::IFunctionArguments
+{
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out) const noexcept override
+    {out.SetSize(0);return out.size==0;}
+};
+
+void RefreshOpenMenu() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if(!World::Exists()||World::Get().IsLoadingSave()||!World::Get().IsGameThread())return;
+    auto* ui=UI::Get();
+    if(!ui||!ui->GetMenuOpen(BSFixedString("Journal Menu")))return;
+    auto* mods=ModManager::Get();
+    auto* mod=mods?mods->GetByName("SkyrimTogether.esp"):nullptr;
+    auto* quest=mod&&mod->IsLoaded()?Cast<TESQuest>(TESForm::GetById(mod->GetFormId(0x4DF4))):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    constexpr auto type=static_cast<uint32_t>(FormType::QuestItem);
+    const auto handle=policy&&quest?policy->GetHandleForObject(type,quest):0;
+    if(!handle||!policy->HandleIsType(type,handle)||!policy->IsHandleObjectAvailable(handle)||
+        policy->GetObjectForHandle(type,handle)!=quest)return;
+    auto* storage=Memory::Allocate(sizeof(RefreshArguments));
+    if(!storage)return;
+    BSFixedString scope("STMConfigMenu"),method("RefreshSharedSettings");
+    void* callback=nullptr;
+    vm->DispatchMethodCall2(handle,scope,method,::new(storage) RefreshArguments,callback);
+#endif
+}
+}
+
+void McmGameplaySettings::Publish(const ServerSettings& s) noexcept
+{
+    const uint32_t bits=1u|(uint32_t(s.CanEditGameplay)<<1)|((s.Difficulty&7u)<<2)|
+        (uint32_t(s.GreetingsEnabled)<<5)|(uint32_t(s.PvpEnabled)<<6)|
+        (uint32_t(s.SyncPlayerCalendar)<<7)|(uint32_t(s.AutoPartyJoin)<<8)|
+        (uint32_t(s.ConsoleCommandsAllowed)<<9)|((s.TimeScale&1023u)<<10);
+    snapshot.store(bits,std::memory_order_release);
+    RefreshOpenMenu();
+}
+
+void McmGameplaySettings::Reset() noexcept
+{
+    snapshot.store(0,std::memory_order_release);
+    RefreshOpenMenu();
+}
+int32_t McmGameplaySettings::Read(int32_t key) noexcept
+{
+    const auto bits=snapshot.load(std::memory_order_acquire);
+    if(!(bits&1u))return 0;
+    using namespace GameplaySetting;
+    switch(key)
+    {
+    case 0:return (bits&2u)?2:1;
+    case Difficulty:return (bits>>2)&7u;
+    case Greetings:return (bits>>5)&1u;
+    case PvP:return (bits>>6)&1u;
+    case Calendar:return (bits>>7)&1u;
+    case AutoJoin:return (bits>>8)&1u;
+    case ConsoleCommands:return (bits>>9)&1u;
+    case TimeScale:return (bits>>10)&1023u;
+    default:return 0;
+    }
+}
+
+int32_t McmGameplaySettings::Submit(int32_t key,int32_t value) noexcept
+{
+    if(!World::Exists()||Read(0)!=2||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
+    World::Get().GetRunner().Queue([key,value]{
+        if(!World::Exists())return;
+        auto& world=World::Get();
+        if(world.IsLoadingSave()||!world.GetTransport().IsOnline()||!world.GetServerSettings().CanEditGameplay)return;
+        RequestGameplaySetting request;request.Key=static_cast<uint32_t>(key);request.Value=static_cast<uint32_t>(value);
+        world.GetTransport().Send(request);
+    });
+    return 1;
+}

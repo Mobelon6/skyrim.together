@@ -124,7 +124,8 @@ void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) n
         }
     }
 
-    ToggleDeathSystem(acSettings.DeathSystemEnabled);
+    if(m_isDeathSystemEnabled!=acSettings.DeathSystemEnabled)
+        ToggleDeathSystem(acSettings.DeathSystemEnabled);
 }
 
 void PlayerService::OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept

@@ -14,6 +14,7 @@
 #include <Services/QuestService.h>
 #include <StoryTravel.h>
 #include <Services/NativeHomePurchase.h>
+#include <Services/McmGameplaySettings.h>
 #include <CityHouseBinding.h>
 #include <LumberSync.h>
 #include <Games/Memory.h>
@@ -2558,12 +2559,47 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
 }
 
+namespace
+{
+struct McmSettingFunction final:BSScript::NativeFunction
+{
+    explicit McmSettingFunction(bool write)
+        :NativeFunction(write?"SubmitSharedSetting":"ReadSharedSetting","STMConfigMenu",true,write?2u:1u),Write(write)
+    {
+        returnType=BSScript::Variable::kInteger;
+        parameters.data[0].type=BSScript::Variable::kInteger;
+        if(Write)parameters.data[1].type=BSScript::Variable::kInteger;
+        pFunction=Write?reinterpret_cast<void*>(&McmGameplaySettings::Submit):reinterpret_cast<void*>(&McmGameplaySettings::Read);
+    }
+    bool MarshallAndDispatch(BSScript::Variable*,BSScript::IVirtualMachine*,uint32_t,
+        BSScript::Variable* result,BSScript::StackFrame* frame) override
+    {
+        if(!frame||!result)return false;
+        const auto page=frame->GetPageForFrame();
+        auto* key=frame->GetStackFrameVariable(0,page);
+        if(!key||key->type!=BSScript::Variable::kInteger)return false;
+        int32_t answer{};
+        if(Write)
+        {
+            auto* value=frame->GetStackFrameVariable(1,page);
+            if(!value||value->type!=BSScript::Variable::kInteger)return false;
+            answer=McmGameplaySettings::Submit(key->data.i,value->data.i);
+        }
+        else answer=McmGameplaySettings::Read(key->data.i);
+        result->Set<int32_t>(answer);return true;
+    }
+    bool Write;
+};
+}
+
 void TP_MAKE_THISCALL(HookBindEverythingToScript, BSScript::IVirtualMachine*)
 {
     (*apThis)->BindNativeMethod(new BSScript::IsRemotePlayerFunc("IsRemotePlayer", "SkyrimTogetherUtils", PapyrusFunctions::IsRemotePlayer, BSScript::Variable::kBoolean));
     (*apThis)->BindNativeMethod(new BSScript::IsPlayerFunc("IsPlayer", "SkyrimTogetherUtils", PapyrusFunctions::IsPlayer, BSScript::Variable::kBoolean));
     (*apThis)->BindNativeMethod(new BSScript::DidLaunchSkyrimTogetherFunc("DidLaunchSkyrimTogether", "SkyrimTogetherVerifyLaunchScript", PapyrusFunctions::DidLaunchSkyrimTogether, BSScript::Variable::kBoolean));
 
+    (*apThis)->BindNativeMethod(new McmSettingFunction(false));
+    (*apThis)->BindNativeMethod(new McmSettingFunction(true));
     TiltedPhoques::ThisCall(RealBindEverythingToScript, apThis);
 }
 

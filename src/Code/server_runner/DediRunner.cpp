@@ -186,6 +186,8 @@ void DediRunner::RunGSThread()
     while (m_pServerInstance->IsListening())
     {
         m_pServerInstance->Update();
+        // Flush network changes through the existing INI provider, even without terminal IO.
+        if(m_console.ConsumeDirty()&&m_useIni) SaveSettingsToIni(m_console,m_SettingsPath);
         if (bConsole)
         {
             uv_run(&m_loop, UV_RUN_NOWAIT);

@@ -24,6 +24,7 @@
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifySettingsChange.h>
+#include <Services/McmGameplaySettings.h>
 #include <Packet.hpp>
 #include <steam/isteamnetworkingutils.h>
 
@@ -255,6 +256,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
     m_connectionRequested=false;
     m_serverPassword.clear();
     m_world.GetRunner().InvalidateWorld();
+    McmGameplaySettings::Reset();
 
     spdlog::warn("Disconnected from server {} (authenticated={})", aReason, authenticated);
 
@@ -322,6 +324,7 @@ void TransportService::HandleAuthenticationResponse(const AuthenticationResponse
         m_dispatcher.trigger(acMessage.UserMods);
         m_dispatcher.trigger(acMessage.Settings);
         m_dispatcher.trigger(ConnectedEvent(acMessage.PlayerId));
+        McmGameplaySettings::Publish(acMessage.Settings);
         return; // quit the function here.
     }
 
@@ -394,4 +397,5 @@ void TransportService::HandleNotifySettingsChange(const NotifySettingsChange& ac
 {
     m_world.SetServerSettings(acMessage.Settings);
     m_dispatcher.trigger(acMessage.Settings);
+    McmGameplaySettings::Publish(acMessage.Settings);
 }

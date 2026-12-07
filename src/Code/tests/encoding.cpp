@@ -1837,3 +1837,26 @@ TEST_CASE("STM rest clock messages round trip","[encoding.stm.time]")
     Buffer b2(4096);Buffer::Writer w2(&b2);sent.SerializeRaw(w2);
     Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);REQUIRE(decoded==sent);
 }
+
+#include "../common/GameplaySetting.h"
+#include <Messages/RequestGameplaySetting.h>
+#include <Messages/NotifySettingsChange.h>
+TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
+{
+    using namespace GameplaySetting;
+    REQUIRE(Valid(Difficulty,5)); REQUIRE_FALSE(Valid(Difficulty,6));
+    REQUIRE(Valid(TimeScale,1000)); REQUIRE_FALSE(Valid(TimeScale,1001));
+    REQUIRE(Valid(Calendar,0)); REQUIRE_FALSE(Valid(Calendar,2));
+    REQUIRE_FALSE(Valid(0,0)); REQUIRE_FALSE(Valid(8,1));
+    RequestGameplaySetting request{},decoded{};
+    request.Key=TimeScale;request.Value=1000;
+    Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
+    Buffer::Reader r(&b);decoded.DeserializeRaw(r);REQUIRE(decoded==request);
+    NotifySettingsChange settings{},copy{};
+    settings.Settings.SyncPlayerCalendar=true;
+    settings.Settings.TimeScale=37;settings.Settings.CanEditGameplay=true;
+    Buffer b2(4096);Buffer::Writer w2(&b2);settings.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);copy.DeserializeRaw(r2);REQUIRE(copy==settings);
+    copy.Settings.CanEditGameplay=false;REQUIRE_FALSE(copy==settings);
+    copy=settings;copy.Settings.SyncPlayerCalendar=false;REQUIRE_FALSE(copy==settings);
+}

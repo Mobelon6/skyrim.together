@@ -59,6 +59,7 @@ enum ClientOpcode : unsigned char
     kRequestTrade,
     kPartyTravelRequest,
     kRequestRestTime,
+    kRequestGameplaySetting,
     kClientOpcodeMax
 };
 
