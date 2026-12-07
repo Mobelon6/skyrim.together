@@ -94,6 +94,14 @@
   </div>
   <div [@fadeInOutActive]="active$ | async" class="app-root-popups">
     <app-loading></app-loading>
+    @if (rewardOffer$ | async; as reward) {
+      <app-popup>
+        <h2>Кто получит награду?</h2>
+        <p>{{ reward.item }}</p>
+        <button data-style-ornament="inverted" (click)="answerReward(reward.token,reward.ownId)">{{ reward.self }}</button>
+        <button data-style-ornament="inverted" (click)="answerReward(reward.token,reward.peerId)">{{ reward.peer }}</button>
+      </app-popup>
+    }
     @switch (view$ | async) {
       @case (RootView.CONNECT) {
         <app-popup>

@@ -1,3 +1,4 @@
+#include <Services/QuestRewardClient.h>
 #include <cmath>
 #include <VersionDb.h>
 #include <Games/References.h>
@@ -1112,6 +1113,7 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
+    QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1131,6 +1133,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
 
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
+    if (apObject&&apObject->baseForm) QuestRewardInventoryTouched(apThis,apObject->baseForm->formID);
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();
@@ -1159,6 +1162,7 @@ void Actor::PickUpObject(TESObjectREFR* apObject, int32_t aCount, bool aUnk1, fl
 
 void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation)
 {
+    if (apObject) QuestRewardInventoryTouched(apThis,apObject->formID);
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};

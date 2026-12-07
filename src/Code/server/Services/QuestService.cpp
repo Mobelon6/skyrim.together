@@ -26,7 +26,64 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::Stopped) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::RewardKept) return;
+    const auto now=std::chrono::steady_clock::now();
+    auto& rewards=pParty->RewardStages;
+    std::erase_if(rewards,[&](const auto& r){return now>=r.Deadline;});
+    if (message.Status>RequestQuestUpdate::Stopped)
+    {
+        if (message.Repeat||!message.RewardToken||!message.RewardItem||pParty->Members.size()!=2) return;
+        auto it=std::find_if(rewards.begin(),rewards.end(),[&](const auto& r){
+            return r.Token==message.RewardToken&&r.Quest==message.Id&&r.Stage==message.Stage;
+        });
+        if (it==rewards.end()) return;
+        const auto who=pPlayer->GetId();
+        if (who!=it->Source&&who!=it->Peer) return;
+        auto findPeer=[&](uint32_t id)->Player* {
+            for (auto* p:pParty->Members) if (p->GetId()==id) return p;
+            return nullptr;
+        };
+        auto* source=findPeer(it->Source);
+        auto* peer=findPeer(it->Peer);
+        if (!source||!peer) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=it->Quest; notice.Stage=it->Stage; notice.RewardToken=it->Token;
+        if (message.Status==RequestQuestUpdate::RewardObserved)
+        {
+            if (it->Recipient) return;
+            if (it->Item&&it->Item!=message.RewardItem) {rewards.erase(it);return;}
+            it->Item=message.RewardItem;
+            const auto bit=static_cast<uint8_t>(who==it->Source?1:2);
+            if (it->Ready&bit) return;
+            it->Ready|=bit;
+            if (it->Ready==3)
+            {
+                notice.Status=NotifyQuestUpdate::RewardOffer;
+                notice.RewardItem=it->Item; notice.RewardPlayer=it->Peer;
+                source->Send(notice);
+            }
+            return;
+        }
+        if (it->Item!=message.RewardItem||it->Ready!=3) return;
+        notice.RewardItem=it->Item;
+        if (message.Status==RequestQuestUpdate::RewardChoose)
+        {
+            if (who!=it->Source||it->Recipient||
+                (message.RewardPlayer!=it->Source&&message.RewardPlayer!=it->Peer)) return;
+            it->Recipient=message.RewardPlayer;
+            notice.Status=NotifyQuestUpdate::RewardKeep;
+            notice.RewardPlayer=it->Recipient;
+            findPeer(it->Recipient)->Send(notice);
+        }
+        else if (message.Status==RequestQuestUpdate::RewardKept&&who==it->Recipient&&message.RewardPlayer==who)
+        {
+            notice.Status=NotifyQuestUpdate::RewardRemove;
+            notice.RewardPlayer=who;
+            (who==it->Source?peer:source)->Send(notice);
+            rewards.erase(it);
+        }
+        return;
+    }
 
     // Repeatable/radiant quests are never remotely started. Pair only
     // actual starts from both clients with the same resolved native targets.
@@ -155,10 +212,24 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             return;
         }
     }
-    else
+    // RunOnce stages do not become new rewards on a duplicate start or stop.
+    if (message.Status==RequestQuestUpdate::StageUpdate&&message.RewardCandidate&&
+        message.Stage&&pParty->Members.size()==2&&rewards.size()<32)
     {
-        // A started quest has run none of its stages yet, a stopped one may run them again when restarted
-        pParty->QuestStages.erase(message.Id);
+        auto* peer=pParty->Members[0]==pPlayer?pParty->Members[1]:pParty->Members[0];
+        auto token=++pParty->NextRewardToken;
+        if (!token) token=++pParty->NextRewardToken;
+        PartyService::Party::RewardStage stage{};
+        stage.Quest=message.Id; stage.Stage=message.Stage; stage.Token=token;
+        stage.Source=pPlayer->GetId(); stage.Peer=peer->GetId();
+        stage.Deadline=now+std::chrono::seconds(90);
+        rewards.push_back(stage);
+        NotifyQuestUpdate ticket{};
+        ticket.Id=message.Id; ticket.Stage=message.Stage;
+        ticket.Status=NotifyQuestUpdate::RewardStage;
+        ticket.RewardToken=token; ticket.RewardPlayer=stage.Source;
+        pPlayer->Send(ticket);
+        peer->Send(ticket);
     }
 
     // Stop removes only the sender's live record; another client must finish natively.

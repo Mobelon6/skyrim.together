@@ -15,13 +15,16 @@ struct RequestQuestUpdate final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept override;
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept override;
 
-    bool operator==(const RequestQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && JournalQuest==acRhs.JournalQuest && Repeat==acRhs.Repeat && Instance==acRhs.Instance && Targets==acRhs.Targets; }
+    bool operator==(const RequestQuestUpdate& acRhs) const noexcept { return GetOpcode() == acRhs.GetOpcode() && Id == acRhs.Id && Stage == acRhs.Stage && Status == acRhs.Status && ClientQuestType == acRhs.ClientQuestType && JournalQuest==acRhs.JournalQuest && Repeat==acRhs.Repeat && Instance==acRhs.Instance && Targets==acRhs.Targets && RewardCandidate==acRhs.RewardCandidate && RewardToken==acRhs.RewardToken && RewardItem==acRhs.RewardItem && RewardPlayer==acRhs.RewardPlayer; }
 
     enum StatusCode : uint8_t
     {
         StageUpdate,
         Started,
-        Stopped
+        Stopped,
+        RewardObserved,
+        RewardChoose,
+        RewardKept
     };
 
     GameId Id;
@@ -32,4 +35,8 @@ struct RequestQuestUpdate final : ClientMessage
     bool Repeat{};
     uint32_t Instance{};
     TiltedPhoques::String Targets{};
+    bool RewardCandidate{};
+    uint32_t RewardToken{};
+    GameId RewardItem{};
+    uint32_t RewardPlayer{};
 };

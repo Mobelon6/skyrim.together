@@ -913,3 +913,18 @@ TEST_CASE("STM quest updates preserve receiver-local run and canonical targets",
     REQUIRE(read==notice);
     REQUIRE(read.Instance!=request.Instance);
 }
+
+TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
+{
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(1,0x1234); request.Stage=100;
+    request.Status=RequestQuestUpdate::RewardChoose;
+    request.RewardToken=19; request.RewardItem=GameId(2,0x4321); request.RewardPlayer=7;
+    Buffer rb(1024); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.Status=NotifyQuestUpdate::RewardRemove;
+    sent.RewardToken=request.RewardToken; sent.RewardItem=request.RewardItem; sent.RewardPlayer=7;
+    Buffer nb(1024); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}

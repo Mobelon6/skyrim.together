@@ -44,6 +44,8 @@ export class RootComponent implements OnInit {
   /* ### ENUMS ### */
   readonly RootView = View;
   readonly rescueReturn$ = this.client.rescueReturn.asObservable();
+  readonly rewardOffer$ = this.client.rewardOffer.asObservable();
+  answerReward(token:number,player:number):void { this.client.answerReward(token,player); }
   returnEntrance(): void { this.client.returnEntrance(); }
 
   view$ = this.uiRepository.view$;

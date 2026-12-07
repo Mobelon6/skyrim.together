@@ -5,6 +5,7 @@
 
 #include <Services/OverlayClient.h>
 #include <Services/PlayerService.h>
+#include <Services/QuestRewardClient.h>
 #include <Services/TransportService.h>
 
 #include <Messages/SendChatMessageRequest.h>
@@ -48,6 +49,11 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
             ProcessDisconnectMessage();
         else if (eventName == "returnEntrance")
             World::Get().GetRunner().Queue([] { World::Get().ctx().at<PlayerService>().RequestRescueReturn(); });
+        else if (eventName == "answerReward")
+        {
+            const uint32_t token=eventArgs->GetInt(0),player=eventArgs->GetInt(1);
+            World::Get().GetRunner().Queue([token,player]{AnswerQuestReward(token,player);});
+        }
         else if (eventName == "revealPlayers")
             ProcessRevealPlayersMessage();
         else if (eventName == "sendMessage")

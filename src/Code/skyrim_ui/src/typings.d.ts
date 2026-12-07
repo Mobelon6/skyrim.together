@@ -106,6 +106,9 @@ interface SkyrimTogether {
   on(event: 'rescueReturn', callback: (visible: boolean) => void): void;
   off(event: 'rescueReturn', callback?: (visible: boolean) => void): void;
   returnEntrance(): void;
+  answerReward(token:number,player:number):void;
+  on(event:'rewardOffer',callback:(token:number,item:string,self:string,peer:string,ownId:number,peerId:number)=>void):void;
+  off(event:'rewardOffer',callback?:(token:number,item:string,self:string,peer:string,ownId:number,peerId:number)=>void):void;
   /** Add listener to when the UI is first initialized. */
   on(event: 'init', callback: SkyrimTogetherTypes.InitCallback): void;
 

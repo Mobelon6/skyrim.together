@@ -15,6 +15,8 @@ import { LoadingService } from './loading.service';
 })
 export class ClientService implements OnDestroy {
   readonly rescueReturn = new BehaviorSubject<boolean>(false);
+  readonly rewardOffer = new BehaviorSubject<{token:number;item:string;self:string;peer:string;ownId:number;peerId:number}|null>(null);
+  answerReward(token:number, player:number):void { this.rewardOffer.next(null); skyrimtogether.answerReward(token,player); }
   returnEntrance(): void { skyrimtogether.returnEntrance(); }
   /** Initialization done. */
   public initDone = new AsyncSubject<undefined>();
@@ -121,6 +123,7 @@ export class ClientService implements OnDestroy {
     private readonly chatService: ChatService,
   ) {
     skyrimtogether.on('rescueReturn', visible => this.zone.run(() => this.rescueReturn.next(visible)));
+    skyrimtogether.on('rewardOffer',(token,item,self,peer,ownId,peerId)=>this.zone.run(()=>this.rewardOffer.next(token?{token,item,self,peer,ownId,peerId}:null)));
     skyrimtogether.on('init', this.onInit.bind(this));
     skyrimtogether.on('activate', this.onActivate.bind(this));
     skyrimtogether.on('deactivate', this.onDeactivate.bind(this));
@@ -165,6 +168,8 @@ export class ClientService implements OnDestroy {
    */
   public ngOnDestroy(): void {
     skyrimtogether.off('rescueReturn');
+    skyrimtogether.off('rewardOffer');
+    this.rewardOffer.next(null);
     this.rescueReturn.next(false);
     skyrimtogether.off('init');
     skyrimtogether.off('activate');

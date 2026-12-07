@@ -19,6 +19,17 @@
 #include <Services/PapyrusService.h>
 #include <map>
 #include <string_view>
+#include <Services/QuestRewardClient.h>
+#include <Components/BGSKeywordForm.h>
+#include <Forms/BGSKeyword.h>
+#include <Forms/TESBoundObject.h>
+#include <ExtraData/ExtraCount.h>
+#include <ExtraData/ExtraContainerChanges.h>
+#include <Utils.h>
+#include <mutex>
+#include <atomic>
+#include <tuple>
+#include <chrono>
 
 #include <Events/EventDispatcher.h>
 
@@ -116,6 +127,318 @@ static bool IsRepeatQuest(const TESQuest* quest)
     return !(quest->flags & TESQuest::RunOnce);
 }
 
+namespace
+{
+using RewardClock=std::chrono::steady_clock;
+using StageKey=std::pair<uint32_t,uint16_t>;
+using CopyKey=std::tuple<uint32_t,uint16_t,uint32_t>;
+struct RewardCopy
+{
+    NativeRewardContext Context{};
+    uint32_t Item{},ReportedToken{};
+    uint64_t Version{},Generation{},WorldTicket{};
+    RewardClock::time_point Deadline{};
+};
+struct RewardTicket
+{
+    uint32_t Token{},Source{};
+    RewardClock::time_point Deadline{};
+};
+struct RewardDone {uint32_t Instance{};RewardClock::time_point Deadline{};};
+std::map<CopyKey,RewardCopy> s_rewardCopies;
+std::map<StageKey,RewardTicket> s_rewardTickets;
+std::map<StageKey,RewardDone> s_rewardDone;
+std::mutex s_rewardMutex;
+std::map<uint32_t,uint64_t> s_rewardVersions;
+uint64_t s_nextRewardVersion{};
+std::atomic<uint64_t> s_rewardGeneration{1};
+std::atomic_bool s_rewardEnabled{};
+thread_local unsigned s_rewardDepth{};
+uint64_t s_rewardWorld{};
+uint32_t s_rewardOwn{},s_rewardPeer{};
+struct RewardPrompt
+{
+    uint32_t Token{},Peer{};
+    CopyKey Copy{};
+};
+RewardPrompt s_rewardPrompt{};
+
+bool HasRewardKeyword(TESForm* item)
+{
+    if (!item||item->IsTemporary()) return false;
+    const auto* form=Cast<BGSKeywordForm>(item);
+    if (!form) return false;
+    // Keyword form IDs, not an item or quest catalog.
+    for (auto id:{0xA8668u,0x917E8u,0xC27BDu})
+        if (auto* keyword=Cast<BGSKeyword>(TESForm::GetById(id)); keyword&&form->Contains(keyword)) return true;
+    return false;
+}
+bool CleanReward(PlayerCharacter& player,TESBoundObject* item)
+{
+    if (!item||player.GetItemCountInInventory(item)!=1) return false;
+    if (const auto* base=player.GetContainer())
+    {
+        if (base->count&&!base->entries) return false;
+        for (uint32_t i=0;i<base->count;++i)
+        {
+            const auto* e=base->entries[i];
+            if (e&&e->form==item&&e->data) return false;
+        }
+    }
+    const auto* changes=player.GetContainerChanges();
+    if (!changes||!changes->entries) return false;
+    for (auto* e:*changes->entries)
+    {
+        if (!e||!e->form||e->form!=item) continue;
+        if (e->IsQuestObject()) return false;
+        if (!e->dataList) continue;
+        for (auto* list:*e->dataList)
+        {
+            if (!list) continue;
+            list->lock.LockForRead();
+            bool special=false;
+            for (auto* x=list->data;x;x=x->next)
+                if (x->GetType()!=ExtraDataType::Count) {special=true;break;}
+            list->lock.UnlockRead();
+            if (special) return false;
+        }
+    }
+    return true;
+}
+bool RewardVersionMatches(uint32_t item,uint64_t version)
+{
+    std::lock_guard lock(s_rewardMutex);
+    const auto it=s_rewardVersions.find(item);
+    return it!=s_rewardVersions.end()&&it->second==version;
+}
+void HideRewardPrompt(World& world)
+{
+    if (!s_rewardPrompt.Token) return;
+    s_rewardPrompt={};
+    if (auto* overlay=world.GetOverlayService().GetOverlayApp())
+    {
+        auto args=CefListValue::Create();
+        args->SetInt(0,0); args->SetString(1,""); args->SetString(2,""); args->SetString(3,"");
+        args->SetInt(4,0); args->SetInt(5,0);
+        overlay->ExecuteAsync("rewardOffer",args);
+    }
+}
+void ResetRewards(World& world)
+{
+    s_rewardEnabled.store(false,std::memory_order_release);
+    s_rewardGeneration.fetch_add(1,std::memory_order_acq_rel);
+    HideRewardPrompt(world);
+    s_rewardCopies.clear(); s_rewardTickets.clear(); s_rewardDone.clear();
+    {std::lock_guard lock(s_rewardMutex);s_rewardVersions.clear();}
+    s_rewardOwn=s_rewardPeer=0;
+}
+bool RefreshRewardPair(World& world)
+{
+    uint32_t own{},peer{};
+    if (world.GetTransport().IsOnline()&&world.GetPartyService().IsInParty()&&!world.IsLoadingSave())
+    {
+        const auto& members=world.GetPartyService().GetPartyMembers();
+        if (members.size()==2)
+        {
+            own=world.GetTransport().GetLocalPlayerId();
+            for (auto id:members) if (id!=own) peer=id;
+            if (std::find(members.begin(),members.end(),own)==members.end()) own=0;
+        }
+    }
+    const auto ticket=world.GetRunner().WorldTicket();
+    if (own!=s_rewardOwn||peer!=s_rewardPeer||ticket!=s_rewardWorld)
+    {
+        ResetRewards(world);
+        s_rewardOwn=own; s_rewardPeer=peer; s_rewardWorld=ticket;
+    }
+    const bool ready=own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
+    s_rewardEnabled.store(ready,std::memory_order_release);
+    return ready;
+}
+bool ValidCopy(World& world,const RewardCopy& copy)
+{
+    if (!s_rewardEnabled.load(std::memory_order_acquire)||
+        copy.Generation!=s_rewardGeneration.load(std::memory_order_acquire)||
+        !world.GetRunner().AllowsWorldTicket(copy.WorldTicket)||
+        RewardClock::now()>=copy.Deadline||!RewardVersionMatches(copy.Item,copy.Version)) return false;
+    auto* player=PlayerCharacter::Get();
+    auto* quest=Cast<TESQuest>(TESForm::GetById(copy.Context.Quest));
+    auto* item=Cast<TESBoundObject>(TESForm::GetById(copy.Item));
+    const auto done=s_rewardDone.find({copy.Context.Quest,copy.Context.Stage});
+    return player&&quest&&item&&done!=s_rewardDone.end()&&done->second.Instance==copy.Context.Instance&&
+        quest->currentInstanceID==copy.Context.Instance&&quest->IsStageReached(copy.Context.Stage)&&
+        (quest->flags&TESQuest::RunOnce)&&!(quest->flags&TESQuest::AllowRepeatStages)&&
+        (quest->flags&TESQuest::Completed)&&!(quest->flags&TESQuest::Failed)&&
+        quest->GetStageItemCount(copy.Context.Stage)==1&&!QuestService::IsNonSyncableQuest(quest)&&
+        HasRewardKeyword(item)&&CleanReward(*player,item);
+}
+bool SendReward(World& world,const RewardCopy& copy,uint8_t status,uint32_t token,uint32_t recipient=0)
+{
+    RequestQuestUpdate request{};
+    if (!world.GetModSystem().GetServerModId(copy.Context.Quest,request.Id)||
+        !world.GetModSystem().GetServerModId(copy.Item,request.RewardItem)) return false;
+    request.Status=status; request.Stage=copy.Context.Stage;
+    request.RewardToken=token; request.RewardPlayer=recipient;
+    return world.GetTransport().Send(request);
+}
+void RewardFragmentDone(uint32_t quest,uint16_t stage,uint32_t instance)
+{
+    if (!s_rewardEnabled.load(std::memory_order_acquire)) return;
+    auto* q=Cast<TESQuest>(TESForm::GetById(quest));
+    if (!q||q->currentInstanceID!=instance||!(q->flags&TESQuest::RunOnce)||
+        (q->flags&TESQuest::AllowRepeatStages)||q->GetStageItemCount(stage)!=1) return;
+    s_rewardDone[{quest,stage}]={instance,RewardClock::now()+std::chrono::seconds(90)};
+}
+void PumpRewards(World& world)
+{
+    if (!RefreshRewardPair(world)) return;
+    const auto now=RewardClock::now();
+    std::erase_if(s_rewardTickets,[&](const auto& p){return now>=p.second.Deadline;});
+    std::erase_if(s_rewardDone,[&](const auto& p){return now>=p.second.Deadline;});
+    for (auto it=s_rewardCopies.begin();it!=s_rewardCopies.end();)
+    {
+        auto& copy=it->second;
+        if (now>=copy.Deadline||!RewardVersionMatches(copy.Item,copy.Version))
+        {
+            {std::lock_guard lock(s_rewardMutex);
+                auto v=s_rewardVersions.find(copy.Item);
+                if (v!=s_rewardVersions.end()&&v->second==copy.Version) s_rewardVersions.erase(v);}
+            it=s_rewardCopies.erase(it);
+            continue;
+        }
+        const auto ticket=s_rewardTickets.find({copy.Context.Quest,copy.Context.Stage});
+        if (!copy.ReportedToken&&ticket!=s_rewardTickets.end()&&ValidCopy(world,copy))
+            if (SendReward(world,copy,RequestQuestUpdate::RewardObserved,ticket->second.Token))
+                copy.ReportedToken=ticket->second.Token;
+        ++it;
+    }
+    if (s_rewardPrompt.Token)
+    {
+        const auto it=s_rewardCopies.find(s_rewardPrompt.Copy);
+        if (it==s_rewardCopies.end()||!ValidCopy(world,it->second)||
+            !s_rewardTickets.contains({it->second.Context.Quest,it->second.Context.Stage}))
+            HideRewardPrompt(world);
+    }
+}
+bool ReceiveReward(World& world,const NotifyQuestUpdate& msg)
+{
+    if (msg.Status<=NotifyQuestUpdate::Stopped) return false;
+    if (!RefreshRewardPair(world)||!msg.RewardToken||!msg.Id||!msg.Stage) return true;
+    const auto quest=world.GetModSystem().GetGameId(msg.Id);
+    if (!quest) return true;
+    const StageKey key{quest,msg.Stage};
+    const auto now=RewardClock::now();
+    if (msg.Status==NotifyQuestUpdate::RewardStage)
+    {
+        if (msg.RewardPlayer==s_rewardOwn||msg.RewardPlayer==s_rewardPeer)
+            s_rewardTickets.try_emplace(key,RewardTicket{msg.RewardToken,msg.RewardPlayer,now+std::chrono::seconds(90)});
+        return true;
+    }
+    const auto ticket=s_rewardTickets.find(key);
+    if (ticket==s_rewardTickets.end()||ticket->second.Token!=msg.RewardToken||now>=ticket->second.Deadline) return true;
+    const auto item=world.GetModSystem().GetGameId(msg.RewardItem);
+    const CopyKey copyKey{quest,msg.Stage,item};
+    auto it=s_rewardCopies.find(copyKey);
+    if (!item||it==s_rewardCopies.end()||it->second.ReportedToken!=msg.RewardToken||!ValidCopy(world,it->second)) return true;
+    auto& copy=it->second;
+    if (msg.Status==NotifyQuestUpdate::RewardOffer&&ticket->second.Source==s_rewardOwn&&
+        msg.RewardPlayer==s_rewardPeer&&!s_rewardPrompt.Token)
+    {
+        auto* overlay=world.GetOverlayService().GetOverlayApp();
+        auto* player=PlayerCharacter::Get();
+        auto* form=TESForm::GetById(item);
+        if (!overlay||!player||!form) return true;
+        const auto& players=world.GetPartyService().GetPlayers();
+        const auto peer=players.find(s_rewardPeer);
+        const auto* self=player->baseForm?player->baseForm->GetName():nullptr;
+        auto args=CefListValue::Create();
+        args->SetInt(0,msg.RewardToken);
+        args->SetString(1,form->GetName()?form->GetName():"Уникальная награда");
+        args->SetString(2,self&&*self?self:"Ваш персонаж");
+        args->SetString(3,peer!=players.end()?peer->second.c_str():"Напарник");
+        args->SetInt(4,s_rewardOwn); args->SetInt(5,s_rewardPeer);
+        s_rewardPrompt={msg.RewardToken,s_rewardPeer,copyKey};
+        overlay->ExecuteAsync("rewardOffer",args);
+        Utils::ShowHudMessage("Выберите получателя награды в меню кооператива.");
+    }
+    else if (msg.Status==NotifyQuestUpdate::RewardKeep&&msg.RewardPlayer==s_rewardOwn)
+    {
+        // The selected player really holds their native copy; do not grant
+        // another copy or infer it from the server state.
+        SendReward(world,copy,RequestQuestUpdate::RewardKept,msg.RewardToken,s_rewardOwn);
+        s_rewardCopies.erase(it);
+    }
+    else if (msg.Status==NotifyQuestUpdate::RewardRemove&&msg.RewardPlayer==s_rewardPeer)
+    {
+        auto* player=PlayerCharacter::Get();
+        auto* form=Cast<TESBoundObject>(TESForm::GetById(item));
+        if (player&&form&&ValidCopy(world,copy))
+            player->RemoveItem(form,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+        s_rewardCopies.erase(it);
+    }
+    return true;
+}
+}
+void QuestRewardInventoryTouched(TESObjectREFR* owner,uint32_t item) noexcept
+{
+    if (!owner||owner!=PlayerCharacter::Get()||!item) return;
+    std::lock_guard lock(s_rewardMutex);
+    auto it=s_rewardVersions.find(item);
+    if (it!=s_rewardVersions.end()) it->second=++s_nextRewardVersion;
+}
+QuestRewardObservation::QuestRewardObservation(TESObjectREFR* owner,TESBoundObject* item,ExtraDataList* extra,
+    int32_t count,TESObjectREFR* oldOwner) noexcept
+{
+    if (!owner||owner!=PlayerCharacter::Get()||!item) return;
+    Local=true;
+    if (s_rewardDepth++!=0) return;
+    QuestRewardInventoryTouched(owner,item->formID);
+    const auto context=CurrentNativeReward();
+    if (!context.Quest||!context.Stage||count!=1||oldOwner||extra||
+        ScopedInventoryOverride::IsOverriden()||!s_rewardEnabled.load(std::memory_order_acquire)||
+        !World::Exists()||World::Get().IsLoadingSave()||!HasRewardKeyword(item)||
+        owner->GetItemCountInInventory(item)!=0) return;
+    Generation=s_rewardGeneration.load(std::memory_order_acquire);
+    WorldTicket=World::Get().GetRunner().WorldTicket();
+    Context=context; Item=item->formID;
+    std::lock_guard lock(s_rewardMutex);
+    Version=++s_nextRewardVersion;
+    s_rewardVersions[Item]=Version;
+}
+QuestRewardObservation::~QuestRewardObservation() noexcept
+{
+    if (!Local) return;
+    --s_rewardDepth;
+    if (!Item||!World::Exists()||!RewardVersionMatches(Item,Version)||
+        Generation!=s_rewardGeneration.load(std::memory_order_acquire)||
+        !World::Get().GetRunner().AllowsWorldTicket(WorldTicket)) return;
+    const RewardCopy copy{Context,Item,0,Version,Generation,WorldTicket,RewardClock::now()+std::chrono::seconds(90)};
+    World::Get().GetRunner().Queue([copy]{
+        auto& world=World::Get();
+        if (!RefreshRewardPair(world)||copy.Generation!=s_rewardGeneration.load(std::memory_order_acquire)||
+            !world.GetRunner().AllowsWorldTicket(copy.WorldTicket)||!RewardVersionMatches(copy.Item,copy.Version)) return;
+        auto* q=Cast<TESQuest>(TESForm::GetById(copy.Context.Quest));
+        auto* player=PlayerCharacter::Get();
+        auto* form=Cast<TESBoundObject>(TESForm::GetById(copy.Item));
+        if (!q||!player||!form||q->currentInstanceID!=copy.Context.Instance||
+            q->GetStageItemCount(copy.Context.Stage)!=1||!CleanReward(*player,form)) return;
+        const CopyKey key{copy.Context.Quest,copy.Context.Stage,copy.Item};
+        if (!s_rewardCopies.try_emplace(key,copy).second) s_rewardCopies.erase(key);
+    });
+}
+void AnswerQuestReward(uint32_t token,uint32_t player) noexcept
+{
+    if (!World::Exists()) return;
+    auto& world=World::Get();
+    if (!RefreshRewardPair(world)||!token||s_rewardPrompt.Token!=token) return;
+    const auto key=s_rewardPrompt.Copy;
+    const auto it=s_rewardCopies.find(key);
+    HideRewardPrompt(world);
+    if ((player!=s_rewardOwn&&player!=s_rewardPeer)||it==s_rewardCopies.end()||
+        !ValidCopy(world,it->second)||it->second.ReportedToken!=token) return;
+    SendReward(world,it->second,RequestQuestUpdate::RewardChoose,token,player);
+}
+
 using HeldStages = QuestService::HeldStages;
 
 static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept;
@@ -164,6 +487,7 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
 
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
+    PumpRewards(m_world);
     if (m_heldStages.empty())
         return;
 
@@ -186,11 +510,13 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
 
 void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    ResetRewards(m_world);
     m_heldStages.clear();
 }
 
 void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 {
+    ResetRewards(m_world);
     m_heldStages.clear();
 }
 
@@ -311,6 +637,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                     update.Status = RequestQuestUpdate::StageUpdate;
                     update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
                     if (!quest->IsStageReached(stageId)) return;
+                    update.RewardCandidate=stageId&&(quest->flags&TESQuest::RunOnce)&&
+                        !(quest->flags&TESQuest::AllowRepeatStages)&&quest->GetStageItemCount(stageId)==1;
                     update.JournalQuest=InPlayerJournal(formId);
                     update.Repeat=IsRepeatQuest(quest);
                     update.Instance=update.Repeat?instance:0;
@@ -330,9 +658,13 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, const EventDispatcher<TESQuestStageItemDoneEvent>*)
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
+    auto* quest=Cast<TESQuest>(TESForm::GetById(apEvent->formId));
+    const auto instance=quest?quest->currentInstanceID:0;
+    const bool hasQuest=quest!=nullptr;
     m_world.GetRunner().Queue(
-        [this, questFormId = apEvent->formId, stage = apEvent->stageId]()
+        [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance,hasQuest]()
         {
+            if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end())
                 return;
@@ -619,6 +951,7 @@ HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (ReceiveReward(m_world,aUpdate)) return;
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(formId));

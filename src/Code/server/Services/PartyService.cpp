@@ -358,6 +358,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
 
         members.erase(std::find(std::begin(members), std::end(members), apPlayer));
         party.NativeQuestRuns.clear();
+        party.RewardStages.clear();
         party.QuestStages.clear();
 
         if (members.empty())

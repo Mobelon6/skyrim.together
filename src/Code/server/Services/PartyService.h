@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Events/PacketEvent.h>
+#include <chrono>
 
 struct World;
 struct UpdateEvent;
@@ -36,6 +37,16 @@ struct PartyService
             String Targets{};
         };
         Vector<NativeQuestRun> NativeQuestRuns{};
+        struct RewardStage
+        {
+            GameId Quest{},Item{};
+            uint16_t Stage{};
+            uint32_t Token{},Source{},Peer{},Recipient{};
+            uint8_t Ready{};
+            std::chrono::steady_clock::time_point Deadline{};
+        };
+        Vector<RewardStage> RewardStages{};
+        uint32_t NextRewardToken{};
     };
 
     PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;

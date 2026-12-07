@@ -176,6 +176,7 @@ export class SkyrimtogetherMock extends EventEmitter implements SkyrimTogether {
     );
   }
 
+  answerReward(_token:number,_player:number):void {}
   returnEntrance(): void {
     this.emit('rescueReturn', false);
   }
