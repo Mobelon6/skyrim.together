@@ -27,7 +27,7 @@ void Reply(uint64_t token,PairedSave::Phase phase,bool success)
 }
 
 void PairedSaveClient::Reset() noexcept
-{lastToken=active=0;stage=PairedSave::Idle;}
+{lastToken=active=0;stage=PairedSave::Idle;NativeSave::ResetEvidence();}
 
 void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
 {
@@ -54,7 +54,13 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
     else if(msg.Phase==PairedSave::Complete||msg.Phase==PairedSave::Partial||msg.Phase==PairedSave::Cancelled)
     {
         active=0;stage=PairedSave::Idle;
-        if(msg.Phase==PairedSave::Complete)Utils::ShowHudMessage("Совместное сохранение создано.");
+        if(msg.Phase==PairedSave::Complete)
+        {
+            Utils::ShowHudMessage("Совместное сохранение создано.");
+            const auto token=msg.Token;
+            World::Get().GetRunner().Queue([token]{if(InDuo())NativeSave::RotatePeriodic(token);});
+        }
+        else NativeSave::ResetEvidence();
         if(msg.Phase==PairedSave::Partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
     }
 }

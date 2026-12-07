@@ -1898,3 +1898,21 @@ TEST_CASE("STM paired periodic saves require two distinct ready clients and two 
     Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);copy.DeserializeRaw(rd2);
     REQUIRE(copy.Token==msg.Token); REQUIRE(copy.Phase==msg.Phase);
 }
+
+#include "../common/SavePool.h"
+TEST_CASE("STM save retention matches only its own character and pool names","[stm.saves]")
+{
+    using namespace SavePool;
+    constexpr auto owner="A1234567_0_4E616D65";
+    const auto periodic=Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1",owner,Kind::Periodic);
+    REQUIRE(periodic);REQUIRE(periodic->Number==9);REQUIRE(periodic->Token==1796680800000ULL);
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1",owner,Kind::Quick));
+    REQUIRE_FALSE(Parse("Save9_A1234568_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D66_STMPeriodic-1796680800000_000000_20261207212000_21_1",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Quicksave0_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_Whiterun_000000_20261207212000_21_1",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-0_000000_20261207212000_21_1",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1-extra",owner,Kind::Periodic));
+    REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_bad_21_1",owner,Kind::Periodic));
+    REQUIRE(RemovalBudget(3,3)==0);REQUIRE(RemovalBudget(4,3)==1);REQUIRE(RemovalBudget(20,3)==2);
+}

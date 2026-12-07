@@ -8,6 +8,13 @@
 #include <World.h>
 #include <VersionDb.h>
 #include <Games/NativeSave.h>
+#include <SavePool.h>
+#include <ScriptExtender.h>
+#include <base/simpleini/SimpleIni.h>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+#include <algorithm>
 #include <PlayerCharacter.h>
 #include <Forms/TESNPC.h>
 #include <Forms/TESObjectCELL.h>
@@ -232,6 +239,59 @@ std::string HexName(const char* name)
     return result;
 }
 
+std::string SaveOwner(BGSSaveLoadManager* manager,PlayerCharacter* player)
+{
+    if(!manager||!player)return {};
+    uint64_t id{};std::memcpy(&id,reinterpret_cast<const uint8_t*>(manager)+0xD0,sizeof(id));
+    auto* base=Cast<TESNPC>(player->baseForm);
+    const auto hex=base?HexName(base->fullName.value.AsAscii()):std::string{};
+    if(!id||hex.empty())return {};
+    return fmt::format("{:08X}_{:X}_{}",static_cast<uint32_t>(id),static_cast<uint32_t>(id>>32),hex);
+}
+struct WrittenSave
+{
+    uint64_t Token{};
+    std::filesystem::path Ess;
+    std::string Owner;
+};
+WrittenSave lastPeriodic; // volatile evidence, cleared on world replacement
+bool OrdinaryFile(const std::filesystem::path& path)
+{
+    // Do not follow links or operate on a directory. MO2's effective native
+    // path is used; there is no separate profile-directory guessing.
+    const auto attrs=GetFileAttributesW(path.c_str());
+    return attrs!=INVALID_FILE_ATTRIBUTES&&!(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&
+        std::filesystem::is_regular_file(std::filesystem::symlink_status(path))&&std::filesystem::file_size(path)>0;
+}
+std::filesystem::path Companion(std::filesystem::path path)
+{path.replace_extension(".skse");return path;}
+bool ConfirmedFiles(const std::filesystem::path& ess)
+{
+    if(!OrdinaryFile(ess))return false;
+    const auto companion=Companion(ess);
+    // SKSE normally produces its co-save; do not report a complete write or
+    // replace an old save if the expected companion is absent/unreadable.
+    if(IsScriptExtenderLoaded()||std::filesystem::exists(companion))return OrdinaryFile(companion);
+    return true;
+}
+uint32_t PeriodicLimit()
+{
+    wchar_t path[32768]{};
+    const auto count=GetModuleFileNameW(nullptr,path,static_cast<DWORD>(std::size(path)));
+    if(!count||count>=std::size(path))return 3;
+    const auto file=std::filesystem::path(path).parent_path()/L"Data"/L"MCM"/L"Settings"/L"SkyrimTogether.ini";
+    std::ifstream in(file,std::ios::binary);
+    if(!in)return 3;
+    in.seekg(0,std::ios::end);const auto length=in.tellg();
+    if(length<0||length>65536)return 3;
+    in.seekg(0);std::string contents(static_cast<size_t>(length),'\0');
+    if(!contents.empty()&&!in.read(contents.data(),static_cast<std::streamsize>(contents.size())))return 3;
+    CSimpleIni settings;
+    if(settings.LoadData(contents.c_str())<0)return 3;
+    const auto limit=settings.GetLongValue("Saves","iPeriodicSlots",3);
+    return limit>=1&&limit<=20?static_cast<uint32_t>(limit):3;
+}
+
 TiltedPhoques::Initializer s_worldLoadHooks([]()
 {
     auto& db=VersionDb::Get();
@@ -278,16 +338,15 @@ bool NativeSave::Ready() noexcept
 
 bool NativeSave::WritePeriodic(uint64_t token) noexcept
 {
+    lastPeriodic={};
     if(!token||!Ready())return false;
     try
     {
         auto* manager=SaveManager();auto* player=PlayerCharacter::Get();
         if(!manager||!player)return false;
         // CommonLibSSE-NG BGSSaveLoadManager::currentPlayerID at 0xD0.
-        uint64_t id{};std::memcpy(&id,reinterpret_cast<const uint8_t*>(manager)+0xD0,sizeof(id));
-        auto* base=Cast<TESNPC>(player->baseForm);
-        const auto hex=base?HexName(base->fullName.value.AsAscii()):std::string{};
-        if(!id||hex.empty())return false;
+        const auto owner=SaveOwner(manager,player);
+        if(owner.empty())return false;
         const auto stampSeconds=static_cast<std::time_t>(token/1000);
         std::tm tm{};char stamp[16]{};
         if(gmtime_s(&tm,&stampSeconds)||!std::strftime(stamp,sizeof(stamp),"%Y%m%d%H%M%S",&tm))return false;
@@ -307,8 +366,8 @@ bool NativeSave::WritePeriodic(uint64_t token) noexcept
             if(parsed.ec==std::errc{}&&parsed.ptr==stem.data()+sep)highest=(std::max)(highest,n);
         }
         if(highest>=999999999u)return false;
-        const auto name=fmt::format("Save{}_{:08X}_{:X}_{}_STMPeriodic-{}_000000_{}_{}_1",
-            highest+1,static_cast<uint32_t>(id),static_cast<uint32_t>(id>>32),hex,token,stamp,player->GetLevel());
+        const auto name=fmt::format("Save{}_{}_STMPeriodic-{}_000000_{}_{}_1",
+            highest+1,owner,token,stamp,player->GetLevel());
         const auto path=NativeSavePath(name+".ess");
         if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return false;
         auto cosave=path;cosave.replace_extension(".skse");
@@ -318,7 +377,64 @@ bool NativeSave::WritePeriodic(uint64_t token) noexcept
         const bool ok=ObserveSave(manager,2,0,name.c_str());
         // A successful request alone is not proof of an ESS. The unique
         // target was absent before the call; confirm an actual nonempty file.
-        return ok&&std::filesystem::is_regular_file(path)&&std::filesystem::file_size(path)>0;
+        if(!ok||!ConfirmedFiles(path))return false;
+        lastPeriodic={token,path,owner};
+        return true;
     }
     catch(...) {return false;}
+}
+
+void NativeSave::ResetEvidence() noexcept
+{lastPeriodic={};}
+
+void NativeSave::RotatePeriodic(uint64_t token) noexcept
+{
+    // Called only after both clients confirmed the write. A timeout,
+    // refusal, disconnect, or world change never triggers deletion.
+    if(!token||lastPeriodic.Token!=token||!Ready())return;
+    try
+    {
+        auto proof=std::move(lastPeriodic);lastPeriodic={};
+        const auto owner=SaveOwner(SaveManager(),PlayerCharacter::Get());
+        if(owner.empty()||owner!=proof.Owner||!ConfirmedFiles(proof.Ess))return;
+        const auto dir=proof.Ess.parent_path();
+        if(NativeSavePath(proof.Ess.filename().string())!=proof.Ess)return;
+        const auto fresh=SavePool::Parse(proof.Ess.stem().string(),owner,SavePool::Kind::Periodic);
+        if(!fresh||fresh->Token!=token)return;
+        struct Candidate {uint64_t Token;std::filesystem::path Ess;};
+        std::vector<Candidate> pool;
+        for(const auto& item:std::filesystem::directory_iterator(dir))
+        {
+            const auto& path=item.path();
+            if(_stricmp(path.extension().string().c_str(),".ess"))continue;
+            const auto entry=SavePool::Parse(path.stem().string(),owner,SavePool::Kind::Periodic);
+            if(!entry)continue;
+            // Do not prune an ambiguous pool or files newer than the
+            // confirmed pair (e.g. after a clock correction).
+            if(entry->Token>token||NativeSavePath(path.filename().string())!=path)return;
+            pool.push_back({entry->Token,path});
+        }
+        std::sort(pool.begin(),pool.end(),[](const auto& a,const auto& b){return a.Token<b.Token;});
+        if(pool.empty()||pool.back().Ess!=proof.Ess)return;
+        for(size_t i=1;i<pool.size();++i)if(pool[i-1].Token==pool[i].Token)return;
+        const auto budget=SavePool::RemovalBudget(pool.size(),PeriodicLimit());
+        for(size_t i=0;i<budget;++i)
+        {
+            const auto& old=pool[i];
+            if(old.Token>=token||!ConfirmedFiles(proof.Ess)||!ConfirmedFiles(old.Ess))break;
+            const auto companion=Companion(old.Ess);
+            const bool hadCompanion=std::filesystem::exists(companion);
+            std::error_code ec;
+            // SKSE deletion order: remove ESS first, then its companion
+            // only if the ESS was actually removed. Do not touch the new
+            // file, manual/vanilla saves or unrelated extensions.
+            if(!std::filesystem::remove(old.Ess,ec)||ec)break;
+            if(hadCompanion&&(!std::filesystem::remove(companion,ec)||ec))
+            {
+                spdlog::warn("STM save pool: old companion retained after ESS deletion: {}",companion.string());
+                break; // an orphan is safer than touching other saves
+            }
+        }
+    }
+    catch(...) {spdlog::warn("STM periodic save pool: retention skipped");}
 }
