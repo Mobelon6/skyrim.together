@@ -64,6 +64,7 @@ void deliver(int status,addrinfo* address){
 struct DisconnectedEvent{bool WorldReplaced; explicit DisconnectedEvent(bool v=false):WorldReplaced(v){}};
 struct ConnectionErrorEvent{std::string ErrorDetail;};
 struct Dispatcher{int game{},errors{};void trigger(DisconnectedEvent){++game;}void trigger(ConnectionErrorEvent){++errors;}};
+namespace McmGameplaySettings {int resets{};void Reset(){++resets;}}
 struct Runner{int invalidations{};void InvalidateWorld(){++invalidations;}};
 struct Overlay{int calls{};void ExecuteAsync(const char*){++calls;}};
 struct OverlayService{Overlay overlay;Overlay* GetOverlayApp(){return &overlay;}};
@@ -103,8 +104,9 @@ int main(){
  TransportService t;t.m_connectionRequested=true;t.OnDisconnected(Client::kCannotResolve);
  assert(!t.m_dispatcher.game&&t.m_dispatcher.errors==1&&t.m_world.ui.overlay.calls==1);
  assert(!t.m_connectionRequested&&t.m_serverPassword.empty()&&!t.m_localPlayerId);
+ assert(McmGameplaySettings::resets==1);
  t.m_connected=true;t.m_connectionRequested=true;t.OnDisconnected(Client::kKicked);
- assert(t.m_world.resets==1);
+ assert(t.m_world.resets==1&&McmGameplaySettings::resets==2);
  assert(t.m_dispatcher.game==1&&t.m_dispatcher.errors==1);
  t.OnDisconnected(Client::kAborted);assert(t.m_dispatcher.game==1);
 }
