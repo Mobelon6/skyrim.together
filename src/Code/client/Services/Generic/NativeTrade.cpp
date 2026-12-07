@@ -1,6 +1,9 @@
 #include <TiltedOnlinePCH.h>
 #include <Services/NativeTrade.h>
 #include <Services/NativePersonalStorage.h>
+#include <PersonalStorageHud.h>
+#include <Services/OverlayService.h>
+#include <atomic>
 #include <Services/ObjectService.h>
 #include <Forms/BGSListForm.h>
 #include <World.h>
@@ -791,6 +794,9 @@ namespace NativePersonalStorage
 namespace
 {
 uint32_t menuPoint{}; // transient UI origin only, never persisted
+bool personalMenuSeen{};
+std::atomic<uint64_t> hudFrame{}; // high word: menu generation, low word: mode
+uint32_t hudPoint{},hudGeneration{}; // game thread only
 BGSListForm* Bindings() noexcept
 {
     auto* mod=NativeTrade::ServiceMod();
@@ -848,6 +854,7 @@ bool TryActivate(TESObjectREFR* point) noexcept
         return true;
     }
     menuPoint=point->formID;
+    personalMenuSeen=false;
     open(storage,0);
     return true;
 }
@@ -860,9 +867,146 @@ TESObjectREFR* MenuPoint() noexcept
     if (!ui||!handle||!*handle||!storage||!ui->GetMenuOpen(BSFixedString("ContainerMenu"))||
         TESObjectREFR::GetByHandle(*handle)!=storage)
     {
-        menuPoint=0;return nullptr;
+        // A menu-open request is asynchronous. Do not lose the origin
+        // before ContainerMenu actually appears.
+        if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;}
+        return nullptr;
     }
+    personalMenuSeen=true;
     auto* point=menuPoint?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):nullptr;
     return Assigned(point)==std::optional<bool>{true}?point:nullptr;
 }
+
+namespace
+{
+using namespace PersonalStorageHud;
+struct MenuCursor {uint32_t Pad;float X,Y,SafeX,SafeY,Width,Height;};
+std::optional<Point> Cursor() noexcept
+{
+    auto** singleton=NativeTrade::Address<MenuCursor*>(403551);
+    const auto* cursor=singleton?*singleton:nullptr;
+    if (!cursor||!(cursor->Width>0)||!(cursor->Height>0)) return {};
+    Point p{cursor->X/cursor->Width,cursor->Y/cursor->Height};
+    return Valid(p)?std::optional<Point>{p}:std::nullopt;
+}
+TESObjectREFR* CurrentPoint() noexcept
+{
+    if (!Ready()||World::Get().GetOverlayService().GetActive()) return nullptr;
+    auto* ui=UI::Get();
+    auto* handle=NativeTrade::Address<uint32_t>(405962);
+    if (!ui||!handle||!*handle||!ui->GetMenuOpen(BSFixedString("ContainerMenu"))||
+        ui->GetMenuOpen(BSFixedString("Quantity Menu"))||ui->GetMenuOpen(BSFixedString("MessageBoxMenu"))||
+        ui->GetMenuOpen(BSFixedString("Journal Menu"))) return nullptr;
+    auto* target=TESObjectREFR::GetByHandle(*handle);
+    if (target&&target==Storage()) return MenuPoint();
+    return target&&!NativeTrade::IsServiceContainer(target)?target:nullptr;
+}
+void Toggle(uint64_t expected) noexcept
+{
+    if (!expected||hudFrame.load()!=expected||!Ready()) return;
+    auto* point=CurrentPoint();
+    if (!point||point->formID!=hudPoint||
+        !World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)) return;
+    const auto assigned=Assigned(point);
+    const auto mode=static_cast<uint32_t>(expected);
+    if (!assigned||mode!=(*assigned?Personal:Common)) return;
+    // Resolve the native close route before changing any designation.
+    auto** queue=NativeTrade::Address<void*>(400445);
+    auto* add=NativeTrade::Address<void(void*,const BSFixedString&,uint32_t,void*)>(13631);
+    if (!queue||!*queue||!add) return;
+    if (!SetAssigned(point,!*assigned))
+    {
+        Utils::ShowHudMessage("Не удалось изменить назначение сундука.");
+        return;
+    }
+    hudFrame.store(0);
+    // Close the old native menu; next activation selects the new target.
+    // Never swap the inventory underneath a quantity dialog or item move.
+    add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
+    Utils::ShowHudMessage(*assigned?"Сундук общий. Откройте его снова.":"Сундук личный. Откройте его снова.");
+}
+using MessageFn=UI_MESSAGE_RESULTS(IMenu*,UIMessage&);
+MessageFn* previousMessage{};
+void** guardedTable{};
+Press press;
+UI_MESSAGE_RESULTS ChestMessage(IMenu* menu,UIMessage& message)
+{
+    if (message.eType==UIMessage::kHide||message.eType==UIMessage::kForceHide||
+        message.eType==UIMessage::kShow||message.eType==UIMessage::kReshow)
+    {
+        hudFrame.store(0);press={};
+    }
+    const auto frame=hudFrame.load();
+    if ((frame||press.Captured)&&message.eType==UIMessage::kScaleformEvent&&message.data)
+    {
+        // Retained AE GFxMouseEvent offsets from the donor input hook.
+        const void* event{};
+        std::memcpy(&event,static_cast<const char*>(message.data)+0x10,sizeof(event));
+        if (event)
+        {
+            uint32_t type{};std::memcpy(&type,event,sizeof(type));
+            if (type==2||type==3)
+            {
+                uint32_t button{};std::memcpy(&button,static_cast<const char*>(event)+0x10,sizeof(button));
+                if (!button)
+                {
+                    const auto p=Cursor().value_or(Point{-1,-1});
+                    if (type==2&&press.Down(frame,p)) return UI_MESSAGE_RESULTS::kHandled;
+                    if (type==3)
+                    {
+                        bool toggle=false;
+                        if (press.Up(frame,p,toggle))
+                        {
+                            if (toggle&&World::Exists())
+                                World::Get().GetRunner().Queue([frame]{Toggle(frame);});
+                            return UI_MESSAGE_RESULTS::kHandled;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return previousMessage(menu,message);
+}
+bool GuardHud() noexcept
+{
+    auto** table=NativeTrade::Address<void*>(215061);
+    if (!table) return false;
+    if (guardedTable) return guardedTable==table&&table[4]==reinterpret_cast<void*>(&ChestMessage);
+    MEMORY_BASIC_INFORMATION info{};
+    if (!table[4]||!VirtualQuery(table[4],&info,sizeof(info))||info.State!=MEM_COMMIT||
+        (info.Protect&(PAGE_GUARD|PAGE_NOACCESS))) return false;
+    const auto prot=info.Protect&0xff;
+    if (prot!=PAGE_EXECUTE&&prot!=PAGE_EXECUTE_READ&&prot!=PAGE_EXECUTE_READWRITE&&prot!=PAGE_EXECUTE_WRITECOPY)
+        return false;
+    DWORD prior{};
+    if (!VirtualProtect(table+4,sizeof(void*),PAGE_READWRITE,&prior)) return false;
+    previousMessage=reinterpret_cast<MessageFn*>(table[4]);
+    InterlockedExchangePointer(table+4,reinterpret_cast<void*>(&ChestMessage));
+    guardedTable=table;
+    DWORD unused{};VirtualProtect(table+4,sizeof(void*),prior,&unused);
+    return true;
+}
+}
+void UpdateHud() noexcept
+{
+    if (!Ready())
+    {
+        menuPoint=0;personalMenuSeen=false;hudPoint=0;hudFrame.store(0);return;
+    }
+    auto* point=CurrentPoint();
+    if (!point||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)||
+        !Storage()||!Cursor()||!GuardHud())
+    {hudPoint=0;hudFrame.store(0);return;}
+    const auto assigned=Assigned(point);
+    if (!assigned) {hudPoint=0;hudFrame.store(0);return;}
+    const auto mode=*assigned?Personal:Common;
+    const auto last=hudFrame.load();
+    if (hudPoint==point->formID&&last&&static_cast<uint32_t>(last)==mode) return;
+    hudPoint=point->formID;
+    if (!++hudGeneration) ++hudGeneration;
+    hudFrame.store((uint64_t(hudGeneration)<<32)|mode);
+}
+uint32_t HudMode() noexcept {return static_cast<uint32_t>(hudFrame.load());}
+
 }

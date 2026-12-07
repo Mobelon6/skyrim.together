@@ -1,5 +1,6 @@
 #pragma once
 #include <optional>
+#include <cstdint>
 struct TESObjectREFR;
 
 namespace NativePersonalStorage
@@ -12,4 +13,6 @@ bool SetAssigned(TESObjectREFR*,bool assigned) noexcept;
 bool TryActivate(TESObjectREFR*) noexcept;
 // The visible reference from which the current native menu was opened.
 TESObjectREFR* MenuPoint() noexcept;
+void UpdateHud() noexcept;
+uint32_t HudMode() noexcept;
 }

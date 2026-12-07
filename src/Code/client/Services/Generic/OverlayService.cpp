@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/OverlayService.h>
+#include <Services/NativePersonalStorage.h>
 #include <Services/ImguiService.h>
 
 #include <OverlayApp.hpp>
@@ -309,6 +310,7 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
     RunDebugDataUpdates();
     RunPlayerHealthUpdates();
     UpdatePeerHud();
+    NativePersonalStorage::UpdateHud();
 }
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept

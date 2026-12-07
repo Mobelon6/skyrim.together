@@ -1691,3 +1691,26 @@ TEST_CASE("STM rescue reuses trade wire with distinct patient role","[encoding.s
     Buffer b(4096);Buffer::Writer w(&b);sent.SerializeRaw(w);
     Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
 }
+
+#include <PersonalStorageHud.h>
+TEST_CASE("STM personal chest HUD only captures its own complete click","[stm.home]")
+{
+    using namespace PersonalStorageHud;
+    const uint64_t common=(uint64_t(1)<<32)|Common;
+    const uint64_t personal=(uint64_t(2)<<32)|Personal;
+    const Point inside{.9f,.95f},outside{.5f,.5f};
+    Press press;bool toggle=false;
+    REQUIRE_FALSE(press.Down(common,outside));
+    REQUIRE_FALSE(press.Up(common,inside,toggle));
+    REQUIRE_FALSE(toggle);
+    REQUIRE(press.Down(common,inside));
+    REQUIRE(press.Up(common,outside,toggle));
+    REQUIRE_FALSE(toggle);
+    REQUIRE(press.Down(common,inside));
+    REQUIRE(press.Up(personal,inside,toggle));
+    REQUIRE_FALSE(toggle);
+    REQUIRE(press.Down(personal,inside));
+    REQUIRE(press.Up(personal,inside,toggle));
+    REQUIRE(toggle);
+    REQUIRE_FALSE(press.Down(0,inside));
+}

@@ -1,5 +1,7 @@
 #include <TiltedOnlinePCH.h>
 #include <Services/OverlayService.h>
+#include <Services/NativePersonalStorage.h>
+#include <PersonalStorageHud.h>
 #include <Services/CharacterService.h>
 #include <Services/PartyService.h>
 #include <Services/TransportService.h>
@@ -286,6 +288,28 @@ void OverlayService::UpdatePeerHud() noexcept
 
 void OverlayService::DrawPeerHud() noexcept
 {
+    // Draw independently of the connection and peer marker. Same rectangle
+    // as the native ContainerMenu mouse hit test; no ImGui input capture.
+    if (const auto mode=NativePersonalStorage::HudMode())
+    {
+        using namespace PersonalStorageHud;
+        const auto size=ImGui::GetIO().DisplaySize;
+        const ImVec2 lo{Left*size.x,Top*size.y},hi{Right*size.x,Bottom*size.y};
+        auto* draw=ImGui::GetForegroundDrawList();
+        auto* font=ImGui::GetFont();
+        if (font&&size.x>80.f&&size.y>80.f)
+        {
+            const char* label=mode==Personal?"Личный → общий":"Общий → личный";
+            const float scale=std::clamp(size.y/1080.f,.65f,3.f);
+            float pixels=20.f*scale;
+            auto text=font->CalcTextSizeA(pixels,FLT_MAX,0.f,label);
+            if (text.x>hi.x-lo.x-12.f*scale)
+            {pixels*=(hi.x-lo.x-12.f*scale)/text.x;text=font->CalcTextSizeA(pixels,FLT_MAX,0.f,label);}
+            draw->AddRectFilled(lo,hi,IM_COL32(19,20,23,245),4.f*scale);
+            draw->AddRect(lo,hi,IM_COL32(224,220,206,230),4.f*scale);
+            draw->AddText(font,pixels,{(lo.x+hi.x-text.x)/2.f,(lo.y+hi.y-text.y)/2.f},IM_COL32(249,248,239,255),label);
+        }
+    }
     PeerHudFrame frame;
     {std::lock_guard lock(m_peerHudMutex);frame=m_peerHud;}
     if (!frame.Visible) return;
