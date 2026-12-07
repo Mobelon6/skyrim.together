@@ -93,6 +93,8 @@ struct CharacterService
     void OnDialogueEvent(const DialogueEvent& acEvent) noexcept;
     uint32_t BeginDialogueOutcome(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
     void CancelDialogueOutcome(uint32_t token) noexcept;
+    void ObserveNativeDialogue() noexcept;
+    void PublishAcceptedDialogue(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
     bool IsForeignFollower(uint32_t form) const noexcept;
     bool BeginNativeHire(uint32_t form,uint32_t topic) noexcept;
     void CancelNativeHire() noexcept;
@@ -172,6 +174,9 @@ private:
     };
     DialogueOutcomeWatch m_outcome{};
     uint32_t m_choiceSequence{};
+    struct LiveDialogue { uint32_t Actor{},Token{},Player{},Form{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Deadline{}; };
+    LiveDialogue m_dialogueSession{},m_peerDialogue{};
+    uint32_t m_dialogueSequence{};
 
     // TODO: revamp this, read the local anim var like vampire lord?
     struct WeaponDrawData

@@ -28,10 +28,9 @@ struct TESQuest;
  * Applying: stages go through ScriptSetStage so their fragments run (and a stopped quest restarts), skipping those
  * already reached. Stops skip scripts. ScopedQuestOverride keeps the events this fires from being sent back.
  *
- * Both clients respect native scene conditions and the actual completion of
- * preceding fragments. A confirmed physical or unconfirmed stage stays local;
- * the receiver must reach it natively before applying dependent stages.
- * Unknown/expired waits abandon the affected mirror chain, never block Skyrim.
+ * Ordinary stages use STR's immediate native route. Only actual waiting
+ * scenes keep the scene-dependent queue and completion safeguard.
+ * Unknown/expired waits abandon that chain, never gate ordinary progression.
  */
 class QuestService final : public BSTEventSink<TESQuestStartStopEvent>,
                            BSTEventSink<TESQuestStageEvent>,
@@ -53,14 +52,11 @@ public:
     {
         // In observed network order, not numeric stage order.
         Vector<uint16_t> Stages{};
-        Vector<uint16_t> LocalStages{};
         // A stage per log entry of the applied stages whose fragment hasn't run yet
         Vector<uint16_t> PendingItems{};
         uint32_t Instance{};
         String Targets{};
         uint64_t WorldTicket{};
-        bool Fallback{};
-        uint16_t FallbackStage{};
         std::chrono::steady_clock::time_point Deadline{};
     };
 
@@ -79,7 +75,7 @@ private:
     BSTEventResult OnEvent(const TESTopicInfoEvent*, const EventDispatcher<TESTopicInfoEvent>*) override;
 
     void OnQuestUpdate(const NotifyQuestUpdate&) noexcept;
-    void HoldStage(TESQuest* apQuest, uint16_t aStage, bool localOnly=false) noexcept;
+    void HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept;
     // The quest's held stages, while it has stages to apply or fragments to wait for. Drops the stages that can't be
     // applied anymore.
     HeldStages* GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest) noexcept;

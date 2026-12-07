@@ -63,11 +63,17 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
     {
         if (option && option->text && option->info && option->info->formID==topic && IsNativeHireOption(option->info))
         {
-            World::Get().GetRunner().Trigger(PlayerDialogueEvent(option->text));
-            // Once invoked, native scripts may finish asynchronously even if
-            // the return value is false. Do not retry or release the reservation
-            // prematurely; the native alias report confirms it or it expires.
-            TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index);
+            auto& service=World::Get().GetCharacterService();
+            service.ObserveNativeDialogue();
+            const String text=option->text;
+            const uint32_t quest=option->quest?option->quest->formID:0;
+            // Do not access menu option storage after native code changes it.
+            // Never retry a hire merely because its native return is false.
+            if (TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index))
+            {
+                service.PublishAcceptedDialogue(form,topic,quest);
+                World::Get().GetRunner().Trigger(PlayerDialogueEvent(text));
+            }
             return true;
         }
         ++index;
@@ -77,22 +83,24 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
 
 bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
 {
-    uint32_t outcomeToken{};
+    uint32_t outcomeToken{},form{},topic{},quest{};
+    String selectedText;
     if (apThis->pOptions)
     {
         int i = 0;
-        const char* pText = nullptr;
         for (auto option : *apThis->pOptions)
         {
             if (i == aIndex)
             {
                 if (!option) break;
-                pText = option->text;
+                if (option->text) selectedText=option->text;
 #ifdef TP_SKYRIM_1_6_1170
                 if (NativeDialogueOpen(apThis) && option->info && option->quest)
                     if (const auto* npc=TESObjectREFR::GetByHandle(apThis->speaker.handle.iBits))
                     {
                         auto& service=World::Get().GetCharacterService();
+                        form=npc->formID;topic=option->info->formID;quest=option->quest->formID;
+                        service.ObserveNativeDialogue();
                         const bool hire=IsNativeHireOption(option->info);
                         if (service.IsForeignFollower(npc->formID) && (hire || option->quest->formID==0x750BA))
                         {
@@ -109,12 +117,15 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
             i++;
         }
 
-        if (pText != nullptr)
-            World::Get().GetRunner().Trigger(PlayerDialogueEvent(pText));
     }
 
     const bool accepted=TiltedPhoques::ThisCall(RealPlayDialogueOption, apThis, aIndex);
-    if (!accepted && outcomeToken) World::Get().GetCharacterService().CancelDialogueOutcome(outcomeToken);
+    if (accepted)
+    {
+        if (form&&topic&&quest) World::Get().GetCharacterService().PublishAcceptedDialogue(form,topic,quest);
+        if (!selectedText.empty()) World::Get().GetRunner().Trigger(PlayerDialogueEvent(std::move(selectedText)));
+    }
+    else if (outcomeToken) World::Get().GetCharacterService().CancelDialogueOutcome(outcomeToken);
     return accepted;
 }
 

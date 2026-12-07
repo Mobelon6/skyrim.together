@@ -11,9 +11,6 @@
 #include <Games/PapyrusFunctions.h>
 #include <Forms/TESQuest.h>
 #include <Services/QuestRewardClient.h>
-#include <Services/QuestPhysicalStageClient.h>
-#include <Forms/TESObjectCELL.h>
-#include <array>
 #include <atomic>
 #include <cstring>
 
@@ -35,12 +32,6 @@ TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFuncti
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TRewardNativeCall* s_nativeCall{};
 std::atomic<const void*> s_addItemNative{};
-// Only physical reference operations, never a catalogue of quests or objects.
-constexpr const char* s_geometryMethods[]={"Enable","Disable","EnableNoWait","DisableNoWait",
-    "Lock","SetOpen","SetDestroyed","MoveTo","MoveToMyEditorLocation","MoveToNode",
-    "MoveToInteractionLocation","SetPosition","SetAngle","SetScale","SetMotionType",
-    "TranslateTo","PlayAnimation","PlayAnimationAndWait"};
-std::array<std::atomic<const void*>,std::size(s_geometryMethods)> s_geometryNatives{};
 // The donor's read-only native SE 1.6.1170 stack layout.
 struct RewardFrame
 {
@@ -59,62 +50,6 @@ static_assert(sizeof(RewardFrame)==0x40);
 struct RewardStack {uint8_t Pad[0x60]; RewardFrame* Top;};
 static_assert(offsetof(RewardStack,Top)==0x60);
 
-void ObserveGeometryCall(const void* function,void* stackArgument) noexcept
-{
-    if (!function||!stackArgument||!World::Exists()||World::Get().IsLoadingSave()) return;
-    size_t index=std::size(s_geometryMethods);
-    for (size_t i=0;i<std::size(s_geometryMethods);++i)
-        if (function==s_geometryNatives[i].load(std::memory_order_acquire)) {index=i;break;}
-    if (index==std::size(s_geometryMethods)) return;
-    auto* stack=*static_cast<RewardStack**>(stackArgument);
-    auto* frame=stack?stack->Top:nullptr;
-    auto* gameVM=GameVM::Get();
-    auto* policy=gameVM&&gameVM->virtualMachine?gameVM->virtualMachine->GetObjectHandlePolicy():nullptr;
-    if (!frame||!frame->Parent||!policy) return;
-    auto* self=frame->Self.GetObject();
-    const auto handle=self?self->GetHandle():0;
-    if (!handle||!policy->IsHandleObjectAvailable(handle)) return;
-    auto* player=PlayerCharacter::Get();
-    if (!player) return;
-    bool travel=false;
-    const bool moves=index>=7&&index<=15;
-    if (moves&&policy->HandleIsType(static_cast<uint32_t>(Actor::Type),handle)&&
-        policy->GetObjectForHandle<Actor>(handle)==player) travel=true;
-    if (!travel)
-    {
-        constexpr uint32_t refrType=61;
-        if (!policy->HandleIsType(refrType,handle)) return;
-        auto* object=static_cast<TESObjectREFR*>(policy->GetObjectForHandle(refrType,handle));
-        if (!object||static_cast<uint32_t>(object->formType)!=refrType||object->IsDeleted()||!object->baseForm) return;
-        const auto type=static_cast<uint8_t>(object->baseForm->formType);
-        // Activator, door, static/static collection/movable static only.
-        // No loose inventory, NPC, container or furniture. Remote decoration
-        // changes do not become local passage barriers merely on Enable.
-        if (type!=0x18&&type!=0x1d&&type!=0x22&&type!=0x23&&type!=0x24) return;
-        auto* cell=player->GetParentCellEx();
-        if (!cell||object->GetParentCellEx()!=cell||!cell->IsAttached()) return;
-        if ((index==0||index==2)&&!object->IsDisabled()) return;
-        if ((index==1||index==3)&&object->IsDisabled()) return;
-    }
-    // Bound the walk. Identify a genuine QF owner through its native handle,
-    // not the name of a quest or the object ID.
-    unsigned depth{};
-    for (auto* caller=frame->Previous;caller&&caller->Parent==frame->Parent&&depth++<32;caller=caller->Previous)
-    {
-        if (!caller->Function) continue;
-        const auto* script=caller->Function->GetObjectTypeName().AsAscii();
-        const auto* method=caller->Function->GetName().AsAscii();
-        if (!script||!method||_strnicmp(script,"qf_",3)||_strnicmp(method,"fragment_",9)) continue;
-        auto* object=caller->Self.GetObject();
-        const auto qh=object?object->GetHandle():0;
-        constexpr auto qt=static_cast<uint32_t>(FormType::QuestItem);
-        if (!qh||!policy->HandleIsType(qt,qh)||!policy->IsHandleObjectAvailable(qh)) return;
-        auto* quest=static_cast<TESQuest*>(policy->GetObjectForHandle(qt,qh));
-        if (!quest||quest->IsTemporary()||(quest->flags&TESQuest::AllowRepeatStages)||!quest->currentStage) return;
-        ObserveNativeQuestGeometry(quest->formID,quest->currentInstanceID,quest->currentStage,travel);
-        return;
-    }
-}
 BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunctionBase,
     void* stackArgument,void* logger,BSScript::IVirtualMachine* vm,bool flag)
 {
@@ -124,7 +59,6 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         ~Restore(){s_rewardContext=Previous;}
     } restore{s_rewardContext};
     s_rewardContext={};
-    ObserveGeometryCall(apThis,stackArgument);
     if (apThis==s_addItemNative.load(std::memory_order_acquire)&&stackArgument)
     {
         auto* stack=*static_cast<RewardStack**>(stackArgument);
@@ -162,11 +96,6 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"AddItem"))
         s_addItemNative.store(apFunction,std::memory_order_release);
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference"))
-        for (size_t i=0;i<std::size(s_geometryMethods);++i)
-            if (!_stricmp(apFunction->functionName.AsAscii(),s_geometryMethods[i]))
-                s_geometryNatives[i].store(apFunction,std::memory_order_release);
 #endif
     auto& runner = World::Get().GetRunner();
 

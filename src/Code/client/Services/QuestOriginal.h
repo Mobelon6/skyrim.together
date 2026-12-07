@@ -1,6 +1,28 @@
 #pragma once
 #include <cstdint>
 struct TESObjectREFR;
+// Native Skyrim inventory form types, not a list of quest objects. A
+// protected alias may also be a door, actor or container; those retain STR's
+// ordinary activation path. The Actor::PickUpObject hook proves actual pickup.
+inline constexpr bool IsInventoryPickupFormType(uint8_t type) noexcept
+{
+    switch (type)
+    {
+    case 23: // Scroll
+    case 26: // Armor
+    case 27: // Book
+    case 30: // Ingredient
+    case 32: // Misc
+    case 41: // Weapon
+    case 42: // Ammo
+    case 45: // Key
+    case 46: // Alchemy
+    case 52: // Soul gem
+        return true;
+    default:
+        return false;
+    }
+}
 struct QuestOriginal
 {
     uint32_t Quest{},Reference{},Item{},Alias{},Instance{};

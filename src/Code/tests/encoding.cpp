@@ -5,7 +5,6 @@
 
 #include <optional>
 #include "../common/LeveledGeneration.h"
-#include "../common/QuestStageEvidence.h"
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -958,21 +957,6 @@ TEST_CASE("STM ordinary activation remains free of quest pickup evidence","[enco
     Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
 }
 
-TEST_CASE("STM native stage evidence never treats a timeout as completion","[stm.quest.scene]")
-{
-    using QuestStageEvidence::Observation;
-    Observation o{};
-    o.Expected=2; o.Started=true;
-    REQUIRE_FALSE(o.Confirmed());
-    REQUIRE(o.RequiresLocal());
-    o.Finish(); REQUIRE(o.RequiresLocal());
-    o.Finish(); REQUIRE(o.Confirmed()); REQUIRE_FALSE(o.RequiresLocal());
-    o.Geometry=true; REQUIRE(o.RequiresLocal());
-    o.Travel=true; REQUIRE_FALSE(o.RequiresLocal());
-    o.Ambiguous=true; REQUIRE(o.RequiresLocal());
-    Observation zero{}; REQUIRE(zero.RequiresLocal());
-    zero.Started=true; REQUIRE(zero.Confirmed());
-}
 TEST_CASE("STM local physical stage flag survives the quest relay encoding","[encoding.stm.quest]")
 {
     RequestQuestUpdate req{},read{};
@@ -985,4 +969,21 @@ TEST_CASE("STM local physical stage flag survives the quest relay encoding","[en
     notice.LocalStage=true; notice.JournalQuest=true;
     Buffer nb(1024); Buffer::Writer nw(&nb); notice.SerializeRaw(nw);
     Buffer::Reader nr(&nb); received.DeserializeRaw(nr); REQUIRE(received==notice);
+}
+
+TEST_CASE("STM live dialogue session keeps exact speaker and accepted native topic","[encoding.stm.dialogue]")
+{
+    DialogueRequest request{},received{};
+    request.ServerId=42; request.ChoiceId=19;
+    request.Interaction=DialogueRequest::Session;
+    request.ScenePhase=DialogueRequest::SessionChoice;
+    request.QuestId=GameId(1,0x1234);request.TopicId=GameId(1,0x2345);
+    Buffer rb(1024);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+    NotifyDialogue notice{},read{};
+    notice.ServerId=request.ServerId;notice.ChoiceId=request.ChoiceId;
+    notice.Interaction=NotifyDialogue::Session;notice.ScenePhase=NotifyDialogue::SessionChoice;
+    notice.QuestId=request.QuestId;notice.TopicId=request.TopicId;notice.SpeakerPlayerId=7;
+    Buffer nb(1024);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
 }

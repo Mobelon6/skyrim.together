@@ -424,6 +424,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunSpawnUpdates();
     RunNativeBrawlUpdates();
     RunNativeFollowerUpdates();
+    ObserveNativeDialogue();
     RunDialogueOutcomeUpdates();
     RunPendingOwnershipGrants();
     RunLocalUpdates();
@@ -469,6 +470,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     { std::lock_guard lock(m_followerMutex); m_foreignFollowers.clear(); }
     m_hire={};
     m_outcome={};
+    m_dialogueSession={};m_peerDialogue={};
     m_weaponDrawUpdates.clear();
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
@@ -1714,6 +1716,69 @@ void CharacterService::RunDialogueOutcomeUpdates() noexcept
     if (m_transport.Send(request)) m_outcome.Baseline=*rank;
 }
 
+void CharacterService::ObserveNativeDialogue() noexcept
+{
+    const auto now=std::chrono::steady_clock::now();
+    const auto& party=m_world.GetPartyService();
+    const auto& members=party.GetPartyMembers();
+    const bool ready=m_transport.IsOnline()&&!m_world.IsLoadingSave()&&party.IsInParty()&&members.size()==2;
+    if (!ready||now>=m_peerDialogue.Deadline||
+        std::find(members.begin(),members.end(),m_peerDialogue.Player)==members.end()) m_peerDialogue={};
+
+    auto* player=PlayerCharacter::Get();
+    auto* menu=MenuTopicManager::Get();
+    auto* ui=UI::Get();
+    auto* speaker=ready&&player&&!player->IsInCombat()&&menu&&menu->menuOpen&&ui&&
+        ui->GetMenuOpen(BSFixedString("Dialogue Menu"))?Cast<Actor>(TESObjectREFR::GetByHandle(menu->speaker.handle.iBits)):nullptr;
+    uint32_t form{},id{};
+    if (speaker&&!speaker->IsDead()&&!speaker->IsDisabled()&&!speaker->GetExtension()->IsPlayer())
+        for (auto entity:m_world.view<FormIdComponent>())
+        {
+            if (m_world.get<FormIdComponent>(entity).Id!=speaker->formID) continue;
+            const auto server=Utils::GetServerId(entity);
+            if (server) {form=speaker->formID;id=*server;}
+            break;
+        }
+    if (m_dialogueSession.Token&&(!ready||form!=m_dialogueSession.Form||id!=m_dialogueSession.Actor))
+    {
+        if (m_transport.IsOnline())
+        {
+            DialogueRequest close{};
+            close.Interaction=DialogueRequest::Session;
+            close.ScenePhase=DialogueRequest::SessionClose;
+            close.ServerId=m_dialogueSession.Actor; close.ChoiceId=m_dialogueSession.Token;
+            m_transport.Send(close);
+        }
+        m_dialogueSession={};
+    }
+    if (!id) return;
+    if (!m_dialogueSession.Token)
+    {
+        if (++m_dialogueSequence==0) ++m_dialogueSequence;
+        m_dialogueSession.Actor=id; m_dialogueSession.Form=form; m_dialogueSession.Token=m_dialogueSequence;
+    }
+    // Refresh only an actually open native dialogue; an expired/disconnected
+    // session cannot indefinitely retain simulator priority or observation.
+    if (now<m_dialogueSession.Deadline) return;
+    DialogueRequest open{};
+    open.Interaction=DialogueRequest::Session;open.ScenePhase=DialogueRequest::SessionOpen;
+    open.ServerId=id;open.ChoiceId=m_dialogueSession.Token;
+    m_transport.Send(open);
+    m_dialogueSession.Deadline=now+4s;
+}
+
+void CharacterService::PublishAcceptedDialogue(uint32_t form,uint32_t topic,uint32_t quest) noexcept
+{
+    if (!m_dialogueSession.Token||m_dialogueSession.Form!=form||!m_transport.IsOnline()||
+        !m_world.GetPartyService().IsInParty()||m_world.IsLoadingSave()) return;
+    DialogueRequest selected{};
+    if (!m_world.GetModSystem().GetServerModId(topic,selected.TopicId)||!selected.TopicId||
+        !m_world.GetModSystem().GetServerModId(quest,selected.QuestId)||!selected.QuestId) return;
+    selected.Interaction=DialogueRequest::Session; selected.ScenePhase=DialogueRequest::SessionChoice;
+    selected.ServerId=m_dialogueSession.Actor; selected.ChoiceId=m_dialogueSession.Token;
+    m_transport.Send(selected);
+}
+
 void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
 {
     if (!m_transport.IsConnected())
@@ -1743,6 +1808,37 @@ void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
 
 void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcept
 {
+    if (acMessage.Interaction==NotifyDialogue::Session)
+    {
+        const auto& party=m_world.GetPartyService();
+        const auto& members=party.GetPartyMembers();
+        if (!party.IsInParty()||m_world.IsLoadingSave()||!acMessage.ChoiceId||!acMessage.ServerId||
+            !acMessage.SpeakerPlayerId||acMessage.SpeakerPlayerId==m_transport.GetLocalPlayerId()||
+            std::find(members.begin(),members.end(),acMessage.SpeakerPlayerId)==members.end()) return;
+        const bool same=m_peerDialogue.Token==acMessage.ChoiceId&&m_peerDialogue.Actor==acMessage.ServerId&&
+            m_peerDialogue.Player==acMessage.SpeakerPlayerId;
+        if (acMessage.ScenePhase==NotifyDialogue::SessionClose)
+        {
+            if (same) m_peerDialogue={};
+            return;
+        }
+        if (acMessage.ScenePhase==NotifyDialogue::SessionOpen)
+        {
+            if (!same) m_peerDialogue={};
+            m_peerDialogue.Actor=acMessage.ServerId; m_peerDialogue.Token=acMessage.ChoiceId;
+            m_peerDialogue.Player=acMessage.SpeakerPlayerId;
+            m_peerDialogue.Deadline=std::chrono::steady_clock::now()+12s;
+        }
+        else if (acMessage.ScenePhase==NotifyDialogue::SessionChoice&&same&&acMessage.QuestId&&acMessage.TopicId)
+        {
+            m_peerDialogue.Quest=acMessage.QuestId;m_peerDialogue.Topic=acMessage.TopicId;
+            m_peerDialogue.Deadline=std::chrono::steady_clock::now()+12s;
+        }
+        // Observation only. Never invoke the remote player's dialogue option
+        // or its script. Existing native voice/stage/inventory services apply
+        // the appropriate actual results; this state feeds the later HUD.
+        return;
+    }
     if (acMessage.Interaction)
     {
         if (acMessage.Interaction!=NotifyDialogue::Outcome ||
@@ -2539,11 +2635,6 @@ bool CharacterService::BeginNativeHire(uint32_t form,uint32_t topic) noexcept
     {
         if (m_hire.Form==form && m_hire.Topic==topic) return true;
         CancelNativeHire();
-    }
-    if (!m_followerReportKnown)
-    {
-        Utils::ShowHudMessage("Состояние спутников ещё не получено.");
-        return true;
     }
     RequestFollowerState req{};
     if (!m_world.GetModSystem().GetServerModId(form,req.Npc) || !req.Npc || form>=0xff000000) return false;

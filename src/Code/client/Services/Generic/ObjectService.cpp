@@ -330,8 +330,9 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
     }
 
     if (!pObject->baseForm) return;
-    const bool protectedOriginal=!pObject->IsTemporary()&&pObject->GetExtraDataList()&&
-        pObject->GetExtraDataList()->HasQuestObjectAlias();
+    const bool protectedOriginal=!pObject->IsTemporary()&&
+        IsInventoryPickupFormType(static_cast<uint8_t>(pObject->baseForm->formType))&&
+        pObject->GetExtraDataList()&&pObject->GetExtraDataList()->HasQuestObjectAlias();
     if (acMessage.QuestId)
     {
         if (!protectedOriginal||!m_world.GetPartyService().IsInParty()||m_world.IsLoadingSave()||

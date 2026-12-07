@@ -1019,6 +1019,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     // Unknown or personal originals stay native rather than being moved
     // by an unconfirmed generic activation on the other client.
     const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
+        apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
     if (pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal)
     {

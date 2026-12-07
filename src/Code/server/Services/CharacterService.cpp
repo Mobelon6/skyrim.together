@@ -150,11 +150,13 @@ void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
     // ESS is authoritative when a new session starts after all players left.
     if (!m_world.GetPlayerManager().Count()) m_retiredLeveledPicks.clear();
     const auto now=std::chrono::steady_clock::now();
-    std::erase_if(m_dialogueChoices,[&](const auto& entry){
+    const auto expired=[&](const auto& entry){
         const auto* player=m_world.GetPlayerManager().GetById(entry.first);
         return now>=entry.second.Expires || !player || !player->GetParty().JoinedPartyId ||
             *player->GetParty().JoinedPartyId!=entry.second.Party;
-    });
+    };
+    std::erase_if(m_dialogueChoices,expired);
+    std::erase_if(m_dialogueSessions,expired);
 }
 
 void CharacterService::OnCharacterExteriorCellChange(const CharacterExteriorCellChangeEvent& acEvent) const noexcept
@@ -748,8 +750,7 @@ void CharacterService::BroadcastFollower(const GameId& npc,uint32_t owner,bool o
 
 void CharacterService::UpdateFollowerRights() const noexcept
 {
-    if (!m_world.GetPlayerManager().Count()) { m_followerRights.clear(); m_followerReported.clear(); return; }
-    std::erase_if(m_followerReported,[&](uint32_t id){ return !m_world.GetPlayerManager().GetById(id); });
+    if (!m_world.GetPlayerManager().Count()) { m_followerRights.clear(); return; }
     const auto now=std::chrono::steady_clock::now();
     for (auto it=m_followerRights.begin();it!=m_followerRights.end();)
     {
@@ -778,7 +779,6 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
     if (req.Kind==RequestFollowerState::Report)
     {
         if (req.Token) return;
-        m_followerReported.insert(id);
         // An explicit native alias observation releases only this connection's
         // previous confirmed follower. An unresolved handle never sends a report.
         for (auto it=m_followerRights.begin();it!=m_followerRights.end();)
@@ -823,11 +823,9 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
     }
     if (req.Kind!=RequestFollowerState::Reserve) return;
     NotifyFollowerState result{}; result.Npc=req.Npc; result.Token=req.Token; result.Kind=NotifyFollowerState::Denied;
-    bool available=it==m_followerRights.end() && m_followerReported.count(id);
-    // Do not race an existing native follower in a newly connected ESS.
-    // Only the hire option waits for initial reports, not the game/connection.
-    for (auto* peer:m_world.GetPlayerManager())
-        if (peer->GetCharacter() && !m_followerReported.count(peer->GetId())) available=false;
+    // A missing or unresolved initial alias is not a confirmed occupation.
+    // Native conditions and known rights still decide this specific hire.
+    bool available=it==m_followerRights.end();
     for (const auto& [key,right]:m_followerRights)
         if (right.Owner==id) available=false;
     // A native hire is only reserved for an existing nearby placed NPC.
@@ -852,6 +850,55 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
 void CharacterService::OnDialogueRequest(const PacketEvent<DialogueRequest>& acMessage) const noexcept
 {
     auto& message = acMessage.Packet;
+    if (message.Interaction==DialogueRequest::Session)
+    {
+        auto* sender=acMessage.pPlayer;
+        auto& parties=m_world.GetPartyService();
+        auto* party=parties.GetPlayerParty(sender);
+        const auto partyId=sender->GetParty().JoinedPartyId;
+        const auto id=sender->GetId();
+        if (!message.ChoiceId||!message.ServerId||message.Rank||!party||!partyId||
+            party->Members.size()!=2||message.ScenePhase>DialogueRequest::SessionClose) return;
+        const auto now=std::chrono::steady_clock::now();
+        auto it=m_dialogueSessions.find(id);
+        const bool same=it!=m_dialogueSessions.end()&&it->second.Actor==message.ServerId&&
+            it->second.Token==message.ChoiceId&&it->second.Party==*partyId;
+        if (message.ScenePhase==DialogueRequest::SessionClose)
+        {
+            if (!same) return;
+            m_dialogueSessions.erase(it);
+        }
+        else
+        {
+            const auto entity=static_cast<entt::entity>(message.ServerId);
+            const auto* actor=m_world.try_get<CharacterComponent>(entity);
+            const auto* cell=m_world.try_get<CellIdComponent>(entity);
+            const auto* owner=m_world.try_get<OwnerComponent>(entity);
+            if (!actor||actor->IsPlayer()||actor->IsPlayerSummon()||!cell||!owner||
+                !cell->IsInRange(sender->GetCellComponent(),actor->IsDragon())) return;
+            if (message.ScenePhase==DialogueRequest::SessionOpen)
+            {
+                m_dialogueSessions[id]={message.ServerId,message.ChoiceId,*partyId,now+std::chrono::seconds(12)};
+                // Reuse the existing ownership epoch and handoff. No new
+                // actor lock, no dialogue permission, no forced script replay.
+                if (owner->GetOwner()!=sender&&CanClaimOwnership(sender,entity,owner->OwnershipEpoch,OwnershipTransferReason::NativeDialogue))
+                    TransferOwnership(sender,entity,OwnershipTransferReason::NativeDialogue);
+            }
+            else
+            {
+                if (!same||now>=it->second.Expires||!message.QuestId||!message.TopicId) return;
+                it->second.Expires=now+std::chrono::seconds(12);
+            }
+        }
+        NotifyDialogue notice{};
+        notice.Interaction=NotifyDialogue::Session;notice.ScenePhase=message.ScenePhase;
+        notice.ServerId=message.ServerId;notice.ChoiceId=message.ChoiceId;
+        notice.SpeakerPlayerId=id;notice.QuestId=message.QuestId;notice.TopicId=message.TopicId;
+        // A far-away party member receives the session identity as well, not
+        // a fictitious in-range actor or a request to execute the option.
+        for (auto* peer:party->Members) if (peer!=sender) peer->Send(notice);
+        return;
+    }
     if (message.Interaction)
     {
         auto* sender=acMessage.pPlayer;
@@ -1086,6 +1133,8 @@ const char* CharacterService::GetOwnershipTransferReasonName(const OwnershipTran
         return "native brawl participant";
     case OwnershipTransferReason::NativeFollower:
         return "native follower alias";
+    case OwnershipTransferReason::NativeDialogue:
+        return "native dialogue speaker";
     case OwnershipTransferReason::Mount:
         return "mounting";
     case OwnershipTransferReason::Relinquish:
@@ -1142,12 +1191,24 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
     if (ownerComponent.NativeBrawl || (ownerComponent.NativeFollower && aReason!=OwnershipTransferReason::NativeFollower))
         return reject("the current simulator has native brawl/follower priority");
 
+    // Do not take a speaker away from a currently talking owner merely
+    // because another client is the leader or also opened dialogue.
+    if (aReason==OwnershipTransferReason::LeaderAssignment||aReason==OwnershipTransferReason::LeaderClaim||
+        aReason==OwnershipTransferReason::NativeDialogue)
+    {
+        const auto speaking=m_dialogueSessions.find(currentOwnerId);
+        if (speaking!=m_dialogueSessions.end()&&speaking->second.Actor==serverId&&
+            std::chrono::steady_clock::now()<speaking->second.Expires&&pCurrentOwner->GetParty().JoinedPartyId&&
+            *pCurrentOwner->GetParty().JoinedPartyId==speaking->second.Party)
+            return reject("the current simulator is in native dialogue");
+    }
     if (!apPlayer->GetCellComponent().IsInRange(cellIdComponent, characterComponent.IsDragon()))
         return reject("the actor is out of range");
 
     auto& partyService = m_world.GetPartyService();
     if (!partyService.IsPlayerInParty(apPlayer) ||
-        (aReason!=OwnershipTransferReason::NativeBrawl && aReason!=OwnershipTransferReason::NativeFollower && !partyService.IsPlayerLeader(apPlayer)))
+        (aReason!=OwnershipTransferReason::NativeBrawl && aReason!=OwnershipTransferReason::NativeFollower &&
+         aReason!=OwnershipTransferReason::NativeDialogue && !partyService.IsPlayerLeader(apPlayer)))
         return reject("the player is not the party leader or native brawl participant");
 
     PartyService::Party* const pParty = partyService.GetPlayerParty(apPlayer);
@@ -1176,7 +1237,8 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     const auto& character = view.get<CharacterComponent>(*it);
     const auto& location = view.get<CellIdComponent>(*it);
     const bool leaving = aReason == OwnershipTransferReason::Relinquish || aReason == OwnershipTransferReason::OwnerUnavailable ||
-        aReason == OwnershipTransferReason::NativeBrawl || aReason == OwnershipTransferReason::NativeFollower;
+        aReason == OwnershipTransferReason::NativeBrawl || aReason == OwnershipTransferReason::NativeFollower ||
+        aReason == OwnershipTransferReason::NativeDialogue;
     if (leaving && !character.IsPlayer())
     {
         CharacterSpawnRequest snapshot{};
