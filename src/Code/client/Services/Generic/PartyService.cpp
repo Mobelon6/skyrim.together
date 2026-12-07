@@ -75,6 +75,8 @@ void PartyService::KickPartyMember(const uint32_t aPlayerId) const noexcept
 
 void PartyService::ChangePartyLeader(const uint32_t aPlayerId) const noexcept
 {
+    if(!m_transport.IsOnline()||!m_inParty||!m_isLeader||aPlayerId==m_leaderPlayerId||
+        std::find(m_partyMembers.begin(),m_partyMembers.end(),aPlayerId)==m_partyMembers.end())return;
     PartyChangeLeaderRequest changeMessage;
     changeMessage.PartyMemberPlayerId = aPlayerId;
     m_transport.Send(changeMessage);

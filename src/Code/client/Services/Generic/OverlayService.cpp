@@ -218,9 +218,19 @@ void OverlayService::Initialize() noexcept
 void OverlayService::SetActive(bool aActive) noexcept
 {
     if (aActive && !m_inGame)
+    {
+        if(TiltedPhoques::DInputHook::Get().IsEnabled()) TiltedPhoques::DInputHook::Get().SetEnabled(false);
         return;
+    }
     if (m_active == aActive)
+    {
+        // DirectInput arms on key-down, before the overlay key-up. A
+        // cancelled or lost key-up may leave capture active while the UI
+        // is already inactive. Deactivation must still release that capture.
+        if(!aActive&&TiltedPhoques::DInputHook::Get().IsEnabled())
+            TiltedPhoques::DInputHook::Get().SetEnabled(false);
         return;
+    }
 
     m_active = aActive;
 
