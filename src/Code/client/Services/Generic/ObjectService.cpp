@@ -128,6 +128,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_pendingInventories.clear();
     m_nativeObservations.clear();
     m_workbench={};
+    m_vendorForm=0;
 }
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -171,12 +172,32 @@ bool ObservedWorkbenchUse(PlayerCharacter* player,TESObjectREFR* ref) noexcept
     const auto handle=player->currentProcess->middleProcess->occupiedFurniture.handle.iBits;
     return handle && ((player->actorState.flags1>>14)&15u)!=0 && TESObjectREFR::GetByHandle(handle)==ref;
 }
-bool IsReadyContainer(TESObjectREFR* ref) noexcept
+// CommonLibSSE-NG BarterMenu::GetTargetRefHandle (AE 403520).
+// Use the actual native barter target and its already-selected vendor
+// faction; do not infer a merchant from dialogue text or a chest catalog.
+TESObjectREFR* CurrentVendorContainer() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* ui=UI::Get();
+    if (!ui || !ui->GetMenuOpen(BSFixedString("BarterMenu"))) return nullptr;
+    POINTER_SKYRIMSE(uint32_t,barterTarget,403520);
+    const auto handle=*barterTarget.Get();
+    auto* merchant=handle?Cast<Actor>(TESObjectREFR::GetByHandle(handle)):nullptr;
+    if (!merchant || merchant->IsDeleted() || !merchant->vendorFaction) return nullptr;
+    auto* ref=merchant->vendorFaction->merchantContainer;
+    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container ||
+        ref->IsTemporary() || ref->IsDeleted() || ref->IsStillLoading()) return nullptr;
+    return ref;
+#else
+    return nullptr;
+#endif
+}
+bool IsReadyContainer(TESObjectREFR* ref,bool nativeVendor=false) noexcept
 {
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container ||
         ref->IsTemporary() || ref->IsDeleted() || ref->IsStillLoading()) return false;
     auto* cell=ref->GetParentCellEx();
-    return cell && cell->IsAttached();
+    return cell && (cell->IsAttached() || nativeVendor);
 }
 // Apply the observed result, not a second activation or a toggle.
 // Do not create a lock merely to represent an unlocked object.
@@ -198,19 +219,83 @@ void ApplyNativeLockState(TESObjectREFR* ref,const LockData& state) noexcept
     ref->LockChange(); // existing native real-function wrapper, not the outgoing hook
 }
 
-bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory) noexcept
+bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeVendor=false) noexcept
 {
-    if (!IsReadyContainer(ref)) return false;
+    if (!IsReadyContainer(ref,nativeVendor)) return false;
     auto* changes=ref->GetContainerChanges();
     if (!changes || !changes->entries) return false; // unknown, not an empty inventory
     inventory=ref->GetInventory();
     return true;
 }
+
+// The native menu has live inventory references. Reconcile only exact
+// stack differences, never RemoveAllItems while a barter menu is active.
+bool ApplyVendorStock(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired) noexcept
+{
+    auto& mods=world.GetModSystem();
+    const auto supported=[&](const Inventory::Entry& entry)
+    {
+        if (entry.IsQuestItem) return true; // preserve native quest originals
+        if (!entry.BaseId || entry.Count<=0 || entry.IsWorn() ||
+            !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
+        if (entry.ExtraPoisonId && !TESForm::GetById(mods.GetGameId(entry.ExtraPoisonId))) return false;
+        if (entry.ExtraEnchantId.ModId==0xffffffffu)
+        {
+            if (!entry.HasResolvedEnchantEffects()) return false;
+            for (const auto& effect:entry.EnchantData.Effects)
+                if (!TESForm::GetById(mods.GetGameId(effect.EffectId))) return false;
+        }
+        else if (entry.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(entry.ExtraEnchantId))) return false;
+        return true;
+    };
+    if (!std::all_of(current.Entries.begin(),current.Entries.end(),supported) ||
+        !std::all_of(desired.Entries.begin(),desired.Entries.end(),supported)) return false;
+    auto before=current.Entries;
+    auto after=desired.Entries;
+    for (auto& have:before)
+    {
+        if (have.IsQuestItem) continue;
+        for (auto& want:after)
+        {
+            if (have.Count<=0) break;
+            if (want.IsQuestItem || want.Count<=0 || !have.CanBeMerged(want)) continue;
+            const auto matched=std::min(have.Count,want.Count);
+            have.Count-=matched;want.Count-=matched;
+        }
+    }
+    ScopedInventoryOverride inventory;
+    for (auto entry:before)
+        if (!entry.IsQuestItem && entry.Count>0)
+        {
+            entry.Count=-entry.Count;
+            ref->AddOrRemoveItem(entry);
+        }
+    for (const auto& entry:after)
+        if (!entry.IsQuestItem && entry.Count>0) ref->AddOrRemoveItem(entry);
+    // AddOrRemoveItem invokes the existing native UpdateItemList wrapper.
+    // Readback is required; don't report an unobserved successful result.
+    auto actual=ref->GetInventory();
+    auto expected=desired;
+    actual.RemoveByFilter([](const auto& entry){return entry.IsQuestItem;});
+    expected.RemoveByFilter([](const auto& entry){return entry.IsQuestItem;});
+    // Native stacks can be grouped differently. Match counts, not vector order.
+    for (auto& have:actual.Entries)
+        for (auto& want:expected.Entries)
+        {
+            if (have.Count<=0) break;
+            if (want.Count<=0 || !have.CanBeMerged(want)) continue;
+            const auto matched=std::min(have.Count,want.Count);
+            have.Count-=matched;want.Count-=matched;
+        }
+    return std::all_of(actual.Entries.begin(),actual.Entries.end(),[](const auto& e){return e.Count==0;}) &&
+           std::all_of(expected.Entries.begin(),expected.Entries.end(),[](const auto& e){return e.Count==0;});
+}
 }
 
 GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 {
-    if (!IsReadyContainer(ref) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
+    const bool nativeVendor=ref && (ref->formID==m_vendorForm || CurrentVendorContainer()==ref);
+    if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
     if (!m_world.GetServerSettings().SyncPlayerHomes && IsPlayerHome(ref->GetParentCellEx())) return {};
     GameId id{};
     if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
@@ -320,6 +405,11 @@ void ObjectService::UpdateWorkbench() noexcept
 void ObjectService::OnUpdate(const UpdateEvent&) noexcept
 {
     UpdateWorkbench();
+    auto* vendor=m_transport.IsOnline()&&!m_world.IsLoadingSave()?CurrentVendorContainer():nullptr;
+    const auto vendorForm=vendor?vendor->formID:0;
+    if (vendorForm && vendorForm!=m_vendorForm)
+        m_nativeObservations.insert_or_assign(vendorForm,true);
+    m_vendorForm=vendorForm;
     if (m_nativeObservations.empty()) return;
     // Consume actual observations once, after RunnerService drains native
     // change events. No periodic scan and no forced inventory generation.
@@ -364,7 +454,8 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
     if (ref->baseForm->formType==FormType::Container)
     {
         if (ref->IsTemporary()) return false; // no canonical cross-client identity
-        data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory);
+        data.VendorInventory=ref->formID==m_vendorForm && CurrentVendorContainer()==ref;
+        data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory,data.VendorInventory);
         if (const auto seen=m_observedGenerations.find(ref->formID);seen!=m_observedGenerations.end())
             data.InventoryGeneration=seen->second;
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end() &&
@@ -445,7 +536,8 @@ void ObjectService::OnCellChange(const CellChangeEvent&) noexcept
 
 bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept
 {
-    if (!data.HasInventory || !data.InventoryGeneration || !IsReadyContainer(ref) ||
+    const bool nativeVendor=data.VendorInventory && ref && CurrentVendorContainer()==ref;
+    if (!data.HasInventory || !data.InventoryGeneration || !IsReadyContainer(ref,nativeVendor) ||
         !ShouldSyncObject(ref,GetPlayerStashContainers())) return false;
     auto& mods=m_world.GetModSystem();
     auto* cell=ref->GetParentCellEx();
@@ -455,11 +547,15 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     for (const auto& entry:data.CurrentInventory.Entries)
         if (entry.Count<=0 || !entry.BaseId || !TESForm::GetById(mods.GetGameId(entry.BaseId))) return false;
     Inventory current{};
-    if (!ReadContainerInventory(ref,current)) return false;
+    if (!ReadContainerInventory(ref,current,nativeVendor)) return false;
     if (!std::is_permutation(current.Entries.begin(),current.Entries.end(),
                             data.CurrentInventory.Entries.begin(),data.CurrentInventory.Entries.end()))
     {
-        if (current.ContainsQuestItems())
+        if (data.VendorInventory)
+        {
+            if (!ApplyVendorStock(m_world,ref,current,data.CurrentInventory)) return false;
+        }
+        else if (current.ContainsQuestItems())
             ref->SetInventoryRetainingQuestItems(current,data.CurrentInventory);
         else ref->SetInventory(data.CurrentInventory);
     }

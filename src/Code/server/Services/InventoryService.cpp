@@ -201,6 +201,13 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         if (!appliedItem.Count) return;
     }
     else inventoryComponent.Content.AddOrRemoveEntry(message.Item);
+    // Merchant stock can live in a hidden cell outside either player's
+    // grid. Send canonical stock once, never both an ECS delta and snapshot.
+    if (sharedContainer && container->VendorInventory)
+    {
+        m_world.ctx().at<ObjectService>().PublishInventory(*it,acMessage.pPlayer,true);
+        return;
+    }
     if (!message.UpdateClients && !isRemoteNpcInteraction)
     {
         if (sharedContainer) m_world.ctx().at<ObjectService>().PublishInventory(*it,acMessage.pPlayer,true);

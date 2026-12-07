@@ -337,7 +337,7 @@ public:
     struct IMovementDrivenControl* movementDrivenControl; // MovementControllerNPC
     uint32_t unk0D4;
     CombatController* pCombatController;
-    void* unkDC;
+    TESFaction* vendorFaction; // native cached vendor faction, AE 1.6.1170
     uint32_t unkE0;
     uint32_t unkE4;
     uint32_t unkE8;
@@ -386,6 +386,7 @@ static_assert(offsetof(Actor, fVoiceTimer) == 0x110);
 static_assert(offsetof(Actor, unk84) == 0xF0);
 static_assert(offsetof(Actor, unk17C) == 0x184);
 static_assert(offsetof(Actor, pCombatController) == 0x160);
+static_assert(offsetof(Actor, vendorFaction) == 0x168);
 static_assert(offsetof(Actor, magicItems) == 0x1C8);
 static_assert(offsetof(Actor, equippedShout) == 0x1E8);
 static_assert(offsetof(Actor, actorLock) == 0x284);

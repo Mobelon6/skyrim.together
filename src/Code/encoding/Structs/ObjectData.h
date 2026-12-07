@@ -29,4 +29,5 @@ struct ObjectData
     uint32_t InventoryGeneration{}; // one native reset cycle
     bool NativeReset{};
     bool InventoryOnly{};
+    bool VendorInventory{}; // observed native VENC stock; not player money or price
 };

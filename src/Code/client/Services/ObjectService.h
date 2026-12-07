@@ -69,6 +69,7 @@ private:
         std::chrono::steady_clock::time_point Deadline{};
     };
     WorkbenchUse m_workbench{};
+    uint32_t m_vendorForm{}; // actual native BarterMenu stock observed this frame
     uint32_t m_nextWorkbenchNonce{};
     struct NativeReset {uint32_t Generation{};bool Sent{};};
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;

@@ -17,5 +17,6 @@ struct ObjectComponent
     Player* pLastSender;
     LockData CurrentLockData{};
     bool HasLockState{};
+    bool VendorInventory{};
     uint32_t InventoryGeneration{};
 };

@@ -96,6 +96,7 @@ ObjectData ObjectService::Snapshot(entt::entity entity) noexcept
     result.CurrentCoords=location->CenterCoords;
     result.CurrentLockData=object->CurrentLockData;
     result.HasLockState=object->HasLockState;
+    result.VendorInventory=object->VendorInventory;
     result.InventoryGeneration=object->InventoryGeneration;
     result.HasInventory=result.InventoryGeneration!=0;
     if (result.HasInventory) result.CurrentInventory=inventory->Content;
@@ -153,6 +154,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             if (const auto retired=m_retiredInventories.find(object.Id);retired!=m_retiredInventories.end())
             {
                 current.InventoryGeneration=retired->second.InventoryGeneration;
+                current.VendorInventory=retired->second.VendorInventory;
                 inventory=std::move(retired->second.CurrentInventory);
                 m_retiredInventories.erase(retired);
             }
@@ -162,6 +164,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             current.CurrentLockData=object.CurrentLockData;
             current.HasLockState=true;
         }
+        current.VendorInventory=current.VendorInventory || object.VendorInventory;
         bool firstInventory=false;
         if (object.HasInventory && object.Id.ModId!=0xffffffffu)
         {

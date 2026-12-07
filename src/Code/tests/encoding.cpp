@@ -1197,3 +1197,18 @@ TEST_CASE("STM ordinary workbench reservation is distinct from an activation","[
     REQUIRE(read==reply);
     REQUIRE(read.WorkbenchNonce==7);
 }
+
+TEST_CASE("STM native merchant container uses canonical inventory snapshot","[encoding.stm.world]")
+{
+    AssignObjectsResponse sent{},received{};
+    ObjectData stock{};
+    stock.Id=GameId(1,0x1234);stock.CellId=GameId(1,0x4321);
+    stock.VendorInventory=true;stock.HasInventory=true;
+    stock.InventoryOnly=true;stock.InventoryGeneration=2;
+    sent.Objects.push_back(stock);
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.Objects[0].VendorInventory);
+    REQUIRE(received.Objects[0].CurrentInventory.Entries.empty());
+}
