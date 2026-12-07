@@ -36,6 +36,7 @@
 #include <Messages/DialogueRequest.h>
 #include <Messages/NotifyDialogue.h>
 #include <Messages/RequestQuestUpdate.h>
+#include "../common/CityHouseBinding.h"
 #include <Messages/NotifyQuestUpdate.h>
 #include <Messages/RequestFollowerState.h>
 #include <Messages/NotifyFollowerState.h>
@@ -927,6 +928,22 @@ TEST_CASE("STM quest updates preserve receiver-local run and canonical targets",
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr);
     REQUIRE(read==notice);
     REQUIRE(read.Instance!=request.Instance);
+}
+
+TEST_CASE("STM exact city purchase identifies a native house instead of stage ten","[encoding.stm.home]")
+{
+    REQUIRE(CityHouseBinding::Find(91560)->Key==604936);
+    REQUIRE(CityHouseBinding::Bit(91560)!=CityHouseBinding::Bit(92678));
+    REQUIRE(CityHouseBinding::Find(CityHouseBinding::Quest)==nullptr);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(1,91560); request.Status=RequestQuestUpdate::HomePurchased;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Status=NotifyQuestUpdate::HomePurchased;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+    REQUIRE(read.Stage==0); REQUIRE(read.Id.BaseId==91560);
 }
 
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")

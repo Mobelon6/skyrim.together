@@ -25,7 +25,8 @@ struct NotifyQuestUpdate final : ServerMessage
         RewardStage,
         RewardOffer,
         RewardKeep,
-        RewardRemove
+        RewardRemove,
+        HomePurchased
     };
 
     GameId Id;

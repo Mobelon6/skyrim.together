@@ -6,6 +6,7 @@
 
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
+#include <CityHouseBinding.h>
 
 #include <Setting.h>
 namespace
@@ -26,7 +27,17 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::RewardKept) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomePurchased) return;
+    if (message.Status==RequestQuestUpdate::HomePurchased)
+    {
+        if (pParty->Members.size()!=2||message.Stage||message.Repeat||
+            !CityHouseBinding::Find(message.Id.BaseId)) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;
+        notice.Status=NotifyQuestUpdate::HomePurchased;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
     const auto now=std::chrono::steady_clock::now();
     auto& rewards=pParty->RewardStages;
     std::erase_if(rewards,[&](const auto& r){return now>=r.Deadline;});

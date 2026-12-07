@@ -20,6 +20,8 @@
 #include <map>
 #include <string_view>
 #include <Services/QuestRewardClient.h>
+#include <Services/NativeHomePurchase.h>
+#include <CityHouseBinding.h>
 #include <Components/BGSKeywordForm.h>
 #include <Forms/BGSKeyword.h>
 #include <Forms/TESBoundObject.h>
@@ -444,10 +446,19 @@ namespace
 using StageClock=std::chrono::steady_clock;
 uint64_t s_stageWorldTicket{};
 uint32_t s_stageOwn{},s_stagePeer{};
+struct PaidHouse { bool FragmentDone{}; StageClock::time_point Deadline{}; };
+struct IncomingHouse { bool Dispatched{}; StageClock::time_point Deadline{}; };
+std::map<uint32_t,PaidHouse> s_paidHouses;
+std::map<uint32_t,IncomingHouse> s_incomingHouses;
+std::atomic<uint64_t> s_homeGeneration{1};
+std::atomic_bool s_homeEnabled{};
 
 void ClearNativeStages()
 {
     s_stageOwn=s_stagePeer=0;
+    s_homeEnabled.store(false,std::memory_order_release);
+    s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
+    s_paidHouses.clear(); s_incomingHouses.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -468,8 +479,77 @@ bool RefreshNativeStages(World& world)
         ClearNativeStages();
         s_stageWorldTicket=ticket; s_stageOwn=own; s_stagePeer=peer;
     }
-    return own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
+    const bool valid=own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
+    s_homeEnabled.store(valid,std::memory_order_release);
+    return valid;
 }
+void PumpCityPurchases(World& world)
+{
+    using S=NativeHomePurchase::State;
+    const auto now=StageClock::now();
+    for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
+    {
+        const auto cell=it->first;
+        if (it->second.FragmentDone&&NativeHomePurchase::Read(cell)==S::Owned)
+        {
+            RequestQuestUpdate packet{};
+            if (world.GetModSystem().GetServerModId(cell,packet.Id))
+            {
+                packet.Status=RequestQuestUpdate::HomePurchased;
+                world.GetTransport().Send(packet);
+            }
+            it=s_paidHouses.erase(it);
+        }
+        else if (now>=it->second.Deadline)
+        {
+            spdlog::warn("STM house {:X}: native payment/fragment observed, ownership not confirmed",cell);
+            it=s_paidHouses.erase(it);
+        }
+        else ++it;
+    }
+    for (auto it=s_incomingHouses.begin();it!=s_incomingHouses.end();)
+    {
+        const auto cell=it->first;
+        const auto state=NativeHomePurchase::Read(cell);
+        if (state==S::Owned)
+        {
+            NativeHomePurchase::FinishReplay(cell);
+            it=s_incomingHouses.erase(it);continue;
+        }
+        if (now>=it->second.Deadline)
+        {
+            // Do not retry an accepted native fragment, refund guessed gold,
+            // or revoke the waiver while the VM could still be executing it.
+            spdlog::warn("STM house {:X}: shared purchase not confirmed locally",cell);
+            Utils::ShowHudMessage("Не удалось подтвердить совместную покупку дома.");
+            it=s_incomingHouses.erase(it);continue;
+        }
+        if (!it->second.Dispatched&&state==S::Unowned)
+        {
+            if (!NativeHomePurchase::Replay(cell))
+            {
+                spdlog::warn("STM house {:X}: native QF unavailable or rejected",cell);
+                Utils::ShowHudMessage("Не удалось воспроизвести покупку дома.");
+                it=s_incomingHouses.erase(it);continue;
+            }
+            it->second.Dispatched=true;
+        }
+        ++it;
+    }
+}
+}
+void NativeHomePurchase::ObservedDebit(uint32_t cell) noexcept
+{
+    if (!CityHouseBinding::Find(cell)||!s_homeEnabled.load(std::memory_order_acquire)||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([cell,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
+        s_paidHouses.try_emplace(cell,PaidHouse{false,StageClock::now()+std::chrono::seconds(30)});
+    });
 }
 
 using HeldStages = QuestService::HeldStages;
@@ -526,6 +606,7 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
     if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
     if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
         m_heldStages.clear();
+    PumpCityPurchases(m_world);
     if (m_heldStages.empty())
         return;
 
@@ -706,6 +787,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
     m_world.GetRunner().Queue(
         [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance,hasQuest]()
         {
+            if (hasQuest&&questFormId==CityHouseBinding::Quest&&stage==CityHouseBinding::PurchaseStage&&
+                RefreshNativeStages(m_world))
+                for (auto& [cell,paid]:s_paidHouses) paid.FragmentDone=true;
             if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end()||!hasQuest||it.value().Instance!=instance||
@@ -1030,6 +1114,16 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomePurchased)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)
+        {
+            const auto cell=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            if (CityHouseBinding::Find(cell))
+                s_incomingHouses.try_emplace(cell,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
+        }
+        return;
+    }
     if (ReceiveReward(m_world,aUpdate)) return;
     const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
     const auto oldTicket=s_stageWorldTicket;
@@ -1120,6 +1214,7 @@ static constexpr std::array kNonSyncableQuestIds = std::to_array<uint32_t>({
     0x3AC44,   // MS13BleakFallsBarrowLeverScene
     // 0xFE014801,  // Unknown dynamic ID, kept as note, maybe lookup correct ID this game?
     0xF2593, // Skill experience quest
+    CityHouseBinding::Quest, // exact paid house QF result, never generic location-dependent stage 10
     0x750BA, // DialogueFollower: personal native alias, never remotely hire/dismiss
     0x47AE6  // DGIntimidateQuest: native nonlethal encounter on its actual participant
 });

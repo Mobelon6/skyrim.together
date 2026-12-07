@@ -11,6 +11,12 @@
 #include <Games/PapyrusFunctions.h>
 #include <Forms/TESQuest.h>
 #include <Services/QuestRewardClient.h>
+#include <Services/NativeHomePurchase.h>
+#include <CityHouseBinding.h>
+#include <Games/Memory.h>
+#include <Forms/TESBoundObject.h>
+#include <Forms/TESFaction.h>
+#include <Games/TES.h>
 #include <atomic>
 #include <cstring>
 
@@ -27,11 +33,17 @@ TCompareVariables* RealCompareVariables = nullptr;
 namespace
 {
 thread_local NativeRewardContext s_rewardContext{};
+thread_local uint32_t s_cityCharge{};
 #ifdef TP_SKYRIM_1_6_1170
 TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFunctionBase,
                  void*, void*, BSScript::IVirtualMachine*, bool);
 TRewardNativeCall* s_nativeCall{};
-std::atomic<const void*> s_addItemNative{};
+std::atomic<const void*> s_addItemNative{},s_removeItemNative{},s_cityFactionOwner{};
+std::atomic_bool s_cityFactionOwnerLong{};
+// Accepted QF dispatches may finish after disconnection. Never revoke the
+// exact gold waiver merely because a timeout or party change occurred.
+std::atomic<uint64_t> s_homeWorld{};
+std::atomic<uint32_t> s_homeWaivers{};
 // The donor's read-only native SE 1.6.1170 stack layout.
 struct RewardFrame
 {
@@ -50,15 +62,99 @@ static_assert(sizeof(RewardFrame)==0x40);
 struct RewardStack {uint8_t Pad[0x60]; RewardFrame* Top;};
 static_assert(offsetof(RewardStack,Top)==0x60);
 
+constexpr auto kQuestType=static_cast<uint32_t>(FormType::QuestItem);
+constexpr uint32_t kCellType=60;
+TESQuest* HouseQuest()
+{return Cast<TESQuest>(TESForm::GetById(CityHouseBinding::Quest));}
+bool ExactHandle(BSScript::IObjectHandlePolicy* policy,uint32_t type,uint64_t handle,const void* expected)
+{
+    return policy&&expected&&handle&&policy->HandleIsType(type,handle)&&
+        policy->IsHandleObjectAvailable(handle)&&policy->GetObjectForHandle(type,handle)==expected;
+}
+bool FrameIsHouseQuest(const RewardFrame* frame,BSScript::IObjectHandlePolicy* policy)
+{
+    auto* self=frame?frame->Self.GetObject():nullptr;
+    return frame&&frame->Function&&self&&ExactHandle(policy,kQuestType,self->GetHandle(),HouseQuest());
+}
+uint32_t CityCharge(void* stackArgument)
+{
+    if (!stackArgument||!World::Exists()||World::Get().IsLoadingSave()) return 0;
+    auto* stack=*static_cast<RewardStack**>(stackArgument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    auto* game=GameVM::Get();
+    auto* policy=game&&game->virtualMachine&&!game->inactive?game->virtualMachine->GetObjectHandlePolicy():nullptr;
+    auto* self=frame?frame->Self.GetObject():nullptr;
+    if (!frame||!frame->Parent||!caller||caller->Parent!=frame->Parent||
+        !self||!ExactHandle(policy,static_cast<uint32_t>(Actor::Type),self->GetHandle(),PlayerCharacter::Get())||
+        !FrameIsHouseQuest(caller,policy)||caller->Size<4) return 0;
+    const auto* script=caller->Function->GetObjectTypeName().AsAscii();
+    const auto* method=caller->Function->GetName().AsAscii();
+    if (!script||!method||_stricmp(script,CityHouseBinding::Script)||
+        _stricmp(method,"PurchaseHouse")||caller->Function->GetParamCount()!=4) return 0;
+    auto* args=reinterpret_cast<BSScript::StackFrame*>(caller);
+    auto* arg=args->GetStackFrameVariable(0,args->GetPageForFrame());
+    auto* object=arg?arg->GetObject():nullptr;
+    const auto handle=object?object->GetHandle():0;
+    if (!handle||!policy->HandleIsType(kCellType,handle)||!policy->IsHandleObjectAvailable(handle)) return 0;
+    auto* cell=static_cast<const TESForm*>(policy->GetObjectForHandle(kCellType,handle));
+    const auto* house=cell?CityHouseBinding::Find(cell->formID):nullptr;
+    auto* fragment=caller->Previous;
+    if (!house||static_cast<uint32_t>(cell->formType)!=kCellType||
+        !fragment||fragment->Parent!=frame->Parent||!FrameIsHouseQuest(fragment,policy)) return 0;
+    const auto* f=fragment->Function->GetObjectTypeName().AsAscii();
+    const auto* m=fragment->Function->GetName().AsAscii();
+    return f&&m&&!_stricmp(f,CityHouseBinding::Fragments)&&!_stricmp(m,house->Fragment)?house->Cell:0;
+}
+// CommonLibSSE-NG Object::DecRef AE 104253, Object::Dtor AE 104246.
+// The existing donor's native FindBoundObject returns an owning pointer.
+struct HomeBoundScript
+{
+    BSScript::Object* Value{};
+    ~HomeBoundScript()
+    {
+        if (!Value) return;
+        TP_THIS_FUNCTION(TDecRef,uint32_t,BSScript::Object);
+        POINTER_SKYRIMSE(TDecRef,dec,104253);
+        if (!TiltedPhoques::ThisCall(dec,Value))
+        {
+            TP_THIS_FUNCTION(TObjectDtor,void,BSScript::Object);
+            POINTER_SKYRIMSE(TObjectDtor,dtor,104246);
+            TiltedPhoques::ThisCall(dtor,Value);
+            Memory::Free(Value);
+        }
+    }
+};
+struct EmptyHomeArguments final:BSScript::IFunctionArguments
+{
+    static void operator delete(void* p) noexcept {Memory::Free(p);}
+    bool Prepare(Statement& out) const noexcept override
+    {
+        static_assert(offsetof(Statement,vars)==8&&offsetof(Statement,size)==0x18);
+        out.SetSize(0);
+        return out.size==0;
+    }
+};
+uint64_t HouseHandle(BSScript::IVirtualMachine* vm,TESQuest* quest)
+{
+    auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
+    const auto handle=policy&&quest?policy->GetHandleForObject(kQuestType,quest):0;
+    return ExactHandle(policy,kQuestType,handle,quest)?handle:0;
+}
+
 BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunctionBase,
     void* stackArgument,void* logger,BSScript::IVirtualMachine* vm,bool flag)
 {
     struct Restore
     {
         NativeRewardContext Previous;
-        ~Restore(){s_rewardContext=Previous;}
-    } restore{s_rewardContext};
+        uint32_t City;
+        ~Restore(){s_rewardContext=Previous;s_cityCharge=City;}
+    } restore{s_rewardContext,s_cityCharge};
     s_rewardContext={};
+    s_cityCharge=0;
+    if (apThis==s_removeItemNative.load(std::memory_order_acquire))
+        s_cityCharge=CityCharge(stackArgument);
     if (apThis==s_addItemNative.load(std::memory_order_acquire)&&stackArgument)
     {
         auto* stack=*static_cast<RewardStack**>(stackArgument);
@@ -89,6 +185,93 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 }
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
+uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+NativeHomePurchase::State NativeHomePurchase::Read(uint32_t cellId) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    using S=State;
+    const auto* house=CityHouseBinding::Find(cellId);
+    auto* quest=HouseQuest();
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* cell=TESForm::GetById(cellId);
+    auto* player=PlayerCharacter::Get();
+    auto* key=house?Cast<TESBoundObject>(TESForm::GetById(house->Key)):nullptr;
+    const auto* address=s_cityFactionOwner.load(std::memory_order_acquire);
+    if (!house||!quest||quest->IsStopped()||!vm||!cell||
+        static_cast<uint32_t>(cell->formType)!=kCellType||!player||!key||
+        !s_nativeCall||!s_removeItemNative.load(std::memory_order_acquire)||!address)
+        return S::Unknown;
+    const auto handle=HouseHandle(vm,quest);
+    HomeBoundScript object;
+    if (!handle||!vm->FindBoundObject(handle,CityHouseBinding::Script,object.Value)||
+        !object.Value||object.Value->GetHandle()!=handle) return S::Unknown;
+    BSScript::Variable value;
+    if (!vm->GetPropertyValue(object.Value,house->Variable,value)||
+        value.type!=BSScript::Variable::kInteger||value.data.i<0) return S::Unknown;
+    const auto* owner=s_cityFactionOwnerLong.load(std::memory_order_acquire)?
+        reinterpret_cast<TESFaction*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,const TESForm*)>(const_cast<void*>(address))(vm,0,cell):
+        reinterpret_cast<TESFaction*(__fastcall*)(const TESForm*)>(const_cast<void*>(address))(cell);
+    const bool faction=owner&&owner->formID==CityHouseBinding::PlayerFaction;
+    if (value.data.i>0&&faction&&player->GetItemCountInInventory(key)>0) return S::Owned;
+    if (!value.data.i&&!faction&&player->GetItemCountInInventory(key)==0) return S::Unowned;
+#endif
+    return State::Unknown; // partial/unknown native state is never blindly replayed
+}
+bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!World::Exists()||World::Get().IsLoadingSave()||Read(cellId)!=State::Unowned) return false;
+    auto* quest=HouseQuest();
+    const auto* house=CityHouseBinding::Find(cellId);
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto handle=HouseHandle(vm,quest);
+    HomeBoundScript object;
+    if (!house||!handle||!vm->FindBoundObject(handle,CityHouseBinding::Fragments,object.Value)||
+        !object.Value||object.Value->GetHandle()!=handle) return false;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (!runner.AllowsWorldTicket(ticket)) return false;
+    if (s_homeWorld.load(std::memory_order_acquire)!=ticket)
+    {
+        s_homeWaivers.store(0,std::memory_order_release);
+        s_homeWorld.store(ticket,std::memory_order_release);
+    }
+    const auto bit=CityHouseBinding::Bit(cellId);
+    if (!bit||(s_homeWaivers.load(std::memory_order_acquire)&bit)) return false;
+    auto* storage=Memory::Allocate(sizeof(EmptyHomeArguments));
+    if (!storage) return false;
+    auto* args=::new(storage) EmptyHomeArguments;
+    BSFixedString scope(CityHouseBinding::Fragments),method(house->Fragment);
+    void* callback=nullptr;
+    // Install the exact waiver before the VM can execute the QF. On an
+    // accepted call it survives a disconnect or readback timeout.
+    s_homeWaivers.fetch_or(bit,std::memory_order_acq_rel);
+    if (vm->DispatchMethodCall2(handle,scope,method,args,callback)) return true;
+    s_homeWaivers.fetch_and(~bit,std::memory_order_acq_rel);
+#endif
+    return false;
+}
+bool NativeHomePurchase::Waive(uint32_t cellId) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    const auto bit=CityHouseBinding::Bit(cellId);
+    return bit&&s_cityCharge==cellId&&World::Exists()&&!World::Get().IsLoadingSave()&&
+        World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire))&&
+        (s_homeWaivers.load(std::memory_order_acquire)&bit);
+#else
+    return false;
+#endif
+}
+void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (World::Exists()&&World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire)))
+        s_homeWaivers.fetch_and(~CityHouseBinding::Bit(cellId),std::memory_order_acq_rel);
+#endif
+}
+
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
 #ifdef TP_SKYRIM_1_6_1170
@@ -96,6 +279,17 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
         !_stricmp(apFunction->functionName.AsAscii(),"AddItem"))
         s_addItemNative.store(apFunction,std::memory_order_release);
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
+        !_stricmp(apFunction->functionName.AsAscii(),"RemoveItem"))
+        s_removeItemNative.store(apFunction,std::memory_order_release);
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"Cell")&&
+        !_stricmp(apFunction->functionName.AsAscii(),"GetFactionOwner")&&apFunction->usesLongSignature<=1)
+    {
+        s_cityFactionOwnerLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+        s_cityFactionOwner.store(apFunction->functionAddress,std::memory_order_release);
+    }
 #endif
     auto& runner = World::Get().GetRunner();
 

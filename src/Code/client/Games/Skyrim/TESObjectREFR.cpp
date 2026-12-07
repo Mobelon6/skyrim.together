@@ -4,6 +4,8 @@
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/NativeHomePurchase.h>
+#include <CityHouseBinding.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
@@ -1159,6 +1161,38 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     {
         if (apResult) apResult->handle.iBits=0;
         return apResult;
+    }
+    // A native, exact HousePurchase QF payment is the only debit affected.
+    const auto city=apThis==PlayerCharacter::Get()&&apItem&&apItem->formID==CityHouseBinding::Gold&&
+        aCount>0&&!apMoveToRef&&!apExtraList&&aReason==ITEM_REMOVE_REASON::kRemove?
+        NativeHomePurchase::ChargeContext():0;
+    if (city&&NativeHomePurchase::Waive(city))
+    {
+        if (apResult) apResult->handle.iBits=0;
+        return apResult;
+    }
+    if (city&&World::Exists()&&World::Get().GetTransport().IsOnline()&&
+        !World::Get().IsLoadingSave()&&!ScopedInventoryOverride::IsOverriden())
+    {
+        const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(apItem));
+        BSPointerHandle<TESObjectREFR>* result{};
+        {
+            ScopedEquipOverride equip;
+            ScopedInventoryOverride inventory;
+            result=TiltedPhoques::ThisCall(RealRemoveInventoryItem,apThis,apResult,apItem,aCount,aReason,apExtraList,apMoveToRef,apDropLoc,apRotate);
+        }
+        const auto actual=before-static_cast<int64_t>(apThis->GetItemCountInInventory(apItem));
+        if (actual>0&&actual<=aCount)
+        {
+            Inventory::Entry entry{};
+            if (World::Get().GetModSystem().GetServerModId(apItem->formID,entry.BaseId))
+            {
+                entry.Count=-static_cast<int32_t>(actual);
+                QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID,std::move(entry)),nullptr);
+            }
+            if (actual==aCount) NativeHomePurchase::ObservedDebit(city);
+        }
+        return result;
     }
     if (apItem) QuestRewardInventoryTouched(apThis,apItem->formID);
     ContainerCountObservation observed(apThis,apItem,apExtraList);
