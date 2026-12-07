@@ -1,3 +1,4 @@
+#include <Structs/ObjectData.h>
 #include <cmath>
 #include <Game/Player.h>
 #include <Components.h>
@@ -118,8 +119,13 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
 
     auto& characterComponent = characterView.get<CharacterComponent>(*it);
     if (characterComponent.IsDead()!=message.IsDead)
+    {
         if (auto* animation=m_world.try_get<AnimationComponent>(static_cast<entt::entity>(message.Id)))
             animation->ActionsReplayCache.Clear();
+        if (auto* inventory=m_world.try_get<InventoryComponent>(static_cast<entt::entity>(message.Id));
+            inventory && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon())
+            inventory->CorpseInventoryBasis=ObjectData::LiveInventory;
+    }
     characterComponent.SetDead(message.IsDead);
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 

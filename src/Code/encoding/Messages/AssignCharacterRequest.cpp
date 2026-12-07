@@ -22,6 +22,7 @@ void AssignCharacterRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
     LeveledNpcPickId.Serialize(aWriter);
     Serialization::WriteVarInt(aWriter,ResetLeveledGeneration);
     Serialization::WriteBool(aWriter,HasNativeInventory);
+    Serialization::WriteBool(aWriter,HasSavedCorpseInventory);
 }
 
 void AssignCharacterRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -60,4 +61,5 @@ void AssignCharacterRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     const auto generation=Serialization::ReadVarInt(aReader);
     ResetLeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
     HasNativeInventory=Serialization::ReadBool(aReader);
+    HasSavedCorpseInventory=Serialization::ReadBool(aReader);
 }

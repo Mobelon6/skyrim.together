@@ -240,7 +240,7 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeV
 // removal ExtraDataList or clear/rebuild the whole container.
 struct NativeRemoval {ExtraDataList* Extra{};int32_t Count{};};
 std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject* base,
-                                              const Inventory::Entry& wanted) noexcept
+                                              const Inventory::Entry& wanted,bool corpse=false) noexcept
 {
     auto* changes=ref->GetContainerChanges();
     if (!changes || !changes->entries || !base || wanted.Count<=0) return {};
@@ -263,6 +263,8 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
                     case ExtraDataType::Count: case ExtraDataType::Health:
                     case ExtraDataType::Charge: case ExtraDataType::Enchantment:
                     case ExtraDataType::Poison: case ExtraDataType::Soul: break;
+                    case ExtraDataType::Worn: case ExtraDataType::WornLeft:
+                        if (!corpse) supported=false;break;
                     default: supported=false;break;
                 }
                 if (!supported) break;
@@ -273,6 +275,7 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
             actual.BaseId=wanted.BaseId;
             actual.Count=1;
             TESObjectREFR::GetItemFromExtraData(actual,extra);
+            if (corpse) actual.ExtraWorn=actual.ExtraWornLeft=false;
             if (!actual.IsQuestItem && actual.Count>0 && actual.CanBeMerged(wanted))
                 return NativeRemoval{extra,std::min(wanted.Count,actual.Count)};
         }
@@ -282,20 +285,23 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
     if (!hasLists && !wanted.ContainsExtraData()) return NativeRemoval{nullptr,wanted.Count};
     return {};
 }
-int64_t MatchingCount(const Inventory& inventory,const Inventory::Entry& item) noexcept
+int64_t MatchingCount(const Inventory& inventory,const Inventory::Entry& item,bool corpse=false) noexcept
 {
     int64_t total=0;
-    for (const auto& entry:inventory.Entries)
+    for (auto entry:inventory.Entries)
+    {
+        if (corpse) entry.ExtraWorn=entry.ExtraWornLeft=false;
         if (entry.Count>0 && entry.CanBeMerged(item)) total+=entry.Count;
+    }
     return total;
 }
-bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired) noexcept
+bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired,bool corpse=false) noexcept
 {
     auto& mods=world.GetModSystem();
     const auto supported=[&](const Inventory::Entry& entry)
     {
         if (entry.IsQuestItem) return true; // preserve local native originals
-        if (!entry.BaseId || entry.Count<=0 || entry.IsWorn() ||
+        if (!entry.BaseId || entry.Count<=0 || (!corpse && entry.IsWorn()) ||
             !std::isfinite(entry.ExtraCharge) || entry.ExtraCharge<0 ||
             !std::isfinite(entry.ExtraHealth) || entry.ExtraHealth<0 ||
             !Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId)))) return false;
@@ -314,6 +320,7 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
         !std::all_of(desired.Entries.begin(),desired.Entries.end(),supported)) return false;
     auto before=current;
     auto after=desired;
+    if (corpse) {NormalizeCorpseItems(before);NormalizeCorpseItems(after);}
     before.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     after.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     MatchSharedStacks(before,after);
@@ -324,7 +331,7 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     // native inventory mutation.
     for (const auto& entry:before.Entries)
         if (entry.Count>0 && !FindNativeRemoval(ref,
-            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry)) return false;
+            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry,corpse)) return false;
 
     ScopedInventoryOverride inventory;
     for (auto entry:before.Entries)
@@ -335,13 +342,13 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
         // remainder or exits. Never retry a failed or ambiguous debit.
         while (entry.Count>0)
         {
-            const auto removal=FindNativeRemoval(ref,base,entry);
+            const auto removal=FindNativeRemoval(ref,base,entry,corpse);
             if (!removal || removal->Count<=0) return false;
-            const auto count=MatchingCount(ref->GetInventory(),entry);
+            const auto count=MatchingCount(ref->GetInventory(),entry,corpse);
             if (count<removal->Count) return false;
             ref->RemoveItem(base,removal->Count,ITEM_REMOVE_REASON::kRemove,removal->Extra,nullptr);
             ref->UpdateItemList(nullptr);
-            if (MatchingCount(ref->GetInventory(),entry)!=count-removal->Count) return false;
+            if (MatchingCount(ref->GetInventory(),entry,corpse)!=count-removal->Count) return false;
             entry.Count-=removal->Count;
         }
     }
@@ -349,6 +356,7 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
         if (entry.Count>0) ref->AddOrRemoveItem(entry);
     auto actual=ref->GetInventory();
     auto expected=desired;
+    if (corpse) {NormalizeCorpseItems(actual);NormalizeCorpseItems(expected);}
     actual.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     expected.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     MatchSharedStacks(actual,expected);
@@ -356,6 +364,16 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
 }
 }
 
+bool ObjectService::ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept
+{
+    if (!actor || actor==PlayerCharacter::Get() || actor->GetExtension()->IsPlayer() ||
+        actor->IsTemporary() || !actor->IsDead() || actor->IsDeleted() ||
+        actor->IsDisabled() || actor->IsStillLoading()) return false;
+    auto* cell=actor->GetParentCellEx();
+    auto* changes=actor->GetContainerChanges();
+    if (!cell || !cell->IsAttached() || !changes || !changes->entries) return false;
+    return ApplyNativeSharedInventory(m_world,actor,actor->GetInventory(),desired,true);
+}
 GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 {
     if (ref)

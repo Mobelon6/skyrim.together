@@ -99,6 +99,7 @@ private:
         GameId Pick{};
         uint32_t Generation{};
         std::optional<Inventory> CorpseInventory;
+        uint8_t InventoryBasis{};
     };
     mutable std::map<uint64_t,RetiredPlacedActor> m_retiredPlacedActors;
     struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };

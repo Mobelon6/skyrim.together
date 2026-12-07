@@ -58,7 +58,8 @@ void* TP_MAKE_THISCALL(HookNativeContainerLoad,ExtraContainerChanges::Data,BGSLo
     auto* result=TiltedPhoques::ThisCall(RealNativeContainerLoad,apThis,buffer);
     if (native && apThis->entries && apThis->parent &&
         buffer->form==apThis->parent && apThis->parent->baseForm &&
-        apThis->parent->baseForm->formType==FormType::Container)
+        (apThis->parent->baseForm->formType==FormType::Container ||
+         apThis->parent->formType==FormType::Character) && apThis->parent->formID!=0x14)
         SavedInventoryEvidence::Remember(apThis->parent->formID);
     return result;
 }

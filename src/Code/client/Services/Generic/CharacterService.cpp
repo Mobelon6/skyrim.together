@@ -1,3 +1,5 @@
+#include <Services/SavedInventoryEvidence.h>
+#include <Services/ObjectService.h>
 #include "Forms/TESObjectCELL.h"
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
@@ -670,7 +672,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             // older locally saved copy. Never resurrect/kill/reset here.
             if (!SameInventory(currentInventory,acMessage.CurrentInventory))
             {
-                pActor->SetActorInventory(acMessage.CurrentInventory);
+                if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(pActor,acMessage.CurrentInventory))
+                    spdlog::warn("STM corpse {:X}: native inventory recovery remains unresolved",pActor->formID);
                 currentInventory=pActor->GetActorInventory();
             }
         }
@@ -727,7 +730,15 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             spawn.ActionsToReplay=acMessage.ActionsToReplay;
             m_world.emplace_or_replace<WaitingFor3D>(cEntity,spawn);
         }
-        else ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, actorData, true, false);
+        else
+        {
+            const bool corpseRecovery=acMessage.RestoredCorpseInventory;
+            if (corpseRecovery && corpseAtRequest && pActor->IsDead() && acMessage.IsDead &&
+                SameInventory(pActor->GetActorInventory(),*corpseAtRequest))
+                if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(pActor,acMessage.CurrentInventory))
+                    spdlog::warn("STM corpse {:X}: saved reconciliation remains unresolved",pActor->formID);
+            ReconcileActorData(cEntity,pActor,acMessage.OwnershipEpoch,actorData,!corpseRecovery,false);
+        }
 
         if (auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
             cell && !pActor->IsStillLoading())
@@ -929,6 +940,17 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             entity = *itor;
         else
             entity = m_world.create();
+        // Submit known saved corpse state before first remote projection.
+        if (acMessage.IsDead && pActor->IsDead() && !acMessage.IsPlayerSummon &&
+            SavedInventoryEvidence::Known(pActor->formID) && !m_seenLeveled.contains(pActor->formID) &&
+            NativeActorInventoryReady(pActor) &&
+            !m_world.any_of<RemoteComponent,LocalComponent,WaitingForAssignmentComponent>(*entity))
+        {
+            m_world.emplace_or_replace<FormIdComponent>(*entity,pActor->formID);
+            CacheSystem::Setup(m_world,*entity,pActor);
+            RequestServerAssignment(*entity);
+            if (m_world.all_of<WaitingForAssignmentComponent>(*entity)) return;
+        }
     }
 
     if (!pActor)
@@ -2188,6 +2210,9 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     message.IsDragon = pActor->IsDragon();
     message.IsMount = pActor->IsMount();
     message.IsPlayerSummon = pActor->GetCommandingActor() && pActor->GetCommandingActor()->formID == 0x14;
+    message.HasSavedCorpseInventory=!isPlayer && !isTemporary && !message.IsPlayerSummon &&
+        message.CurrentActorData.IsDead && message.HasNativeInventory && !message.ResetLeveledGeneration &&
+        SavedInventoryEvidence::Known(pActor->formID) && !m_seenLeveled.contains(pActor->formID);
 
     if (const TESNPC* pPick = pActor->GetLeveledPick())
     {

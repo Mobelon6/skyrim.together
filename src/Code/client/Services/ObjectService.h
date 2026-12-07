@@ -21,6 +21,7 @@ struct ScriptAnimationEvent;
 struct AssignObjectsResponse;
 struct AssignObjectsRequest;
 struct TESObjectREFR;
+struct Actor;
 struct NativeContainerObservedEvent;
 struct UpdateEvent;
 struct NotifyScriptAnimation;
@@ -37,6 +38,7 @@ public:
     void ResetWorldTracking() noexcept;
     GameId SharedContainerId(TESObjectREFR* ref) noexcept;
     void OnSharedInventoryDelta(const NotifyInventoryChanges&) noexcept;
+    bool ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
 
 private:

@@ -10,4 +10,5 @@ struct InventoryComponent
 {
     Inventory Content{};
     bool NativeInventoryKnown{};
+    uint8_t CorpseInventoryBasis{}; // ObjectData generated/saved/live
 };

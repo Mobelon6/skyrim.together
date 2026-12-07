@@ -202,7 +202,26 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         if (!appliedItem.Count) return;
         container->InventoryBasis=ObjectData::LiveInventory;
     }
-    else inventoryComponent.Content.AddOrRemoveEntry(message.Item);
+    else
+    {
+        if (character && !character->IsPlayer() && character->IsDead() && !character->IsPlayerSummon() &&
+            inventoryComponent.NativeInventoryKnown && message.Item.Count)
+        {
+            NormalizeCorpseItems(inventoryComponent.Content);
+            appliedItem.ExtraWorn=appliedItem.ExtraWornLeft=false;
+            appliedItem.Count=ApplySharedContainerDelta(inventoryComponent.Content,appliedItem);
+            if (!appliedItem.Count) return;
+            inventoryComponent.CorpseInventoryBasis=ObjectData::LiveInventory;
+            NotifyInventorySnapshot snapshot{};
+            snapshot.ServerId=World::ToInteger(entity);
+            snapshot.OwnershipEpoch=message.OwnershipEpoch;
+            snapshot.CurrentInventory=inventoryComponent.Content;
+            snapshot.CorpseRecovery=true;
+            GameServer::Get()->SendToPlayersInRange(snapshot,entity,acMessage.GetSender());
+            return;
+        }
+        inventoryComponent.Content.AddOrRemoveEntry(message.Item);
+    }
     // Merchant stock can live in a hidden cell outside either player's
     // grid. Send canonical stock once, never both an ECS delta and snapshot.
     if (sharedContainer && container->VendorInventory)
@@ -260,6 +279,10 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
     if (const auto* character=m_world.try_get<CharacterComponent>(*it);
         character && !character->IsPlayer() && character->IsDead() &&
         inventory.NativeInventoryKnown && !message.HasNativeInventory) return;
+    if (const auto* character=m_world.try_get<CharacterComponent>(*it);
+        character && !character->IsPlayer() && character->IsDead() && !character->IsPlayerSummon() &&
+        message.HasNativeInventory && inventory.Content!=message.CurrentInventory)
+        inventory.CorpseInventoryBasis=ObjectData::LiveInventory;
     inventory.Content = message.CurrentInventory;
     inventory.NativeInventoryKnown=message.HasNativeInventory;
 

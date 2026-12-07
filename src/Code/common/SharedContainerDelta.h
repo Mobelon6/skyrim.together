@@ -76,3 +76,21 @@ inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) no
         if (entry.Count>0) ApplySharedContainerDelta(current,entry);
     return true;
 }
+
+
+// Worn markers are not a second loot instance. Do not copy equipment state
+// from a different saved corpse or change any other item property.
+inline void NormalizeCorpseItems(Inventory& inventory) noexcept
+{
+    for (auto& entry:inventory.Entries) entry.ExtraWorn=entry.ExtraWornLeft=false;
+}
+inline bool MergeSavedCorpseInventory(Inventory& current,const Inventory& incoming) noexcept
+{
+    auto merged=current;
+    auto candidate=incoming;
+    NormalizeCorpseItems(merged);
+    NormalizeCorpseItems(candidate);
+    if (!MergeSavedInventory(merged,candidate)) return false;
+    current=std::move(merged);
+    return true;
+}

@@ -360,6 +360,18 @@ void InventoryService::ApplyEquipmentChange(Actor* apActor, const NotifyEquipmen
 
 void InventoryService::OnNotifyInventorySnapshot(const NotifyInventorySnapshot& acMessage) noexcept
 {
+    if (acMessage.CorpseRecovery)
+    {
+        if (m_world.IsLoadingSave() || !m_transport.IsOnline()) return;
+        auto entity=OwnershipSystem::AcceptRemoteUpdate(m_world,acMessage.ServerId,acMessage.OwnershipEpoch);
+        if (!entity) entity=OwnershipSystem::AcceptOwnerUpdate(m_world,acMessage.ServerId,acMessage.OwnershipEpoch);
+        if (!entity) return;
+        const auto* form=m_world.try_get<FormIdComponent>(*entity);
+        auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+        if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(actor,acMessage.CurrentInventory))
+            spdlog::warn("STM corpse {:X}: native snapshot remains unresolved",acMessage.ServerId);
+        return;
+    }
     const auto entity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.ServerId, acMessage.OwnershipEpoch);
     if (!entity)
     {

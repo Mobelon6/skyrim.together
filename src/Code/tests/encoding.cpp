@@ -1,3 +1,4 @@
+#include <Messages/NotifyInventorySnapshot.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
@@ -1279,4 +1280,37 @@ TEST_CASE("STM saved provenance and known empty inventory are independent","[enc
     REQUIRE(received.Objects[0].HasInventory);
     REQUIRE(received.Objects[0].InventoryBasis==ObjectData::SavedInventory);
     REQUIRE_FALSE(received.Objects[1].HasInventory);
+}
+
+
+TEST_CASE("STM saved corpse fallback matches physical loot independent of worn flags","[stm.world]")
+{
+    Inventory a{},b{};
+    Inventory::Entry item{};item.BaseId=GameId(1,0x1234);item.Count=2;item.ExtraWorn=true;
+    a.Entries.push_back(item);
+    item.ExtraWorn=false;item.Count=1;b.Entries.push_back(item);
+    item.ExtraHealth=1.5f;b.Entries.push_back(item);
+    REQUIRE(MergeSavedCorpseInventory(a,b));
+    REQUIRE(a.Entries.size()==2);
+    REQUIRE(a.Entries[0].Count==2);
+    REQUIRE_FALSE(a.Entries[0].ExtraWorn);
+    REQUIRE(a.Entries[1].ExtraHealth==1.5f);
+    const auto prior=a;
+    REQUIRE(MergeSavedCorpseInventory(a,b));
+    REQUIRE(a==prior);
+}
+TEST_CASE("STM saved corpse evidence and recovery notification roundtrip","[encoding.stm.world]")
+{
+    AssignCharacterRequest sent{},received{};
+    sent.ReferenceId=GameId(1,0x1234);sent.HasNativeInventory=true;
+    sent.HasSavedCorpseInventory=true;sent.CurrentActorData.IsDead=true;
+    Buffer b(4096);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);
+    REQUIRE(received.HasSavedCorpseInventory);
+    NotifyInventorySnapshot recovery{},read{};
+    recovery.ServerId=1;recovery.OwnershipEpoch=2;recovery.CorpseRecovery=true;
+    Buffer b2(1024);Buffer::Writer w2(&b2);recovery.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);read.DeserializeRaw(r2);
+    REQUIRE(read==recovery);
 }
