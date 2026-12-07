@@ -188,7 +188,8 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             record.Id = message.Id;
             record.Stage = message.Stage;
 
-            notify.Status = NotifyQuestUpdate::StageUpdate;
+            notify.Status = message.Status==RequestQuestUpdate::Started?
+                NotifyQuestUpdate::Started:NotifyQuestUpdate::StageUpdate;
         }
     }
     else if (message.Status == RequestQuestUpdate::Stopped)

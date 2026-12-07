@@ -123,6 +123,7 @@ private:
     void ProcessLeveledConforms() noexcept;
     void FinishLeveledConform(uint32_t formId, bool failed) const noexcept;
     void RememberLeveledGeneration(uint32_t formId,uint32_t generation) const noexcept;
+    bool KeepLocalQuestActor(Actor*,uint32_t serverId,bool remoteDead) const noexcept;
 
     void RunLocalUpdates() const noexcept;
     void RunNativeBrawlUpdates() noexcept;
@@ -147,6 +148,9 @@ private:
     mutable std::map<uint32_t, PendingCellSpawn> m_pendingCellSpawns;
     mutable std::map<uint32_t, PendingGrant> m_pendingOwnershipGrants;
     mutable std::map<uint32_t,uint64_t> m_replicaRequests;
+    // Only actually observed incompatible initial life states of quest actors.
+    // Local placed form -> current rejected server id (0 after removal).
+    mutable std::map<uint32_t,uint32_t> m_localQuestActors;
     float m_cachedExperience = 0.f;
     uint32_t m_brawlClaimId{},m_brawlClaimEpoch{};
     uint32_t m_nativeFollower{},m_followerClaimId{},m_followerClaimEpoch{};

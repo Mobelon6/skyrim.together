@@ -121,12 +121,10 @@ void PartyService::OnPartyInfo(const NotifyPartyInfo& acPartyInfo) noexcept
         m_leaderPlayerId = acPartyInfo.LeaderPlayerId;
         m_partyMembers = acPartyInfo.PlayerIds;
 
-        // TODO: this can be done a bit prettier
-        if (m_isLeader)
-        {
-            TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-            pWorldEncountersEnabled->f = 1.f;
-        }
+        // STR already uses the vanilla WE global to select the simulator.
+        // Transfer leadership in both directions, including the former leader.
+        if (auto* enabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+            enabled->f=m_isLeader?1.f:0.f;
 
         auto pArguments = CefListValue::Create();
 

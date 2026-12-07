@@ -671,7 +671,11 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
     PumpRewards(m_world);
+    const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
+    const auto oldTicket=s_stageWorldTicket;
     if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
+    if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
+        m_heldStages.clear();
     FlushNativeStages(m_world);
     if (m_heldStages.empty())
         return;
@@ -1207,6 +1211,11 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
     if (ReceiveReward(m_world,aUpdate)) return;
+    const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
+    const auto oldTicket=s_stageWorldTicket;
+    if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
+    if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
+        m_heldStages.clear();
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
     TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(formId));

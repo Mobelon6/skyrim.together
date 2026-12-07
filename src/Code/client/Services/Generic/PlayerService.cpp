@@ -72,8 +72,8 @@ void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
     TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
     pKillMove->f = 0.f;
 
-    TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-    pWorldEncountersEnabled->f = 0.f;
+    if (auto* enabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+        enabled->f=0.f;
 }
 
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
@@ -196,22 +196,14 @@ void PlayerService::OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const no
 
 void PlayerService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
 {
-    // TODO: this can be done a bit prettier
-    if (acEvent.IsLeader)
-    {
-        TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-        pWorldEncountersEnabled->f = 1.f;
-    }
+    if (auto* enabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
+        enabled->f=acEvent.IsLeader?1.f:0.f;
 }
 
-void PlayerService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
+void PlayerService::OnPartyLeftEvent(const PartyLeftEvent&) noexcept
 {
-    // TODO: this can be done a bit prettier
     if (World::Get().GetTransport().IsConnected())
-    {
-        TESGlobal* pWorldEncountersEnabled = Cast<TESGlobal>(TESForm::GetById(0xB8EC1));
-        pWorldEncountersEnabled->f = 0.f;
-    }
+        if (auto* enabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1))) enabled->f=0.f;
 }
 
 void PlayerService::RunRespawnUpdates() noexcept

@@ -1,5 +1,6 @@
 #include <Services/ObjectService.h>
 #include <Services/QuestOriginal.h>
+#include <Games/ActorExtension.h>
 #include <ExtraData/ExtraDataList.h>
 #include <Games/Overrides.h>
 #include <climits>
@@ -38,8 +39,8 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     m_cellChangeConnection = aDispatcher.sink<CellChangeEvent>().connect<&ObjectService::OnCellChange>(this);
     m_onActivateConnection = aDispatcher.sink<ActivateEvent>().connect<&ObjectService::OnActivate>(this);
     m_activateConnection = aDispatcher.sink<NotifyActivate>().connect<&ObjectService::OnActivateNotify>(this);
-    m_lockChangeConnection = aDispatcher.sink<LockChangeEvent>().connect<&ObjectService::OnLockChange>(this);
-    m_lockChangeNotifyConnection = aDispatcher.sink<NotifyLockChange>().connect<&ObjectService::OnLockChangeNotify>(this);
+    // Locks belong to the native local geometry, not the shared inventory.
+    // Common quest fragments change their respective locks natively.
     m_assignObjectConnection = aDispatcher.sink<AssignObjectsResponse>().connect<&ObjectService::OnAssignObjectsResponse>(this);
     m_scriptAnimationConnection = aDispatcher.sink<ScriptAnimationEvent>().connect<&ObjectService::OnScriptAnimationEvent>(this);
     m_scriptAnimationNotifyConnection = aDispatcher.sink<NotifyScriptAnimation>().connect<&ObjectService::OnNotifyScriptAnimation>(this);
@@ -149,8 +150,9 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
         }
     }
 
-    Vector<FormType> formTypes = {FormType::Container, FormType::Door};
-    // Door seemed to be at the wrong form id (29, now 32), verify this.
+    // A door has no common inventory; do not make its local passage
+    // state part of the shared container assignment.
+    Vector<FormType> formTypes = {FormType::Container};
     Vector<TESObjectREFR*> objects = pCell->GetRefsByFormTypes(formTypes);
 
     AssignObjectsRequest request{};
@@ -174,12 +176,6 @@ void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
         {
             spdlog::error("Server form id not found for object with form id {:X}", pObject->formID);
             continue;
-        }
-
-        if (Lock* pLock = pObject->GetLock())
-        {
-            objectData.CurrentLockData.IsLocked = pLock->IsLocked();
-            objectData.CurrentLockData.LockLevel = pLock->lockLevel;
         }
 
         if (pObject->baseForm->formType == FormType::Container)
@@ -208,22 +204,8 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
         if (objectData.IsSenderFirst)
             continue;
 
-        if (objectData.CurrentLockData != LockData{})
-        {
-            Lock* pLock = pObject->GetLock();
-
-            if (!pLock)
-            {
-                pLock = pObject->CreateLock();
-                if (!pLock)
-                    continue;
-            }
-
-            pLock->lockLevel = objectData.CurrentLockData.LockLevel;
-            pLock->SetLock(objectData.CurrentLockData.IsLocked);
-            pObject->LockChange();
-        }
-
+        // A shared inventory snapshot is not permission to change
+        // the receiving player's native lock state.
         if (pObject->baseForm->formType == FormType::Container)
         {
             Inventory currentInventory = pObject->GetInventory();
@@ -256,12 +238,13 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
 
 void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 {
+    if (!acEvent.pObject||!acEvent.pObject->baseForm||!acEvent.pActivator) return;
     if (acEvent.ActivateFlag)
     {
         acEvent.pObject->Activate(acEvent.pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
     }
 
-    if (!m_transport.IsConnected())
+    if (!m_transport.IsConnected()||acEvent.pObject->baseForm->formType==FormType::Door)
         return;
 
     if (Lock* pLock = acEvent.pObject->GetLock())
@@ -327,7 +310,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         return;
     }
 
-    if (!pObject->baseForm) return;
+    if (!pObject->baseForm||pObject->baseForm->formType==FormType::Door) return;
     const bool protectedOriginal=!pObject->IsTemporary()&&pObject->GetExtraDataList()&&
         pObject->GetExtraDataList()->HasQuestObjectAlias();
     if (acMessage.QuestId)
@@ -355,95 +338,23 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
     }
     if (protectedOriginal) return; // no proof of a shared native pickup
 
-    if (pObject->baseForm->formType == FormType::Door)
-    {
-        auto remotePreActivationState = static_cast<TESObjectREFR::OpenState>(acMessage.PreActivationOpenState);
-        TESObjectREFR::OpenState localState = pObject->GetOpenState();
-
-        if (remotePreActivationState != localState)
-        {
-            // The doors are unsynced at this point. If we'll Activate the one on our side
-            // it'll just continue to be unsynced (open remotely, closed locally and vice versa)
-            return;
-        }
-    }
+    // The local locked container or passage must not be bypassed by an
+    // activation that was possible only in the other player's world.
+    if (auto* lock=pObject->GetLock(); lock&&lock->IsLocked()) return;
 
     // unsure if these flags are the best, but these are passed with the papyrus Activate fn
     // might be an idea to have the client send the flags through NotifyActivate
     pObject->Activate(pActor, 0, nullptr, 1, 0);
 }
 
-void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
+void ObjectService::OnLockChange(const LockChangeEvent&) noexcept
 {
-    if (!m_transport.IsConnected())
-        return;
-
-    LockChangeRequest request;
-
-    if (!m_world.GetModSystem().GetServerModId(acEvent.FormId, request.Id))
-    {
-        spdlog::error("Server form id for lock object not found, form id: {:X}", acEvent.FormId);
-        return;
-    }
-
-    const auto* const pObject = Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
-
-    TESObjectCELL* pCell = pObject->GetParentCellEx();
-    if (!pCell)
-    {
-        spdlog::error("Activated object has no parent cell: {:X}", pObject->formID);
-        return;
-    }
-
-    if (!m_world.GetModSystem().GetServerModId(pCell->formID, request.CellId))
-    {
-        spdlog::error("Server cell id for cell not found, cell form id: {:X}", pCell->formID);
-        return;
-    }
-
-    request.IsLocked = acEvent.IsLocked;
-    request.LockLevel = acEvent.LockLevel;
-
-    m_transport.Send(request);
+    // Physical locks are local. Native shared quest fragments run on each client.
 }
 
-void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexcept
+void ObjectService::OnLockChangeNotify(const NotifyLockChange&) noexcept
 {
-    const auto cObjectId = World::Get().GetModSystem().GetGameId(acMessage.Id);
-    if (cObjectId == 0)
-    {
-        spdlog::error("Failed to retrieve object id to (un)lock.");
-        return;
-    }
-
-    auto* pObject = Cast<TESObjectREFR>(TESForm::GetById(cObjectId));
-    if (!pObject)
-    {
-        spdlog::error("Failed to retrieve object to (un)lock.");
-        return;
-    }
-
-    auto* pLock = pObject->GetLock();
-
-    if(!acMessage.IsLocked)
-    {
-        if (!pLock || !pLock->IsLocked())
-            return;
-    }
-
-    if (!pLock && acMessage.IsLocked)
-    {
-        pLock = pObject->CreateLock();
-        if (!pLock)
-        {
-            spdlog::error("Failed to create lock for object form id {:X}", pObject->formID);
-            return;
-        }
-    }
-
-    pLock->lockLevel = acMessage.LockLevel;
-    pLock->SetLock(acMessage.IsLocked);
-    pObject->LockChange();
+    // No blanket network lock override, including locks on shared containers.
 }
 
 void ObjectService::OnScriptAnimationEvent(const ScriptAnimationEvent& acEvent) noexcept

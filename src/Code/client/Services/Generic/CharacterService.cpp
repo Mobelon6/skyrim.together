@@ -117,6 +117,38 @@ Actor* ResolveNativeBrawlOpponent() noexcept
     return nullptr;
 }
 
+// Initial remote life state is not proof of a shared kill. Protect only a
+// placed reference actually assigned to a required native quest alias.
+// Never infer that every actor of the same base, faction or race is needed.
+bool HasLocalQuestLifeConflict(Actor* actor,bool remoteDead) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* player=PlayerCharacter::Get();
+    if (!actor||!player||actor==player||actor->IsTemporary()||actor->IsDeleted()||
+        actor->IsDead()==remoteDead) return false;
+    for (const auto& entry:player->objectives)
+    {
+        auto* quest=entry.instance?entry.instance->quest:nullptr;
+        if (!quest||QuestService::IsNonSyncableQuest(quest)||(quest->flags&TESQuest::Failed)) continue;
+        // A live quest can still need this actor. A dead local actor in a
+        // completed quest must not be resurrected just to match an older ESS.
+        if (quest->IsStopped()&&(!(quest->flags&TESQuest::Completed)||!actor->IsDead())) continue;
+        if ((quest->flags&TESQuest::Completed)&&!actor->IsDead()) continue;
+        const auto& aliases=quest->aliases;
+        if (!aliases.data||aliases.length>aliases.capacity||aliases.length>128) continue;
+        for (auto* raw:aliases)
+        {
+            auto* alias=static_cast<NativeBrawlAlias*>(raw);
+            if (!alias||alias->Owner!=quest||(alias->Flags&2u)) continue;
+            const auto* type=alias->QType().AsAscii();
+            if (type&&std::string_view(type)=="Ref"&&quest->GetAliasedRef(alias->Id)==actor)
+                return true;
+        }
+    }
+#endif
+    return false;
+}
+
 // Only resolve cells the engine has already attached in the player's world.
 TESObjectCELL* ReplicaCell(World& world,const GameId& id,const GameId& space,const glm::vec3& position) noexcept
 {
@@ -193,6 +225,24 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
 void CharacterService::DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept
 {
     m_world.remove<FaceGenComponent, InterpolationComponent, RemoteAnimationComponent, RemoteComponent, CacheComponent, WaitingFor3D, PlayerComponent>(aEntity);
+}
+
+bool CharacterService::KeepLocalQuestActor(Actor* actor,uint32_t serverId,bool remoteDead) const noexcept
+{
+    if (!actor||actor->IsTemporary()||actor==PlayerCharacter::Get()) return false;
+    if (auto it=m_localQuestActors.find(actor->formID);it!=m_localQuestActors.end())
+    {
+        it->second=serverId;
+        return true;
+    }
+    if (!m_world.GetPartyService().IsInParty()||!HasLocalQuestLifeConflict(actor,remoteDead)) return false;
+    // No clone, no life-state mutation, no new authority on the server.
+    // This local reference simply never enters the remote actor pipeline.
+    m_localQuestActors.emplace(actor->formID,serverId);
+    actor->GetExtension()->SetRemote(false);
+    spdlog::info("STM quest actor {:X}: retaining incompatible initial native life state (local dead={}, remote dead={})",
+        actor->formID,actor->IsDead(),remoteDead);
+    return true;
 }
 
 void CharacterService::DeclineOwnership(const uint32_t aServerId, const uint32_t aOwnershipEpoch) const noexcept
@@ -423,6 +473,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
     m_replicaRequests.clear();
+    m_localQuestActors.clear();
     m_seenLeveled.clear();
     if (acDisconnectedEvent.WorldReplaced)
     {
@@ -507,6 +558,16 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
         spdlog::warn("Discarded assignment for actor {:X} because form {:X} is unavailable", acMessage.ServerId, formIdComponent->Id);
         m_world.destroy(cEntity);
+        return;
+    }
+
+    if (m_localQuestActors.count(pActor->formID)||
+        (!acMessage.Owner&&KeepLocalQuestActor(pActor,acMessage.ServerId,acMessage.IsDead)))
+    {
+        m_localQuestActors[pActor->formID]=acMessage.ServerId;
+        if (acMessage.Owner) DeclineOwnership(acMessage.ServerId,acMessage.OwnershipEpoch);
+        m_world.remove<EarlyAnimationBufferComponent,CacheComponent>(cEntity);
+        pActor->GetExtension()->SetRemote(false);
         return;
     }
 
@@ -626,6 +687,35 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     }
 
     if (const auto entity=Utils::FindEntityByServerId(acMessage.ServerId); entity && m_world.any_of<LocalComponent>(*entity)) return;
+    // Do not feed an excluded reference into movement, inventory, factions,
+    // health, leveled-conform or ownership reconciliation.
+    if (acMessage.FormId&&!acMessage.IsPlayer)
+    {
+        const auto form=m_world.GetModSystem().GetGameId(acMessage.FormId);
+        if (auto it=m_localQuestActors.find(form);it!=m_localQuestActors.end())
+        {
+            it->second=acMessage.ServerId;
+            m_pendingCellSpawns.erase(acMessage.ServerId);
+            m_replicaRequests.erase(acMessage.ServerId);
+            return;
+        }
+        // An existing replica has live authority evidence; only the initial
+        // admission of a placed reference is eligible for the exception.
+        if (!Utils::FindEntityByServerId(acMessage.ServerId))
+            if (auto* actor=ReadyPlacedReplica(m_world,acMessage.FormId);actor&&!actor->GetExtension()->IsRemote())
+            {
+                bool local=false;
+                auto locals=m_world.view<FormIdComponent,LocalComponent>();
+                for (auto entity:locals)
+                    if (locals.get<FormIdComponent>(entity).Id==form) {local=true;break;}
+                if (!local&&KeepLocalQuestActor(actor,acMessage.ServerId,acMessage.IsDead))
+                {
+                    m_pendingCellSpawns.erase(acMessage.ServerId);
+                    m_replicaRequests.erase(acMessage.ServerId);
+                    return;
+                }
+            }
+    }
     auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
     if (!spawnCell || (acMessage.FormId && !ReadyPlacedReplica(m_world,acMessage.FormId)))
     {
@@ -860,6 +950,8 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
 
         if (itor == std::end(view))
         {
+            if (std::any_of(m_localQuestActors.begin(),m_localQuestActors.end(),
+                [serverId](const auto& entry){return entry.second&&entry.second==serverId;})) continue;
             const auto entity=Utils::FindEntityByServerId(serverId);
             if (movement.OwnershipEpoch && (!entity || !m_world.any_of<LocalComponent>(*entity)) &&
                 !m_pendingCellSpawns.count(serverId) && !m_replicaRequests.count(serverId) &&
@@ -1240,6 +1332,10 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    // Server ids are transient. Preserve the local native exception, not
+    // an association to an actor the server has removed.
+    for (auto& [form,id]:m_localQuestActors)
+        if (id==acMessage.ServerId) id=0;
     m_pendingCellSpawns.erase(acMessage.ServerId);
     m_pendingOwnershipGrants.erase(acMessage.ServerId);
     m_replicaRequests.erase(acMessage.ServerId);
@@ -1798,6 +1894,7 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
         return;
 
     auto& formIdComponent = m_world.get<FormIdComponent>(aEntity);
+    if (m_localQuestActors.count(formIdComponent.Id)) return;
 
     Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
     if (!pActor)
@@ -1841,6 +1938,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     static uint32_t sCookieSeed = 0;
 
     const auto& formIdComponent = m_world.get<FormIdComponent>(aEntity);
+    if (m_localQuestActors.count(formIdComponent.Id)) return;
 
     auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
     if (!pActor)
@@ -2166,6 +2264,9 @@ void CharacterService::RememberLeveledGeneration(uint32_t formId,uint32_t genera
 void CharacterService::ObserveNativeReset(uint32_t formId) noexcept
 {
     if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    // An actual native reset permits a fresh admission on rediscovery;
+    // a cell detach or mere passage of time does not.
+    m_localQuestActors.erase(formId);
     const auto seen=m_seenLeveled.find(formId);
     if (seen==m_seenLeveled.end()) return; // absence is not evidence of a shared reset
     if (auto* actor=Cast<Actor>(TESForm::GetById(formId)))
