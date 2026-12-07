@@ -21,4 +21,6 @@ struct ServerSettings
     uint32_t TimeScale{20};
     uint32_t PeriodicSaveMinutes{};
     bool CanEditGameplay{};
+    bool PairQuickSaves{};
+    bool CanStartPairedQuick{}; // actual loopback connection, not party leader/admin
 };

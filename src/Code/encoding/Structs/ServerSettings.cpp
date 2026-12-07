@@ -5,7 +5,7 @@ using TiltedPhoques::Serialization;
 
 bool ServerSettings::operator==(const ServerSettings& acRhs) const noexcept
 {
-    return Difficulty == acRhs.Difficulty && GreetingsEnabled == acRhs.GreetingsEnabled && PvpEnabled == acRhs.PvpEnabled && SyncPlayerHomes == acRhs.SyncPlayerHomes && DeathSystemEnabled == acRhs.DeathSystemEnabled && SyncPlayerCalendar == acRhs.SyncPlayerCalendar && AutoPartyJoin == acRhs.AutoPartyJoin && ConsoleCommandsAllowed == acRhs.ConsoleCommandsAllowed && TimeScale == acRhs.TimeScale && PeriodicSaveMinutes == acRhs.PeriodicSaveMinutes && CanEditGameplay == acRhs.CanEditGameplay;
+    return Difficulty == acRhs.Difficulty && GreetingsEnabled == acRhs.GreetingsEnabled && PvpEnabled == acRhs.PvpEnabled && SyncPlayerHomes == acRhs.SyncPlayerHomes && DeathSystemEnabled == acRhs.DeathSystemEnabled && SyncPlayerCalendar == acRhs.SyncPlayerCalendar && AutoPartyJoin == acRhs.AutoPartyJoin && ConsoleCommandsAllowed == acRhs.ConsoleCommandsAllowed && TimeScale == acRhs.TimeScale && PeriodicSaveMinutes == acRhs.PeriodicSaveMinutes && CanEditGameplay == acRhs.CanEditGameplay && PairQuickSaves == acRhs.PairQuickSaves && CanStartPairedQuick == acRhs.CanStartPairedQuick;
 }
 
 bool ServerSettings::operator!=(const ServerSettings& acRhs) const noexcept
@@ -26,6 +26,8 @@ void ServerSettings::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noe
     Serialization::WriteVarInt(aWriter, TimeScale);
     Serialization::WriteVarInt(aWriter, PeriodicSaveMinutes);
     Serialization::WriteBool(aWriter, CanEditGameplay);
+    Serialization::WriteBool(aWriter, PairQuickSaves);
+    Serialization::WriteBool(aWriter, CanStartPairedQuick);
 }
 
 void ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -41,4 +43,6 @@ void ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcep
     TimeScale = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     PeriodicSaveMinutes = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     CanEditGameplay = Serialization::ReadBool(aReader);
+    PairQuickSaves = Serialization::ReadBool(aReader);
+    CanStartPairedQuick = Serialization::ReadBool(aReader);
 }

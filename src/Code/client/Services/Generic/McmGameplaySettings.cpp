@@ -55,7 +55,7 @@ void McmGameplaySettings::Publish(const ServerSettings& s) noexcept
     const uint32_t bits=1u|(uint32_t(s.CanEditGameplay)<<1)|((s.Difficulty&7u)<<2)|
         (uint32_t(s.GreetingsEnabled)<<5)|(uint32_t(s.PvpEnabled)<<6)|
         (uint32_t(s.SyncPlayerCalendar)<<7)|(uint32_t(s.AutoPartyJoin)<<8)|
-        (uint32_t(s.ConsoleCommandsAllowed)<<9)|((s.TimeScale&1023u)<<10)|((s.PeriodicSaveMinutes&127u)<<20);
+        (uint32_t(s.ConsoleCommandsAllowed)<<9)|((s.TimeScale&1023u)<<10)|((s.PeriodicSaveMinutes&127u)<<20)|(uint32_t(s.PairQuickSaves)<<27);
     snapshot.store(bits,std::memory_order_release);
     RefreshOpenMenu();
 }
@@ -81,6 +81,7 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
     case ConsoleCommands:return (bits>>9)&1u;
     case TimeScale:return (bits>>10)&1023u;
     case PeriodicSaveMinutes:return (bits>>20)&127u;
+    case PairQuickSaves:return (bits>>27)&1u;
     default:return 0;
     }
 }

@@ -172,6 +172,32 @@
         "defaultValue": 3,
         "formatString": "{0}"
       }
+    },
+    {
+      "id": "iQuickSlots:Saves",
+      "type": "slider",
+      "text": "Количество быстрых сохранений",
+      "help": "0 — штатное быстрое сохранение Skyrim; совместное быстрое сохранение на этом ПК недоступно. 1–20 — отдельный циклический пул. При отказе именованного сохранения выполняется исходная команда игры.",
+      "valueOptions": {
+        "sourceType": "ModSettingInt",
+        "min": 0,
+        "max": 20,
+        "step": 1,
+        "defaultValue": 5,
+        "formatString": "{0}"
+      }
+    },
+    {
+      "id": "STM_PairQuickSaves",
+      "type": "toggle",
+      "text": "Совместное быстрое сохранение хоста",
+      "help": "Хост, подключённый к серверу на своём ПК через loopback, сохраняет свою игру немедленно; если напарник готов, сохраняется и его игра. Лидерство и админ-права не определяют хоста.",
+      "groupCondition": 1,
+      "valueOptions": {
+        "sourceType": "PropertyValueInt",
+        "propertyName": "PairQuickSaves",
+        "defaultValue": 0
+      }
     }
   ]
 }

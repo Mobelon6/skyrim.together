@@ -494,6 +494,7 @@ void PartyService::SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept
 void PartyService::SendPairedSave(Party& party,PairedSave::Phase phase) noexcept
 {
     NotifyPairedSave message;message.Token=party.Save.Token;message.Phase=phase;
+    message.Quick=party.Save.Quick;message.Initiator=party.Save.Quick?party.Save.First:0;
     for(auto* player:party.Members)
         if(player&&(player->GetId()==party.Save.First||player->GetId()==party.Save.Second))player->Send(message);
 }
@@ -502,9 +503,35 @@ void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noe
 {
     auto* player=event.pPlayer;
     auto* party=player?GetPlayerParty(player):nullptr;
+    if(!player)return;
+    const auto& msg=event.Packet;
+    if(msg.Phase==PairedSave::QuickStart)
+    {
+        auto* server=GameServer::Get();
+        auto reject=[&]{
+            NotifyPairedSave reply;reply.Token=msg.Token;reply.Phase=PairedSave::Cancelled;
+            reply.Quick=true;reply.Initiator=player->GetId();player->Send(reply);
+        };
+        const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        if(!PairedSave::ValidQuickToken(msg.Token,m_lastSaveToken,wall)||!msg.Success||!party||party->Members.size()!=2||
+            !server->PairQuickSavesEnabled()||!server->IsLocalSaveHost(player->GetConnectionId())||
+            !player->GetCharacter())
+        {reject();return;}
+        auto* peer=party->Members[0]==player?party->Members[1]:party->Members[0];
+        if(!peer||peer==player||!peer->GetCharacter()||server->IsLocalSaveHost(peer->GetConnectionId())||
+            party->Save.Stage==PairedSave::Write)
+        {reject();return;}
+        if(party->Save.Token)SendPairedSave(*party,PairedSave::Cancelled);
+        // Host's native quicksave already exists. Never wait for the guest
+        // before preserving it, and do not write the host twice.
+        m_lastSaveToken=msg.Token;
+        party->Save.Start(msg.Token,player->GetId(),peer->GetId(),server->GetTick(),true);
+        SendPairedSave(*party,PairedSave::Prepare);
+        return;
+    }
     if(!party||party->Members.size()!=2||!party->Save.Token||
         !party->Save.SameMembers(party->Members[0]->GetId(),party->Members[1]->GetId()))return;
-    const auto& msg=event.Packet;
     const auto phase=party->Save.Reply(msg.Token,player->GetId(),msg.Phase,msg.Success,GameServer::Get()->GetTick());
     if(phase==PairedSave::Idle)return;
     SendPairedSave(*party,phase);
@@ -516,18 +543,21 @@ void PartyService::UpdatePairedSave(Party& party,uint64_t now) noexcept
     const auto minutes=GameServer::Get()->GetPeriodicSaveMinutes();
     const bool duo=party.Members.size()==2&&party.Members[0]&&party.Members[1]&&
         party.Members[0]->GetCharacter()&&party.Members[1]->GetCharacter();
-    if(!duo||minutes!=party.SaveMinutes)
+    const bool intervalChanged=minutes!=party.SaveMinutes;
+    if(!duo||intervalChanged){party.NextSave=0;party.SaveMinutes=minutes;}
+    if(party.Save.Token&&(!duo||(party.Save.Quick?!GameServer::Get()->PairQuickSavesEnabled():intervalChanged)))
     {
-        if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
-        party.Save={};party.NextSave=0;party.SaveMinutes=minutes;
+        SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+        party.Save={};
     }
-    if(!duo||!minutes)return;
+    if(!duo)return;
     if(party.Save.Token)
     {
         const auto phase=party.Save.Expired(now);
         if(phase!=PairedSave::Idle){SendPairedSave(party,phase);party.Save={};}
         return;
     }
+    if(!minutes)return;
     const auto interval=uint64_t(minutes)*60000;
     if(!party.NextSave){party.NextSave=now+interval;return;}
     if(now<party.NextSave)return;

@@ -39,6 +39,7 @@ Console::Setting uDifficulty{"Gameplay:uDifficulty", "Difficulty for all players
 Console::Setting bEnableGreetings{"Gameplay:bEnableGreetings", "Enables native NPC greetings", false};
 Console::Setting bEnablePvp{"Gameplay:bEnablePvp", "Enables pvp", false};
 Console::Setting bEnableDeathSystem{"Gameplay:bEnableDeathSystem", "Enables the custom multiplayer death system. Only disable it if you use another mod that replaces death", true};
+Console::Setting bPairQuickSaves{"Gameplay:bPairQuickSaves", "Pair local server host quicksaves when the peer is ready", false};
 Console::Setting uPeriodicSaveMinutes{"Gameplay:uPeriodicSaveMinutes", "Cooperative periodic saves, minutes (0 disables; opt-in until retention is validated)", 0u};
 Console::Setting uTimeScale{"Gameplay:uTimeScale", "How many seconds pass ingame for every real second (0 to 1000). Changing this can make the game unstable", 20u};
 Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Share calendar dates; time of day and elapsed rest time remain synchronized when false.", true};
@@ -152,6 +153,7 @@ ServerSettings GetSettings()
     settings.ConsoleCommandsAllowed = bAllowConsoleCommands;
     settings.TimeScale = uTimeScale.value_as<uint32_t>();
     settings.PeriodicSaveMinutes=(std::min)(uPeriodicSaveMinutes.value_as<uint32_t>(),120u);
+    settings.PairQuickSaves=bPairQuickSaves;
     return settings;
 }
 
@@ -310,6 +312,7 @@ void GameServer::BindMessageHandlers()
         case ConsoleCommands:bAllowConsoleCommands=value!=0;break;
         case TimeScale:uTimeScale=value;UpdateTimeScale();break;
         case PeriodicSaveMinutes:uPeriodicSaveMinutes=value;break;
+        case PairQuickSaves:bPairQuickSaves=value!=0;break;
         default:return;
         }
         m_commands.MarkDirty();
@@ -960,6 +963,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
         serverResponse.Settings = GetSettings();
         serverResponse.Settings.CanEditGameplay=m_adminSessions.contains(aConnectionId);
+        serverResponse.Settings.CanStartPairedQuick=IsLocalSaveHost(aConnectionId);
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
         Send(aConnectionId, serverResponse);
@@ -1005,11 +1009,21 @@ void GameServer::SendGameplaySettings(ConnectionId_t connection) const
     NotifySettingsChange notify{};
     notify.Settings=GetSettings();
     notify.Settings.CanEditGameplay=m_adminSessions.contains(connection);
+    notify.Settings.CanStartPairedQuick=IsLocalSaveHost(connection);
     Send(connection,notify);
 }
 
 uint32_t GameServer::GetPeriodicSaveMinutes() const noexcept
 {return (std::min)(uPeriodicSaveMinutes.value_as<uint32_t>(),120u);}
+
+bool GameServer::PairQuickSavesEnabled() const noexcept
+{return bPairQuickSaves;}
+
+bool GameServer::IsLocalSaveHost(ConnectionId_t connection) const noexcept
+{
+    const auto info=GetConnectionInfo(connection);
+    return info.m_eState==k_ESteamNetworkingConnectionState_Connected&&info.m_addrRemote.IsLocalHost();
+}
 
 void GameServer::UpdateSettings()
 {

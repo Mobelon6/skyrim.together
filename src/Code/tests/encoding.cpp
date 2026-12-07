@@ -1848,7 +1848,7 @@ TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
     REQUIRE(Valid(TimeScale,1000)); REQUIRE_FALSE(Valid(TimeScale,1001));
     REQUIRE(Valid(Calendar,0)); REQUIRE_FALSE(Valid(Calendar,2));
     REQUIRE_FALSE(Valid(0,0)); REQUIRE(Valid(PeriodicSaveMinutes,0)); REQUIRE(Valid(PeriodicSaveMinutes,120));
-    REQUIRE_FALSE(Valid(PeriodicSaveMinutes,121)); REQUIRE_FALSE(Valid(9,1));
+    REQUIRE_FALSE(Valid(PeriodicSaveMinutes,121)); REQUIRE(Valid(PairQuickSaves,1)); REQUIRE_FALSE(Valid(PairQuickSaves,2)); REQUIRE_FALSE(Valid(10,1));
     RequestGameplaySetting request{},decoded{};
     request.Key=TimeScale;request.Value=1000;
     Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
@@ -1856,10 +1856,13 @@ TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
     NotifySettingsChange settings{},copy{};
     settings.Settings.SyncPlayerCalendar=true;
     settings.Settings.TimeScale=37;settings.Settings.PeriodicSaveMinutes=10;settings.Settings.CanEditGameplay=true;
+    settings.Settings.PairQuickSaves=true;settings.Settings.CanStartPairedQuick=true;
     Buffer b2(4096);Buffer::Writer w2(&b2);settings.SerializeRaw(w2);
     Buffer::Reader r2(&b2);copy.DeserializeRaw(r2);REQUIRE(copy==settings);
     copy.Settings.CanEditGameplay=false;REQUIRE_FALSE(copy==settings);
     copy=settings;copy.Settings.SyncPlayerCalendar=false;REQUIRE_FALSE(copy==settings);
+    copy=settings;copy.Settings.PairQuickSaves=false;REQUIRE_FALSE(copy==settings);
+    copy=settings;copy.Settings.CanStartPairedQuick=false;REQUIRE_FALSE(copy==settings);
 }
 
 #include "../common/PairedSave.h"
@@ -1894,9 +1897,9 @@ TEST_CASE("STM paired periodic saves require two distinct ready clients and two 
     RequestPairedSave req{},decoded{};req.Token=0x123456789abULL;req.Phase=Write;req.Success=true;
     Buffer b(4096);Buffer::Writer w(&b);req.SerializeRaw(w);Buffer::Reader rd(&b);decoded.DeserializeRaw(rd);
     REQUIRE(decoded.Token==req.Token); REQUIRE(decoded.Phase==req.Phase); REQUIRE(decoded.Success);
-    NotifyPairedSave msg{},copy{};msg.Token=req.Token;msg.Phase=Complete;
+    NotifyPairedSave msg{},copy{};msg.Token=req.Token;msg.Phase=Complete;msg.Quick=true;msg.Initiator=7;
     Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);copy.DeserializeRaw(rd2);
-    REQUIRE(copy.Token==msg.Token); REQUIRE(copy.Phase==msg.Phase);
+    REQUIRE(copy.Token==msg.Token); REQUIRE(copy.Phase==msg.Phase); REQUIRE(copy.Quick); REQUIRE(copy.Initiator==7);
 }
 
 #include "../common/SavePool.h"
@@ -1915,4 +1918,27 @@ TEST_CASE("STM save retention matches only its own character and pool names","[s
     REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_20261207212000_21_1-extra",owner,Kind::Periodic));
     REQUIRE_FALSE(Parse("Save9_A1234567_0_4E616D65_STMPeriodic-1796680800000_000000_bad_21_1",owner,Kind::Periodic));
     REQUIRE(RemovalBudget(3,3)==0);REQUIRE(RemovalBudget(4,3)==1);REQUIRE(RemovalBudget(20,3)==2);
+}
+
+TEST_CASE("STM quick pair shares the current round without requiring a second host write","[stm.saves]")
+{
+    using namespace PairedSave;
+    REQUIRE(ValidQuickToken(1001,1000,1001));
+    REQUIRE_FALSE(ValidQuickToken(1000,1000,1001));
+    REQUIRE_FALSE(ValidQuickToken(10000000,1000,1001));
+    REQUIRE_FALSE(ValidQuickToken(1000,0,10000000));
+    Round r;r.Start(1001,9,7,500,true);
+    REQUIRE(r.Quick);REQUIRE(r.First==9);
+    REQUIRE(r.Reply(1001,9,Prepare,true,501)==Idle);
+    REQUIRE(r.Reply(1001,7,Prepare,false,502)==Cancelled);
+    r.Start(1002,9,7,503,true);
+    REQUIRE(r.Reply(1002,9,Prepare,true,504)==Idle);
+    REQUIRE(r.Reply(1002,7,Prepare,true,505)==Write);
+    REQUIRE(r.Reply(1002,9,Write,true,506)==Idle);
+    REQUIRE(r.Reply(1002,7,Write,false,507)==Partial);
+    const auto quick=SavePool::Parse("Save9_A1234567_0_4E616D65_STMQuick-1796680800000_000000_20261207212000_21_1",
+        "A1234567_0_4E616D65",SavePool::Kind::Quick);
+    REQUIRE(quick);REQUIRE(quick->Token==1796680800000ULL);
+    REQUIRE_FALSE(SavePool::Parse("Save9_A1234567_0_4E616D65_STMQuick-1796680800000_000000_20261207212000_21_1",
+        "A1234567_0_4E616D65",SavePool::Kind::Periodic));
 }

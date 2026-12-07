@@ -6,10 +6,12 @@
 #include <PairedSave.h>
 #include <World.h>
 #include <Utils.h>
+#include <chrono>
 
 namespace
 {
-uint64_t lastToken{},active{};
+uint64_t lastToken{},active{},pendingQuick{},lastLocalQuick{};
+bool activeQuick{},activeInitiator{};
 PairedSave::Phase stage{PairedSave::Idle};
 bool InDuo()
 {
@@ -18,49 +20,79 @@ bool InDuo()
     return !w.IsLoadingSave()&&w.GetTransport().IsOnline()&&w.GetPartyService().IsInParty()&&
         w.GetPartyService().GetPartyMembers().size()==2;
 }
-void Reply(uint64_t token,PairedSave::Phase phase,bool success)
+bool Reply(uint64_t token,PairedSave::Phase phase,bool success)
 {
-    if(!InDuo())return;
+    if(!InDuo())return false;
     RequestPairedSave message;message.Token=token;message.Phase=phase;message.Success=success;
-    World::Get().GetTransport().Send(message);
+    return World::Get().GetTransport().Send(message);
 }
 }
 
 void PairedSaveClient::Reset() noexcept
-{lastToken=active=0;stage=PairedSave::Idle;NativeSave::ResetEvidence();}
+{lastToken=active=pendingQuick=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;NativeSave::ResetEvidence();}
+
+uint64_t PairedSaveClient::NextQuickToken() noexcept
+{
+    const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    lastLocalQuick=(std::max)(wall,(std::max)(lastLocalQuick,lastToken)+1);
+    return lastLocalQuick;
+}
+
+bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
+{
+    if(!InDuo())return false;
+    const auto& settings=World::Get().GetServerSettings();
+    if(!settings.PairQuickSaves||!settings.CanStartPairedQuick||!NativeSave::HasQuick(token))return false;
+    if(!Reply(token,PairedSave::QuickStart,true))return false;
+    pendingQuick=token;
+    Utils::ShowHudMessage("Ваша игра сохранена. Запрошено сохранение напарника.");
+    return true;
+}
 
 void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
 {
     if(!InDuo()||!msg.Token)return;
+    const bool initiator=msg.Quick&&msg.Initiator==World::Get().GetTransport().GetLocalPlayerId();
     if(msg.Phase==PairedSave::Prepare)
     {
         if(msg.Token<=lastToken)return;
         lastToken=active=msg.Token;stage=PairedSave::Prepare;
-        Reply(active,stage,NativeSave::Ready());
+        activeQuick=msg.Quick;activeInitiator=initiator;
+        Reply(active,stage,initiator?NativeSave::HasQuick(active):msg.Quick?NativeSave::QuickReady():NativeSave::Ready());
         return;
     }
-    if(msg.Token!=active)return;
+    if(initiator&&msg.Token==pendingQuick&&msg.Token!=active&&msg.Phase==PairedSave::Cancelled)
+    {
+        pendingQuick=0;
+        Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+        return;
+    }
+    if(msg.Token!=active||msg.Quick!=activeQuick||initiator!=activeInitiator)return;
     if(msg.Phase==PairedSave::Write&&stage==PairedSave::Prepare)
     {
         stage=PairedSave::Write;
         const auto token=active;
-        // Run outside network packet dispatch, on the ordinary game thread.
-        World::Get().GetRunner().Queue([token]{
+        const bool quick=activeQuick,host=activeInitiator;
+        World::Get().GetRunner().Queue([token,quick,host]{
             if(token!=active||stage!=PairedSave::Write||!InDuo())return;
-            const bool ok=NativeSave::WritePeriodic(token);
+            const bool ok=host?NativeSave::HasQuick(token):quick?NativeSave::WriteQuick(token):NativeSave::WritePeriodic(token);
             Reply(token,PairedSave::Write,ok);
         });
     }
     else if(msg.Phase==PairedSave::Complete||msg.Phase==PairedSave::Partial||msg.Phase==PairedSave::Cancelled)
     {
         active=0;stage=PairedSave::Idle;
+        if(msg.Token==pendingQuick)pendingQuick=0;
         if(msg.Phase==PairedSave::Complete)
         {
             Utils::ShowHudMessage("Совместное сохранение создано.");
-            const auto token=msg.Token;
-            World::Get().GetRunner().Queue([token]{if(InDuo())NativeSave::RotatePeriodic(token);});
+            const auto token=msg.Token;const bool quick=msg.Quick;
+            World::Get().GetRunner().Queue([token,quick]{if(InDuo()){if(quick)NativeSave::RotateQuick(token);else NativeSave::RotatePeriodic(token);}});
         }
-        else NativeSave::ResetEvidence();
-        if(msg.Phase==PairedSave::Partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
+        else if(initiator)Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+        else if(msg.Phase==PairedSave::Partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
+        // Failed/partial pairs keep all files. Proof is per kind/token;
+        // it must not clear a newer quicksave on cancellation of periodic work.
     }
 }

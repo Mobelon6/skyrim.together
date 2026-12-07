@@ -2,15 +2,21 @@
 #include <cstdint>
 namespace PairedSave
 {
-enum Phase : uint8_t { Idle, Prepare, Write, Complete, Partial, Cancelled };
+enum Phase : uint8_t { Idle, Prepare, Write, Complete, Partial, Cancelled, QuickStart };
+// The loopback host and server use the same wall clock. Reject stale or
+// implausibly future tokens instead of poisoning the server sequence.
+constexpr bool ValidQuickToken(uint64_t token,uint64_t last,uint64_t wall) noexcept
+{return token>last&&token!=0&&token>= (wall>60000?wall-60000:0)&&
+    (token<=wall||token-wall<=60000);}
 struct Round
 {
     uint64_t Token{},Deadline{};
     uint32_t First{},Second{};
     Phase Stage{Idle};
     uint8_t Received{},Succeeded{};
-    void Start(uint64_t token,uint32_t first,uint32_t second,uint64_t now) noexcept
-    { *this={token,now+5000,first,second,Prepare,0,0}; }
+    bool Quick{};
+    void Start(uint64_t token,uint32_t first,uint32_t second,uint64_t now,bool quick=false) noexcept
+    { *this={token,now+5000,first,second,Prepare,0,0,quick}; }
     bool SameMembers(uint32_t first,uint32_t second) const noexcept
     {return (First==first&&Second==second)||(First==second&&Second==first);}
     Phase Reply(uint64_t token,uint32_t player,uint8_t phase,bool ok,uint64_t now) noexcept

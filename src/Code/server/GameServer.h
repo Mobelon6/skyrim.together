@@ -52,6 +52,8 @@ struct GameServer final : Server
     void UpdateTimeScale();
     void UpdateSettings();
     uint32_t GetPeriodicSaveMinutes() const noexcept;
+    bool PairQuickSavesEnabled() const noexcept;
+    bool IsLocalSaveHost(ConnectionId_t connection) const noexcept;
     void SendGameplaySettings(ConnectionId_t connection) const;
 
     // Packet dispatching

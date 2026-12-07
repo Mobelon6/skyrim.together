@@ -8,6 +8,8 @@
 #include <World.h>
 #include <VersionDb.h>
 #include <Games/NativeSave.h>
+#include <Services/PairedSaveClient.h>
+#include <Utils.h>
 #include <SavePool.h>
 #include <ScriptExtender.h>
 #include <base/simpleini/SimpleIni.h>
@@ -254,7 +256,9 @@ struct WrittenSave
     std::filesystem::path Ess;
     std::string Owner;
 };
-WrittenSave lastPeriodic; // volatile evidence, cleared on world replacement
+WrittenSave lastPeriodic,lastQuick; // volatile evidence, cleared on world replacement
+WrittenSave& Evidence(SavePool::Kind kind)
+{return kind==SavePool::Kind::Periodic?lastPeriodic:lastQuick;}
 bool OrdinaryFile(const std::filesystem::path& path)
 {
     // Do not follow links or operate on a directory. MO2's effective native
@@ -274,22 +278,73 @@ bool ConfirmedFiles(const std::filesystem::path& ess)
     if(IsScriptExtenderLoaded()||std::filesystem::exists(companion))return OrdinaryFile(companion);
     return true;
 }
-uint32_t PeriodicLimit()
+uint32_t PoolLimit(SavePool::Kind kind)
 {
+    const bool quick=kind==SavePool::Kind::Quick;
+    const uint32_t fallback=quick?5u:3u;
     wchar_t path[32768]{};
     const auto count=GetModuleFileNameW(nullptr,path,static_cast<DWORD>(std::size(path)));
-    if(!count||count>=std::size(path))return 3;
+    if(!count||count>=std::size(path))return fallback;
     const auto file=std::filesystem::path(path).parent_path()/L"Data"/L"MCM"/L"Settings"/L"SkyrimTogether.ini";
     std::ifstream in(file,std::ios::binary);
-    if(!in)return 3;
+    if(!in)return fallback;
     in.seekg(0,std::ios::end);const auto length=in.tellg();
-    if(length<0||length>65536)return 3;
+    if(length<0||length>65536)return fallback;
     in.seekg(0);std::string contents(static_cast<size_t>(length),'\0');
-    if(!contents.empty()&&!in.read(contents.data(),static_cast<std::streamsize>(contents.size())))return 3;
+    if(!contents.empty()&&!in.read(contents.data(),static_cast<std::streamsize>(contents.size())))return fallback;
     CSimpleIni settings;
-    if(settings.LoadData(contents.c_str())<0)return 3;
-    const auto limit=settings.GetLongValue("Saves","iPeriodicSlots",3);
-    return limit>=1&&limit<=20?static_cast<uint32_t>(limit):3;
+    if(settings.LoadData(contents.c_str())<0)return fallback;
+    const auto limit=settings.GetLongValue("Saves",quick?"iQuickSlots":"iPeriodicSlots",fallback);
+    return limit>=(quick?0:1)&&limit<=20?static_cast<uint32_t>(limit):fallback;
+}
+
+// Skyrim AE QuickSaveLoadHandler::ProcessButton, vtable slot 5 (215789).
+// Read only the documented ButtonEvent prefix. The engine's mapped action
+// is used rather than a hard-coded keyboard key; Quickload is untouched.
+struct SaveButton
+{
+    uint8_t pad[0x18];
+    const char* UserEvent;
+    uint32_t Code,Pad;
+    float Value,Held;
+};
+static_assert(offsetof(SaveButton,UserEvent)==0x18&&offsetof(SaveButton,Value)==0x28&&sizeof(SaveButton)==0x30);
+using QuickButtonHandler=bool(void*,const SaveButton*);
+QuickButtonHandler* originalQuickButton{};
+bool HookQuickButton(void* handler,const SaveButton* event)
+{
+    if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
+        !_stricmp(event->UserEvent,"Quicksave")&&NativeSave::Ready())
+    {
+        try
+        {
+            if(PoolLimit(SavePool::Kind::Quick))
+            {
+                const auto token=PairedSaveClient::NextQuickToken();
+                if(NativeSave::WriteQuick(token))
+                {
+                    if(!PairedSaveClient::RequestQuick(token))
+                    {
+                        World::Get().GetRunner().Queue([token]{NativeSave::RotateQuick(token);});
+                        Utils::ShowHudMessage("Быстрое сохранение создано.");
+                    }
+                    return true; // only suppress the original after a verified new save
+                }
+            }
+        }
+        catch(...) {} // failure never disables the ordinary quicksave
+    }
+    return originalQuickButton(handler,event);
+}
+void InstallQuickButton(VersionDb& db)
+{
+    auto** table=reinterpret_cast<void**>(db.FindAddressById(215789));
+    if(!table||!ExecutableAddress(table[5]))return;
+    DWORD protection{};
+    if(!VirtualProtect(&table[5],sizeof(void*),PAGE_READWRITE,&protection))return;
+    originalQuickButton=reinterpret_cast<QuickButtonHandler*>(table[5]);
+    table[5]=reinterpret_cast<void*>(&HookQuickButton);
+    DWORD ignored{};VirtualProtect(&table[5],sizeof(void*),protection,&ignored);
 }
 
 TiltedPhoques::Initializer s_worldLoadHooks([]()
@@ -317,6 +372,7 @@ TiltedPhoques::Initializer s_worldLoadHooks([]()
     if(save!=base+saveOffset||!ExecutableAddress(save))return;
     realSaveRequest=reinterpret_cast<SaveRequest*>(save);
     TP_HOOK(&realSaveRequest,ObserveSave);
+    InstallQuickButton(db);
 });
 }
 
@@ -336,10 +392,12 @@ bool NativeSave::Ready() noexcept
     return true;
 }
 
-bool NativeSave::WritePeriodic(uint64_t token) noexcept
+namespace
 {
-    lastPeriodic={};
-    if(!token||!Ready())return false;
+bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
+{
+    auto& evidence=Evidence(kind);evidence={};
+    if(!token||!NativeSave::Ready())return false;
     try
     {
         auto* manager=SaveManager();auto* player=PlayerCharacter::Get();
@@ -366,40 +424,39 @@ bool NativeSave::WritePeriodic(uint64_t token) noexcept
             if(parsed.ec==std::errc{}&&parsed.ptr==stem.data()+sep)highest=(std::max)(highest,n);
         }
         if(highest>=999999999u)return false;
-        const auto name=fmt::format("Save{}_{}_STMPeriodic-{}_000000_{}_{}_1",
-            highest+1,owner,token,stamp,player->GetLevel());
+        const auto name=fmt::format("Save{}_{}_{}{}_000000_{}_{}_1",
+            highest+1,owner,SavePool::Marker(kind),token,stamp,player->GetLevel());
         const auto path=NativeSavePath(name+".ess");
         if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return false;
         auto cosave=path;cosave.replace_extension(".skse");
-        if(std::filesystem::exists(cosave)||!Ready())return false;
+        if(std::filesystem::exists(cosave)||!NativeSave::Ready())return false;
         // Invoke the original engine save with the same full-save arguments
         // used by SKSE. Its refusal is respected; SKSE's call-site remains.
         const bool ok=ObserveSave(manager,2,0,name.c_str());
         // A successful request alone is not proof of an ESS. The unique
         // target was absent before the call; confirm an actual nonempty file.
         if(!ok||!ConfirmedFiles(path))return false;
-        lastPeriodic={token,path,owner};
+        evidence={token,path,owner};
         return true;
     }
     catch(...) {return false;}
 }
 
-void NativeSave::ResetEvidence() noexcept
-{lastPeriodic={};}
-
-void NativeSave::RotatePeriodic(uint64_t token) noexcept
+void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
 {
-    // Called only after both clients confirmed the write. A timeout,
-    // refusal, disconnect, or world change never triggers deletion.
-    if(!token||lastPeriodic.Token!=token||!Ready())return;
+    auto& evidence=Evidence(kind);
+    // Only after a confirmed pair, or an explicitly local quicksave.
+    if(!token||evidence.Token!=token||!NativeSave::Ready())return;
     try
     {
-        auto proof=std::move(lastPeriodic);lastPeriodic={};
+        const auto limit=PoolLimit(kind);
+        if(!limit)return;
+        auto proof=std::move(evidence);evidence={};
         const auto owner=SaveOwner(SaveManager(),PlayerCharacter::Get());
         if(owner.empty()||owner!=proof.Owner||!ConfirmedFiles(proof.Ess))return;
         const auto dir=proof.Ess.parent_path();
         if(NativeSavePath(proof.Ess.filename().string())!=proof.Ess)return;
-        const auto fresh=SavePool::Parse(proof.Ess.stem().string(),owner,SavePool::Kind::Periodic);
+        const auto fresh=SavePool::Parse(proof.Ess.stem().string(),owner,kind);
         if(!fresh||fresh->Token!=token)return;
         struct Candidate {uint64_t Token;std::filesystem::path Ess;};
         std::vector<Candidate> pool;
@@ -407,7 +464,7 @@ void NativeSave::RotatePeriodic(uint64_t token) noexcept
         {
             const auto& path=item.path();
             if(_stricmp(path.extension().string().c_str(),".ess"))continue;
-            const auto entry=SavePool::Parse(path.stem().string(),owner,SavePool::Kind::Periodic);
+            const auto entry=SavePool::Parse(path.stem().string(),owner,kind);
             if(!entry)continue;
             // Do not prune an ambiguous pool or files newer than the
             // confirmed pair (e.g. after a clock correction).
@@ -417,7 +474,7 @@ void NativeSave::RotatePeriodic(uint64_t token) noexcept
         std::sort(pool.begin(),pool.end(),[](const auto& a,const auto& b){return a.Token<b.Token;});
         if(pool.empty()||pool.back().Ess!=proof.Ess)return;
         for(size_t i=1;i<pool.size();++i)if(pool[i-1].Token==pool[i].Token)return;
-        const auto budget=SavePool::RemovalBudget(pool.size(),PeriodicLimit());
+        const auto budget=SavePool::RemovalBudget(pool.size(),limit);
         for(size_t i=0;i<budget;++i)
         {
             const auto& old=pool[i];
@@ -436,5 +493,29 @@ void NativeSave::RotatePeriodic(uint64_t token) noexcept
             }
         }
     }
-    catch(...) {spdlog::warn("STM periodic save pool: retention skipped");}
+    catch(...) {spdlog::warn("STM save pool: retention skipped");}
 }
+
+}
+
+bool NativeSave::WritePeriodic(uint64_t token) noexcept
+{return WriteNamed(token,SavePool::Kind::Periodic);}
+bool NativeSave::QuickReady() noexcept
+{
+    try{return Ready()&&PoolLimit(SavePool::Kind::Quick)!=0;}
+    catch(...){return false;}
+}
+bool NativeSave::WriteQuick(uint64_t token) noexcept
+{return QuickReady()&&WriteNamed(token,SavePool::Kind::Quick);}
+bool NativeSave::HasQuick(uint64_t token) noexcept
+{
+    if(!token||lastQuick.Token!=token)return false;
+    try{return lastQuick.Owner==SaveOwner(SaveManager(),PlayerCharacter::Get())&&ConfirmedFiles(lastQuick.Ess);}
+    catch(...){return false;}
+}
+void NativeSave::RotatePeriodic(uint64_t token) noexcept
+{RotateNamed(token,SavePool::Kind::Periodic);}
+void NativeSave::RotateQuick(uint64_t token) noexcept
+{RotateNamed(token,SavePool::Kind::Quick);}
+void NativeSave::ResetEvidence() noexcept
+{lastPeriodic={};lastQuick={};}
