@@ -937,10 +937,12 @@ TEST_CASE("STM exact city purchase identifies a native house instead of stage te
     REQUIRE(CityHouseBinding::Find(CityHouseBinding::Quest)==nullptr);
     RequestQuestUpdate request{},received{};
     request.Id=GameId(1,91560); request.Status=RequestQuestUpdate::HomePurchased;
+    REQUIRE(request.Stage==0); REQUIRE(request.ClientQuestType==0);
     Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
     Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
     NotifyQuestUpdate sent{},read{};
     sent.Id=request.Id; sent.Status=NotifyQuestUpdate::HomePurchased;
+    REQUIRE(sent.Stage==0); REQUIRE(sent.ClientQuestType==0);
     Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
     REQUIRE(read.Stage==0); REQUIRE(read.Id.BaseId==91560);

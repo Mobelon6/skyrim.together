@@ -18,6 +18,11 @@ assert 'return original(args...);' in engine
 assert 'HookSaveRequest' not in engine and 'Campaign' not in engine
 assert 'm_world.NoteWorldLoaded();' in (root/"Services/Generic/DiscoveryService.cpp").read_text()
 assert world.index('m_lateReset.exchange') < world.index('m_dispatcher.trigger(PreUpdateEvent')
+# A network disconnect can invalidate runner tickets without replacing the ESS.
+transport=(root/"Services/Generic/TransportService.cpp").read_text()
+assert 'm_world.GetRunner().InvalidateWorld();' in transport
+assert 'NativeHomePurchase::ClearWorld' not in transport
+assert 'NativeHomePurchase::ClearWorld' not in function('void World::ResetWorldTracking()')
 assert 'bool m_isDeathSystemEnabled = false;' in (root/"Services/PlayerService.h").read_text()
 code=r"""
 #include <atomic>
@@ -26,6 +31,7 @@ code=r"""
 #include <cassert>
 #include <cstdint>
 #include <Services/SavedInventoryEvidence.h>
+#include <Services/NativeHomePurchase.h>
 thread_local uint32_t threadId=1;
 uint32_t GetCurrentThreadId(){return threadId;}
 struct Transport {
@@ -55,22 +61,29 @@ code+=r"""
 int main(){
     World w;
     SavedInventoryEvidence::Remember(0x1234);
+    NativeHomePurchase::PendingWaivers.store(1);
     w.BeginSaveLoad();assert(w.IsLoadingSave()&&w.m_transport.suspended&&w.m_transport.closes==1&&w.resets==1);
     assert(!SavedInventoryEvidence::Known(0x1234));
+    assert(NativeHomePurchase::PendingWaivers.load()==0);
     SavedInventoryEvidence::Remember(0x5678);
+    NativeHomePurchase::PendingWaivers.store(2);
     w.BeginSaveLoad();w.NoteWorldLoaded();assert(w.m_transport.closes==1&&!w.m_lateReset);
     assert(SavedInventoryEvidence::Known(0x5678));
+    assert(NativeHomePurchase::PendingWaivers.load()==2);
     w.EndSaveLoad();assert(w.IsLoadingSave());
     w.EndSaveLoad();assert(!w.IsLoadingSave());
     World worker;
     std::thread loader([&]{threadId=2;worker.BeginSaveLoad();assert(worker.IsLoadingSave());worker.EndSaveLoad();});loader.join();
     assert(worker.m_lateReset&&worker.m_transport.suspended&&!worker.resets&&!worker.m_transport.closes&&!worker.IsLoadingSave());
     assert(!SavedInventoryEvidence::Known(0x5678));
+    assert(NativeHomePurchase::PendingWaivers.load()==0);
     World nested;nested.m_inWorldFrame=true;nested.BeginSaveLoad();nested.EndSaveLoad();
     assert(nested.m_lateReset&&!nested.resets&&!nested.m_transport.closes);
     World event;SavedInventoryEvidence::Remember(0x4321);
+    NativeHomePurchase::PendingWaivers.store(4);
     event.NoteWorldLoaded();assert(event.m_lateReset&&event.m_transport.suspended);
     assert(!SavedInventoryEvidence::Known(0x4321));
+    assert(NativeHomePurchase::PendingWaivers.load()==0);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

@@ -40,10 +40,8 @@ TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFuncti
 TRewardNativeCall* s_nativeCall{};
 std::atomic<const void*> s_addItemNative{},s_removeItemNative{},s_cityFactionOwner{};
 std::atomic_bool s_cityFactionOwnerLong{};
-// Accepted QF dispatches may finish after disconnection. Never revoke the
-// exact gold waiver merely because a timeout or party change occurred.
-std::atomic<uint64_t> s_homeWorld{};
-std::atomic<uint64_t> s_homeWaivers{};
+// Accepted QF dispatches keep their exact payment waiver in the loaded
+// world; network queue invalidation is not an ESS boundary.
 // The donor's read-only native SE 1.6.1170 stack layout.
 struct RewardFrame
 {
@@ -364,15 +362,10 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
     auto& runner=World::Get().GetRunner();
     const auto ticket=runner.WorldTicket();
     if (!runner.AllowsWorldTicket(ticket)) return false;
-    if (s_homeWorld.load(std::memory_order_acquire)!=ticket)
-    {
-        s_homeWaivers.store(0,std::memory_order_release);
-        s_homeWorld.store(ticket,std::memory_order_release);
-    }
-    const auto bit=OperationBit(cellId);
+     const auto bit=OperationBit(cellId);
     // Check an earlier accepted dispatch before even considering the TIF
     // marker fallback: a missing bound script is not proof of failure.
-    if (!bit||(s_homeWaivers.load(std::memory_order_acquire)&bit)) return false;
+    if (!bit||(NativeHomePurchase::PendingWaivers.load(std::memory_order_acquire)&bit)) return false;
     if (RuntimePlot(cellId))
     {
         auto* quest=Cast<TESQuest>(TESForm::GetById(cellId));
@@ -380,7 +373,7 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
         // The native paid stage owns charter/aliases, map/site, objectives
         // and the original 20-log grant. Do not separately grant logs or
         // invent a stage result. Only the matching native gold call is waived.
-        s_homeWaivers.fetch_or(bit,std::memory_order_acq_rel);
+        NativeHomePurchase::PendingWaivers.fetch_or(bit,std::memory_order_acq_rel);
         if (!quest->ScriptSetStage(CityHouseBinding::PlotPurchaseStage))
             spdlog::warn("STM plot {:X}: native stage did not report acceptance; await actual ownership",cellId);
         return true; // attempted once; never blindly replay an uncertain stage
@@ -435,9 +428,9 @@ bool NativeHomePurchase::Replay(uint32_t cellId) noexcept
     void* callback=nullptr;
     // Install the exact waiver before the VM can execute the QF. On an
     // accepted call it survives a disconnect or readback timeout.
-    s_homeWaivers.fetch_or(bit,std::memory_order_acq_rel);
+    NativeHomePurchase::PendingWaivers.fetch_or(bit,std::memory_order_acq_rel);
     if (vm->DispatchMethodCall2(handle,scope,method,args,callback)) return true;
-    s_homeWaivers.fetch_and(~bit,std::memory_order_acq_rel);
+    NativeHomePurchase::PendingWaivers.fetch_and(~bit,std::memory_order_acq_rel);
 #endif
     return false;
 }
@@ -446,8 +439,7 @@ bool NativeHomePurchase::Waive(uint32_t cellId) noexcept
 #ifdef TP_SKYRIM_1_6_1170
     const auto bit=OperationBit(cellId);
     return bit&&s_cityCharge==cellId&&World::Exists()&&!World::Get().IsLoadingSave()&&
-        World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire))&&
-        (s_homeWaivers.load(std::memory_order_acquire)&bit);
+        (NativeHomePurchase::PendingWaivers.load(std::memory_order_acquire)&bit);
 #else
     return false;
 #endif
@@ -455,8 +447,8 @@ bool NativeHomePurchase::Waive(uint32_t cellId) noexcept
 void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
-    if (World::Exists()&&World::Get().GetRunner().AllowsWorldTicket(s_homeWorld.load(std::memory_order_acquire)))
-        s_homeWaivers.fetch_and(~OperationBit(cellId),std::memory_order_acq_rel);
+    if (World::Exists()&&!World::Get().IsLoadingSave())
+        NativeHomePurchase::PendingWaivers.fetch_and(~OperationBit(cellId),std::memory_order_acq_rel);
 #endif
 }
 

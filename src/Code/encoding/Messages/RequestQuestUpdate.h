@@ -31,9 +31,9 @@ struct RequestQuestUpdate final : ClientMessage
     };
 
     GameId Id;
-    uint16_t Stage;
-    uint8_t Status;
-    uint8_t ClientQuestType;
+    uint16_t Stage{};
+    uint8_t Status{};
+    uint8_t ClientQuestType{};
     bool JournalQuest{};
     bool Repeat{};
     uint32_t Instance{};

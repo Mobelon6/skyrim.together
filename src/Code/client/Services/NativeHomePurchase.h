@@ -1,8 +1,14 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
 
 namespace NativeHomePurchase
 {
+// Actual loaded-world state, NOT the runner's network task generation:
+// a disconnect invalidates queued network work while an accepted Papyrus
+// fragment can continue in the same ESS. Clear only on a real world load.
+inline std::atomic<uint64_t> PendingWaivers{};
+inline void ClearWorld() noexcept {PendingWaivers.store(0,std::memory_order_release);}
 enum class State:uint8_t { Unknown, Unowned, Owned };
 uint32_t ChargeContext() noexcept;
 // Runtime INFO identity, resolved from the actual HearthFires plugin slot.
