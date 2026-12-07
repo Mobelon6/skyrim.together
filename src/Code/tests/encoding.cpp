@@ -15,6 +15,7 @@
 #include <catch2/catch.hpp>
 
 #include <Messages/ClientMessageFactory.h>
+#include "../common/PeerHudLayout.h"
 #include <Messages/ActivateRequest.h>
 #include <Messages/NotifyActivate.h>
 #include <Messages/AssignCharacterRequest.h>
@@ -971,19 +972,30 @@ TEST_CASE("STM local physical stage flag survives the quest relay encoding","[en
     Buffer::Reader nr(&nb); received.DeserializeRaw(nr); REQUIRE(received==notice);
 }
 
-TEST_CASE("STM live dialogue session keeps exact speaker and accepted native topic","[encoding.stm.dialogue]")
+TEST_CASE("STM HUD dialogue reply is text only, attributed to the actual peer","[encoding.stm.dialogue]")
 {
     DialogueRequest request{},received{};
-    request.ServerId=42; request.ChoiceId=19;
-    request.Interaction=DialogueRequest::Session;
-    request.ScenePhase=DialogueRequest::SessionChoice;
-    request.QuestId=GameId(1,0x1234);request.TopicId=GameId(1,0x2345);
+    request.ChoiceId=19;request.Interaction=DialogueRequest::Session;
+    request.ScenePhase=DialogueRequest::SessionChoice;request.SoundFilename="Hello";
     Buffer rb(1024);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
     Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+    REQUIRE_FALSE(received.QuestId); REQUIRE_FALSE(received.TopicId); REQUIRE(received.ServerId==0);
     NotifyDialogue notice{},read{};
-    notice.ServerId=request.ServerId;notice.ChoiceId=request.ChoiceId;
-    notice.Interaction=NotifyDialogue::Session;notice.ScenePhase=NotifyDialogue::SessionChoice;
-    notice.QuestId=request.QuestId;notice.TopicId=request.TopicId;notice.SpeakerPlayerId=7;
+    notice.ChoiceId=request.ChoiceId;notice.Interaction=NotifyDialogue::Session;
+    notice.ScenePhase=NotifyDialogue::SessionChoice;notice.SoundFilename=request.SoundFilename;notice.SpeakerPlayerId=7;
     Buffer nb(1024);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
     Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
+}
+
+TEST_CASE("STM peer locator uses the viewport edge only outside the visible head anchor","[stm.hud]")
+{
+    using namespace PeerHudLayout;
+    const auto center=Place(1920,1080,1,{900,400},true);
+    REQUIRE_FALSE(center.Edge);REQUIRE(center.Center.X==900);
+    const auto right=Place(1920,1080,1,{2400,540},true);
+    REQUIRE(right.Edge); REQUIRE(right.Direction.X>0.f); REQUIRE(right.Center.X<1920);
+    const auto behind=Place(1920,1080,1,{960,540},false);
+    REQUIRE(behind.Edge); REQUIRE(std::isfinite(behind.Center.Y));
+    REQUIRE(ReplyAlpha(0.f)==1.f);REQUIRE(ReplyAlpha(4.f)==1.f);
+    REQUIRE(ReplyAlpha(4.75f)==.5f);REQUIRE(ReplyAlpha(5.5f)==0.f);
 }

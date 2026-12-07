@@ -8,6 +8,7 @@
 #include <mutex>
 #include <Messages/NotifyFollowerState.h>
 #include <chrono>
+#include <PeerHudLayout.h>
 
 struct ActorAddedEvent;
 struct ActorRemovedEvent;
@@ -94,7 +95,18 @@ struct CharacterService
     uint32_t BeginDialogueOutcome(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
     void CancelDialogueOutcome(uint32_t token) noexcept;
     void ObserveNativeDialogue() noexcept;
-    void PublishAcceptedDialogue(uint32_t form,uint32_t topic,uint32_t quest) noexcept;
+    void PublishAcceptedDialogue(const String& text) noexcept;
+    // Game-thread HUD snapshot. Hold latest reply while the menu is open;
+    // after close hold 4 seconds, then fade over 1.5 seconds.
+    float GetPeerDialogue(uint32_t player,String& text) const noexcept
+    {
+        if (!m_peerDialogue.Token||m_peerDialogue.Player!=player) return 0.f;
+        text=m_peerDialogue.Text;
+        if (m_peerDialogue.Active) return 1.f;
+        if (text.empty()) return 0.f;
+        const float elapsed=std::chrono::duration<float>(std::chrono::steady_clock::now()-m_peerDialogue.Closed).count();
+        return PeerHudLayout::ReplyAlpha(elapsed);
+    }
     bool IsForeignFollower(uint32_t form) const noexcept;
     bool BeginNativeHire(uint32_t form,uint32_t topic) noexcept;
     void CancelNativeHire() noexcept;
@@ -174,7 +186,7 @@ private:
     };
     DialogueOutcomeWatch m_outcome{};
     uint32_t m_choiceSequence{};
-    struct LiveDialogue { uint32_t Actor{},Token{},Player{},Form{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Deadline{}; };
+    struct LiveDialogue { uint32_t Token{},Player{}; bool Active{}; String Text{}; std::chrono::steady_clock::time_point Deadline{},Closed{}; };
     LiveDialogue m_dialogueSession{},m_peerDialogue{};
     uint32_t m_dialogueSequence{};
 

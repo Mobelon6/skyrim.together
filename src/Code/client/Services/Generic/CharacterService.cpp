@@ -1722,60 +1722,47 @@ void CharacterService::ObserveNativeDialogue() noexcept
     const auto& party=m_world.GetPartyService();
     const auto& members=party.GetPartyMembers();
     const bool ready=m_transport.IsOnline()&&!m_world.IsLoadingSave()&&party.IsInParty()&&members.size()==2;
-    if (!ready||now>=m_peerDialogue.Deadline||
-        std::find(members.begin(),members.end(),m_peerDialogue.Player)==members.end()) m_peerDialogue={};
-
+    if (!ready||std::find(members.begin(),members.end(),m_peerDialogue.Player)==members.end()) m_peerDialogue={};
+    else if (m_peerDialogue.Active&&now>=m_peerDialogue.Deadline)
+    {m_peerDialogue.Active=false;m_peerDialogue.Closed=now;}
+    else if (!m_peerDialogue.Active&&now>=m_peerDialogue.Closed+5500ms) m_peerDialogue={};
     auto* player=PlayerCharacter::Get();
     auto* menu=MenuTopicManager::Get();
     auto* ui=UI::Get();
-    auto* speaker=ready&&player&&!player->IsInCombat()&&menu&&menu->menuOpen&&ui&&
-        ui->GetMenuOpen(BSFixedString("Dialogue Menu"))?Cast<Actor>(TESObjectREFR::GetByHandle(menu->speaker.handle.iBits)):nullptr;
-    uint32_t form{},id{};
-    if (speaker&&!speaker->IsDead()&&!speaker->IsDisabled()&&!speaker->GetExtension()->IsPlayer())
-        for (auto entity:m_world.view<FormIdComponent>())
-        {
-            if (m_world.get<FormIdComponent>(entity).Id!=speaker->formID) continue;
-            const auto server=Utils::GetServerId(entity);
-            if (server) {form=speaker->formID;id=*server;}
-            break;
-        }
-    if (m_dialogueSession.Token&&(!ready||form!=m_dialogueSession.Form||id!=m_dialogueSession.Actor))
+    const bool open=ready&&player&&!player->IsDead()&&!player->IsInCombat()&&menu&&menu->menuOpen&&ui&&
+        ui->GetMenuOpen(BSFixedString("Dialogue Menu"));
+    if (!open)
     {
-        if (m_transport.IsOnline())
+        if (m_dialogueSession.Token&&m_transport.IsOnline())
         {
             DialogueRequest close{};
-            close.Interaction=DialogueRequest::Session;
-            close.ScenePhase=DialogueRequest::SessionClose;
-            close.ServerId=m_dialogueSession.Actor; close.ChoiceId=m_dialogueSession.Token;
+            close.Interaction=DialogueRequest::Session;close.ScenePhase=DialogueRequest::SessionClose;
+            close.ChoiceId=m_dialogueSession.Token;
             m_transport.Send(close);
         }
         m_dialogueSession={};
+        return;
     }
-    if (!id) return;
     if (!m_dialogueSession.Token)
     {
         if (++m_dialogueSequence==0) ++m_dialogueSequence;
-        m_dialogueSession.Actor=id; m_dialogueSession.Form=form; m_dialogueSession.Token=m_dialogueSequence;
+        m_dialogueSession.Token=m_dialogueSequence;
     }
-    // Refresh only an actually open native dialogue; an expired/disconnected
-    // session cannot indefinitely retain simulator priority or observation.
     if (now<m_dialogueSession.Deadline) return;
-    DialogueRequest open{};
-    open.Interaction=DialogueRequest::Session;open.ScenePhase=DialogueRequest::SessionOpen;
-    open.ServerId=id;open.ChoiceId=m_dialogueSession.Token;
-    m_transport.Send(open);
-    m_dialogueSession.Deadline=now+4s;
+    DialogueRequest notice{};
+    notice.Interaction=DialogueRequest::Session;notice.ScenePhase=DialogueRequest::SessionOpen;
+    notice.ChoiceId=m_dialogueSession.Token;
+    if (m_transport.Send(notice)) m_dialogueSession.Deadline=now+4s;
 }
 
-void CharacterService::PublishAcceptedDialogue(uint32_t form,uint32_t topic,uint32_t quest) noexcept
+void CharacterService::PublishAcceptedDialogue(const String& text) noexcept
 {
-    if (!m_dialogueSession.Token||m_dialogueSession.Form!=form||!m_transport.IsOnline()||
+    if (!m_dialogueSession.Token||text.empty()||text.size()>2048||!m_transport.IsOnline()||
         !m_world.GetPartyService().IsInParty()||m_world.IsLoadingSave()) return;
     DialogueRequest selected{};
-    if (!m_world.GetModSystem().GetServerModId(topic,selected.TopicId)||!selected.TopicId||
-        !m_world.GetModSystem().GetServerModId(quest,selected.QuestId)||!selected.QuestId) return;
     selected.Interaction=DialogueRequest::Session; selected.ScenePhase=DialogueRequest::SessionChoice;
-    selected.ServerId=m_dialogueSession.Actor; selected.ChoiceId=m_dialogueSession.Token;
+    selected.ChoiceId=m_dialogueSession.Token;
+    selected.SoundFilename=text; // UI text only in SessionChoice; never a voice filename
     m_transport.Send(selected);
 }
 
@@ -1812,31 +1799,31 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
     {
         const auto& party=m_world.GetPartyService();
         const auto& members=party.GetPartyMembers();
-        if (!party.IsInParty()||m_world.IsLoadingSave()||!acMessage.ChoiceId||!acMessage.ServerId||
+        if (!party.IsInParty()||m_world.IsLoadingSave()||!acMessage.ChoiceId||
             !acMessage.SpeakerPlayerId||acMessage.SpeakerPlayerId==m_transport.GetLocalPlayerId()||
             std::find(members.begin(),members.end(),acMessage.SpeakerPlayerId)==members.end()) return;
-        const bool same=m_peerDialogue.Token==acMessage.ChoiceId&&m_peerDialogue.Actor==acMessage.ServerId&&
-            m_peerDialogue.Player==acMessage.SpeakerPlayerId;
+        const auto now=std::chrono::steady_clock::now();
+        const bool same=m_peerDialogue.Token==acMessage.ChoiceId&&m_peerDialogue.Player==acMessage.SpeakerPlayerId;
         if (acMessage.ScenePhase==NotifyDialogue::SessionClose)
         {
-            if (same) m_peerDialogue={};
+            if (same&&m_peerDialogue.Active)
+            {m_peerDialogue.Active=false;m_peerDialogue.Closed=now;}
             return;
         }
         if (acMessage.ScenePhase==NotifyDialogue::SessionOpen)
         {
             if (!same) m_peerDialogue={};
-            m_peerDialogue.Actor=acMessage.ServerId; m_peerDialogue.Token=acMessage.ChoiceId;
-            m_peerDialogue.Player=acMessage.SpeakerPlayerId;
-            m_peerDialogue.Deadline=std::chrono::steady_clock::now()+12s;
+            m_peerDialogue.Token=acMessage.ChoiceId;m_peerDialogue.Player=acMessage.SpeakerPlayerId;
+            m_peerDialogue.Active=true;m_peerDialogue.Deadline=now+12s;
         }
-        else if (acMessage.ScenePhase==NotifyDialogue::SessionChoice&&same&&acMessage.QuestId&&acMessage.TopicId)
+        else if (acMessage.ScenePhase==NotifyDialogue::SessionChoice&&same&&m_peerDialogue.Active&&
+                 !acMessage.SoundFilename.empty()&&acMessage.SoundFilename.size()<=2048)
         {
-            m_peerDialogue.Quest=acMessage.QuestId;m_peerDialogue.Topic=acMessage.TopicId;
-            m_peerDialogue.Deadline=std::chrono::steady_clock::now()+12s;
+            m_peerDialogue.Text=acMessage.SoundFilename;
+            m_peerDialogue.Deadline=now+12s;
         }
-        // Observation only. Never invoke the remote player's dialogue option
-        // or its script. Existing native voice/stage/inventory services apply
-        // the appropriate actual results; this state feeds the later HUD.
+        // Pure HUD data. Never replay a dialogue, alter NPC ownership or
+        // change a quest here.
         return;
     }
     if (acMessage.Interaction)

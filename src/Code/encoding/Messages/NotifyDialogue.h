@@ -25,7 +25,7 @@ struct NotifyDialogue final : ServerMessage
     uint32_t ScenePhase{};
     // Voice traffic keeps kind zero; choice/outcome are exact native topic observations.
     enum : uint8_t { Voice=0, Choice=1, Outcome=2, Session=3 };
-    // Session uses ScenePhase as an event kind, and ChoiceId as the live menu id.
+    // Session is HUD only: ScenePhase=event, ChoiceId=live menu id; SoundFilename=reply text on SessionChoice.
     enum : uint32_t { SessionOpen=0, SessionChoice=1, SessionClose=2 };
     uint8_t Interaction{};
     uint32_t ChoiceId{};

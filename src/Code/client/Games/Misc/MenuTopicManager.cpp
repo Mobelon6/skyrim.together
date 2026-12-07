@@ -1,6 +1,5 @@
 #include "MenuTopicManager.h"
 
-#include <Events/PlayerDialogueEvent.h>
 #include <TESObjectREFR.h>
 #include <Forms/TESTopicInfo.h>
 #include <World.h>
@@ -66,13 +65,11 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
             auto& service=World::Get().GetCharacterService();
             service.ObserveNativeDialogue();
             const String text=option->text;
-            const uint32_t quest=option->quest?option->quest->formID:0;
             // Do not access menu option storage after native code changes it.
             // Never retry a hire merely because its native return is false.
             if (TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index))
             {
-                service.PublishAcceptedDialogue(form,topic,quest);
-                World::Get().GetRunner().Trigger(PlayerDialogueEvent(text));
+                service.PublishAcceptedDialogue(text);
             }
             return true;
         }
@@ -83,7 +80,7 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
 
 bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
 {
-    uint32_t outcomeToken{},form{},topic{},quest{};
+    uint32_t outcomeToken{};
     String selectedText;
     if (apThis->pOptions)
     {
@@ -99,7 +96,6 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
                     if (const auto* npc=TESObjectREFR::GetByHandle(apThis->speaker.handle.iBits))
                     {
                         auto& service=World::Get().GetCharacterService();
-                        form=npc->formID;topic=option->info->formID;quest=option->quest->formID;
                         service.ObserveNativeDialogue();
                         const bool hire=IsNativeHireOption(option->info);
                         if (service.IsForeignFollower(npc->formID) && (hire || option->quest->formID==0x750BA))
@@ -122,8 +118,7 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
     const bool accepted=TiltedPhoques::ThisCall(RealPlayDialogueOption, apThis, aIndex);
     if (accepted)
     {
-        if (form&&topic&&quest) World::Get().GetCharacterService().PublishAcceptedDialogue(form,topic,quest);
-        if (!selectedText.empty()) World::Get().GetRunner().Trigger(PlayerDialogueEvent(std::move(selectedText)));
+        if (!selectedText.empty()) World::Get().GetCharacterService().PublishAcceptedDialogue(selectedText);
     }
     else if (outcomeToken) World::Get().GetCharacterService().CancelDialogueOutcome(outcomeToken);
     return accepted;

@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/OverlayService.h>
+#include <Services/ImguiService.h>
 
 #include <OverlayApp.hpp>
 
@@ -134,6 +135,7 @@ OverlayService::OverlayService(World& aWorld, TransportService& transport, entt:
     , m_transport(transport)
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::OnUpdate>(this);
+    m_peerHudDrawConnection=aWorld.ctx().at<ImguiService>().OnDraw.connect<&OverlayService::DrawPeerHud>(this);
     m_connectedConnection = aDispatcher.sink<ConnectedEvent>().connect<&OverlayService::OnConnectedEvent>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&OverlayService::OnDisconnectedEvent>(this);
     m_connectionErrorConnection = aDispatcher.sink<ConnectionErrorEvent>().connect<&OverlayService::OnConnectionError>(this);
@@ -306,6 +308,7 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 {
     RunDebugDataUpdates();
     RunPlayerHealthUpdates();
+    UpdatePeerHud();
 }
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
@@ -319,6 +322,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
 {
+    ClearPeerHud();
     SetActive(false);
     if (m_pOverlay) m_pOverlay->ExecuteAsync("disconnect");
 }
@@ -468,6 +472,7 @@ void OverlayService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcep
 
 void OverlayService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
+    ClearPeerHud();
     m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyLeft");
 }
 

@@ -51,7 +51,6 @@ protected:
         LeaderClaim,
         NativeBrawl,
         NativeFollower,
-        NativeDialogue,
         Mount,
         Relinquish,
         OwnerUnavailable
@@ -97,8 +96,6 @@ private:
     mutable std::map<uint64_t,RetiredLeveledPick> m_retiredLeveledPicks;
     struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };
     mutable std::map<uint32_t,DialogueChoice> m_dialogueChoices;
-    struct DialogueSession { uint32_t Actor{},Token{},Party{}; std::chrono::steady_clock::time_point Expires{}; };
-    mutable std::map<uint32_t,DialogueSession> m_dialogueSessions;
     // Session only. Owner zero on a confirmed record means detached, not free.
     struct FollowerRight { GameId Npc{}; uint32_t Owner{},Token{}; bool Confirmed{}; std::chrono::steady_clock::time_point Deadline{}; };
     mutable std::map<uint64_t,FollowerRight> m_followerRights;
