@@ -322,6 +322,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
 {
+    m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
     SetActive(false);
     if (m_pOverlay) m_pOverlay->ExecuteAsync("disconnect");
@@ -418,8 +419,22 @@ void OverlayService::OnPlayerLevel(const NotifyPlayerLevel& acMessage) noexcept
     m_pOverlay->ExecuteAsync("setLevel", pArguments);
 }
 
-void OverlayService::OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessage) const noexcept
+void OverlayService::OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessage) noexcept
 {
+    if (acMessage.HasPosition)
+    {
+        const auto& party=m_world.GetPartyService();
+        const auto& members=party.GetPartyMembers();
+        if (!m_transport.IsOnline()||m_world.IsLoadingSave()||!party.IsInParty()||members.size()!=2||
+            acMessage.PlayerId==m_transport.GetLocalPlayerId()||
+            std::find(members.begin(),members.end(),acMessage.PlayerId)==members.end()) return;
+        m_peerLocation={acMessage.PlayerId,acMessage.CellId,acMessage.WorldSpaceId,
+            NiPoint3(static_cast<const glm::vec3&>(acMessage.Position)),std::chrono::steady_clock::now()};
+        return; // periodic location is HUD-only, no repeated cell menu update
+    }
+    if (m_peerLocation.Player==acMessage.PlayerId&&
+        (m_peerLocation.Cell!=acMessage.CellId||m_peerLocation.World!=acMessage.WorldSpaceId)) m_peerLocation={};
+    if (!m_pOverlay) return;
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, acMessage.PlayerId);
     String cellName = GetCellName(acMessage.WorldSpaceId, acMessage.CellId);
@@ -472,6 +487,7 @@ void OverlayService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcep
 
 void OverlayService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
+    m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
     m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyLeft");
 }

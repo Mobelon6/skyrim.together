@@ -12,6 +12,196 @@
 #include <PeerHudLayout.h>
 #include <imgui.h>
 #include <cfloat>
+#include <Forms/TESWorldSpace.h>
+#include <ExtraData/ExtraDataList.h>
+#include <Games/Overrides.h>
+#include <filesystem>
+#include <fstream>
+#include <base/simpleini/SimpleIni.h>
+#include <set>
+
+namespace
+{
+// Existing native ExtraTeleport layout, also documented in
+// CommonLibSSE-NG RE/E/ExtraTeleport.h. Read-only linked door handle.
+struct TeleportDataPrefix { uint32_t LinkedDoor; };
+struct DoorTeleportExtra : BSExtraData { TeleportDataPrefix* Data; };
+static_assert(offsetof(DoorTeleportExtra,Data)==0x10);
+static_assert(sizeof(DoorTeleportExtra)==0x18);
+
+uint32_t LinkedDoorHandle(TESObjectREFR* door) noexcept
+{
+    auto* extra=door->GetExtraDataList();
+    if (!extra) return 0;
+    uint32_t result{};
+    {
+        extra->lock.LockForRead();
+        ScopedExtraDataOverride scope;
+        auto* raw=extra->GetByType(ExtraDataType::Teleport);
+        if (raw)
+        {
+            auto* data=static_cast<DoorTeleportExtra*>(raw)->Data;
+            if (data) result=data->LinkedDoor;
+        }
+        extra->lock.UnlockRead();
+    }
+    return result;
+}
+
+bool IsDoor(TESObjectREFR* ref) noexcept
+{
+    return ref&&ref->baseForm&&ref->baseForm->formType==FormType::Door&&
+        !ref->IsDeleted()&&!ref->IsDisabled();
+}
+
+// The engine's resolved cell references are the only portal graph. Never
+// force cell loads or create a synthetic quest target/player replica.
+// A bounded search is used only when the two spaces actually differ.
+Vector<uint32_t> ReadDoors(TESObjectCELL* cell) noexcept
+{
+    Vector<uint32_t> ids;
+    if (!cell) return ids;
+    BSSpinLockGuard guard(cell->lock);
+    const auto& refs=cell->refData;
+    if (!refs.refArray||refs.capacity>32768||refs.available>refs.capacity) return ids;
+    for (uint32_t i=0;i<refs.capacity;++i)
+    {
+        auto* door=refs.refArray[i].Get();
+        if (IsDoor(door)) ids.push_back(door->formID);
+    }
+    return ids;
+}
+uint32_t SpaceId(TESObjectREFR* ref) noexcept
+{
+    auto* world=ref?ref->GetWorldSpace():nullptr;
+    return world?world->formID:0;
+}
+bool Reaches(TESObjectREFR* ref,uint32_t cell,uint32_t world) noexcept
+{
+    if (!ref) return false;
+    auto* parent=ref->GetParentCellEx();
+    if (!parent) return false;
+    return world?SpaceId(ref)==world:!SpaceId(ref)&&parent->formID==cell;
+}
+
+struct PortalNode { TESObjectCELL* Cell{}; uint32_t First{}; uint8_t Depth{}; };
+// Forward: first door in the player's attached cell along actual links.
+// Reverse: actual linked entrance in the player's exterior world, only
+// when every traversed door is reciprocal (not a one-way scripted exit).
+uint32_t SearchPortals(TESObjectCELL* start,uint32_t targetCell,uint32_t targetWorld,
+                       bool reverse,Actor* player) noexcept
+{
+    if (!start||(!targetCell&&!targetWorld)||!player) return 0;
+    Vector<PortalNode> queue{{start,0,0}};
+    std::set<uint32_t> visited{start->formID};
+    uint32_t bestDoor{};
+    unsigned bestDepth=UINT32_MAX;
+    float bestDistance=FLT_MAX;
+    unsigned examined{};
+    for (size_t cursor=0;cursor<queue.size()&&cursor<32&&examined<512;++cursor)
+    {
+        const auto node=queue[cursor];
+        if (node.Depth>=6||node.Depth+1>bestDepth) continue;
+        for (const auto id:ReadDoors(node.Cell))
+        {
+            if (++examined>512) break;
+            auto* door=Cast<TESObjectREFR>(TESForm::GetById(id));
+            if (!IsDoor(door)||door->GetParentCellEx()!=node.Cell) continue;
+            const auto handle=LinkedDoorHandle(door);
+            auto* other=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+            if (!IsDoor(other)) continue;
+            if (reverse)
+            {
+                const auto back=LinkedDoorHandle(other);
+                if (!back||TESObjectREFR::GetByHandle(back)!=door) continue;
+            }
+            auto* destination=other->GetParentCellEx();
+            if (!destination) continue;
+            const uint32_t first=node.First?node.First:id;
+            if (Reaches(other,targetCell,targetWorld))
+            {
+                auto* marker=reverse?other:Cast<TESObjectREFR>(TESForm::GetById(first));
+                if (!IsDoor(marker)) continue;
+                if (!reverse&&(!marker->GetNiNode()||marker->IsStillLoading())) continue;
+                const auto distance=glm::distance(static_cast<const glm::vec3&>(player->position),
+                    static_cast<const glm::vec3&>(marker->position));
+                if (!std::isfinite(distance)) continue;
+                const unsigned depth=node.Depth+1;
+                if (depth<bestDepth||(depth==bestDepth&&distance<bestDistance))
+                {bestDepth=depth;bestDistance=distance;bestDoor=marker->formID;}
+                continue;
+            }
+            // Only already resolved cells with actual reference arrays.
+            // Exterior movement within a world is not a teleport edge.
+            if (queue.size()<32&&visited.insert(destination->formID).second)
+                queue.push_back({destination,first,static_cast<uint8_t>(node.Depth+1)});
+        }
+    }
+    return bestDoor;
+}
+
+uint32_t FindTransition(Actor* player,TESObjectCELL* current,uint32_t localWorld,
+                        uint32_t targetCell,uint32_t targetWorld) noexcept
+{
+    if (!player||!current||!current->IsAttached()||!targetCell) return 0;
+    if (const auto direct=SearchPortals(current,targetCell,targetWorld,false,player))
+        return direct;
+    if (localWorld)
+    {
+        // The target may be a distant interior. Its already-resolved portal
+        // links can identify a real entrance in our exterior world without
+        // loading it or projecting the peer's interior coordinates.
+        auto* target=Cast<TESObjectCELL>(TESForm::GetById(targetCell));
+        return SearchPortals(target,0,localWorld,true,player);
+    }
+    return 0;
+}
+
+bool TransitionAnchor(uint32_t form,TESObjectCELL* current,uint32_t localWorld,
+                      NiPoint3& anchor) noexcept
+{
+    auto* door=form?Cast<TESObjectREFR>(TESForm::GetById(form)):nullptr;
+    if (!IsDoor(door)||!LinkedDoorHandle(door)) return false;
+    if (localWorld?SpaceId(door)!=localWorld:door->GetParentCellEx()!=current) return false;
+    anchor=NiPoint3(static_cast<const glm::vec3&>(door->position)+glm::vec3(0,0,door->GetHeight()*.7f));
+    return std::isfinite(anchor.x)&&std::isfinite(anchor.y)&&std::isfinite(anchor.z);
+}
+
+// MCM Helper persists this existing user's settings under the virtual Data
+// directory. Read only the one boolean; never create or modify its INI.
+// The generated start-enabled MCM registration quest is local only.
+bool ReadLocatorEnabled() noexcept
+{
+    static bool enabled=true;
+    static auto next=std::chrono::steady_clock::time_point{};
+    const auto now=std::chrono::steady_clock::now();
+    if (now<next) return enabled;
+    next=now+std::chrono::seconds(1);
+    wchar_t path[32768]{};
+    const auto count=GetModuleFileNameW(nullptr,path,static_cast<DWORD>(std::size(path)));
+    if (!count||count>=std::size(path)) return enabled;
+    try
+    {
+        const auto root=std::filesystem::path(path).parent_path();
+        const auto ini=root/L"Data"/L"MCM"/L"Settings"/L"SkyrimTogether.ini";
+        // Use the ordinary VFS file stream (not Win32's cached INI API).
+        // MCM Helper owns the settings file and may write 0/1 or true/false.
+        std::ifstream input(ini,std::ios::binary);
+        if (!input) {enabled=true;return enabled;}
+        input.seekg(0,std::ios::end);
+        const auto length=input.tellg();
+        if (length<0||length>65536) return enabled;
+        input.seekg(0);
+        std::string contents(static_cast<size_t>(length),'\0');
+        if (!contents.empty()&&!input.read(contents.data(),static_cast<std::streamsize>(contents.size()))) return enabled;
+        CSimpleIni settings;
+        if (settings.LoadData(contents.c_str())>=0)
+            enabled=settings.GetBoolValue("HUD","bPeerLocator",true);
+    }
+    catch (...) {} // an unavailable UI preference must never affect play
+    return enabled;
+}
+}
 
 void OverlayService::ClearPeerHud() noexcept
 {
@@ -36,7 +226,8 @@ void OverlayService::UpdatePeerHud() noexcept
     uint32_t peer{};
     for (auto id:members) if (id!=own) peer=id;
     if (!peer) {ClearPeerHud();return;}
-    const auto* cell=player->GetParentCellEx();
+    next.MarkerEnabled=ReadLocatorEnabled();
+    auto* cell=player->GetParentCellEx();
     const auto* world=player->GetWorldSpace();
     for (auto entity:m_world.view<PlayerComponent,FormIdComponent>())
     {
@@ -55,6 +246,38 @@ void OverlayService::UpdatePeerHud() noexcept
         next.Visible=std::isfinite(next.Head.x)&&std::isfinite(next.Head.y)&&std::isfinite(next.Head.z);
         next.DialogueAlpha=m_world.GetCharacterService().GetPeerDialogue(peer,next.Reply);
         break;
+    }
+    // A native replica always wins. The server snapshot is strictly HUD
+    // data, never an instruction to spawn or reposition an actor.
+    if (!next.Visible&&next.MarkerEnabled&&m_peerLocation.Player==peer&&
+        std::chrono::steady_clock::now()-m_peerLocation.Received<std::chrono::seconds(3))
+    {
+        auto& mods=m_world.GetModSystem();
+        const auto targetCell=mods.GetGameId(m_peerLocation.Cell);
+        const auto targetWorld=m_peerLocation.World?mods.GetGameId(m_peerLocation.World):0;
+        const auto localWorld=world?world->formID:0;
+        if (targetCell&&(!m_peerLocation.World||targetWorld)&&cell)
+        {
+            if ((localWorld&&localWorld==targetWorld)||
+                (!localWorld&&!targetWorld&&cell->formID==targetCell))
+            {
+                next.Head=m_peerLocation.Position;
+                next.Head.z+=100.f;
+                next.Visible=true;
+            }
+            else
+            {
+                const auto now=std::chrono::steady_clock::now();
+                if (m_peerRoute.LocalCell!=cell->formID||m_peerRoute.LocalWorld!=localWorld||
+                    m_peerRoute.TargetCell!=targetCell||m_peerRoute.TargetWorld!=targetWorld||
+                    m_peerRoute.Player!=peer||now>=m_peerRoute.Refresh)
+                {
+                    m_peerRoute={peer,cell->formID,localWorld,targetCell,targetWorld,
+                        FindTransition(player,cell,localWorld,targetCell,targetWorld),now+std::chrono::milliseconds(750)};
+                }
+                next.Visible=TransitionAnchor(m_peerRoute.Door,cell,localWorld,next.Head);
+            }
+        }
     }
     // Snapshot values only: renderer never holds a game object/registry pointer.
     std::lock_guard lock(m_peerHudMutex);
@@ -77,13 +300,17 @@ void OverlayService::DrawPeerHud() noexcept
     auto* draw=ImGui::GetBackgroundDrawList();
     const auto at=[&](float x,float y){return ImVec2(center.x+x*scale,center.y+y*scale);};
     constexpr ImU32 dark=IM_COL32(19,20,23,240),light=IM_COL32(249,248,239,255);
-    // Human silhouette: independent of whether the peer is talking.
-    draw->AddCircleFilled(at(0,-10),5.5f*scale,dark);
-    draw->AddCircleFilled(at(0,-10),3.7f*scale,light);
-    draw->AddRectFilled(at(-7,-3),at(7,12),dark,6.f*scale);
-    draw->AddRectFilled(at(-5,-1),at(5,10),light,4.f*scale);
+    // Human silhouette: independent of the reply HUD preference.
+    if (frame.MarkerEnabled)
+    {
+        draw->AddCircleFilled(at(0,-10),5.5f*scale,dark);
+        draw->AddCircleFilled(at(0,-10),3.7f*scale,light);
+        draw->AddRectFilled(at(-7,-3),at(7,12),dark,6.f*scale);
+        draw->AddRectFilled(at(-5,-1),at(5,10),light,4.f*scale);
+    }
     if (placed.Edge)
     {
+        if (!frame.MarkerEnabled) return;
         const auto arrow=[&](float a,float b){return at(placed.Direction.X*a-placed.Direction.Y*b,
                                                        placed.Direction.Y*a+placed.Direction.X*b);};
         draw->AddTriangleFilled(arrow(28,0),arrow(15,-7),arrow(15,7),dark);
@@ -94,7 +321,7 @@ void OverlayService::DrawPeerHud() noexcept
     const auto col=[&](int r,int g,int b,int a){return IM_COL32(r,g,b,static_cast<int>(a*frame.DialogueAlpha));};
     const auto ink=col(19,20,23,242),white=col(249,248,239,255);
     // Speech icon above the locator, both tied to the same head anchor.
-    const ImVec2 cloud{center.x,center.y-32.f*scale};
+    const ImVec2 cloud{center.x,center.y-(frame.MarkerEnabled?32.f:0.f)*scale};
     const auto ca=[&](float x,float y){return ImVec2(cloud.x+x*scale,cloud.y+y*scale);};
     draw->AddTriangleFilled(ca(-7,7),ca(-7,14),ca(3,8),ink);
     draw->AddRectFilled(ca(-15,-10),ca(15,10),ink,8.f*scale);

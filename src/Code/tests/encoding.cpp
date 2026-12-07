@@ -15,6 +15,7 @@
 #include <catch2/catch.hpp>
 
 #include <Messages/ClientMessageFactory.h>
+#include <Messages/NotifyPlayerCellChanged.h>
 #include "../common/PeerHudLayout.h"
 #include <Messages/ActivateRequest.h>
 #include <Messages/NotifyActivate.h>
@@ -998,4 +999,17 @@ TEST_CASE("STM peer locator uses the viewport edge only outside the visible head
     REQUIRE(behind.Edge); REQUIRE(std::isfinite(behind.Center.Y));
     REQUIRE(ReplyAlpha(0.f)==1.f);REQUIRE(ReplyAlpha(4.f)==1.f);
     REQUIRE(ReplyAlpha(4.75f)==.5f);REQUIRE(ReplyAlpha(5.5f)==0.f);
+}
+
+TEST_CASE("STM party locator snapshot is distinct from a normal cell change","[encoding.stm.hud]")
+{
+    NotifyPlayerCellChanged message{},received{};
+    message.PlayerId=7;message.CellId=GameId(1,0x1234);message.WorldSpaceId=GameId(1,0x4567);
+    message.HasPosition=true;message.Position=glm::vec3(1234,-4567,120);
+    Buffer b(1024);Buffer::Writer w(&b);message.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==message);
+    message.HasPosition=false;
+    Buffer b2(1024);Buffer::Writer w2(&b2);message.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);received.DeserializeRaw(r2);REQUIRE(received==message);
+    REQUIRE_FALSE(received.HasPosition);
 }

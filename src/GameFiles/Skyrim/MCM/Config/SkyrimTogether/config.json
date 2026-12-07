@@ -1,0 +1,20 @@
+{
+  "modName": "SkyrimTogether",
+  "displayName": "Skyrim Together",
+  "cursorFillMode": "topToBottom",
+  "content": [
+    {
+      "type": "header",
+      "text": "Интерфейс кооператива"
+    },
+    {
+      "id": "bPeerLocator:HUD",
+      "type": "toggle",
+      "text": "Маркер напарника",
+      "help": "Отображать значок напарника, стрелку направления и известные переходы. Облачко реплик настраивать отдельно не требуется: оно остаётся видимым.",
+      "valueOptions": {
+        "sourceType": "ModSettingBool"
+      }
+    }
+  ]
+}

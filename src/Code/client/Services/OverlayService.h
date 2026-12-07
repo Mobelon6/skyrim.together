@@ -3,6 +3,8 @@
 #include <include/internal/cef_ptr.h>
 #include <Games/Primitives.h>
 #include <mutex>
+#include <chrono>
+#include <Structs/GameId.h>
 
 namespace TiltedPhoques
 {
@@ -78,7 +80,7 @@ protected:
     void OnPlayerJoined(const NotifyPlayerJoined&) noexcept;
     void OnPlayerLeft(const NotifyPlayerLeft&) noexcept;
     void OnPlayerLevel(const NotifyPlayerLevel&) noexcept;
-    void OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessage) const noexcept;
+    void OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessage) noexcept;
     void OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept;
     void OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& acMessage) noexcept;
     void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
@@ -100,12 +102,21 @@ private:
     struct PeerHudFrame
     {
         bool Visible{};
+        bool MarkerEnabled{true};
         NiPoint3 Head{};
         float DialogueAlpha{};
         String Reply{};
     };
     std::mutex m_peerHudMutex;
     PeerHudFrame m_peerHud{};
+    struct PeerLocation {uint32_t Player{};GameId Cell{},World{};NiPoint3 Position{};std::chrono::steady_clock::time_point Received{};};
+    PeerLocation m_peerLocation{}; // game thread only
+    struct PeerRoute
+    {
+        uint32_t Player{},LocalCell{},LocalWorld{},TargetCell{},TargetWorld{},Door{};
+        std::chrono::steady_clock::time_point Refresh{};
+    };
+    PeerRoute m_peerRoute{}; // only the current resolved first doorway, no world graph
     entt::scoped_connection m_peerHudDrawConnection;
     bool m_active = false;
     bool m_inGame = false;

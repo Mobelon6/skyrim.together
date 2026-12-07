@@ -1,0 +1,1 @@
+Scriptname STMConfigMenu extends MCM_ConfigBase

@@ -7,6 +7,8 @@
 #include <Events/UpdateEvent.h>
 
 #include <Messages/NotifyPlayerList.h>
+#include <Messages/NotifyPlayerCellChanged.h>
+#include <cmath>
 #include <Messages/NotifyPartyInfo.h>
 #include <Messages/NotifyPartyInvite.h>
 #include <Messages/PartyInviteRequest.h>
@@ -73,6 +75,38 @@ PartyService::Party* PartyService::GetPlayerParty(Player* const apPlayer) noexce
 void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
 {
     const auto cCurrentTick = GameServer::Get()->GetTick();
+    // The existing movement ECS is the source. No extra client position
+    // stream, actors outside the replication grid, or server pathfinder.
+    if (cCurrentTick>=m_nextLocatorUpdate)
+    {
+        m_nextLocatorUpdate=cCurrentTick+500;
+        for (auto& [partyId,party]:m_parties)
+        {
+            if (party.Members.size()!=2) continue;
+            for (auto* sender:party.Members)
+            {
+                if (!sender||!sender->GetCharacter()) continue;
+                const auto actor=*sender->GetCharacter();
+                const auto* movement=m_world.try_get<MovementComponent>(actor);
+                const auto* cell=m_world.try_get<CellIdComponent>(actor);
+                const auto* owner=m_world.try_get<OwnerComponent>(actor);
+                const auto* character=m_world.try_get<CharacterComponent>(actor);
+                const auto& declared=sender->GetCellComponent();
+                if (!movement||!cell||!owner||owner->GetOwner()!=sender||!character||!character->IsPlayer()||
+                    !cell->Cell||cell->Cell!=declared.Cell||cell->WorldSpaceId!=declared.WorldSpaceId) continue;
+                // Do not publish old-world coordinates in a newly announced cell.
+                if (movement->Tick>cCurrentTick+1000||
+                    (cCurrentTick>=movement->Tick&&cCurrentTick-movement->Tick>5000)) continue;
+                const auto& pos=movement->Position;
+                if (!std::isfinite(pos.x)||!std::isfinite(pos.y)||!std::isfinite(pos.z)||
+                    std::abs(pos.x)>=1048576.f||std::abs(pos.y)>=1048576.f||std::abs(pos.z)>=1048576.f) continue;
+                NotifyPlayerCellChanged snapshot{};
+                snapshot.PlayerId=sender->GetId();snapshot.CellId=cell->Cell;
+                snapshot.WorldSpaceId=cell->WorldSpaceId;snapshot.HasPosition=true;snapshot.Position=pos;
+                for (auto* peer:party.Members) if (peer&&peer!=sender) peer->Send(snapshot);
+            }
+        }
+    }
     if (m_nextInvitationExpire > cCurrentTick)
         return;
 
