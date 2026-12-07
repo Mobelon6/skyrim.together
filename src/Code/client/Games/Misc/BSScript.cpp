@@ -2564,7 +2564,7 @@ namespace
 struct McmSettingFunction final:BSScript::NativeFunction
 {
     explicit McmSettingFunction(bool write)
-        :NativeFunction(write?"SubmitSharedSetting":"ReadSharedSetting","STMConfigMenu",true,write?2u:1u),Write(write)
+        :NativeFunction(write?"SubmitSharedSetting":"ReadSharedSetting","STMSettingsNative",true,write?2u:1u),Write(write)
     {
         returnType=BSScript::Variable::kInteger;
         parameters.data[0].type=BSScript::Variable::kInteger;
