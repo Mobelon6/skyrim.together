@@ -34,6 +34,8 @@
 #include <Events/DisconnectedEvent.h>
 #include <Events/ConnectionErrorEvent.h>
 #include <Events/UpdateEvent.h>
+#include <Events/ActivateEvent.h>
+#include <Services/PartyService.h>
 #include <Events/PartyJoinedEvent.h>
 #include <Events/PartyLeftEvent.h>
 
@@ -136,6 +138,9 @@ OverlayService::OverlayService(World& aWorld, TransportService& transport, entt:
     , m_transport(transport)
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::OnUpdate>(this);
+    m_boardConnection=aDispatcher.sink<ActivateEvent>().connect<&OverlayService::OnBoardCarriage>(this);
+    m_noticeConnection=aDispatcher.sink<NotifyPartyTravel>().connect<&OverlayService::OnTravelNotice>(this);
+    EventDispatcherManager::Get()->fastTravelEndEvent.RegisterSink(this);
     m_peerHudDrawConnection=aWorld.ctx().at<ImguiService>().OnDraw.connect<&OverlayService::DrawPeerHud>(this);
     m_connectedConnection = aDispatcher.sink<ConnectedEvent>().connect<&OverlayService::OnConnectedEvent>(this);
     m_disconnectedConnection = aDispatcher.sink<DisconnectedEvent>().connect<&OverlayService::OnDisconnectedEvent>(this);
@@ -156,12 +161,14 @@ OverlayService::OverlayService(World& aWorld, TransportService& transport, entt:
 
 OverlayService::~OverlayService() noexcept
 {
+    EventDispatcherManager::Get()->fastTravelEndEvent.UnRegisterSink(this);
 }
 
 void OverlayService::Create(RenderSystemD3D11* apRenderSystem) noexcept
 {
     m_pProvider = TiltedPhoques::MakeUnique<D3D11RenderProvider>(apRenderSystem);
-    m_pOverlay = new CpuRenderedOverlayApp(m_pProvider.get(), new ::OverlayClient(m_transport, m_pProvider->Create()));
+    m_gameOverlayClient=new ::OverlayClient(m_transport,m_pProvider->Create());
+    m_pOverlay = new CpuRenderedOverlayApp(m_pProvider.get(),m_gameOverlayClient);
 
     if (!m_pOverlay->Initialize())
     {
@@ -311,6 +318,8 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
     RunPlayerHealthUpdates();
     UpdatePeerHud();
     NativePersonalStorage::UpdateHud();
+    UpdateMapTravel();
+    UpdateCarriage();
 }
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
@@ -324,6 +333,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
 {
+    ClearCarriage();
     m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
     SetActive(false);
@@ -489,6 +499,7 @@ void OverlayService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcep
 
 void OverlayService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
+    ClearCarriage();
     m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
     m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyLeft");

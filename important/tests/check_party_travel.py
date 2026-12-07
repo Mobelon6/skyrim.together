@@ -42,7 +42,8 @@ struct MovementComponent{glm::vec3 Position;};
 struct Players:std::vector<Player*>{
  Player* GetById(unsigned id){for(auto *p:*this)if(p->id==id)return p;return nullptr;}
 };
-struct World{Players players;std::map<unsigned,MovementComponent> movements;
+struct World{Players players;std::map<unsigned,MovementComponent> movements;unsigned leader=1;
+ auto& GetPartyService(){return *this;}bool IsPlayerLeader(const Player* p){return p&&p->id==leader;}
  auto& GetPlayerManager(){return players;}
  template<class T>T* try_get(unsigned id){return movements.count(id)?&movements.at(id):nullptr;}
 };
@@ -63,6 +64,7 @@ int main(){
  w.movements[2].Position.x=1200;w.movements[4].Position.x=1201;
  OverlayService service{w};auto act=[&](Player& p,unsigned action,unsigned n,unsigned pos=0,unsigned world=1){
    service.OnPartyTravel({&p,{action,1,n,14,world,{float(pos),256,0}}});};
+ act(yes,BoardCarriage,99);assert(service.m_rides.empty());
  act(rider,BoardCarriage,1);act(rider,BoardCarriage,1);
  assert(yes.events.size()==1&&no.events.size()==1&&far.events.empty()&&stranger.events.empty()&&otherWorld.events.empty());
  act(no,DeclineCarriage,1);act(no,AcceptCarriage,1);act(yes,AcceptCarriage,1);act(yes,AcceptCarriage,1);
@@ -91,6 +93,8 @@ int main(){
  act(rider,ArriveByCarriage,12,9530);service.UpdateRides({});
  assert(yes.events.back().Kind==CancelPassenger && no.events.back().Kind==CancelPassenger);
  assert(service.m_rides.empty());w.movements[yes.id].Position.x=1200;no.cell.WorldSpaceId=1;
+ act(rider,BoardCarriage,13);act(yes,AcceptCarriage,13);w.leader=2;
+ service.UpdateRides({});assert(service.m_rides.empty()&&yes.events.back().Kind==CancelPassenger);w.leader=1;
  act(rider,BoardCarriage,5);service.m_rides.at(1).expires={};
  act(yes,AcceptCarriage,5);service.UpdateRides({});assert(yes.events.back().Kind==CancelPassenger&&service.m_rides.empty());
 }
@@ -104,12 +108,13 @@ struct TESObjectREFR:TESForm{glm::vec3 position{};TESForm* space{};auto GetWorld
 struct TESQuest:TESForm{TESObjectREFR* alias{};auto GetAliasedRef(unsigned i){assert(i==14);return alias;}};
 struct PlayerCharacter:TESObjectREFR{TESForm* parentCell{};bool combat{};
  static PlayerCharacter*Get(){static PlayerCharacter p;return &p;} auto GetParentCellEx(){return parentCell;}
- bool IsInCombat(){return combat;}};
-using BSFixedString=std::string;struct UI{bool blocked{},open{},loading{};bool GetMenuOpen(const BSFixedString& n){return n=="MapMenu"?open:loading;}static UI*Get(){static UI ui;return &ui;}bool BlocksPartyHud(){return blocked;}};
+ struct State{bool IsBleedingOut(){return false;}} actorState;
+ bool IsInCombat(){return combat;}bool IsDead(){return false;}bool GetNiNode(){return true;}};
+using BSFixedString=std::string;struct UI{bool blocked{},open{},loading{},menuSystemVisible=true,modal{};unsigned numPausesGame{},numItemMenus{};bool GetMenuOpen(const BSFixedString& n)const{return n=="MapMenu"?open:loading;}static UI*Get(){static UI ui;return &ui;}bool IsUnpausedMenuOpen()const{return blocked;}};
 struct ActivateEvent{TESObjectREFR*pObject,*pActivator;};
-struct Party{bool joined=true;bool IsInParty(){return joined;}};
+struct Party{bool joined=true;unsigned leader=7;bool IsInParty(){return joined;}bool IsLeader(){return joined&&leader==7;}unsigned GetLeaderPlayerId(){return leader;}};
 struct Mods{bool GetServerModId(unsigned id,unsigned&out){out=id;return id!=0;}};
-struct World{Party p;Mods m;auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}};
+struct World{Party p;Mods m;auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return false;}};
 struct Transport{bool connected=true;std::vector<PartyTravelRequest> sent;
  bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}void Send(PartyTravelRequest p){sent.push_back(p);}};
 struct NotifyTeleport{unsigned CellId{},WorldSpaceId{};glm::vec3 Position{};};
@@ -141,6 +146,7 @@ int main(){
  player->position.x=9000;s.UpdateCarriage();assert(s.m_transport.sent.size()==1);
  player->position=marker.position;s.UpdateCarriage();s.UpdateCarriage();
  assert(s.m_transport.sent.size()==2&&s.m_transport.sent.back().Action==ArriveByCarriage&&s.m_transport.sent.back().Cell==12);
+ s.m_world.p.leader=9;
  NotifyPartyTravel notice;notice.Rider=9;notice.Trip=20;notice.Name="Other";s.OnTravelNotice(notice);
  UI::Get()->blocked=true;s.UpdateCarriage();assert(!s.GetActive());UI::Get()->blocked=false;
  s.UpdateCarriage();s.UpdateCarriage();assert(s.GetActive()&&s.ui.events.size()==1);
@@ -154,6 +160,7 @@ int main(){
  s.UpdateCarriage();assert(s.m_transport.sent.back().Action==DeclineCarriage);
  s.client.active=true;notice.Trip++;s.OnTravelNotice(notice);s.UpdateCarriage();s.AnswerCarriage(9,23,false);assert(s.client.active);
  notice.Trip++;s.client.active=false;s.OnTravelNotice(notice);s.UpdateCarriage();s.ClearCarriage();assert(!s.client.active&&!s.m_offer);
+ s.m_world.p.leader=7;
  s.m_shareNpc=false;size_t count=s.m_transport.sent.size();s.OnBoardCarriage({&seat,player});assert(s.m_transport.sent.size()==count);
  s.m_shareMap=false;UI::Get()->open=true;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count);
  s.m_shareMap=true;s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==OpenTravelMap);
@@ -169,6 +176,12 @@ with tempfile.TemporaryDirectory() as td:
                                      ('client',client,client_cases,'client/Services/Generic/PartyTravel.cpp')]:
         source=(root/path).read_text()
         cpp=Path(td,side+'.cpp')
+        # Native dispatcher integration is compiled by the full game build;
+        # the simulated adapter calls ConfirmMarkerTravel directly.
+        if side == 'client':
+            begin=source.index('BSTEventResult OverlayService::OnEvent(')
+            end=source.index('void OverlayService::ConfirmMarkerTravel()',begin)
+            source=source[:begin]+source[end:]
         cpp.write_text(shared+mocks+source[source.index('namespace\n{'):]+tests)
         exe=Path(td,side)
         subprocess.run(['g++','-std=c++20','-Wall','-Werror',str(cpp),'-o',str(exe)],check=True)

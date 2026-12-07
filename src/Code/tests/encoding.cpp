@@ -1749,3 +1749,17 @@ TEST_CASE("STM saved personal access requires the live claim while connected","[
     REQUIRE(DecideAccess(true,true,0,1,true)==AccessAction::Cancel);
     REQUIRE(DecideAccess(true,false,0,0,false)==AccessAction::Open);
 }
+
+TEST_CASE("STM retained party travel wire round trip","[encoding.stm.travel]")
+{
+    PartyTravelRequest sent{},received{};
+    sent.Action=ArriveByMarker;sent.Rider=7;sent.Trip=19;
+    sent.Cell=GameId(0,0x1234);sent.World=GameId(0,0x3c);
+    Buffer b(4096);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
+    NotifyPartyTravel notice{},decoded{};
+    notice.Kind=TransportPassenger;notice.Rider=sent.Rider;notice.Trip=sent.Trip;
+    notice.Cell=sent.Cell;notice.World=sent.World;
+    Buffer b2(4096);Buffer::Writer w2(&b2);notice.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);REQUIRE(decoded==notice);
+}

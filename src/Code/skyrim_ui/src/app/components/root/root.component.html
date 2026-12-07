@@ -94,6 +94,13 @@
   </div>
   <div [@fadeInOutActive]="active$ | async" class="app-root-popups">
     <app-loading></app-loading>
+    @if (carriage$ | async; as ride) {
+      <app-popup>
+        <p>{{ ride.name }} {{ ride.marker ? 'переместился по карте. Переместиться следом?' : 'отправляется на повозке. Поехать вместе?' }}</p>
+        <button data-style-ornament="inverted" (click)="answerCarriage(ride.rider,ride.trip,true)">Да</button>
+        <button data-style-ornament="inverted" (click)="answerCarriage(ride.rider,ride.trip,false)">Нет</button>
+      </app-popup>
+    }
     @if (rewardOffer$ | async; as reward) {
       <app-popup>
         <h2>Кто получит награду?</h2>

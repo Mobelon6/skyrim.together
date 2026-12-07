@@ -5,12 +5,17 @@
 #include <mutex>
 #include <chrono>
 #include <Structs/GameId.h>
+#include <Messages/NotifyPartyTravel.h>
+#include <Games/Events.h>
+#include <optional>
 
 namespace TiltedPhoques
 {
 struct OverlayApp;
 }
 
+struct OverlayClient;
+struct ActivateEvent;
 struct RenderSystemD3D11;
 struct D3D11RenderProvider;
 struct FormIdComponent;
@@ -39,7 +44,7 @@ using TiltedPhoques::OverlayApp;
 /**
  * @brief Controls the UI from the client.
  */
-struct OverlayService
+struct OverlayService : BSTEventSink<TESFastTravelEndEvent>
 {
     OverlayService(World& aWorld, TransportService& transport, entt::dispatcher& aDispatcher);
     ~OverlayService() noexcept;
@@ -67,6 +72,9 @@ struct OverlayService
     void SendSystemMessage(const std::string& acMessage);
 
     void SetPlayerHealthPercentage(uint32_t aFormId) const noexcept;
+    void AnswerCarriage(uint32_t rider,uint32_t trip,bool yes) noexcept;
+    void ConfirmMarkerTravel() noexcept;
+    void ClearCarriage() noexcept;
 
 protected:
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -87,6 +95,22 @@ protected:
     void OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept;
 
 private:
+    BSTEventResult OnEvent(const TESFastTravelEndEvent*,const EventDispatcher<TESFastTravelEndEvent>*) override;
+    void OnBoardCarriage(const ActivateEvent&) noexcept;
+    void OnTravelNotice(const NotifyPartyTravel&) noexcept;
+    void UpdateCarriage() noexcept;
+    void UpdateMapTravel() noexcept;
+    void CloseTravelPrompt() noexcept;
+    uint32_t m_tripCounter{}, m_boardedTrip{}, m_mapTrip{};
+    bool m_shareNpc{true}, m_shareMap{true}, m_mapConfirmed{}, m_mapWasOpen{};
+    std::chrono::steady_clock::time_point m_mapExpires{}, m_mapRefresh{};
+    glm::vec3 m_mapOrigin{};
+    glm::vec3 m_departure{};
+    std::chrono::steady_clock::time_point m_boardDeadline{}, m_offerDeadline{};
+    std::optional<NotifyPartyTravel> m_offer;
+    ::OverlayClient* m_gameOverlayClient{}; // owned by m_pOverlay
+    bool m_promptOpen{}, m_ownsTravelOverlay{}, m_acceptedRide{};
+    entt::scoped_connection m_boardConnection, m_noticeConnection;
     void RunDebugDataUpdates() noexcept;
     void RunPlayerHealthUpdates() noexcept;
     void UpdatePeerHud() noexcept;

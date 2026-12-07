@@ -117,6 +117,7 @@ void World::ResetWorldTracking() noexcept
     clear(); // ECS only, not a request to delete native objects
     ctx().at<DiscoveryService>().ResetWorldTracking();
     ctx().at<ObjectService>().ResetWorldTracking();
+    ctx().at<OverlayService>().ClearCarriage();
     LiveDropClient::Clear();
     NativeTrade::RequestIdleRecovery();
     m_dispatcher.clear();

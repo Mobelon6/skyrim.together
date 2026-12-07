@@ -106,6 +106,10 @@ interface SkyrimTogether {
   on(event: 'rescueReturn', callback: (visible: boolean) => void): void;
   off(event: 'rescueReturn', callback?: (visible: boolean) => void): void;
   returnEntrance(): void;
+  answerCarriage(rider:number,trip:number,decision:number):void;
+  on(event:'offerCarriage',callback:(rider:number,trip:number,name:string,marker:number)=>void):void;
+  on(event:'hideCarriage',callback:()=>void):void;
+  off(event:'offerCarriage'|'hideCarriage'):void;
   answerReward(token:number,player:number):void;
   on(event:'rewardOffer',callback:(token:number,item:string,self:string,peer:string,ownId:number,peerId:number)=>void):void;
   off(event:'rewardOffer',callback?:(token:number,item:string,self:string,peer:string,ownId:number,peerId:number)=>void):void;

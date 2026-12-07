@@ -44,6 +44,7 @@ jobs:
           cp -R src/Libraries/TiltedConnect/. connect-upstream/
           python3 required/tests/check_connection_lifecycle.py connect-upstream upstream
           python3 required/tests/check_world_epoch.py upstream
+          python3 important/tests/check_party_travel.py upstream
           python3 required/tests/check_save_load_lifecycle.py upstream
       - name: Verify the retained server configuration route
         run: python3 required/tests/check_server_settings_path.py upstream

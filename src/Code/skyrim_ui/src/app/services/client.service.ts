@@ -15,6 +15,8 @@ import { LoadingService } from './loading.service';
 })
 export class ClientService implements OnDestroy {
   readonly rescueReturn = new BehaviorSubject<boolean>(false);
+  readonly carriageOffer = new BehaviorSubject<{rider:number;trip:number;name:string;marker:boolean}|null>(null);
+  answerCarriage(rider:number,trip:number,yes:boolean):void { this.carriageOffer.next(null); skyrimtogether.answerCarriage(rider,trip,yes?1:0); }
   readonly rewardOffer = new BehaviorSubject<{token:number;item:string;self:string;peer:string;ownId:number;peerId:number}|null>(null);
   answerReward(token:number, player:number):void { this.rewardOffer.next(null); skyrimtogether.answerReward(token,player); }
   returnEntrance(): void { skyrimtogether.returnEntrance(); }
@@ -123,6 +125,8 @@ export class ClientService implements OnDestroy {
     private readonly chatService: ChatService,
   ) {
     skyrimtogether.on('rescueReturn', visible => this.zone.run(() => this.rescueReturn.next(visible)));
+    skyrimtogether.on('offerCarriage',(rider,trip,name,marker)=>this.zone.run(()=>this.carriageOffer.next({rider,trip,name,marker:!!marker})));
+    skyrimtogether.on('hideCarriage',()=>this.zone.run(()=>this.carriageOffer.next(null)));
     skyrimtogether.on('rewardOffer',(token,item,self,peer,ownId,peerId)=>this.zone.run(()=>this.rewardOffer.next(token?{token,item,self,peer,ownId,peerId}:null)));
     skyrimtogether.on('init', this.onInit.bind(this));
     skyrimtogether.on('activate', this.onActivate.bind(this));
@@ -168,6 +172,9 @@ export class ClientService implements OnDestroy {
    */
   public ngOnDestroy(): void {
     skyrimtogether.off('rescueReturn');
+    skyrimtogether.off('offerCarriage');
+    skyrimtogether.off('hideCarriage');
+    this.carriageOffer.next(null);
     skyrimtogether.off('rewardOffer');
     this.rewardOffer.next(null);
     this.rescueReturn.next(false);

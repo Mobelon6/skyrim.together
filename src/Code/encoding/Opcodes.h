@@ -57,6 +57,7 @@ enum ClientOpcode : unsigned char
     kRequestActionEvents,
     kRequestFollowerState,
     kRequestTrade,
+    kPartyTravelRequest,
     kClientOpcodeMax
 };
 
@@ -120,5 +121,6 @@ enum ServerOpcode : unsigned char
     kNotifyActionEvents,
     kNotifyFollowerState,
     kNotifyTrade,
+    kNotifyPartyTravel,
     kServerOpcodeMax
 };
