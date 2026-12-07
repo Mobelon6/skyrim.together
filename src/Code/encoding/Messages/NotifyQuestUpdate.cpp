@@ -16,6 +16,7 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
         TiltedPhoques::Serialization::WriteString(aWriter,Targets);
     }
     aWriter.WriteBits(RewardCandidate,1);
+    aWriter.WriteBits(LocalStage,1);
     if (Status>Stopped)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
@@ -51,6 +52,8 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     }
     aReader.ReadBits(tmp,1);
     RewardCandidate=tmp!=0;
+    aReader.ReadBits(tmp,1);
+    LocalStage=tmp!=0;
     RewardToken=RewardPlayer=0; RewardItem={};
     if (Status>Stopped)
     {

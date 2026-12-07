@@ -129,6 +129,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             notify.ClientQuestType=message.ClientQuestType;
             notify.JournalQuest=message.JournalQuest;
             notify.Repeat=true;
+            notify.LocalStage=message.LocalStage;
             notify.Instance=match->Instance;
             notify.Targets=match->Targets;
             peer->Send(notify);
@@ -147,6 +148,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     notify.Status = message.Status;
     notify.ClientQuestType = message.ClientQuestType;
     notify.JournalQuest=message.JournalQuest;
+    notify.LocalStage=message.Status==RequestQuestUpdate::StageUpdate&&message.LocalStage;
 
     if (notify.ClientQuestType == 0 ||  notify.ClientQuestType == 6) // Types None or Miscellaneous. Hard-coded to avoid client header file.
     {
@@ -213,7 +215,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         }
     }
     // RunOnce stages do not become new rewards on a duplicate start or stop.
-    if (message.Status==RequestQuestUpdate::StageUpdate&&message.RewardCandidate&&
+    if (message.Status==RequestQuestUpdate::StageUpdate&&!message.LocalStage&&message.RewardCandidate&&
         message.Stage&&pParty->Members.size()==2&&rewards.size()<32)
     {
         auto* peer=pParty->Members[0]==pPlayer?pParty->Members[1]:pParty->Members[0];

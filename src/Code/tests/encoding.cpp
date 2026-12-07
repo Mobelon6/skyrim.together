@@ -1,5 +1,3 @@
-#include <Messages/ActivateRequest.h>
-#include <Messages/NotifyActivate.h>
 #include <TiltedCore/Stl.hpp>
 #include <TiltedCore/Allocator.hpp>
 #include <TiltedCore/Buffer.hpp>
@@ -7,6 +5,7 @@
 
 #include <optional>
 #include "../common/LeveledGeneration.h"
+#include "../common/QuestStageEvidence.h"
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -17,6 +16,8 @@
 #include <catch2/catch.hpp>
 
 #include <Messages/ClientMessageFactory.h>
+#include <Messages/ActivateRequest.h>
+#include <Messages/NotifyActivate.h>
 #include <Messages/AssignCharacterRequest.h>
 #include <Messages/AssignCharacterResponse.h>
 #include <Messages/ServerMessageFactory.h>
@@ -955,4 +956,33 @@ TEST_CASE("STM ordinary activation remains free of quest pickup evidence","[enco
     received.QuestAlias=5; received.QuestStage=20; received.PickupCount=1;
     Buffer rb(1024); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
     Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+}
+
+TEST_CASE("STM native stage evidence never treats a timeout as completion","[stm.quest.scene]")
+{
+    using QuestStageEvidence::Observation;
+    Observation o{};
+    o.Expected=2; o.Started=true;
+    REQUIRE_FALSE(o.Confirmed());
+    REQUIRE(o.RequiresLocal());
+    o.Finish(); REQUIRE(o.RequiresLocal());
+    o.Finish(); REQUIRE(o.Confirmed()); REQUIRE_FALSE(o.RequiresLocal());
+    o.Geometry=true; REQUIRE(o.RequiresLocal());
+    o.Travel=true; REQUIRE_FALSE(o.RequiresLocal());
+    o.Ambiguous=true; REQUIRE(o.RequiresLocal());
+    Observation zero{}; REQUIRE(zero.RequiresLocal());
+    zero.Started=true; REQUIRE(zero.Confirmed());
+}
+TEST_CASE("STM local physical stage flag survives the quest relay encoding","[encoding.stm.quest]")
+{
+    RequestQuestUpdate req{},read{};
+    req.Id=GameId(1,0x1234); req.Stage=30; req.Status=RequestQuestUpdate::StageUpdate;
+    req.LocalStage=true; req.JournalQuest=true;
+    Buffer rb(1024); Buffer::Writer rw(&rb); req.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); read.DeserializeRaw(rr); REQUIRE(read==req);
+    NotifyQuestUpdate notice{},received{};
+    notice.Id=req.Id; notice.Stage=req.Stage; notice.Status=NotifyQuestUpdate::StageUpdate;
+    notice.LocalStage=true; notice.JournalQuest=true;
+    Buffer nb(1024); Buffer::Writer nw(&nb); notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); received.DeserializeRaw(nr); REQUIRE(received==notice);
 }

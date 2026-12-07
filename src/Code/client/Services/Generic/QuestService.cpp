@@ -30,6 +30,9 @@
 #include <atomic>
 #include <tuple>
 #include <chrono>
+#include <deque>
+#include <QuestStageEvidence.h>
+#include <Services/QuestPhysicalStageClient.h>
 
 #include <Events/EventDispatcher.h>
 
@@ -439,6 +442,186 @@ void AnswerQuestReward(uint32_t token,uint32_t player) noexcept
     SendReward(world,it->second,RequestQuestUpdate::RewardChoose,token,player);
 }
 
+namespace
+{
+using StageClock=std::chrono::steady_clock;
+using NativeStageKey=std::tuple<uint32_t,uint32_t,uint16_t>;
+struct NativeStageObservation
+{
+    QuestStageEvidence::Observation Evidence{};
+    StageClock::time_point Seen{};
+};
+struct StagePublication
+{
+    NativeStageKey Key{};
+    RequestQuestUpdate Packet{};
+    uint32_t Expected{};
+    StageClock::time_point Deadline{};
+};
+// Session-only native observations, used to prove fragment completion on
+// this client. Nothing is persisted or replayed from another save.
+std::map<NativeStageKey,NativeStageObservation> s_nativeStages;
+std::map<uint32_t,std::deque<StagePublication>> s_stagePublications;
+uint64_t s_stageWorldTicket{};
+uint32_t s_stageOwn{},s_stagePeer{};
+
+void ClearNativeStages()
+{
+    s_nativeStages.clear();
+    s_stagePublications.clear();
+    s_stageOwn=s_stagePeer=0;
+}
+bool RefreshNativeStages(World& world)
+{
+    uint32_t own{},peer{};
+    if (world.GetTransport().IsOnline()&&world.GetPartyService().IsInParty()&&!world.IsLoadingSave())
+    {
+        const auto& members=world.GetPartyService().GetPartyMembers();
+        if (members.size()==2)
+        {
+            own=world.GetTransport().GetLocalPlayerId();
+            if (std::find(members.begin(),members.end(),own)!=members.end())
+                for (auto id:members) if (id!=own) peer=id;
+        }
+    }
+    const auto ticket=world.GetRunner().WorldTicket();
+    if (ticket!=s_stageWorldTicket||own!=s_stageOwn||peer!=s_stagePeer)
+    {
+        ClearNativeStages();
+        s_stageWorldTicket=ticket; s_stageOwn=own; s_stagePeer=peer;
+    }
+    return own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
+}
+NativeStageObservation* FindOrObserveNativeStage(World& world,uint32_t form,uint32_t instance,uint16_t stage)
+{
+    if (!RefreshNativeStages(world)) return nullptr;
+    auto* quest=Cast<TESQuest>(TESForm::GetById(form));
+    if (!quest||quest->currentInstanceID!=instance||(quest->flags&TESQuest::AllowRepeatStages)||
+        QuestService::IsNonSyncableQuest(quest)) return nullptr;
+    const NativeStageKey key{form,instance,stage};
+    auto it=s_nativeStages.find(key);
+    if (it==s_nativeStages.end())
+    {
+        if (s_nativeStages.size()>=512)
+        {
+            const auto oldest=std::min_element(s_nativeStages.begin(),s_nativeStages.end(),
+                [](const auto& a,const auto& b){return a.second.Seen<b.second.Seen;});
+            s_nativeStages.erase(oldest);
+        }
+        it=s_nativeStages.try_emplace(key).first;
+        it->second.Evidence.Expected=quest->GetStageItemCount(stage);
+    }
+    it->second.Seen=StageClock::now();
+    return &it->second;
+}
+bool ConfirmedNativeStage(TESQuest* quest,uint16_t stage)
+{
+    if (!quest||!quest->IsStageReached(stage)) return false;
+    const auto it=s_nativeStages.find({quest->formID,quest->currentInstanceID,stage});
+    return it!=s_nativeStages.end()&&it->second.Evidence.Confirmed();
+}
+void RecordNativeStage(World& world,uint32_t form,uint32_t instance,uint16_t stage,bool done)
+{
+    if (auto* trace=FindOrObserveNativeStage(world,form,instance,stage))
+    {
+        if (done) trace->Evidence.Finish();
+        else trace->Evidence.Started=true;
+    }
+}
+void FlushNativeStages(World& world)
+{
+    if (!RefreshNativeStages(world)) return;
+    const auto now=StageClock::now();
+    for (auto it=s_stagePublications.begin();it!=s_stagePublications.end();)
+    {
+        auto& pending=it->second;
+        while (!pending.empty())
+        {
+            auto& current=pending.front();
+            const auto [form,instance,stage]=current.Key;
+            auto* quest=Cast<TESQuest>(TESForm::GetById(form));
+            if (!quest||quest->currentInstanceID!=instance)
+            {pending.pop_front();continue;}
+            if (current.Packet.Status==RequestQuestUpdate::StageUpdate)
+            {
+                const auto found=s_nativeStages.find(current.Key);
+                const auto* evidence=found==s_nativeStages.end()?nullptr:&found->second.Evidence;
+                // Zero-entry stages need no fragment wait; any observed call
+                // still makes them local. Never time a fragment out as success.
+                const bool ready=current.Expected==0||(evidence&&evidence->Confirmed());
+                if (!ready&&now<current.Deadline) break;
+                current.Packet.LocalStage=!ready||(evidence&&evidence->RequiresLocal());
+                current.Packet.RewardCandidate&=!current.Packet.LocalStage;
+                current.Packet.JournalQuest|=InPlayerJournal(form);
+                if (current.Packet.LocalStage)
+                    spdlog::info("STM quest {:X}: stage {} remains native local (geometry or unconfirmed fragment)",form,stage);
+            }
+            // No unbounded send retries. Loss or disconnect leaves Skyrim's
+            // real local progression intact.
+            world.GetTransport().Send(current.Packet);
+            pending.pop_front();
+        }
+        if (pending.empty()) it=s_stagePublications.erase(it);
+        else ++it;
+    }
+}
+void PublishNativeStage(World& world,TESQuest* quest,RequestQuestUpdate packet)
+{
+    if (!RefreshNativeStages(world)||!quest) return;
+    const uint32_t form=quest->formID,instance=quest->currentInstanceID;
+    if (packet.Status==RequestQuestUpdate::Started)
+    {
+        // Do not execute a scripted starting stage from a start notification
+        // before its own native stage observation is classified.
+        if (quest->GetStageItemCount(packet.Stage)) packet.Stage=0;
+        world.GetTransport().Send(packet);
+        return;
+    }
+    if (quest->flags&TESQuest::AllowRepeatStages)
+    {
+        world.GetTransport().Send(packet);
+        return;
+    }
+    auto& queue=s_stagePublications[form];
+    const NativeStageKey key{form,instance,packet.Stage};
+    if (packet.Status==RequestQuestUpdate::StageUpdate&&
+        std::any_of(queue.begin(),queue.end(),[&](const auto& e){
+            return e.Packet.Status==RequestQuestUpdate::StageUpdate&&e.Key==key;})) return;
+    if (queue.size()>=64)
+    {
+        // Abandon publication of the oldest uncertain chain as local, in
+        // order. Do not turn queue overflow into evidence of completion.
+        for (auto& entry:queue) entry.Deadline=StageClock::now();
+        FlushNativeStages(world);
+    }
+    s_stagePublications[form].push_back({key,std::move(packet),
+        quest->GetStageItemCount(std::get<2>(key)),StageClock::now()+std::chrono::seconds(30)});
+    FlushNativeStages(world);
+}
+}
+void ObserveNativeQuestGeometry(uint32_t quest,uint32_t instance,uint16_t stage,bool travel) noexcept
+{
+    if (!World::Exists()) return;
+    auto& world=World::Get();
+    const auto ticket=world.GetRunner().WorldTicket();
+    world.GetRunner().Queue([quest,instance,stage,travel,ticket]{
+        auto& w=World::Get();
+        if (!w.GetRunner().AllowsWorldTicket(ticket)) return;
+        auto* observation=FindOrObserveNativeStage(w,quest,instance,stage);
+        if (!observation) return;
+        // The native current stage is not a fragment ID when concurrent
+        // stages of the same quest are executing. Never guess which one.
+        bool overlap=false;
+        for (auto& [key,trace]:s_nativeStages)
+            if (std::get<0>(key)==quest&&std::get<1>(key)==instance&&
+                std::get<2>(key)!=stage&&trace.Evidence.Started&&!trace.Evidence.Confirmed())
+            {trace.Evidence.Ambiguous=true;overlap=true;}
+        observation->Evidence.Ambiguous|=overlap;
+        observation->Evidence.Travel|=travel;
+        observation->Evidence.Geometry|=!travel;
+    });
+}
+
 using HeldStages = QuestService::HeldStages;
 
 static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept;
@@ -488,6 +671,8 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
     PumpRewards(m_world);
+    if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
+    FlushNativeStages(m_world);
     if (m_heldStages.empty())
         return;
 
@@ -502,8 +687,11 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
         TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(questFormId));
         if (HeldStages* pHeld = GetHeldStages(questFormId, pQuest))
         {
+            if (pHeld->Fallback) continue;
+            const auto count=pHeld->Stages.size();
             ReleaseStagesForWaitingPhases(pQuest, *pHeld);
-            ReleaseUncheckedStages(pQuest, *pHeld);
+            if (pHeld->Stages.size()==count&&!pHeld->Fallback)
+                ReleaseUncheckedStages(pQuest, *pHeld);
         }
     }
 }
@@ -511,12 +699,14 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
 void QuestService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
     ResetRewards(m_world);
+    ClearNativeStages();
     m_heldStages.clear();
 }
 
 void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 {
     ResetRewards(m_world);
+    ClearNativeStages();
     m_heldStages.clear();
 }
 
@@ -578,7 +768,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
                     update.Instance=update.Repeat?instance:0;
                     if (update.Repeat && !stopped)
                         update.Targets=CaptureRepeatTargets(m_world,quest);
-                    m_world.GetTransport().Send(update);
+                    PublishNativeStage(m_world,quest,std::move(update));
                 }
             });
     }
@@ -588,6 +778,12 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
+    // Observe even a native stage invoked by the incoming packet; its
+    // completion is local evidence, not a second outbound stage.
+    if (auto* nativeQuest=Cast<TESQuest>(TESForm::GetById(apEvent->formId)))
+        m_world.GetRunner().Queue([this,form=apEvent->formId,stage=apEvent->stageId,instance=nativeQuest->currentInstanceID]{
+            RecordNativeStage(m_world,form,instance,stage,false);
+        });
     if (ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
@@ -647,7 +843,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                         update.Targets=CaptureRepeatTargets(m_world,quest);
                         if (update.Targets.empty()) return;
                     }
-                    m_world.GetTransport().Send(update);
+                    PublishNativeStage(m_world,quest,std::move(update));
                 }
             });
     }
@@ -664,9 +860,14 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
     m_world.GetRunner().Queue(
         [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance,hasQuest]()
         {
-            if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
+            if (hasQuest)
+            {
+                RecordNativeStage(m_world,questFormId,instance,stage,true);
+                RewardFragmentDone(questFormId,stage,instance);
+            }
             auto it = m_heldStages.find(questFormId);
-            if (it == m_heldStages.end())
+            if (it == m_heldStages.end()||!hasQuest||it.value().Instance!=instance||
+                it.value().WorldTicket!=m_world.GetRunner().WorldTicket())
                 return;
 
             Vector<uint16_t>& pendingItems = it.value().PendingItems;
@@ -814,7 +1015,7 @@ static bool IsCheckedByPlayingScene(TESQuest* apQuest, uint16_t aStage) noexcept
 {
     for (BGSScene* pScene : apQuest->scenes)
     {
-        if (!pScene)
+        if (!pScene||!pScene->isPlaying)
             continue;
 
         for (uint32_t i = pScene->GetNextPhaseIndex(); i < pScene->phases.length; ++i)
@@ -836,116 +1037,170 @@ static bool IsCheckedByPlayingScene(TESQuest* apQuest, uint16_t aStage) noexcept
     return false;
 }
 
-void QuestService::HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept
+// A locally reached mutually exclusive branch is positive evidence, not
+// a guess based on a higher stage number. Only the simple native GetStageDone
+// condition on this quest is used; OR alternatives and unknowns stay native.
+static bool ExcludedStageEntry(TESQuest* quest,uint16_t stage,const TESCondition& conditions) noexcept
 {
-    auto& held=m_heldStages[apQuest->formID];
-    if (held.Instance!=apQuest->currentInstanceID)
-        held={};
-    held.Instance=apQuest->currentInstanceID;
-    if (IsRepeatQuest(apQuest))
-        held.Targets=CaptureRepeatTargets(m_world,apQuest);
-    Vector<uint16_t>& stages = held.Stages;
-    auto it = std::lower_bound(stages.begin(), stages.end(), aStage);
-    if (it == stages.end() || *it != aStage)
-        stages.insert(it, aStage);
-
-    spdlog::info("Holding member quest stage {} for {:X} until no playing scene of it checks it", aStage, apQuest->formID);
-}
-
-static void ApplyHeldStages(TESQuest* apQuest, HeldStages& aHeld, size_t aCount) noexcept
-{
-    ScopedQuestOverride _;
-
-    // In order, a later stage's scripts can rely on the earlier ones
-    for (size_t i = 0; i < aCount; ++i)
+    bool groupExcluded=true;
+    unsigned visited=0;
+    for (auto* item=conditions.pHead;item;item=item->pNext)
     {
-        // A scene the fragments start only plays once they've run, and the next stage may be what it waits on. Each log
-        // entry reports when its fragment is done.
-        const uint16_t cStage = aHeld.Stages[i];
-        if (apQuest->ScriptSetStage(cStage))
-            aHeld.PendingItems.insert(aHeld.PendingItems.end(), apQuest->GetStageItemCount(cStage), cStage);
-    }
-
-    aHeld.Stages.erase(aHeld.Stages.begin(), aHeld.Stages.begin() + aCount);
-}
-
-static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept
-{
-    // A phase whose own actions are done and whose completion conditions want a held stage only moves on with it.
-    // Release up to the first stage that does it, the leader's scene then carries on at its own pace.
-    for (BGSScene* pScene : apQuest->scenes)
-    {
-        if (aHeld.Stages.empty())
-            break;
-
-        if (!pScene || !pScene->isPlaying || pScene->currentPhaseIndex >= pScene->phases.length)
-            continue;
-
-        BGSScenePhase* pPhase = pScene->phases[pScene->currentPhaseIndex];
-        if (!pPhase)
-            continue;
-
-        // Conditions first, they rarely mention a held stage and are cheaper than walking the phase's actions
-        const auto cStageIt = std::find_if(
-            aHeld.Stages.begin(), aHeld.Stages.end(),
-            [&](uint16_t aStage) { return IsCheckedByStage(pPhase->completionConditions, apQuest, aStage, false); });
-        if (cStageIt == aHeld.Stages.end() || !IsPhaseWaitingOnConditions(pScene, pScene->currentPhaseIndex))
-            continue;
-
-        spdlog::info(
-            "Releasing held member quest stages for {:X} up to {}, scene {:X} phase {} waits on it", apQuest->formID, *cStageIt, pScene->formID,
-            pScene->currentPhaseIndex);
-        ApplyHeldStages(apQuest, aHeld, cStageIt - aHeld.Stages.begin() + 1);
-    }
-}
-
-// Applies held stages in order while no playing scene checks the next one, e.g. once the scenes that did have ended.
-// Waits for the fragments of the stages it applied first.
-static void ReleaseUncheckedStages(TESQuest* apQuest, HeldStages& aHeld) noexcept
-{
-    while (!aHeld.Stages.empty() && aHeld.PendingItems.empty() && !IsCheckedByPlayingScene(apQuest, aHeld.Stages.front()))
-    {
-        spdlog::info("Applying held member quest stage {} for {:X}, no playing scene checks it", aHeld.Stages.front(), apQuest->formID);
-        ApplyHeldStages(apQuest, aHeld, 1);
-    }
-}
-
-HeldStages* QuestService::GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest) noexcept
-{
-    auto it = m_heldStages.find(aQuestFormId);
-    if (it == m_heldStages.end())
-        return nullptr;
-
-    // Setting a stage on a stopped quest starts it again, and scenes also end because their quest stopped
-    HeldStages& held = it.value();
-    if (!apQuest || apQuest->IsStopped() || apQuest->currentInstanceID!=held.Instance ||
-        (!held.Targets.empty() && CaptureRepeatTargets(m_world,apQuest)!=held.Targets))
-    {
-        if (!held.Stages.empty())
-            spdlog::info("Dropping held member quest stages for {:X}, quest stopped or missing", aQuestFormId);
-
-        m_heldStages.erase(it);
-        return nullptr;
-    }
-
-    // Reached by the leader's own scripts in the meantime
-    std::erase_if(
-        held.Stages,
-        [apQuest](uint16_t aStage)
+        if (++visited>1024) return false;
+        bool excluded=false;
+        if (item->function==TESConditionItem::kGetStageDone&&item->params[0]==quest&&
+            !(item->flags&0x1E)&&item->object==0)
         {
-            if (!apQuest->IsStageReached(aStage))
-                return false;
-
-            spdlog::info("Dropping held member quest stage {} for {:X}, already reached here", aStage, apQuest->formID);
-            return true;
-        });
-
-    if (held.Stages.empty() && held.PendingItems.empty())
-    {
-        m_heldStages.erase(it);
-        return nullptr;
+            const auto raw=reinterpret_cast<uintptr_t>(item->params[1]);
+            if (raw<=UINT16_MAX&&raw!=stage&&quest->IsStageDone(static_cast<uint16_t>(raw)))
+            {
+                using Op=TESConditionItem::OpCode;
+                const auto op=item->GetOpCode();
+                excluded=(op==Op::kEqualTo&&item->comparisonValue==0.f)||
+                    (op==Op::kNotEqualTo&&item->comparisonValue==1.f)||
+                    (op==Op::kLessThan&&item->comparisonValue==1.f)||
+                    (op==Op::kLessThanOrEqualTo&&item->comparisonValue==0.f);
+            }
+        }
+        groupExcluded=groupExcluded&&excluded;
+        if (!(item->flags&1))
+        {
+            if (groupExcluded) return true;
+            groupExcluded=true;
+        }
     }
+    return false;
+}
+static bool StageExcludedByLocalBranch(TESQuest* quest,uint16_t stage) noexcept
+{
+    if (!quest||quest->IsStopped()||(quest->flags&TESQuest::AllowRepeatStages)) return false;
+    for (auto* entry:quest->stages)
+    {
+        if (!entry||entry->stageIndex!=stage) continue;
+        bool hasEntry=false;
+        for (auto* raw:entry->items)
+        {
+            if (!raw) continue;
+            hasEntry=true;
+            // Donor native TESQuestStageItem prefix: objConditions at zero.
+            if (!ExcludedStageEntry(quest,stage,*static_cast<const TESCondition*>(raw))) return false;
+        }
+        return hasEntry;
+    }
+    return false;
+}
+static void AbandonMirrorChain(TESQuest* quest,HeldStages& held,uint16_t stage,const char* why)
+{
+    spdlog::warn("STM quest {:X} stage {}: {}. Leave the local native path available",quest->formID,stage,why);
+    held.Stages.clear();held.LocalStages.clear();held.PendingItems.clear();
+    held.Fallback=true;held.FallbackStage=stage;held.Deadline={};
+}
+void QuestService::HoldStage(TESQuest* quest,uint16_t stage,bool localOnly) noexcept
+{
+    auto& held=m_heldStages[quest->formID];
+    const auto ticket=m_world.GetRunner().WorldTicket();
+    if (held.Instance!=quest->currentInstanceID||held.WorldTicket!=ticket) held={};
+    held.Instance=quest->currentInstanceID;held.WorldTicket=ticket;
+    if (IsRepeatQuest(quest)) held.Targets=CaptureRepeatTargets(m_world,quest);
+    if (held.Fallback) return;
+    if (held.Stages.size()>=64)
+    {
+        const auto blocked=!held.PendingItems.empty()?held.PendingItems.front():held.Stages.front();
+        AbandonMirrorChain(quest,held,blocked,"too many dependent stages");
+        return;
+    }
+    if (std::find(held.Stages.begin(),held.Stages.end(),stage)==held.Stages.end())
+        held.Stages.push_back(stage);
+    if (localOnly&&std::find(held.LocalStages.begin(),held.LocalStages.end(),stage)==held.LocalStages.end())
+        held.LocalStages.push_back(stage);
+    if (held.Deadline==StageClock::time_point{}) held.Deadline=StageClock::now()+std::chrono::seconds(60);
+}
+static bool LocalFront(const HeldStages& held)
+{
+    return !held.Stages.empty()&&
+        std::find(held.LocalStages.begin(),held.LocalStages.end(),held.Stages.front())!=held.LocalStages.end();
+}
+static void AdvanceHeldFront(HeldStages& held)
+{
+    const auto stage=held.Stages.front();
+    held.Stages.erase(held.Stages.begin());
+    std::erase(held.LocalStages,stage);
+    held.Deadline=StageClock::now()+std::chrono::seconds(60);
+}
+static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
+{
+    if (held.Fallback||held.Stages.empty()||!held.PendingItems.empty()) return;
+    const auto stage=held.Stages.front();
+    if (LocalFront(held))
+    {
+        // A physically changed passage or an unconfirmed source fragment
+        // is not a remote SetStage request. Wait only for this native run.
+        if (ConfirmedNativeStage(quest,stage)) AdvanceHeldFront(held);
+        return;
+    }
+    if (quest->IsStageReached(stage)) {AdvanceHeldFront(held);return;}
+    if (StageExcludedByLocalBranch(quest,stage))
+    {
+        AbandonMirrorChain(quest,held,stage,"local branch excludes the incoming stage");
+        return;
+    }
+    ScopedQuestOverride _;
+    if (!quest->ScriptSetStage(stage))
+    {
+        AbandonMirrorChain(quest,held,stage,"native stage was not accepted");
+        return;
+    }
+    const auto count=quest->GetStageItemCount(stage);
+    AdvanceHeldFront(held);
+    if (count) held.PendingItems.insert(held.PendingItems.end(),count,stage);
+}
+static void ReleaseStagesForWaitingPhases(TESQuest* quest,HeldStages& held) noexcept
+{
+    if (held.Fallback||held.Stages.empty()||!held.PendingItems.empty()) return;
+    if (LocalFront(held)||quest->IsStageReached(held.Stages.front())) return;
+    // Only the next stage may release the current phase. Never batch the
+    // prefix up to a later stage, or skip unfinished fragment work.
+    for (auto* scene:quest->scenes)
+    {
+        if (!scene||!scene->isPlaying||scene->currentPhaseIndex>=scene->phases.length) continue;
+        auto* phase=scene->phases[scene->currentPhaseIndex];
+        if (phase&&IsCheckedByStage(phase->completionConditions,quest,held.Stages.front(),false)&&
+            IsPhaseWaitingOnConditions(scene,scene->currentPhaseIndex))
+        {ApplyNextHeldStage(quest,held);return;}
+    }
+}
+static void ReleaseUncheckedStages(TESQuest* quest,HeldStages& held) noexcept
+{
+    if (held.Fallback||held.Stages.empty()||!held.PendingItems.empty()) return;
+    if (LocalFront(held)||quest->IsStageReached(held.Stages.front())||
+        !IsCheckedByPlayingScene(quest,held.Stages.front()))
+        ApplyNextHeldStage(quest,held);
+}
 
+HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
+{
+    auto it=m_heldStages.find(form);
+    if (it==m_heldStages.end()) return nullptr;
+    auto& held=it.value();
+    if (!quest||quest->IsStopped()||(quest->flags&TESQuest::Completed)||
+        quest->currentInstanceID!=held.Instance||held.WorldTicket!=m_world.GetRunner().WorldTicket()||
+        (!held.Targets.empty()&&CaptureRepeatTargets(m_world,quest)!=held.Targets))
+    {m_heldStages.erase(it);return nullptr;}
+    if (held.Fallback)
+    {
+        // No retry loop. Only positive local native evidence can retire
+        // the abandoned barrier; otherwise the quest remains playable locally.
+        if (ConfirmedNativeStage(quest,held.FallbackStage))
+        {m_heldStages.erase(it);return nullptr;}
+        return &held;
+    }
+    if (held.Stages.empty()&&held.PendingItems.empty())
+    {m_heldStages.erase(it);return nullptr;}
+    if (held.Deadline!=StageClock::time_point{}&&StageClock::now()>=held.Deadline)
+    {
+        const auto blocked=!held.PendingItems.empty()?held.PendingItems.front():held.Stages.front();
+        AbandonMirrorChain(quest,held,blocked,"native fragment/scene wait expired without proof");
+    }
     return &held;
 }
 
@@ -968,68 +1223,27 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         aUpdate.Targets.empty() || CaptureRepeatTargets(m_world,pQuest)!=aUpdate.Targets))
         return;
 
-    // A native stop is not proof that the other client's completion fragment
-    // has run. Leave that client's quest and any pending scene work intact.
-    if (aUpdate.Status==NotifyQuestUpdate::Stopped) return;
-    if (!aUpdate.Repeat && (pQuest->flags & TESQuest::Completed)) return;
+    // Do not force stop or replay a completed one-shot quest.
+    if (aUpdate.Status==NotifyQuestUpdate::Stopped||(!aUpdate.Repeat&&(pQuest->flags&TESQuest::Completed))) return;
+    if (aUpdate.Status!=NotifyQuestUpdate::Started&&aUpdate.Status!=NotifyQuestUpdate::StageUpdate) return;
 
-    if (aUpdate.Status == NotifyQuestUpdate::StageUpdate && pQuest->IsStageReached(aUpdate.Stage))
-    {
-        spdlog::info("Remote quest {:X} already reached stage {}, current stage: {}", formId, aUpdate.Stage, pQuest->currentStage);
-        return;
-    }
-
-    // A member stage the leader's playing scene checks can push it past its own scripts (a phase ending before its lines
-    // and scripts ran), so hold it, and the stages after it, until the scene gets there or reaches it itself.
-    const bool cIsLeaderStage = aUpdate.Status == NotifyQuestUpdate::StageUpdate && (aUpdate.Repeat || m_world.GetPartyService().IsLeader());
-    HeldStages* pHeld = cIsLeaderStage ? GetHeldStages(formId, pQuest) : nullptr;
-    if (cIsLeaderStage && (pHeld || IsCheckedByPlayingScene(pQuest, aUpdate.Stage)))
-    {
-        HoldStage(pQuest, aUpdate.Stage);
-        return;
-    }
-
-    if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
-    {
-        spdlog::info(__FUNCTION__ ": receiving type none/misc quest update gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                     aUpdate.Id.LogFormat(), aUpdate.Stage, aUpdate.Status,
-                     aUpdate.ClientQuestType, formId, pQuest->fullName.value.AsAscii());
-    }
-
-    // The quest events fire synchronously while the stage is set, don't send them back
     ScopedQuestOverride _;
-
-    bool bResult = false;
-    switch (aUpdate.Status)
+    if (pQuest->IsStopped())
     {
-    case NotifyQuestUpdate::Started:
-    {
-        // Stage zero can already be reported as reached on an unstarted quest.
-        // Start through the native API, without force, before selecting it.
-        if (pQuest->IsStopped())
-        {
-            if (pQuest->alreadyRun) break;
-            bool started=false;
-            pQuest->EnsureQuestStarted(started,false);
-            if (!started || pQuest->IsStopped()) break;
-        }
-        bResult=pQuest->IsStageReached(aUpdate.Stage) || pQuest->ScriptSetStage(aUpdate.Stage);
-        if (bResult) pQuest->SetActive(true);
-        spdlog::info("Remote quest started: {:X}, stage: {}", formId, aUpdate.Stage);
-        break;
+        if (pQuest->alreadyRun||aUpdate.Repeat||aUpdate.LocalStage) return;
+        bool started=false;
+        pQuest->EnsureQuestStarted(started,false);
+        if (!started||pQuest->IsStopped()) return;
     }
-    case NotifyQuestUpdate::StageUpdate:
-        if (pQuest->IsStopped() && pQuest->alreadyRun) break;
-        bResult=pQuest->IsStageReached(aUpdate.Stage) || pQuest->ScriptSetStage(aUpdate.Stage);
-        spdlog::info("Remote quest stage requested: {:X}, stage: {}, reached: {}", formId, aUpdate.Stage,bResult);
-        break;
-    case NotifyQuestUpdate::Stopped:
-        break; // native completion/stop stays local
-    default: break;
+    if (aUpdate.Status==NotifyQuestUpdate::Started) pQuest->SetActive(true);
+    // Both clients use the same ordered native route. Already reached local
+    // barriers still need the actual fragment-done evidence, not a stage bit.
+    if (aUpdate.LocalStage||!pQuest->IsStageReached(aUpdate.Stage))
+    {
+        GetHeldStages(formId,pQuest);
+        HoldStage(pQuest,aUpdate.Stage,aUpdate.LocalStage);
     }
 
-    if (!bResult)
-        spdlog::error("Failed to update the client quest state, quest: {:X}, stage: {}, status: {}", formId, aUpdate.Stage, aUpdate.Status);
 }
 
 void QuestService::NotifyOverlayOfQuestUpdate(uint32_t aFormId) noexcept

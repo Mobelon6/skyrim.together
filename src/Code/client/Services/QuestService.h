@@ -3,6 +3,7 @@
 #include <World.h>
 #include <Events/EventDispatcher.h>
 #include <Games/Events.h>
+#include <chrono>
 
 struct NotifyQuestUpdate;
 struct DisconnectedEvent;
@@ -27,9 +28,10 @@ struct TESQuest;
  * Applying: stages go through ScriptSetStage so their fragments run (and a stopped quest restarts), skipping those
  * already reached. Stops skip scripts. ScopedQuestOverride keeps the events this fires from being sent back.
  *
- * Scenes: setting a stage a playing scene waits on can end its phase early, skipping its lines and scripts and leaving
- * the quest stuck. So the leader, whose world the party follows, holds member stages that an upcoming phase checks and
- * queues later ones behind them. Members apply every stage right away.
+ * Both clients respect native scene conditions and the actual completion of
+ * preceding fragments. A confirmed physical or unconfirmed stage stays local;
+ * the receiver must reach it natively before applying dependent stages.
+ * Unknown/expired waits abandon the affected mirror chain, never block Skyrim.
  */
 class QuestService final : public BSTEventSink<TESQuestStartStopEvent>,
                            BSTEventSink<TESQuestStageEvent>,
@@ -49,12 +51,17 @@ public:
 
     struct HeldStages
     {
-        // Member stages not applied yet, sorted
+        // In observed network order, not numeric stage order.
         Vector<uint16_t> Stages{};
+        Vector<uint16_t> LocalStages{};
         // A stage per log entry of the applied stages whose fragment hasn't run yet
         Vector<uint16_t> PendingItems{};
         uint32_t Instance{};
         String Targets{};
+        uint64_t WorldTicket{};
+        bool Fallback{};
+        uint16_t FallbackStage{};
+        std::chrono::steady_clock::time_point Deadline{};
     };
 
 private:
@@ -72,7 +79,7 @@ private:
     BSTEventResult OnEvent(const TESTopicInfoEvent*, const EventDispatcher<TESTopicInfoEvent>*) override;
 
     void OnQuestUpdate(const NotifyQuestUpdate&) noexcept;
-    void HoldStage(TESQuest* apQuest, uint16_t aStage) noexcept;
+    void HoldStage(TESQuest* apQuest, uint16_t aStage, bool localOnly=false) noexcept;
     // The quest's held stages, while it has stages to apply or fragments to wait for. Drops the stages that can't be
     // applied anymore.
     HeldStages* GetHeldStages(uint32_t aQuestFormId, TESQuest* apQuest) noexcept;
