@@ -514,28 +514,35 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
     if (ExtraCharge* pExtraCharge = Cast<ExtraCharge>(apExtraDataList->GetByType(ExtraDataType::Charge)))
     {
         arEntry.ExtraCharge = pExtraCharge->fCharge;
+        arEntry.ExtraChargePresent = true;
     }
 
-    if (ExtraEnchantment* pExtraEnchantment = Cast<ExtraEnchantment>(apExtraDataList->GetByType(ExtraDataType::Enchantment)))
+    if (ExtraEnchantment* pExtraEnchantment = Cast<ExtraEnchantment>(apExtraDataList->GetByType(ExtraDataType::Enchantment));
+        pExtraEnchantment && pExtraEnchantment->pEnchantment)
     {
-        TP_ASSERT(pExtraEnchantment->pEnchantment, "Null enchantment in ExtraEnchantment");
 
         modSystem.GetServerModId(pExtraEnchantment->pEnchantment->formID, arEntry.ExtraEnchantId);
 
-        if (pExtraEnchantment->pEnchantment->formID & 0xFF000000)
+        if (arEntry.ExtraEnchantId.ModId == 0xFFFFFFFFu)
         {
             for (EffectItem* pEffectItem : pExtraEnchantment->pEnchantment->listOfEffects)
             {
-                TP_ASSERT(pEffectItem, "pEffectItem is null.");
-                if (!pEffectItem)
-                    continue;
+                if (!pEffectItem || !pEffectItem->pEffectSetting)
+                {
+                    arEntry.EnchantData.Effects.clear();
+                    break; // an incomplete effect list is not a shared enchantment
+                }
 
                 Inventory::EffectItem effect;
                 effect.Magnitude = pEffectItem->data.fMagnitude;
                 effect.Area = pEffectItem->data.iArea;
                 effect.Duration = pEffectItem->data.iDuration;
                 effect.RawCost = pEffectItem->fRawCost;
-                modSystem.GetServerModId(pEffectItem->pEffectSetting->formID, effect.EffectId);
+                if (!modSystem.GetServerModId(pEffectItem->pEffectSetting->formID, effect.EffectId) || !effect.EffectId)
+                {
+                    arEntry.EnchantData.Effects.clear();
+                    break;
+                }
                 arEntry.EnchantData.Effects.push_back(effect);
             }
 
@@ -596,7 +603,7 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
 
     pExtraDataList = ExtraDataList::New();
 
-    if (arEntry.ExtraCharge > 0.f)
+    if (arEntry.HasChargeData() && arEntry.ExtraCharge >= 0.f)
     {
         pExtraDataList->SetChargeData(arEntry.ExtraCharge);
     }
@@ -606,7 +613,8 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
         EnchantmentItem* pEnchantment = nullptr;
         if (arEntry.ExtraEnchantId.ModId == 0xFFFFFFFF)
         {
-            pEnchantment = EnchantmentItem::Create(arEntry.EnchantData);
+            if (arEntry.HasResolvedEnchantEffects())
+                pEnchantment = EnchantmentItem::Create(arEntry.EnchantData);
         }
         else
         {
@@ -614,9 +622,10 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
             pEnchantment = Cast<EnchantmentItem>(TESForm::GetById(enchantId));
         }
 
-        TP_ASSERT(pEnchantment, "No Enchantment created or found.");
-
-        pExtraDataList->SetEnchantmentData(pEnchantment, arEntry.ExtraEnchantCharge, arEntry.ExtraEnchantRemoveUnequip);
+        if (pEnchantment)
+            pExtraDataList->SetEnchantmentData(pEnchantment, arEntry.ExtraEnchantCharge, arEntry.ExtraEnchantRemoveUnequip);
+        else
+            spdlog::warn("STM: unresolved enchantment {:X}:{:X}; preserving the native base item", arEntry.ExtraEnchantId.ModId, arEntry.ExtraEnchantId.BaseId);
     }
 
     if (arEntry.ExtraPoisonId != 0)

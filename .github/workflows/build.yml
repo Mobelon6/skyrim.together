@@ -132,7 +132,7 @@ jobs:
           printf '%s\n' 'Scriptname SKI_QuestBase extends Quest' > ../mcm-build/import/SKI_QuestBase.psc
           printf '%s\n' 'Scriptname SKI_ConfigBase extends SKI_QuestBase' > ../mcm-build/import/SKI_ConfigBase.psc
           printf '%s\n' 'Scriptname MCM_ConfigBase extends SKI_ConfigBase' > ../mcm-build/import/MCM_ConfigBase.psc
-          : > ../mcm-build/TESV_Papyrus_Flags.flg
+          printf '%s\n' 'Flag Hidden 0 { Script Property }' 'Flag Conditional 1 { Script Variable }' > ../mcm-build/TESV_Papyrus_Flags.flg
           # Skyrim has no namespaces. Invoke the compiler from the actual
           # source directory with a bare script filename.
           caprica="$(realpath "$caprica")"

@@ -1048,3 +1048,37 @@ TEST_CASE("STM drop motion carries a current pose without an inventory mutation"
     REQUIRE(read==sent);REQUIRE(read.Item.Count==0);REQUIRE_FALSE(read.Drop);
     REQUIRE(read.Ground.Motion==LiveDropWire::Released);
 }
+
+TEST_CASE("STM explicit zero charge survives the native inventory wire","[encoding.stm.drop]")
+{
+    Inventory::Entry absent{}, exhausted{};
+    absent.BaseId=exhausted.BaseId=GameId(1,0x1234);
+    absent.Count=exhausted.Count=1;
+    exhausted.ExtraChargePresent=true;
+    REQUIRE_FALSE(absent.HasChargeData());
+    REQUIRE(exhausted.ContainsExtraData());
+    REQUIRE_FALSE(absent.CanBeMerged(exhausted));
+    Buffer b(1024);Buffer::Writer w(&b);exhausted.Serialize(w);
+    Inventory::Entry received{};Buffer::Reader r(&b);received.Deserialize(r);
+    REQUIRE(received==exhausted);REQUIRE(received.ExtraChargePresent);
+    REQUIRE(received.ExtraCharge==0.f);
+}
+
+TEST_CASE("STM custom enchantment matching uses resolved effects not temporary FormIDs","[encoding.stm.drop]")
+{
+    Inventory::Entry a{}, b{};
+    a.BaseId=b.BaseId=GameId(1,0x1234);a.Count=b.Count=1;
+    a.ExtraEnchantId=GameId(0xffffffffu,0x100);b.ExtraEnchantId=GameId(0xffffffffu,0x200);
+    Inventory::EffectItem effect{};effect.EffectId=GameId(1,0x1235);effect.Magnitude=10.f;
+    effect.Area=4;effect.Duration=6;effect.RawCost=2.f;
+    a.EnchantData.Effects.push_back(effect);b.EnchantData.Effects.push_back(effect);
+    a.EnchantData.IsWeapon=b.EnchantData.IsWeapon=true;
+    REQUIRE(a.CanBeMerged(b));
+    b.EnchantData.Effects.front().Magnitude=11.f;
+    REQUIRE_FALSE(a.CanBeMerged(b));
+    b.EnchantData.Effects.front()=effect;b.EnchantData.IsWeapon=false;
+    REQUIRE_FALSE(a.CanBeMerged(b));
+    b.EnchantData.IsWeapon=true;b.EnchantData.Effects.clear();
+    REQUIRE_FALSE(a.CanBeMerged(b));
+    REQUIRE_FALSE(b.CanBeMerged(b));
+}

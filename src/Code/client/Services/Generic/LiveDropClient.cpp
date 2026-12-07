@@ -186,6 +186,15 @@ Applied Retire(uint64_t token,uint32_t remaining) noexcept
                 return Applied::Conflict;
             static_cast<ExtraCount*>(raw)->count=static_cast<int16_t>(remaining);
         }
+        if (remaining)
+        {
+            // REFR item extra data change flag (CommonLibSSE-NG
+            // TESObjectREFR::ChangeFlags::kItemExtraData). Mark after
+            // releasing the extra-data lock so Skyrim can serialize it.
+            constexpr uint32_t itemExtraDataChanged = 1u << 10;
+            if (!ref->MarkChanged(itemExtraDataChanged))
+                spdlog::debug("STM drop {}: native MarkChanged returned false", token);
+        }
     }
     std::scoped_lock lock(guard);
     if (auto it=stacks.find(token);it!=stacks.end()&&it->second.Handle==s.Handle&&
