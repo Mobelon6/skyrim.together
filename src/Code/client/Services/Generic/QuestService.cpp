@@ -24,6 +24,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
+#include <StoryTravel.h>
 #include <LumberSync.h>
 #include <Components/BGSKeywordForm.h>
 #include <Forms/BGSKeyword.h>
@@ -1010,6 +1011,7 @@ using HeldStages = QuestService::HeldStages;
 
 static void ReleaseStagesForWaitingPhases(TESQuest* apQuest, HeldStages& aHeld) noexcept;
 static void ReleaseUncheckedStages(TESQuest* apQuest, HeldStages& aHeld) noexcept;
+static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept;
 
 QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
@@ -1221,6 +1223,24 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                     update.Status = RequestQuestUpdate::StageUpdate;
                     update.ClientQuestType = static_cast<std::underlying_type_t<TESQuest::Type>>(type);
                     if (!quest->IsStageReached(stageId)) return;
+                    // The local native stage may be followed by a peer's
+                    // later stage before its latent travel fragment finishes.
+                    if (StoryTravel::WaitForFragment(formId,stageId)&&
+                        RefreshNativeStages(m_world))
+                    {
+                        const auto count=quest->GetStageItemCount(stageId);
+                        const auto ticket=m_world.GetRunner().WorldTicket();
+                        if (count)
+                        {
+                            auto& held=m_heldStages[formId];
+                            if (held.Instance!=instance||held.WorldTicket!=ticket) held={};
+                            held.Instance=instance;held.WorldTicket=ticket;
+                            if (std::find(held.PendingItems.begin(),held.PendingItems.end(),stageId)==held.PendingItems.end())
+                                held.PendingItems.insert(held.PendingItems.end(),count,stageId);
+                            if (held.Deadline==StageClock::time_point{})
+                                held.Deadline=StageClock::now()+std::chrono::seconds(60);
+                        }
+                    }
                     update.RewardCandidate=stageId&&(quest->flags&TESQuest::RunOnce)&&
                         !(quest->flags&TESQuest::AllowRepeatStages)&&quest->GetStageItemCount(stageId)==1;
                     update.JournalQuest=InPlayerJournal(formId);
@@ -1519,7 +1539,8 @@ static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
     }
     // Only the stage which actually releases a native waiting scene needs
     // the STR fragment-completion safeguard. Ordinary stages do not enter it.
-    const bool sceneSensitive=IsCheckedByPlayingScene(quest,stage);
+    const bool waitForFragment=IsCheckedByPlayingScene(quest,stage)||
+        StoryTravel::WaitForFragment(quest->formID,stage);
     ScopedQuestOverride _;
     if (!quest->ScriptSetStage(stage))
     {
@@ -1527,7 +1548,7 @@ static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
         return;
     }
     AdvanceHeldFront(held);
-    if (sceneSensitive)
+    if (waitForFragment)
     {
         const auto count=quest->GetStageItemCount(stage);
         if (count) held.PendingItems.insert(held.PendingItems.end(),count,stage);
@@ -1770,6 +1791,13 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // or geometry classification for ordinary stage packets.
     if (GetHeldStages(formId,pQuest)||IsCheckedByPlayingScene(pQuest,aUpdate.Stage))
         HoldStage(pQuest,aUpdate.Stage);
+    else if (StoryTravel::WaitForFragment(formId,aUpdate.Stage))
+    {
+        // Use the ordinary original QF, immediately. Only subsequent
+        // incoming stages wait for its real completion notification.
+        HoldStage(pQuest,aUpdate.Stage);
+        if (auto* held=GetHeldStages(formId,pQuest)) ApplyNextHeldStage(pQuest,*held);
+    }
     else if (!pQuest->ScriptSetStage(aUpdate.Stage))
         spdlog::warn("STM quest {:X}: native stage {} was not accepted",formId,aUpdate.Stage);
 

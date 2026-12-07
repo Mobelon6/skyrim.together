@@ -28,8 +28,9 @@ struct TESQuest;
  * Applying: stages go through ScriptSetStage so their fragments run (and a stopped quest restarts), skipping those
  * already reached. Stops skip scripts. ScopedQuestOverride keeps the events this fires from being sent back.
  *
- * Ordinary stages use STR's immediate native route. Only actual waiting
- * scenes keep the scene-dependent queue and completion safeguard.
+ * Ordinary stages use STR's immediate native route. Actual waiting
+ * scenes and proven latent story-travel fragments reuse the existing
+ * queue and native fragment-completion safeguard.
  * Unknown/expired waits abandon that chain, never gate ordinary progression.
  */
 class QuestService final : public BSTEventSink<TESQuestStartStopEvent>,

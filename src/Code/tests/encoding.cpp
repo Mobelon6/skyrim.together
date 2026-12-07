@@ -1763,3 +1763,17 @@ TEST_CASE("STM retained party travel wire round trip","[encoding.stm.travel]")
     Buffer b2(4096);Buffer::Writer w2(&b2);notice.SerializeRaw(w2);
     Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);REQUIRE(decoded==notice);
 }
+
+#include "../common/StoryTravel.h"
+TEST_CASE("STM story travel waits only on proven latent native fragments","[stm.quest]")
+{
+    using StoryTravel::WaitForFragment;
+    REQUIRE(WaitForFragment(0x4E4E1,200));
+    REQUIRE(WaitForFragment(0x4E4E1,300));
+    REQUIRE(WaitForFragment(0x4E4E1,450));
+    REQUIRE(WaitForFragment(0x4E4E1,500));
+    REQUIRE_FALSE(WaitForFragment(0x4E4E1,410));
+    REQUIRE_FALSE(WaitForFragment(0x50F2E,30)); // Astrid sleep registration
+    REQUIRE_FALSE(WaitForFragment(0x1EA51,200));
+    REQUIRE_FALSE(WaitForFragment(0x1234,200));
+}
