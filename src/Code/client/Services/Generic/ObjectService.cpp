@@ -131,9 +131,10 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     }
 }
 
-// Initial positively identified residence case. Faction/quest/inn
-// rights will use their native evidence rather than treating every
-// faction-owned or merely non-hostile container as private.
+// Residence is granted by native ownership and access, not by a list
+// of houses. For a faction-owned interior require an actual permitted
+// sleeping place as well as native membership. Inn rentals have separate
+// individual semantics and must not grant ownership of the entire inn.
 bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
 {
     auto* player=PlayerCharacter::Get();
@@ -157,13 +158,43 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
     const auto* cellActorOwner=papyrus.Get("Cell","GetActorOwner");
     const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
     if (!actorOwner||!factionOwner||!cellActorOwner||!cellFactionOwner) return false;
-    const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(ref);
-    if (PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(ref)) return false;
-    if (owner&&owner!=player->baseForm) return false;
-    // Explicit player-owned interior, not an arbitrary player-owned item
-    // in someone else's house. Missing ownership never proves residence.
-    return !PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell)&&
-        PapyrusFunction<TESForm*,TESObjectCELL>(cellActorOwner)(cell)==player->baseForm;
+    const auto* rank=papyrus.Get("Actor","GetFactionRank");
+    const auto* offLimits=papyrus.Get("ObjectReference","IsOffLimits");
+    if (!rank||!offLimits||PapyrusFunction<bool,TESObjectREFR>(offLimits)(ref)) return false;
+    const auto owns=[&](const TESForm* owner)
+    {return owner&&(owner->formID==7||owner==player->baseForm);};
+    const auto member=[&](TESForm* faction)
+    {
+        return faction&&static_cast<uint32_t>(faction->formType)==0x0B&&
+            PapyrusFunction<int32_t,Actor,TESFaction*>(rank)(player,static_cast<TESFaction*>(faction))>=0;
+    };
+    auto* residenceActor=PapyrusFunction<TESForm*,TESObjectCELL>(cellActorOwner)(cell);
+    auto* residenceFaction=PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell);
+    auto* chestActor=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(ref);
+    auto* chestFaction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(ref);
+    if ((chestActor&&!owns(chestActor))||
+        (chestFaction&&(chestFaction!=residenceFaction||!member(chestFaction)))) return false;
+    if (owns(residenceActor)&&!residenceFaction) return true;
+    if (residenceActor||!member(residenceFaction)) return false;
+    // Membership alone is not a residence grant. Look for an actual
+    // native sleep furniture in the cell with the same faction or player
+    // owner, and respect the engine's full ownership check.
+    for (auto* bed:cell->GetRefsByFormTypes({static_cast<FormType>(40)}))
+    {
+        if (!bed||!bed->baseForm||bed->IsTemporary()||bed->IsDeleted()||bed->IsDisabled()||
+            bed->IsStillLoading()) continue;
+        uint32_t flags{};
+        // AE TESFurniture::furnFlags, same inspected donor ABI.
+        std::memcpy(&flags,reinterpret_cast<const char*>(bed->baseForm)+0xE4,sizeof(flags));
+        if (!(flags&0x80000000u)||PapyrusFunction<bool,TESObjectREFR>(offLimits)(bed)) continue;
+        auto* bedActor=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed);
+        auto* bedFaction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(bed);
+        if (bedActor&&!owns(bedActor)) continue;
+        if (bedFaction&&bedFaction!=residenceFaction) continue;
+        if (owns(bedActor)||bedFaction==residenceFaction||(!bedActor&&!bedFaction))
+            return true;
+    }
+    return false;
 }
 
 void ObjectService::ResetWorldTracking() noexcept

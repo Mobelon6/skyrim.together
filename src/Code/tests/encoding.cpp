@@ -1692,7 +1692,7 @@ TEST_CASE("STM rescue reuses trade wire with distinct patient role","[encoding.s
     Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
 }
 
-#include <PersonalStorageHud.h>
+#include "../common/PersonalStorageHud.h"
 TEST_CASE("STM personal chest HUD only captures its own complete click","[stm.home]")
 {
     using namespace PersonalStorageHud;
