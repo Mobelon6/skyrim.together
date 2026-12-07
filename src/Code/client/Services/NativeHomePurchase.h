@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
-#include <CityHouseBinding.h>
+namespace CityHouseBinding { enum class PieceState:uint8_t; }
 
 namespace NativeHomePurchase
 {
@@ -33,7 +33,9 @@ std::optional<StewardOrder> DescribeStewardOrder(uint32_t flag) noexcept;
 enum class StewardState:uint8_t {Unknown,Ready,Ordered};
 StewardState ReadStewardOrder(uint32_t plot,uint16_t room) noexcept;
 bool ApplyStewardOrder(uint32_t plot,uint16_t room) noexcept;
-void ObservedStewardOrder(uint32_t flag) noexcept;
+void ObservedStewardOrder(uint32_t flag,bool completed=false) noexcept;
+CityHouseBinding::PieceState ReadStewardCompletion(uint32_t plot,uint16_t room) noexcept;
+bool ApplyStewardCompletion(uint32_t plot,uint16_t room) noexcept;
 // Actual installed EnableRoomFurniture effect, never a guessed furniture
 // list or a synthetic elapsed-time grant.
 struct StewardPiece {uint32_t Plot{},Token{};uint16_t Room{},Index{};};

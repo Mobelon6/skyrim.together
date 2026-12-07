@@ -27,7 +27,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeStewardPiece) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeStewardCompleted) return;
     if (message.Status==RequestQuestUpdate::HomeStewardPiece)
     {
         if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||
@@ -41,14 +41,15 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
     }
-    if (message.Status==RequestQuestUpdate::HomeStewardOrdered)
+    if (message.Status==RequestQuestUpdate::HomeStewardOrdered||message.Status==RequestQuestUpdate::HomeStewardCompleted)
     {
         if (pParty->Members.size()!=2||message.Repeat||
             !CityHouseBinding::ValidStewardOrder(message.Id.BaseId,message.Stage)) return;
         NotifyQuestUpdate notice{};
         notice.Id=message.Id;
         notice.Stage=message.Stage;
-        notice.Status=NotifyQuestUpdate::HomeStewardOrdered;
+        notice.Status=message.Status==RequestQuestUpdate::HomeStewardCompleted?
+            NotifyQuestUpdate::HomeStewardCompleted:NotifyQuestUpdate::HomeStewardOrdered;
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
     }

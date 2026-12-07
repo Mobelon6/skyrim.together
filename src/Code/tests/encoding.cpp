@@ -1043,6 +1043,21 @@ TEST_CASE("STM gradual furnishing carries exact native room token and index","[e
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM steward room completion is distinct from an order or item","[encoding.stm.home]")
+{
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x305E); request.Status=RequestQuestUpdate::HomeStewardCompleted;
+    request.Stage=2;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.Status=NotifyQuestUpdate::HomeStewardCompleted;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+    REQUIRE_FALSE(read.HomePart);
+    REQUIRE(read.HomeIndex==0);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};
