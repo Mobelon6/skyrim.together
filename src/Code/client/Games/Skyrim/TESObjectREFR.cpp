@@ -1163,15 +1163,16 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         return apResult;
     }
     // A native, exact HousePurchase QF payment is the only debit affected.
-    const auto city=apThis==PlayerCharacter::Get()&&apItem&&apItem->formID==CityHouseBinding::Gold&&
-        aCount>0&&!apMoveToRef&&!apExtraList&&aReason==ITEM_REMOVE_REASON::kRemove?
-        NativeHomePurchase::ChargeContext():0;
+    const bool nativeGold=apThis==PlayerCharacter::Get()&&apItem&&apItem->formID==CityHouseBinding::Gold&&
+        aCount>0&&!apMoveToRef&&!apExtraList&&aReason==ITEM_REMOVE_REASON::kRemove;
+    const auto city=nativeGold?NativeHomePurchase::ChargeContext():0;
+    const auto resident=nativeGold?NativeHomePurchase::ResidentChargeContext():NativeHomePurchase::ResidentPurchase{};
     if (city&&NativeHomePurchase::Waive(city))
     {
         if (apResult) apResult->handle.iBits=0;
         return apResult;
     }
-    if (city&&World::Exists()&&World::Get().GetTransport().IsOnline()&&
+    if ((city||resident.Plot)&&World::Exists()&&World::Get().GetTransport().IsOnline()&&
         !World::Get().IsLoadingSave()&&!ScopedInventoryOverride::IsOverriden())
     {
         const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(apItem));
@@ -1190,7 +1191,11 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
                 entry.Count=-static_cast<int32_t>(actual);
                 QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID,std::move(entry)),nullptr);
             }
-            if (actual==aCount) NativeHomePurchase::ObservedDebit(city);
+            if (actual==aCount)
+            {
+                if (city) NativeHomePurchase::ObservedDebit(city);
+                else if (resident.Plot) NativeHomePurchase::ObservedResidentDebit(resident);
+            }
         }
         return result;
     }

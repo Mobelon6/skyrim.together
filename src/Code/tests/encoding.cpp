@@ -1083,6 +1083,30 @@ TEST_CASE("STM trophy result retains exact base and recipe without dynamic refer
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM native resident purchases preserve exact plot and conditional state","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ValidResident(0x305E,1,1));
+    REQUIRE_FALSE(ValidResident(0x305E,1,2));
+    REQUIRE(ValidResident(0xBE09,4,2));
+    REQUIRE_FALSE(ValidResident(0xBE09,4,0));
+    REQUIRE_FALSE(ValidResident(0xBE09,6,1));
+    REQUIRE(ClassifyResident(1,2)==ResidentState::Ready);
+    REQUIRE(ClassifyResident(2,2)==ResidentState::Complete);
+    REQUIRE(ClassifyResident(0,2)==ResidentState::Conflict);
+    REQUIRE(ClassifyResident(3,2)==ResidentState::Conflict);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,0x305E); request.Status=RequestQuestUpdate::HomeResidentPurchased;
+    request.Stage=4;request.HomeIndex=2;
+    Buffer rb(256); Buffer::Writer rw(&rb); request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb); received.DeserializeRaw(rr); REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id; sent.Stage=request.Stage; sent.HomeIndex=request.HomeIndex;
+    sent.Status=NotifyQuestUpdate::HomeResidentPurchased;
+    Buffer nb(256); Buffer::Writer nw(&nb); sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
+}
+
 TEST_CASE("STM unique reward uses a live stage ticket and exact canonical item","[encoding.stm.quest]")
 {
     RequestQuestUpdate request{},received{};

@@ -160,6 +160,31 @@ constexpr TrophyState ClassifyTrophy(bool attached,bool destroyed,bool idleReady
     if (other||matching>1) return TrophyState::Conflict;
     return TrophyState::Unknown;
 }
+// Exact native BYOHHouseScript paid resident effects. These automatic
+// conditional properties are the game's existing resident/animal state.
+struct ResidentBinding {const char* Method;const char* Property;bool Count;};
+inline constexpr std::array<ResidentBinding,5> Residents{{
+    {"HireCarriageDriver","bBoughtCarriage",false},
+    {"HireBard","bBoughtBard",false},
+    {"BuyHorse","bBoughtHorse",false},
+    {"BuyCow","numCows",true},
+    {"BuyChicken","numChickens",true}
+}};
+constexpr const ResidentBinding* FindResident(uint16_t kind) noexcept
+{return kind&&kind<=Residents.size()?&Residents[kind-1]:nullptr;}
+constexpr bool ValidResident(uint32_t plot,uint16_t kind,uint16_t value) noexcept
+{
+    const auto* binding=FindResident(kind);
+    return FindPlot(plot)&&binding&&value&&(binding->Count||value==1);
+}
+enum class ResidentState:uint8_t {Unknown,Ready,Complete,Conflict};
+constexpr ResidentState ClassifyResident(uint16_t current,uint16_t confirmed) noexcept
+{
+    if (!confirmed) return ResidentState::Unknown;
+    if (current==confirmed) return ResidentState::Complete;
+    if (uint32_t(current)+1==confirmed) return ResidentState::Ready;
+    return ResidentState::Conflict;
+}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);

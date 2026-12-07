@@ -40,6 +40,7 @@ namespace
 {
 thread_local NativeRewardContext s_rewardContext{};
 thread_local uint32_t s_cityCharge{};
+thread_local NativeHomePurchase::ResidentPurchase s_residentCharge{};
 #ifdef TP_SKYRIM_1_6_1170
 TP_THIS_FUNCTION(TRewardNativeCall, BSScript::CallResult, BSScript::NativeFunctionBase,
                  void*, void*, BSScript::IVirtualMachine*, bool);
@@ -744,6 +745,70 @@ NativeHomePurchase::Trophy ObserveTrophy(const void* function,void* argument)
     return e;
 }
 
+// The original paid native resident methods have exactly two effects:
+ // set the existing auto/conditional property, then debit the player's gold.
+ // Do not spawn a bard, driver or animal, change their AI or duplicate aliases.
+bool ResolveResident(const NativeHomePurchase::ResidentPurchase& e,BSScript::IVirtualMachine*& vm,HomeBoundScript& bound)
+{
+    const auto* plot=RuntimePlot(e.Plot);
+    if (!plot||!CityHouseBinding::FindResident(e.Kind)||ReadPlot(e.Plot)!=NativeHomePurchase::State::Owned) return false;
+    auto* game=GameVM::Get();
+    vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    auto* house=Cast<TESQuest>(TESForm::GetById(e.Plot));
+    const auto h=HouseHandle(vm,house);
+    return h&&vm->FindBoundObject(h,"BYOHHouseScript",bound.Value)&&bound.Value&&bound.Value->GetHandle()==h;
+}
+std::optional<uint16_t> ResidentValue(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,uint16_t kind)
+{
+    const auto* binding=CityHouseBinding::FindResident(kind);
+    BSScript::Variable value;
+    if (!binding||!vm->GetPropertyValue(bound.Value,binding->Property,value)) return {};
+    if (!binding->Count)
+        return value.type==BSScript::Variable::kBoolean?std::optional<uint16_t>{value.data.b?uint16_t{1}:uint16_t{0}}:std::nullopt;
+    if (value.type!=BSScript::Variable::kInteger||value.data.i<0||value.data.i>65535) return {};
+    return static_cast<uint16_t>(value.data.i);
+}
+NativeHomePurchase::ResidentPurchase ObserveResidentCharge(void* argument)
+{
+    if (!argument||!NativeHomePurchase::ShareEnabled()||!World::Exists()||World::Get().IsLoadingSave()) return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    auto* master=caller?caller->Previous:nullptr;
+    if (!frame||!frame->Parent||!caller||!master||frame->Parent!=caller->Parent||
+        caller->Parent!=master->Parent||!caller->Function) return {};
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!vm||HomeForm(vm,frame->Self,static_cast<uint32_t>(Actor::Type))!=PlayerCharacter::Get()||
+        !PlayerCharacter::Get()) return {};
+    auto* q=static_cast<TESQuest*>(HomeForm(vm,caller->Self,kQuestType));
+    const auto* plot=q?RuntimePlot(q->formID):nullptr;
+    if (!plot) return {};
+    const auto* method=caller->Function->GetName().AsAscii();
+    if (!method||!HomeFrameIs(caller,"BYOHHouseScript",method,0)||
+        !HomeFrameIs(master,"BYOHHouseBuildingScript",method,1)) return {};
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!dlc||!dlc->IsLoaded()||HomeForm(vm,master->Self,kQuestType)!=
+        TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster))) return {};
+    for (uint16_t kind=1;kind<=CityHouseBinding::Residents.size();++kind)
+    {
+        const auto* binding=CityHouseBinding::FindResident(kind);
+        if (_stricmp(method,binding->Method)) continue;
+        NativeHomePurchase::ResidentPurchase e{q->formID,kind,0};
+        HomeBoundScript bound;
+        BSScript::IVirtualMachine* resolved{};
+        if (!ResolveResident(e,resolved,bound)) return {};
+        // In the inspected original methods the property is already
+        // changed by the time the real native RemoveItem executes.
+        const auto value=ResidentValue(resolved,bound,kind);
+        if (!value||!CityHouseBinding::ValidResident(plot->Quest,kind,*value)) return {};
+        e.Value=*value;
+        return e;
+    }
+    return {};
+}
+
 // Observe only original native dialogue -> adoption helper -> Enable/Disable.
 // A remote direct helper invocation lacks the INFO parent and cannot echo.
 struct RoomObservation {uint32_t Cell{};uint16_t Choice{};};
@@ -785,12 +850,17 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     {
         NativeRewardContext Previous;
         uint32_t City;
-        ~Restore(){s_rewardContext=Previous;s_cityCharge=City;}
-    } restore{s_rewardContext,s_cityCharge};
+        NativeHomePurchase::ResidentPurchase Resident;
+        ~Restore(){s_rewardContext=Previous;s_cityCharge=City;s_residentCharge=Resident;}
+    } restore{s_rewardContext,s_cityCharge,s_residentCharge};
     s_rewardContext={};
     s_cityCharge=0;
+    s_residentCharge={};
     if (apThis==s_removeItemNative.load(std::memory_order_acquire))
+    {
         s_cityCharge=CityCharge(stackArgument);
+        if (!s_cityCharge) s_residentCharge=ObserveResidentCharge(stackArgument);
+    }
     if (apThis==s_addItemNative.load(std::memory_order_acquire)&&stackArgument)
     {
         auto* stack=*static_cast<RewardStack**>(stackArgument);
@@ -853,6 +923,48 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
+
+NativeHomePurchase::ResidentPurchase NativeHomePurchase::ResidentChargeContext() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    return s_residentCharge;
+#else
+    return {};
+#endif
+}
+CityHouseBinding::ResidentState NativeHomePurchase::ReadResident(const ResidentPurchase& e) noexcept
+{
+    using R=CityHouseBinding::ResidentState;
+#ifdef TP_SKYRIM_1_6_1170
+    BSScript::IVirtualMachine* vm{};
+    HomeBoundScript bound;
+    if (ResolveResident(e,vm,bound))
+        if (const auto current=ResidentValue(vm,bound,e.Kind))
+            return CityHouseBinding::ClassifyResident(*current,e.Value);
+#endif
+    return R::Unknown;
+}
+bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    const auto* plot=RuntimePlot(e.Plot);
+    if (!plot||!CityHouseBinding::ValidResident(plot->Quest,e.Kind,e.Value)) return false;
+    BSScript::IVirtualMachine* vm{};
+    HomeBoundScript bound;
+    if (!ResolveResident(e,vm,bound)) return false;
+    const auto current=ResidentValue(vm,bound,e.Kind);
+    if (!current||CityHouseBinding::ClassifyResident(*current,e.Value)!=CityHouseBinding::ResidentState::Ready) return false;
+    const auto* binding=CityHouseBinding::FindResident(e.Kind);
+    BSScript::Variable value;
+    if (binding->Count) value.Set(static_cast<int32_t>(e.Value));
+    else value.Set(true);
+    // Native auto-property is the original saved conditional used by
+    // resident actor scripts/packages. Their actual behavior stays native.
+    return vm->SetPropertyValue(bound.Value,binding->Property,value)&&ResidentValue(vm,bound,e.Kind)==e.Value;
+#else
+    return false;
+#endif
+}
 
 CityHouseBinding::TrophyState NativeHomePurchase::ReadTrophy(const Trophy& e) noexcept
 {
@@ -1228,17 +1340,17 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         {
             const bool longSignature=apFunction->usesLongSignature==1;
             const auto* name=apFunction->functionName.AsAscii();
-            if (!_stricmp(name,"GetLinkedRef")&&apFunction->GetParamCount()==1)
+            if (!_stricmp(name,"GetLinkedRef"))
             {
                 s_trophyLinkedLong.store(longSignature,std::memory_order_release);
                 s_trophyLinked.store(apFunction->functionAddress,std::memory_order_release);
             }
-            if (!_stricmp(name,"PlaceAtMe")&&apFunction->GetParamCount()==4)
+            if (!_stricmp(name,"PlaceAtMe"))
             {
                 s_trophyPlaceLong.store(longSignature,std::memory_order_release);
                 s_trophyPlace.store(apFunction->functionAddress,std::memory_order_release);
             }
-            if (!_stricmp(name,"SetDestroyed")&&apFunction->GetParamCount()==1)
+            if (!_stricmp(name,"SetDestroyed"))
             {
                 s_trophyDestroyLong.store(longSignature,std::memory_order_release);
                 s_trophyDestroy.store(apFunction->functionAddress,std::memory_order_release);

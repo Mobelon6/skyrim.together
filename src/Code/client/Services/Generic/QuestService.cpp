@@ -458,6 +458,8 @@ std::map<std::tuple<uint32_t,uint16_t,uint16_t>,PendingStewardPiece> s_incomingP
 // Only current-session deferred native trophy results, keyed by the
 // original base. No permanent history or arbitrary dynamic-ref map.
 std::map<uint32_t,NativeHomePurchase::Trophy> s_incomingTrophies;
+struct PendingResident {NativeHomePurchase::ResidentPurchase Purchase;StageClock::time_point Deadline;};
+std::map<std::pair<uint32_t,uint16_t>,PendingResident> s_incomingResidents;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
 
@@ -468,7 +470,7 @@ void ClearNativeStages()
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
-    s_incomingStewardDone.clear();s_incomingTrophies.clear();
+    s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
 }
 bool RefreshNativeStages(World& world)
 {
@@ -611,6 +613,24 @@ void PumpCityPurchases(World& world)
             Utils::ShowHudMessage("Состояние трофея не подтверждено; существующие предметы сохранены.");
         it=s_incomingTrophies.erase(it);
     }
+    for (auto it=s_incomingResidents.begin();it!=s_incomingResidents.end();)
+    {
+        using R=CityHouseBinding::ResidentState;
+        const auto state=NativeHomePurchase::ReadResident(it->second.Purchase);
+        if (state==R::Complete) {it=s_incomingResidents.erase(it);continue;}
+        if (state==R::Ready)
+        {
+            if (!NativeHomePurchase::ApplyResident(it->second.Purchase))
+                Utils::ShowHudMessage("Не удалось подтвердить покупку для поместья.");
+            it=s_incomingResidents.erase(it);continue;
+        }
+        if (state==R::Conflict||now>=it->second.Deadline)
+        {
+            Utils::ShowHudMessage("Состояние жителей или животных поместья не совпадает; местное состояние сохранено.");
+            it=s_incomingResidents.erase(it);continue;
+        }
+        ++it;
+    }
     for (auto it=s_paidHouses.begin();it!=s_paidHouses.end();)
     {
         const auto cell=it->first;
@@ -667,6 +687,24 @@ void PumpCityPurchases(World& world)
         ++it;
     }
 }
+}
+void NativeHomePurchase::ObservedResidentDebit(const ResidentPurchase& e) noexcept
+{
+    if (!e.Plot||!e.Kind||!e.Value||!ShareEnabled()||!World::Exists()) return;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto generation=s_homeGeneration.load(std::memory_order_acquire);
+    runner.Queue([e,ticket,generation]{
+        auto& world=World::Get();
+        if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
+            generation!=s_homeGeneration.load(std::memory_order_acquire)||
+            NativeHomePurchase::ReadResident(e)!=CityHouseBinding::ResidentState::Complete) return;
+        RequestQuestUpdate packet{};
+        if (!world.GetModSystem().GetServerModId(e.Plot,packet.Id)) return;
+        packet.Status=RequestQuestUpdate::HomeResidentPurchased;
+        packet.Stage=e.Kind;packet.HomeIndex=e.Value;
+        world.GetTransport().Send(packet);
+    });
 }
 void NativeHomePurchase::ObservedTrophy(const Trophy& e) noexcept
 {
@@ -1332,6 +1370,30 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeResidentPurchased)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.HomePart&&!aUpdate.Repeat&&
+            CityHouseBinding::ValidResident(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
+        {
+            const auto plot=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            if (NativeHomePurchase::IsPlotQuest(plot))
+            {
+                const auto key=std::pair{plot,aUpdate.Stage};
+                const NativeHomePurchase::ResidentPurchase e{plot,aUpdate.Stage,aUpdate.HomeIndex};
+                // Apply already-ready previous purchase before accepting
+                // another count for that same property.
+                if (auto old=s_incomingResidents.find(key);old!=s_incomingResidents.end())
+                {
+                    if (old->second.Purchase.Value==e.Value) return;
+                    if (NativeHomePurchase::ReadResident(old->second.Purchase)==CityHouseBinding::ResidentState::Ready)
+                        NativeHomePurchase::ApplyResident(old->second.Purchase);
+                    s_incomingResidents.erase(old);
+                }
+                s_incomingResidents.try_emplace(key,PendingResident{e,StageClock::now()+std::chrono::seconds(30)});
+            }
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeTrophyBuilt)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&

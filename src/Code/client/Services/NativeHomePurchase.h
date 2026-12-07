@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
-namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; }
+namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; enum class ResidentState:uint8_t; }
 
 namespace NativeHomePurchase
 {
@@ -49,4 +49,9 @@ struct Trophy {uint32_t Base{},Token{};};
 CityHouseBinding::TrophyState ReadTrophy(const Trophy&) noexcept;
 bool ApplyTrophy(const Trophy&) noexcept;
 void ObservedTrophy(const Trophy&) noexcept;
+struct ResidentPurchase {uint32_t Plot{};uint16_t Kind{},Value{};};
+ResidentPurchase ResidentChargeContext() noexcept;
+CityHouseBinding::ResidentState ReadResident(const ResidentPurchase&) noexcept;
+bool ApplyResident(const ResidentPurchase&) noexcept;
+void ObservedResidentDebit(const ResidentPurchase&) noexcept;
 }

@@ -27,7 +27,19 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
-    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeTrophyBuilt) return;
+    if (!pParty || !message.Id || message.Status>RequestQuestUpdate::HomeResidentPurchased) return;
+    if (message.Status==RequestQuestUpdate::HomeResidentPurchased)
+    {
+        if (pParty->Members.size()!=2||message.Repeat||message.HomePart||
+            !CityHouseBinding::ValidResident(message.Id.BaseId,message.Stage,message.HomeIndex)) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;
+        notice.Stage=message.Stage;
+        notice.HomeIndex=message.HomeIndex;
+        notice.Status=NotifyQuestUpdate::HomeResidentPurchased;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
     if (message.Status==RequestQuestUpdate::HomeTrophyBuilt)
     {
         if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||message.Stage||message.HomeIndex) return;
