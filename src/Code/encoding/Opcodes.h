@@ -58,6 +58,7 @@ enum ClientOpcode : unsigned char
     kRequestFollowerState,
     kRequestTrade,
     kPartyTravelRequest,
+    kRequestRestTime,
     kClientOpcodeMax
 };
 

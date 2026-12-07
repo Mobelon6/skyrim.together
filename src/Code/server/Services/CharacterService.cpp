@@ -782,14 +782,7 @@ void CharacterService::OnRequestRespawn(const PacketEvent<RequestRespawn>& acMes
 
 void CharacterService::OnSyncExperienceRequest(const PacketEvent<SyncExperienceRequest>& acMessage) const noexcept
 {
-    if (!bEnableXpSync)
-        return;
-
-    NotifySyncExperience notify;
-    notify.Experience = acMessage.Packet.Experience;
-
-    const auto& partyComponent = acMessage.pPlayer->GetParty();
-    GameServer::Get()->SendToParty(notify, partyComponent, acMessage.GetSender());
+    (void)acMessage; // Legacy wire opcode retained; STM never relays XP.
 }
 
 void CharacterService::BroadcastFollower(const GameId& npc,uint32_t owner,bool occupied) const noexcept

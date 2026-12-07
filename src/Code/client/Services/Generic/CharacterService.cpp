@@ -1669,17 +1669,13 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
 
 void CharacterService::OnAddExperienceEvent(const AddExperienceEvent& acEvent) noexcept
 {
-    m_cachedExperience += acEvent.Experience;
+    // STM progression is strictly personal. The original engine already granted XP.
+    (void)acEvent;
 }
 
 void CharacterService::OnNotifySyncExperience(const NotifySyncExperience& acMessage) noexcept
 {
-    PlayerCharacter* pPlayer = PlayerCharacter::Get();
-
-    if (PlayerCharacter::LastUsedCombatSkill == -1)
-        return;
-
-    pPlayer->AddSkillExperience(PlayerCharacter::LastUsedCombatSkill, acMessage.Experience);
+    (void)acMessage; // Never modify a local skill from another player's XP.
 }
 
 // Whether the phase waits on a package of an NPC remote here. Packages only complete on the client running the NPC's AI,
@@ -3166,29 +3162,7 @@ void CharacterService::RunSpawnUpdates() const noexcept
 
 void CharacterService::RunExperienceUpdates() noexcept
 {
-    static std::chrono::steady_clock::time_point lastSendTimePoint;
-    constexpr auto cDelayBetweenSnapshots = 1000ms;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastSendTimePoint < cDelayBetweenSnapshots)
-        return;
-
-    lastSendTimePoint = now;
-
-    if (m_cachedExperience == 0.f)
-        return;
-
-    if (!World::Get().GetPartyService().IsInParty())
-        return;
-
-    SyncExperienceRequest message;
-    message.Experience = m_cachedExperience;
-
-    m_cachedExperience = 0.f;
-
-    m_transport.Send(message);
-
-    spdlog::debug("Sending over experience {}", message.Experience);
+    m_cachedExperience=0.f;
 }
 
 void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) noexcept

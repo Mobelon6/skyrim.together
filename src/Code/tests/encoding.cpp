@@ -1796,3 +1796,35 @@ TEST_CASE("STM generic native story travel admission is not a quest allowlist","
     REQUIRE(CanObserve(Move::TranslateTo,true,false,true));
     REQUIRE(CanObserve(Move::FastTravel,false,true,true));
 }
+
+#include "../common/RestClock.h"
+TEST_CASE("STM rest clock uses actual latest arrival, not summed concurrent waits","[stm.time]")
+{
+    const auto days=[](uint32_t month){return month==1?28u:31u;};
+    TimeModel start{},current{},arrival{};
+    start.Year=current.Year=201;start.Month=current.Month=11;
+    start.Day=current.Day=31;start.Time=22.f;current.Time=22.01f;
+    arrival=start;arrival.Year=202;arrival.Month=0;arrival.Day=1;arrival.Time=6.f;
+    REQUIRE(RestClock::HoursBetween(start,arrival,days)==8.);
+    REQUIRE(RestClock::Accept(start,arrival,current,days));
+    current=arrival;
+    REQUIRE_FALSE(RestClock::Accept(start,arrival,current,days)); // replay/same arrival
+    arrival.Time=8.f;
+    REQUIRE(RestClock::Accept(start,arrival,current,days)); // longer overlapping rest
+    arrival.Day=3;
+    REQUIRE_FALSE(RestClock::Accept(start,arrival,current,days));
+    REQUIRE_FALSE(RestClock::ActualDuration(0.f));
+    REQUIRE_FALSE(RestClock::ActualDuration(25.f));
+    arrival.Month=12;
+    REQUIRE_FALSE(RestClock::Valid(arrival,days));
+}
+TEST_CASE("STM rest clock messages round trip","[encoding.stm.time]")
+{
+    RequestRestTime req{},read{};
+    req.Start.Time=1.f;req.Arrival.Time=9.f;req.Revision=3;
+    Buffer b(4096);Buffer::Writer w(&b);req.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);REQUIRE(read==req);
+    ServerTimeSettings sent{},decoded{};sent.timeModel=req.Arrival;sent.Revision=3;sent.RestAdvance=true;
+    Buffer b2(4096);Buffer::Writer w2(&b2);sent.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);decoded.DeserializeRaw(r2);REQUIRE(decoded==sent);
+}
