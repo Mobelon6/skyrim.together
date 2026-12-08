@@ -1,4 +1,5 @@
 #include <Services/SavedInventoryEvidence.h>
+#include <Services/PendingInventorySave.h>
 #include <Services/ObjectService.h>
 #include "Forms/TESObjectCELL.h"
 #include "Forms/TESWorldSpace.h"
@@ -325,7 +326,9 @@ void CharacterService::ReconcileActorData(
 
     apActor->SetActorValues(acActorData.InitialActorValues);
 
-    if (aApplyInventory)
+    const bool placedCorpse=!apActor->IsTemporary()&&!apActor->GetExtension()->IsPlayer()&&
+        acActorData.IsDead;
+    if (aApplyInventory&&!placedCorpse)
     {
         const Inventory currentInventory = apActor->GetActorInventory();
         if (currentInventory.Entries != acActorData.InitialInventory.Entries || currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
@@ -346,6 +349,12 @@ void CharacterService::ReconcileActorData(
         }
     }
 
+    if(aApplyInventory&&placedCorpse&&apActor->IsDead())
+    {
+        auto& objects=m_world.ctx().at<ObjectService>();
+        if(PendingInventorySave::Has(apActor->formID))objects.RestorePendingCorpse(apActor);
+        else objects.ApplySharedCorpseInventory(apActor,acActorData.InitialInventory);
+    }
     if (aIsLocalOwner)
     {
         // A remote draw correction may still be queued when an ownership grant arrives.
@@ -990,6 +999,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             entity = *itor;
         else
             entity = m_world.create();
+        if(pActor->IsDead())m_world.ctx().at<ObjectService>().RestorePendingCorpse(pActor);
         // Submit known saved corpse state before first remote projection.
         if (acMessage.IsDead && pActor->IsDead() && !acMessage.IsPlayerSummon &&
             SavedInventoryEvidence::Known(pActor->formID) && !m_seenLeveled.contains(pActor->formID) &&
@@ -2269,6 +2279,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         questLog.resize(std::distance(questLog.begin(), ip));
     }
 
+    if(!isPlayer&&!isTemporary&&pActor->IsDead())m_world.ctx().at<ObjectService>().RestorePendingCorpse(pActor);
     message.CurrentActorData = BuildActorData(pActor);
     message.HasNativeInventory=NativeActorInventoryReady(pActor);
 
@@ -2495,6 +2506,18 @@ void CharacterService::RememberLeveledGeneration(uint32_t formId,uint32_t genera
     }
 }
 
+bool CharacterService::CanRecoverCorpse(uint32_t form,uint32_t generation) const noexcept
+{
+    if(m_localQuestActors.count(form))return false;
+    const auto it=m_seenLeveled.find(form);
+    return it==m_seenLeveled.end()||(!it->second.Reset&&
+        (!generation||it->second.Generation==generation));
+}
+bool CharacterService::KnownCorpseCycle(uint32_t form,uint32_t generation) const noexcept
+{
+    const auto it=m_seenLeveled.find(form);
+    return generation&&it!=m_seenLeveled.end()&&CanRecoverCorpse(form,generation);
+}
 void CharacterService::ObserveNativeReset(uint32_t formId) noexcept
 {
     if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
@@ -3080,7 +3103,9 @@ void CharacterService::RunRemoteUpdates() noexcept
         }
         // By now, the actor has materialized in the world and is ready for further setup
         if (!waitingFor3D.SpawnRequest.IsPlayer) pActor->SetActorValues(waitingFor3D.SpawnRequest.InitialActorValues);
-        pActor->SetActorInventory(waitingFor3D.SpawnRequest.InventoryContent);
+        const bool placedCorpse=!pActor->IsTemporary()&&!waitingFor3D.SpawnRequest.IsPlayer&&
+            !waitingFor3D.SpawnRequest.IsPlayerSummon&&waitingFor3D.SpawnRequest.IsDead;
+        if(!placedCorpse)pActor->SetActorInventory(waitingFor3D.SpawnRequest.InventoryContent);
         pActor->SetFactions(waitingFor3D.SpawnRequest.FactionsContent);
 
         const auto& inventoryEntries = waitingFor3D.SpawnRequest.InventoryContent.Entries;
@@ -3091,7 +3116,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             if (isInventoryItem && std::none_of(inventoryEntries.begin(), inventoryEntries.end(), [&change](const auto& acEntry) { return acEntry.BaseId == change.ItemId && acEntry.Count > 0; }))
                 continue;
 
-            InventoryService::ApplyEquipmentChange(pActor, change);
+            if(!placedCorpse)InventoryService::ApplyEquipmentChange(pActor, change);
         }
 
         if (!waitingFor3D.SpawnRequest.ActionsToReplay.Actions.empty())
@@ -3103,6 +3128,12 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         if (pActor->IsDead() != waitingFor3D.SpawnRequest.IsDead)
             waitingFor3D.SpawnRequest.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
+        if(placedCorpse&&pActor->IsDead())
+        {
+            auto& objects=m_world.ctx().at<ObjectService>();
+            if(PendingInventorySave::Has(pActor->formID))objects.RestorePendingCorpse(pActor);
+            else objects.ApplySharedCorpseInventory(pActor,waitingFor3D.SpawnRequest.InventoryContent);
+        }
 
         if (pActor->IsVampireLord())
             pActor->FixVampireLordModel();

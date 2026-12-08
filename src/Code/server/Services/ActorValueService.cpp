@@ -124,7 +124,12 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
             animation->ActionsReplayCache.Clear();
         if (auto* inventory=m_world.try_get<InventoryComponent>(static_cast<entt::entity>(message.Id));
             inventory && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon())
+        {
             inventory->CorpseInventoryBasis=ObjectData::LiveInventory;
+            // A life transition does not establish the completed native
+            // death inventory. Wait for the owner's actual snapshot.
+            inventory->NativeInventoryKnown=false;
+        }
     }
     characterComponent.SetDead(message.IsDead);
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);

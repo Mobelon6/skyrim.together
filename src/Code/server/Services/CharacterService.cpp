@@ -307,14 +307,10 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                     response.CurrentInventory=message.CurrentActorData.InitialInventory;
             }
             acMessage.pPlayer->Send(response);
+            if(!unresolved)PublishCorpseInventory(*itor,nullptr,acMessage.pPlayer);
             if (changed)
             {
-                NotifyInventorySnapshot snapshot{};
-                snapshot.ServerId=response.ServerId;
-                snapshot.OwnershipEpoch=response.OwnershipEpoch;
-                snapshot.CurrentInventory=inventory.Content;
-                snapshot.CorpseRecovery=true;
-                GameServer::Get()->SendToPlayersInRange(snapshot,*itor,acMessage.GetSender());
+                PublishCorpseInventory(*itor,acMessage.pPlayer);
             }
 
             // The assignment response establishes a remote component before the grant arrives.
@@ -411,6 +407,44 @@ void CharacterService::OnOwnershipTransferEvent(const OwnershipTransferEvent& ac
     TransferToNextOwner(acEvent.Entity, OwnershipTransferReason::OwnerUnavailable);
 }
 
+bool CharacterService::PublishCorpseInventory(entt::entity entity,Player* origin,Player* only) const noexcept
+{
+    const auto* form=m_world.try_get<FormIdComponent>(entity);
+    const auto* actor=m_world.try_get<CharacterComponent>(entity);
+    const auto* location=m_world.try_get<CellIdComponent>(entity);
+    const auto* inventory=m_world.try_get<InventoryComponent>(entity);
+    const auto* owner=m_world.try_get<OwnerComponent>(entity);
+    if(!form||!form->Id||form->Id.ModId==0xffffffffu||!actor||!actor->IsDead()||
+        actor->IsPlayer()||actor->IsPlayerSummon()||!actor->LeveledGeneration||
+        !location||!location->Cell||!inventory||!inventory->NativeInventoryKnown||
+        !owner)return false;
+    const auto pick=actor->LeveledNpcPickId.Id;
+    if(pick.ModId==0xffffffffu)return false;
+    NotifyInventorySnapshot snapshot{};
+    snapshot.ServerId=World::ToInteger(entity);snapshot.OwnershipEpoch=owner->OwnershipEpoch;
+    snapshot.CorpseRecovery=true;snapshot.CorpseReference=form->Id;snapshot.CorpseCell=location->Cell;
+    snapshot.CorpsePick=pick;snapshot.CorpseGeneration=actor->LeveledGeneration;
+    snapshot.CorpseBasis=inventory->CorpseInventoryBasis;
+    snapshot.CurrentInventory=inventory->Content;
+    if(only)only->Send(snapshot);
+    else for(auto* peer:m_world.GetPlayerManager())if(peer&&peer!=origin)peer->Send(snapshot);
+    return true;
+}
+void CharacterService::RefreshCorpseInventories(Player& player) const noexcept
+{
+    for(auto entity:m_world.view<FormIdComponent,CharacterComponent,InventoryComponent>())
+        PublishCorpseInventory(entity,nullptr,&player);
+    for(const auto& [id,data]:m_retiredPlacedActors)
+    {
+        if(!data.CorpseInventory||!data.Cell||!data.Generation||data.Pick.ModId==0xffffffffu)continue;
+        NotifyInventorySnapshot snapshot{};
+        snapshot.CorpseRecovery=true;
+        snapshot.CorpseReference=GameId(static_cast<uint32_t>(id>>32),static_cast<uint32_t>(id));
+        snapshot.CorpseCell=data.Cell;snapshot.CorpsePick=data.Pick;snapshot.CorpseGeneration=data.Generation;
+        snapshot.CorpseBasis=data.InventoryBasis;snapshot.CurrentInventory=*data.CorpseInventory;
+        player.Send(snapshot);
+    }
+}
 void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEvent) const noexcept
 {
     const auto view = m_world.view<OwnerComponent>();
@@ -433,6 +467,7 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
         {
             retained.CorpseInventory=inventory->Content; // empty is a known result too
             retained.InventoryBasis=inventory->CorpseInventoryBasis;
+            if(const auto* location=m_world.try_get<CellIdComponent>(*it))retained.Cell=location->Cell;
         }
         m_retiredPlacedActors.insert_or_assign(form->Id.LogFormat(),std::move(retained));
     }
@@ -1124,6 +1159,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
     auto& dispatcher = m_world.GetDispatcher();
     dispatcher.trigger(CharacterSpawnedEvent(cEntity));
+    PublishCorpseInventory(cEntity,acMessage.pPlayer);
+    if(!unresolvedSavedCorpse)PublishCorpseInventory(cEntity,nullptr,acMessage.pPlayer);
 }
 
 void CharacterService::PopulateAssignmentResponse(const entt::entity aEntity, AssignCharacterResponse& aResponse) const noexcept

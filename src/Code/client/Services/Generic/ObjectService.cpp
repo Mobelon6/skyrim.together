@@ -7,10 +7,14 @@
 #include <Services/PendingInventorySave.h>
 #include <Services/QuestOriginal.h>
 #include <Services/QuestService.h>
+#include <Services/CharacterService.h>
 #include <Games/ActorExtension.h>
+#include <Systems/OwnershipSystem.h>
 #include <ExtraData/ExtraDataList.h>
 #include <SharedContainerDelta.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/NotifyInventorySnapshot.h>
+#include <Forms/TESNPC.h>
 #include <optional>
 #include <cmath>
 #include <Games/Overrides.h>
@@ -544,14 +548,117 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
 }
 }
 
+namespace
+{
+bool CorpseIdentity(Actor* actor,uint32_t& pick) noexcept
+{
+    if(!actor||actor==PlayerCharacter::Get()||actor->GetExtension()->IsPlayer()||
+       actor->IsTemporary()||!actor->IsDead()||actor->IsDeleted()||actor->IsDisabled()||
+       actor->IsStillLoading()||actor->IsCommandedActor()||!actor->baseForm||
+       actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)return false;
+    auto* cell=actor->GetParentCellEx();
+    if(!cell||!cell->IsAttached())return false;
+    const auto* selected=actor->GetLeveledPick();
+    pick=selected?selected->formID:0;
+    if(pick>=0xff000000u||(!pick&&actor->baseForm->IsTemporary()))return false;
+    const auto* changes=actor->GetContainerChanges();
+    return changes&&changes->entries;
+}
+}
+bool ObjectService::RestorePendingCorpse(Actor* actor) noexcept
+{
+    if(m_world.IsLoadingSave()||!actor||!PendingInventorySave::Has(actor->formID)||
+       !PendingInventorySave::IsCorpse(actor->formID)||
+       !m_world.GetCharacterService().CanRecoverCorpse(actor->formID))return false;
+    uint32_t pick{};
+    if(!CorpseIdentity(actor,pick))return false;
+    const auto form=actor->formID;
+    auto& mods=m_world.GetModSystem();
+    const auto apply=[&]() noexcept
+    {
+        Inventory pending{};
+        bool exact{};
+        if(!PendingInventorySave::Read(mods,form,actor->GetParentCellEx()->formID,false,pending,exact,true,pick))
+            return false;
+        // A saved native corpse is necessary when the session cycle is
+        // unknown. A new living/dead incarnation is not a saved candidate.
+        if(!exact&&!SavedInventoryEvidence::Known(form))return false;
+        if(!exact)
+        {
+            auto current=actor->GetInventory();
+            if(!MergeSavedCorpseInventory(current,pending))return false;
+            pending=std::move(current);
+        }
+        return ApplySharedCorpseInventory(actor,pending);
+    };
+    bool applied=false;
+    if(m_transport.IsOnline())applied=apply();
+    else if(!m_transport.HasWorldSession())
+    {
+        ModSystem::ScopedLocalForms local;
+        applied=apply();
+    }
+    if(applied)
+    {
+        PendingInventorySave::Erase(form);SavedInventoryEvidence::Remember(form);
+        if(m_transport.IsOnline())
+            for(auto entity:m_world.view<FormIdComponent,WaitingFor3D>())
+                if(m_world.get<FormIdComponent>(entity).Id==form)
+                    m_world.get<WaitingFor3D>(entity).SpawnRequest.InventoryContent=actor->GetActorInventory();
+    }
+    return applied;
+}
+void ObjectService::OnSharedCorpseSnapshot(const NotifyInventorySnapshot& message) noexcept
+{
+    if(m_world.IsLoadingSave()||!m_transport.IsOnline()||!message.CorpseReference||
+       !message.CorpseCell||!message.CorpseGeneration||message.CorpseBasis>ObjectData::LiveInventory)return;
+    auto& mods=m_world.GetModSystem();
+    const auto form=mods.GetGameId(message.CorpseReference);
+    const auto cell=mods.GetGameId(message.CorpseCell);
+    const auto pick=message.CorpsePick?mods.GetGameId(message.CorpsePick):0;
+    if(!form||form==0x14||form>=0xff000000u||!cell||(message.CorpsePick&&!pick)||
+       !m_world.GetCharacterService().CanRecoverCorpse(form,message.CorpseGeneration))return;
+    const bool exact=message.CorpseBasis==ObjectData::LiveInventory&&
+        m_world.GetCharacterService().KnownCorpseCycle(form,message.CorpseGeneration);
+    auto* actor=Cast<Actor>(TESForm::GetById(form));
+    uint32_t nativePick{};
+    const bool ready=CorpseIdentity(actor,nativePick)&&nativePick==pick&&actor->GetParentCellEx()->formID==cell;
+    // The existing actor association still guards the live fast path;
+    // an unloaded or as-yet-unassigned actor uses the saved candidate.
+    bool associated=false;
+    if(m_world.GetCharacterService().KnownCorpseCycle(form,message.CorpseGeneration)&&
+       ready&&message.ServerId&&message.OwnershipEpoch)
+    {
+        auto entity=OwnershipSystem::AcceptRemoteUpdate(m_world,message.ServerId,message.OwnershipEpoch);
+        if(!entity)entity=OwnershipSystem::AcceptOwnerUpdate(m_world,message.ServerId,message.OwnershipEpoch);
+        if(entity)
+            if(const auto* local=m_world.try_get<FormIdComponent>(*entity))associated=local->Id==form;
+    }
+    if(associated&&(!PendingInventorySave::Has(form)||exact)&&
+       ApplySharedCorpseInventory(actor,message.CurrentInventory))
+    {
+        PendingInventorySave::Erase(form);
+        for(auto entity:m_world.view<FormIdComponent,WaitingFor3D>())
+            if(m_world.get<FormIdComponent>(entity).Id==form)
+                m_world.get<WaitingFor3D>(entity).SpawnRequest.InventoryContent=actor->GetActorInventory();
+        return;
+    }
+    ObjectData data{};
+    data.Id=message.CorpseReference;data.CellId=message.CorpseCell;
+    data.HasInventory=true;data.InventoryGeneration=message.CorpseGeneration;
+    data.InventoryBasis=message.CorpseBasis;data.CurrentInventory=message.CurrentInventory;
+    if(!PendingInventorySave::Store(mods,data,exact,true,pick))
+    {
+        PendingInventorySave::MarkConflict(form);
+        spdlog::warn("STM corpse {:X}: pending snapshot not stored",form);
+        return;
+    }
+    if(ready)RestorePendingCorpse(actor);
+}
 bool ObjectService::ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept
 {
-    if (!actor || actor==PlayerCharacter::Get() || actor->GetExtension()->IsPlayer() ||
-        actor->IsTemporary() || !actor->IsDead() || actor->IsDeleted() ||
-        actor->IsDisabled() || actor->IsStillLoading()) return false;
-    auto* cell=actor->GetParentCellEx();
-    auto* changes=actor->GetContainerChanges();
-    if (!cell || !cell->IsAttached() || !changes || !changes->entries) return false;
+    uint32_t pick{};
+    if(!CorpseIdentity(actor,pick)||!m_world.GetCharacterService().CanRecoverCorpse(actor->formID))return false;
     return ApplyNativeSharedInventory(m_world,actor,actor->GetInventory(),desired,true);
 }
 GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept

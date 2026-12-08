@@ -119,6 +119,8 @@ struct CharacterService
 
     void ProcessNewEntity(entt::entity aEntity) const noexcept;
     void ObserveNativeReset(uint32_t formId) noexcept;
+    bool CanRecoverCorpse(uint32_t form,uint32_t generation=0) const noexcept;
+    bool KnownCorpseCycle(uint32_t form,uint32_t generation) const noexcept;
     void UpdatePendingActorValues(const NotifyActorValueChanges&) noexcept;
     void UpdatePendingDeathState(const NotifyDeathStateChange&) noexcept;
 

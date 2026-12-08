@@ -1255,6 +1255,9 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         return result;
     }
     if (apItem) QuestRewardInventoryTouched(apThis,apItem->formID);
+    if(!ScopedInventoryOverride::IsOverriden()&&World::Exists()&&!World::Get().IsLoadingSave()&&
+       PendingInventorySave::Has(apThis->formID)&&PendingInventorySave::IsCorpse(apThis->formID))
+        PendingInventorySave::MarkConflict(apThis->formID);
     ContainerCountObservation observed(apThis,apItem,apExtraList);
     // Actor::DropObject observes the actual native handle/debit. Do not
     // also publish the outer requested RemoveItem for the same drop.

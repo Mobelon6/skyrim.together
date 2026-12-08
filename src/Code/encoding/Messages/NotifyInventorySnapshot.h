@@ -17,11 +17,15 @@ struct NotifyInventorySnapshot final : ServerMessage
 
     bool operator==(const NotifyInventorySnapshot& acRhs) const noexcept
     {
-        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && CurrentInventory == acRhs.CurrentInventory && CorpseRecovery==acRhs.CorpseRecovery;
+        return GetOpcode() == acRhs.GetOpcode() && ServerId == acRhs.ServerId && OwnershipEpoch == acRhs.OwnershipEpoch && CurrentInventory == acRhs.CurrentInventory && CorpseRecovery==acRhs.CorpseRecovery && CorpseReference==acRhs.CorpseReference && CorpseCell==acRhs.CorpseCell && CorpsePick==acRhs.CorpsePick && CorpseGeneration==acRhs.CorpseGeneration && CorpseBasis==acRhs.CorpseBasis;
     }
 
     uint32_t ServerId{};
     uint32_t OwnershipEpoch{};
     Inventory CurrentInventory{};
     bool CorpseRecovery{};
+    // Stable placed reference metadata; no dependency on a remote ECS entity.
+    GameId CorpseReference{},CorpseCell{},CorpsePick{};
+    uint32_t CorpseGeneration{};
+    uint8_t CorpseBasis{};
 };

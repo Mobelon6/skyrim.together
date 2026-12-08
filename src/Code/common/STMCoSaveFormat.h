@@ -13,7 +13,7 @@ namespace STMCoSave
 using Bytes=std::vector<uint8_t>;
 inline constexpr uint32_t MaxRecord=1024u*1024u;
 inline constexpr uint32_t MaxEntries=8192,MaxEffects=128,MaxName=1024;
-inline constexpr uint32_t Vendor=1u,Conflict=2u,ExactCycle=4u,Restored=8u;
+inline constexpr uint32_t Vendor=1u,Conflict=2u,ExactCycle=4u,Restored=8u,Corpse=16u;
 enum ItemFlags : uint32_t { ChargePresent=1, DynamicEnchant=2, Weapon=4, RemoveUnequip=8 };
 struct Header {uint32_t Form,Cell,Count,Flags;};
 struct Item
@@ -78,9 +78,18 @@ template<class Resolver> bool Remap(Bytes& bytes,Resolver resolve) noexcept
         if(!resolve(f,out)||!StaticForm(out))return false;
         f=out;return true;
     };
-    if(!Read(bytes,pos,h)||h.Count>MaxEntries||(h.Flags&~(Vendor|Conflict|ExactCycle|Restored))||
+    if(!Read(bytes,pos,h)||h.Count>MaxEntries||(h.Flags&~(Vendor|Conflict|ExactCycle|Restored|Corpse))||
        !form(h.Form)||!form(h.Cell))return false;
     Replace(bytes,0,h);
+    // Optional corpse identity: selected leveled base, or zero for an
+    // ordinary placed actor. Old container records retain their layout.
+    if(h.Flags&Corpse)
+    {
+        if(h.Flags&Vendor)return false;
+        const auto offset=pos;uint32_t pick{};
+        if(!Read(bytes,pos,pick)||(pick&&!form(pick)))return false;
+        Replace(bytes,offset,pick);
+    }
     for(uint32_t i=0;i<h.Count;++i)
     {
         const auto start=pos;Item item{};

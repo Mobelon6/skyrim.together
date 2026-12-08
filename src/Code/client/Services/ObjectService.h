@@ -14,6 +14,7 @@ struct ActivateEvent;
 struct TransportService;
 struct NotifyActivate;
 struct NotifyInventoryChanges;
+struct NotifyInventorySnapshot;
 struct LockChangeEvent;
 struct NotifyLockChange;
 struct CellChangeEvent;
@@ -41,6 +42,8 @@ public:
     GameId SharedContainerId(TESObjectREFR* ref) noexcept;
     void OnSharedInventoryDelta(const NotifyInventoryChanges&) noexcept;
     bool ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept;
+    bool RestorePendingCorpse(Actor*) noexcept;
+    void OnSharedCorpseSnapshot(const NotifyInventorySnapshot&) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
     bool CanAssignPersonalStorage(TESObjectREFR* ref) noexcept;
     bool IsRentedStorage(TESObjectREFR* ref) noexcept;

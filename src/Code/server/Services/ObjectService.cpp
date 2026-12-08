@@ -1,4 +1,5 @@
 #include <Services/ObjectService.h>
+#include <Services/CharacterService.h>
 #include <climits>
 
 #include <GameServer.h>
@@ -130,6 +131,7 @@ void ObjectService::RefreshPlayer(Player& player) noexcept
     for (auto entity:m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>())
         send(Snapshot(entity));
     for (const auto& [id,data]:m_retiredInventories) send(data);
+    m_world.ctx().at<CharacterService>().RefreshCorpseInventories(player);
 }
 
 ObjectData ObjectService::Snapshot(entt::entity entity) noexcept

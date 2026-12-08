@@ -5,6 +5,7 @@
 #include <World.h>
 #include <GameServer.h>
 #include <Services/ObjectService.h>
+#include <Services/CharacterService.h>
 #include <SharedContainerDelta.h>
 
 #include <Messages/NotifyObjectInventoryChanges.h>
@@ -259,12 +260,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
             appliedItem.Count=ApplySharedContainerDelta(inventoryComponent.Content,appliedItem);
             if (!appliedItem.Count) return;
             inventoryComponent.CorpseInventoryBasis=ObjectData::LiveInventory;
-            NotifyInventorySnapshot snapshot{};
-            snapshot.ServerId=World::ToInteger(entity);
-            snapshot.OwnershipEpoch=message.OwnershipEpoch;
-            snapshot.CurrentInventory=inventoryComponent.Content;
-            snapshot.CorpseRecovery=true;
-            GameServer::Get()->SendToPlayersInRange(snapshot,entity,acMessage.GetSender());
+            m_world.ctx().at<CharacterService>().PublishCorpseInventory(entity,acMessage.pPlayer);
             return;
         }
         inventoryComponent.Content.AddOrRemoveEntry(message.Item);
@@ -332,6 +328,11 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
         inventory.CorpseInventoryBasis=ObjectData::LiveInventory;
     inventory.Content = message.CurrentInventory;
     inventory.NativeInventoryKnown=message.HasNativeInventory;
+    if(m_world.ctx().at<CharacterService>().PublishCorpseInventory(*it,acMessage.pPlayer))return;
+    if(const auto* actor=m_world.try_get<CharacterComponent>(*it);
+       actor&&actor->IsDead()&&!actor->IsPlayer()&&!actor->IsPlayerSummon())
+        if(const auto* form=m_world.try_get<FormIdComponent>(*it);form&&form->Id&&form->Id.ModId!=0xffffffffu)
+            return; // unavailable placed corpse state is not an authoritative empty inventory
 
     NotifyInventorySnapshot notify;
     notify.ServerId = message.ServerId;

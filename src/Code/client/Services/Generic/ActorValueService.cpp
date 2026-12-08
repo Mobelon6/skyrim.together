@@ -23,6 +23,11 @@
 #include <Messages/RequestHealthChangeBroadcast.h>
 #include <Messages/NotifyDeathStateChange.h>
 #include <Messages/RequestDeathStateChange.h>
+#include <Messages/RequestInventorySnapshot.h>
+#include <Services/PendingInventorySave.h>
+#include <Forms/TESObjectCELL.h>
+#include <ExtraData/ExtraContainerChanges.h>
+#include <Services/ObjectService.h>
 
 #include <misc/ActorValueOwner.h>
 
@@ -311,7 +316,22 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
             requestChange.IsDead = isDead;
 
-            m_transport.Send(requestChange);
+            if(m_transport.Send(requestChange)&&isDead&&!pActor->IsTemporary()&&
+               !pActor->GetExtension()->IsPlayer()&&!pActor->IsCommandedActor()&&!pActor->IsStillLoading())
+            {
+                auto* cell=pActor->GetParentCellEx();
+                auto* changes=cell&&cell->IsAttached()?pActor->GetContainerChanges():nullptr;
+                // This update follows the runner's native inventory events.
+                // Send actual native death stock, not the pre-death server bag.
+                if(cell&&cell->IsAttached()&&changes&&changes->entries)
+                {
+                    RequestInventorySnapshot snapshot{};
+                    snapshot.ServerId=localComponent.Id;snapshot.OwnershipEpoch=localComponent.OwnershipEpoch;
+                    snapshot.HasNativeInventory=true;snapshot.CurrentInventory=pActor->GetActorInventory();
+                    m_transport.Send(snapshot);
+                }
+            }
+            if(!isDead&&PendingInventorySave::Has(pActor->formID))PendingInventorySave::Erase(pActor->formID);
         }
     }
 }
@@ -455,10 +475,15 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         animation->ReplayCount=0;
         animation->ResetAnimationGraphForReplay=false;
     }
-    if (acMessage.IsDead) actor->Kill();
+    if (acMessage.IsDead)
+    {
+        actor->Kill();
+        if(actor->IsDead())m_world.ctx().at<ObjectService>().RestorePendingCorpse(actor);
+    }
     else
     {
         actor->RestoreRemoteLife();
+        if(!actor->IsDead())PendingInventorySave::Erase(actor->formID);
         if (!actor->IsDead() && remote->LastHealth && *remote->LastHealth>0.f)
             actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,*remote->LastHealth);
     }

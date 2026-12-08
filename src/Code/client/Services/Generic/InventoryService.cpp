@@ -2,6 +2,7 @@
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
+#include <Services/PendingInventorySave.h>
 #include <climits>
 
 #include <Messages/RequestObjectInventoryChanges.h>
@@ -365,13 +366,7 @@ void InventoryService::OnNotifyInventorySnapshot(const NotifyInventorySnapshot& 
     if (acMessage.CorpseRecovery)
     {
         if (m_world.IsLoadingSave() || !m_transport.IsOnline()) return;
-        auto entity=OwnershipSystem::AcceptRemoteUpdate(m_world,acMessage.ServerId,acMessage.OwnershipEpoch);
-        if (!entity) entity=OwnershipSystem::AcceptOwnerUpdate(m_world,acMessage.ServerId,acMessage.OwnershipEpoch);
-        if (!entity) return;
-        const auto* form=m_world.try_get<FormIdComponent>(*entity);
-        auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
-        if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(actor,acMessage.CurrentInventory))
-            spdlog::warn("STM corpse {:X}: native snapshot remains unresolved",acMessage.ServerId);
+        m_world.ctx().at<ObjectService>().OnSharedCorpseSnapshot(acMessage);
         return;
     }
     const auto entity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -399,6 +394,13 @@ void InventoryService::ApplyRemoteInventory(World& aWorld, const entt::entity aE
     if (!pActor || !pActor->GetNiNode())
         return;
 
+    if(!pActor->IsTemporary()&&pActor->IsDead()&&!pActor->GetExtension()->IsPlayer())
+    {
+        auto& objects=aWorld.ctx().at<ObjectService>();
+        if(PendingInventorySave::Has(pActor->formID))objects.RestorePendingCorpse(pActor);
+        else objects.ApplySharedCorpseInventory(pActor,acInventory);
+        return;
+    }
     const Inventory currentInventory = pActor->GetActorInventory();
     if (currentInventory.Entries != acInventory.Entries || currentInventory.CurrentMagicEquipment != acInventory.CurrentMagicEquipment)
         pActor->SetActorInventory(acInventory);

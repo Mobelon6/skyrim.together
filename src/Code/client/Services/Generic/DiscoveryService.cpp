@@ -227,6 +227,8 @@ void DiscoveryService::VisitForms() noexcept
         if (!m_forms.count(formId))
         {
             m_forms.insert(formId);
+            if(auto* actor=Cast<Actor>(apReference);actor&&actor->IsDead())
+                m_world.ctx().at<ObjectService>().RestorePendingCorpse(actor);
 
             m_dispatcher.enqueue(ActorAddedEvent(formId));
         }

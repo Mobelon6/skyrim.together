@@ -44,6 +44,8 @@ struct CharacterService
     TP_NOCOPYMOVE(CharacterService);
 
     static void Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept;
+    bool PublishCorpseInventory(entt::entity,Player* origin=nullptr,Player* only=nullptr) const noexcept;
+    void RefreshCorpseInventories(Player&) const noexcept;
 
 protected:
     enum class OwnershipTransferReason : uint8_t
@@ -101,6 +103,7 @@ private:
         uint32_t Generation{};
         std::optional<Inventory> CorpseInventory;
         uint8_t InventoryBasis{};
+        GameId Cell{};
     };
     mutable std::map<uint64_t,RetiredPlacedActor> m_retiredPlacedActors;
     struct DialogueChoice { uint32_t Actor{},Nonce{},Party{}; GameId Quest{},Topic{}; std::chrono::steady_clock::time_point Expires{}; uint8_t Rank{}; };

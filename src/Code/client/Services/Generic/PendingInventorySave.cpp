@@ -39,10 +39,12 @@ bool NetworkId(ModSystem& mods,uint32_t form,GameId& id) noexcept
     if(!form){id={};return true;}
     return StaticForm(form)&&mods.GetServerModId(form,id)&&id&&mods.GetGameId(id)==form;
 }
-bool Decode(ModSystem& mods,const Bytes& bytes,Header& h,Inventory& inventory)
+bool Decode(ModSystem& mods,const Bytes& bytes,Header& h,Inventory& inventory,uint32_t& pick)
 {
     size_t pos=0;
     if(!STMCoSave::Read(bytes,pos,h))return false;
+    pick=0;
+    if((h.Flags&Corpse)&&!STMCoSave::Read(bytes,pos,pick))return false;
     Inventory result{};
     for(uint32_t i=0;i<h.Count;++i)
     {
@@ -75,9 +77,10 @@ bool Decode(ModSystem& mods,const Bytes& bytes,Header& h,Inventory& inventory)
     if(pos!=bytes.size())return false;
     inventory=std::move(result);return true;
 }
-bool Encode(ModSystem& mods,Header h,const Inventory& inventory,Bytes& bytes)
+bool Encode(ModSystem& mods,Header h,const Inventory& inventory,Bytes& bytes,uint32_t pick)
 {
     h.Count=0;Append(bytes,h);
+    if(h.Flags&Corpse)Append(bytes,pick);
     for(const auto& entry:inventory.Entries)
     {
         if(entry.IsQuestItem)continue; // native protected originals remain local
@@ -143,7 +146,7 @@ void PendingInventorySave::MarkConflict(uint32_t form) noexcept
 {
     if(auto conflict=API<FormAPI>("STMCoSaveConflict"))conflict(form);
 }
-bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exactCycle) noexcept
+bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exactCycle,bool corpse,uint32_t pick) noexcept
 {
     try
     {
@@ -152,8 +155,10 @@ bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exa
         Header h{};
         if(!LocalId(mods,data.Id,h.Form)||!h.Form||!LocalId(mods,data.CellId,h.Cell)||!h.Cell)return false;
         if(data.VendorInventory)h.Flags|=Vendor;
+        if(corpse){if(pick&&!StaticForm(pick))return false;h.Flags|=Corpse;}
         if(exactCycle)h.Flags|=ExactCycle;
         Inventory candidate=data.CurrentInventory;
+        if(corpse)NormalizeCorpseItems(candidate);
         Bytes previous;
         // A saved pending result must not be overwritten by a peer's newly
         // generated baseline. If two saved candidates conflict, use D-12.
@@ -162,13 +167,16 @@ bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exa
         {
             Header old{};Inventory saved{};
             size_t pos=0;
-            if(!STMCoSave::Read(previous,pos,old)||old.Cell!=h.Cell)return false;
+            uint32_t oldPick{};
+            if(!STMCoSave::Read(previous,pos,old)||old.Cell!=h.Cell||
+                ((old.Flags&Corpse)!=0)!=corpse)return false;
+            if(corpse&&(!STMCoSave::Read(previous,pos,oldPick)||oldPick!=pick))return false;
             if((old.Flags&Conflict)&&!(data.InventoryBasis==ObjectData::LiveInventory&&exactCycle))
             {h.Flags|=Conflict;h.Flags&=~ExactCycle;}
             if((old.Flags&STMCoSave::Restored)&&
                 (data.InventoryBasis!=ObjectData::LiveInventory||!exactCycle))
             {
-                if(!Decode(mods,previous,old,saved))return false;
+                if(!Decode(mods,previous,old,saved,oldPick))return false;
                 if(data.InventoryBasis!=ObjectData::GeneratedInventory&&!MergeSavedInventory(saved,candidate))
                     return false;
                 candidate=std::move(saved);
@@ -177,19 +185,29 @@ bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exa
             }
         }
         Bytes bytes;
-        if(!Encode(mods,h,candidate,bytes))return false;
+        if(!Encode(mods,h,candidate,bytes,pick))return false;
         return put(bytes.data(),static_cast<uint32_t>(bytes.size()));
     }
     catch(...) {return false;}
 }
-bool PendingInventorySave::Read(ModSystem& mods,uint32_t form,uint32_t cell,bool vendor,
-    Inventory& inventory,bool& exactCycle) noexcept
+bool PendingInventorySave::IsCorpse(uint32_t form) noexcept
 {
     try
     {
-        Bytes bytes;Header h{};
-        if(!Fetch(form,bytes)||!Decode(mods,bytes,h,inventory)||h.Form!=form||h.Cell!=cell||
-           ((h.Flags&Vendor)!=0&&!vendor)||(h.Flags&Conflict))return false;
+        Bytes bytes;Header h{};size_t pos=0;
+        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)&&(h.Flags&Corpse)!=0;
+    }
+    catch(...) {return false;}
+}
+bool PendingInventorySave::Read(ModSystem& mods,uint32_t form,uint32_t cell,bool vendor,
+    Inventory& inventory,bool& exactCycle,bool corpse,uint32_t pick) noexcept
+{
+    try
+    {
+        Bytes bytes;Header h{};uint32_t savedPick{};
+        if(!Fetch(form,bytes)||!Decode(mods,bytes,h,inventory,savedPick)||h.Form!=form||h.Cell!=cell||
+           ((h.Flags&Vendor)!=0&&!vendor)||(h.Flags&Conflict)||
+           ((h.Flags&Corpse)!=0)!=corpse||(corpse&&savedPick!=pick))return false;
         exactCycle=(h.Flags&ExactCycle)!=0&&(h.Flags&Conflict)==0;
         return true;
     }

@@ -1,5 +1,6 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/LiveDropClient.h>
+#include <Services/PendingInventorySave.h>
 #include <Services/NativeTrade.h>
 #include <Services/QuestOriginal.h>
 #include <Services/QuestService.h>
@@ -1137,6 +1138,9 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, Extra
         QueueActorInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
+    if(!ScopedInventoryOverride::IsOverriden()&&World::Exists()&&!World::Get().IsLoadingSave()&&
+       PendingInventorySave::Has(apThis->formID)&&PendingInventorySave::IsCorpse(apThis->formID))
+        PendingInventorySave::MarkConflict(apThis->formID);
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
 }
 

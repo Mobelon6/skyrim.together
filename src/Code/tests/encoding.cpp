@@ -2297,3 +2297,41 @@ TEST_CASE("STM restored drop report does not represent an inventory change","[en
     REQUIRE(received.Ground.Motion==LiveDropWire::Restore);
     REQUIRE(received.Ground.PreviousRemaining==0);
 }
+
+
+TEST_CASE("STM pending corpse format remaps selected native life without changing old container layout","[stm.cosave]")
+{
+    using namespace STMCoSave;
+    Bytes corpse;
+    Append(corpse,Header{0x01000010,0x01000020,0,Corpse|Restored});
+    Append(corpse,uint32_t{0xfe004123});
+    REQUIRE(Valid(corpse));
+    REQUIRE(Remap(corpse,[](uint32_t in,uint32_t& out)
+    {out=(in>>24)==0xfe?in+0x1000:in+0x1000000;return true;}));
+    size_t pos=0;Header h{};uint32_t pick{};
+    REQUIRE(Read(corpse,pos,h));REQUIRE(Read(corpse,pos,pick));
+    REQUIRE(h.Form==0x02000010);REQUIRE(h.Cell==0x02000020);
+    REQUIRE(h.Count==0);REQUIRE(pick==0xfe005123);
+    auto missing=corpse;
+    REQUIRE_FALSE(Remap(missing,[](uint32_t in,uint32_t& out){out=in;return in!=0xfe005123;}));
+    auto invalid=corpse;invalid.pop_back();REQUIRE_FALSE(Valid(invalid));
+    h.Flags|=Vendor;invalid=corpse;Replace(invalid,0,h);REQUIRE_FALSE(Valid(invalid));
+    h.Flags=Corpse;invalid.clear();Append(invalid,h);Append(invalid,uint32_t{});REQUIRE(Valid(invalid));
+    h.Flags=0;Bytes legacy;Append(legacy,h);REQUIRE(Valid(legacy));
+}
+TEST_CASE("STM corpse snapshot survives a missing network entity","[encoding.stm.corpse]")
+{
+    NotifyInventorySnapshot sent{},received{};
+    sent.CorpseRecovery=true;
+    sent.CorpseReference=GameId(1,0x111);
+    sent.CorpseCell=GameId(2,0x222);
+    sent.CorpsePick=GameId(3,0x333);
+    sent.CorpseGeneration=2;sent.CorpseBasis=ObjectData::LiveInventory;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(sent==received);
+    REQUIRE(received.ServerId==0);REQUIRE(received.OwnershipEpoch==0);
+    REQUIRE(received.CurrentInventory.Entries.empty());
+    REQUIRE(received.CorpseReference==sent.CorpseReference);
+    REQUIRE(received.CorpseGeneration==2);
+}
