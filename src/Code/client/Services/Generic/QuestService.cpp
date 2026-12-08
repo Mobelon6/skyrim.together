@@ -451,7 +451,8 @@ using StageClock=std::chrono::steady_clock;
 uint64_t s_stageWorldTicket{};
 uint32_t s_stageOwn{},s_stagePeer{};
 struct PaidHouse { bool FragmentDone{}; StageClock::time_point Deadline{}; };
-struct IncomingHouse { bool Dispatched{}; StageClock::time_point Deadline{}; };
+struct IncomingHouse { bool Dispatched{}; StageClock::time_point Deadline{}; bool Recovery{}; };
+bool s_homeStateRequested{},s_homeStatePending{};
 std::map<uint32_t,PaidHouse> s_paidHouses;
 std::map<uint32_t,IncomingHouse> s_incomingHouses;
 struct RoomChange {uint16_t Choice{};bool Dispatched{};StageClock::time_point Deadline{};};
@@ -489,6 +490,7 @@ void ClearNativeStages()
     s_homeEnabled.store(false,std::memory_order_release);
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
+    s_homeStateRequested=s_homeStatePending=false;
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
     s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
     s_observedAliases.clear();s_incomingAliases.clear();
@@ -583,6 +585,42 @@ void PumpLumber(World& world)
         local.InFlight=delta;
         local.Pending-=delta;
     }
+}
+// A fresh pair or a reloaded client asks the other for current native
+// facts. Reply once, without an operation history or a server-side registry.
+// Unknown and unowned are not negative facts and never revoke ownership.
+void PumpHomeState(World& world)
+{
+    if (!s_homeStateRequested)
+    {
+        RequestQuestUpdate request{};
+        request.Status=RequestQuestUpdate::HomeStateRequest;
+        if (!world.GetTransport().Send(request)) return;
+        s_homeStateRequested=true;
+        s_homeStatePending=true;
+    }
+    if (!s_homeStatePending) return;
+    s_homeStatePending=false;
+    const auto report=[&](uint32_t form,uint16_t kind)
+    {
+        if (!form||NativeHomePurchase::Read(form)!=NativeHomePurchase::State::Owned) return;
+        RequestQuestUpdate packet{};
+        if (!world.GetModSystem().GetServerModId(form,packet.Id)||!packet.Id) return;
+        packet.Status=RequestQuestUpdate::HomeStateReport;packet.Stage=kind;
+        world.GetTransport().Send(packet);
+    };
+    for (const auto& house:CityHouseBinding::Houses)
+        report(house.Cell,CityHouseBinding::OwnedCity);
+    auto* manager=ModManager::Get();
+    auto* dlc=manager?manager->GetByName("HearthFires.esm"):nullptr;
+    for (const auto& decoration:CityHouseBinding::Furniture)
+        if (!decoration.Hearthfire)
+            report(decoration.Info,CityHouseBinding::OwnedDecoration);
+        else if (dlc&&dlc->IsLoaded())
+            report(dlc->GetFormId(decoration.Info),CityHouseBinding::OwnedDecoration);
+    if (dlc&&dlc->IsLoaded())
+        for (const auto& plot:CityHouseBinding::Plots)
+            report(dlc->GetFormId(plot.Quest),CityHouseBinding::OwnedPlot);
 }
 void PumpCityPurchases(World& world)
 {
@@ -851,7 +889,12 @@ void PumpCityPurchases(World& world)
                 "Не удалось подтвердить совместное обустройство дома.":"Не удалось подтвердить совместную покупку дома.");
             it=s_incomingHouses.erase(it);continue;
         }
-        if (!it->second.Dispatched&&state==S::Unowned)
+        // A recovered plot must not add another starter allotment to
+        // an already shared saved balance. Wait only within the existing
+        // per-operation deadline; the ordinary live purchase stays native.
+        if (!it->second.Dispatched&&state==S::Unowned&&
+            (!it->second.Recovery||!NativeHomePurchase::IsPlotQuest(cell)||
+                NativeHomePurchase::LumberSynchronized()))
         {
             if (!NativeHomePurchase::Replay(cell))
             {
@@ -1097,6 +1140,7 @@ void QuestService::OnUpdate(const UpdateEvent&) noexcept
     if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
         m_heldStages.clear();
     PumpLumber(m_world);
+    PumpHomeState(m_world);
     PumpCityPurchases(m_world);
     if (m_heldStages.empty())
         return;
@@ -1634,6 +1678,25 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status==NotifyQuestUpdate::HomeStateRequest)
+    {
+        if (RefreshNativeStages(m_world)&&!aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)
+            s_homeStatePending=true;
+        return;
+    }
+    if (aUpdate.Status==NotifyQuestUpdate::HomeStateReport)
+    {
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
+            CityHouseBinding::ValidHomeFact(aUpdate.Id.BaseId,aUpdate.Stage))
+        {
+            const auto id=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const bool known=aUpdate.Stage==CityHouseBinding::OwnedCity?CityHouseBinding::Find(id)!=nullptr:
+                aUpdate.Stage==CityHouseBinding::OwnedDecoration?NativeHomePurchase::IsFurniture(id):
+                NativeHomePurchase::IsPlotQuest(id);
+            if (known) s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30),true});
+        }
+        return;
+    }
     if (aUpdate.Status==NotifyQuestUpdate::HomeConstructionPiece)
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&
@@ -1775,7 +1838,12 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
             const bool known=aUpdate.Status==NotifyQuestUpdate::HomePlotPurchased?NativeHomePurchase::IsPlotQuest(id):
                 aUpdate.Status==NotifyQuestUpdate::HomePurchased?CityHouseBinding::Find(id)!=nullptr:
                 NativeHomePurchase::IsFurniture(id);
-            if (known) s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
+            if (known)
+            {
+                auto [it,inserted]=s_incomingHouses.try_emplace(id,IncomingHouse{false,StageClock::now()+std::chrono::seconds(30)});
+                // A genuine live purchase supersedes an unstarted recovery.
+                if (!inserted&&!it->second.Dispatched) it->second.Recovery=false;
+            }
         }
         return;
     }

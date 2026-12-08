@@ -17,7 +17,7 @@ void NotifyQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) con
     }
     aWriter.WriteBits(RewardCandidate,1);
     aWriter.WriteBits(LocalStage,1);
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance&&Status!=HomeConstructionPiece)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance&&Status!=HomeConstructionPiece&&Status!=HomeStateRequest&&Status!=HomeStateReport)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,RewardToken);
         RewardItem.Serialize(aWriter);
@@ -67,7 +67,7 @@ void NotifyQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) n
     aReader.ReadBits(tmp,1);
     LocalStage=tmp!=0;
     RewardToken=RewardPlayer=0; RewardItem={};
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance&&Status!=HomeConstructionPiece)
+    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberBalance&&Status!=HomeConstructionPiece&&Status!=HomeStateRequest&&Status!=HomeStateReport)
     {
         RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
         RewardItem.Deserialize(aReader);

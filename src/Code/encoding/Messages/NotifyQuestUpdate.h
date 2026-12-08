@@ -37,7 +37,9 @@ struct NotifyQuestUpdate final : ServerMessage
         HomeResidentPurchased,
         HomeStewardChanged,
         HomeLumberBalance,
-        HomeConstructionPiece
+        HomeConstructionPiece,
+        HomeStateRequest,
+        HomeStateReport
     };
 
     GameId Id;

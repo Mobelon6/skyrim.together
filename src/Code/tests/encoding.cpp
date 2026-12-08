@@ -1954,3 +1954,27 @@ TEST_CASE("STM world reload barrier round trips full connection-local token","[s
     Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);copy.DeserializeRaw(rd2);
     REQUIRE(copy.Token==msg.Token);
 }
+
+TEST_CASE("STM home recovery requests and current ownership facts have distinct wire statuses","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ValidHomeFact(Houses[0].Cell,OwnedCity));
+    REQUIRE(ValidHomeFact(Furniture[0].Info,OwnedDecoration));
+    REQUIRE(ValidHomeFact(Plots[0].Quest,OwnedPlot));
+    REQUIRE_FALSE(ValidHomeFact(Houses[0].Cell,OwnedPlot));
+    REQUIRE_FALSE(ValidHomeFact(0,OwnedCity));
+    REQUIRE_FALSE(ValidHomeFact(Houses[0].Cell,0));
+    for (bool report:{false,true})
+    {
+        RequestQuestUpdate request{},received{};
+        request.Status=report?RequestQuestUpdate::HomeStateReport:RequestQuestUpdate::HomeStateRequest;
+        if (report) {request.Id=GameId(1,Houses[0].Cell);request.Stage=OwnedCity;}
+        Buffer rb(256);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
+        Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+        NotifyQuestUpdate sent{},read{};
+        sent.Status=report?NotifyQuestUpdate::HomeStateReport:NotifyQuestUpdate::HomeStateRequest;
+        sent.Id=request.Id;sent.Stage=request.Stage;
+        Buffer nb(256);Buffer::Writer nw(&nb);sent.SerializeRaw(nw);
+        Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==sent);
+    }
+}

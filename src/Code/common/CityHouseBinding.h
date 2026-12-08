@@ -254,6 +254,19 @@ constexpr ResidentState ClassifySteward(uint32_t current,bool have,uint32_t acto
         return !current?ResidentState::Complete:current==actor?ResidentState::Ready:ResidentState::Conflict;
     return ResidentState::Unknown;
 }
+// Reconciliation exchanges present native ownership facts only. It never
+// represents a revocation, a payment or a reversible selection.
+enum HomeFact:uint16_t {OwnedCity=1,OwnedDecoration=2,OwnedPlot=3};
+constexpr bool ValidHomeFact(uint32_t local,uint16_t fact) noexcept
+{
+    switch(fact)
+    {
+        case OwnedCity:return Find(local)!=nullptr;
+        case OwnedDecoration:return FindDecoration(local,false)||FindDecoration(local,true);
+        case OwnedPlot:return FindPlot(local)!=nullptr;
+        default:return false;
+    }
+}
 constexpr uint64_t PlotBit(const Plot* plot) noexcept
 {
     static_assert(Houses.size()+Furniture.size()+Plots.size()<=64);
