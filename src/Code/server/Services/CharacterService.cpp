@@ -221,6 +221,9 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
 
     const auto isPlayer = (refId.ModId == 0 && refId.BaseId == 0x14);
     const auto isCustom = isPlayer || refId.ModId == std::numeric_limits<uint32_t>::max();
+    // Temporary template bases are session-local and cannot identify
+    // a selected native encounter on another client.
+    if(message.LeveledNpcPickId.ModId==0xffffffffu)message.LeveledNpcPickId={};
 
     // Check if id is the player
     if (!isCustom)

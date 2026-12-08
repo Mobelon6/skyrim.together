@@ -11,5 +11,6 @@ struct WaitingForAssignmentComponent
 {
     uint32_t Cookie;
     bool Cancelled{false};
+    uint32_t ResetGenerationAtRequest{};
     std::optional<Inventory> CorpseInventoryAtRequest;
 };

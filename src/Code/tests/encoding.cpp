@@ -2406,3 +2406,13 @@ TEST_CASE("STM crime package priority requires actual native package and local t
     REQUIRE(GuardReaction::ProtectsOwner(true,false,false));
     REQUIRE_FALSE(GuardReaction::ProtectsOwner(false,false,false));
 }
+
+TEST_CASE("STM old assignment response does not consume a later native reset","[stm.leveled]")
+{
+    REQUIRE(UnreportedOwnedReset(true,true,7,0,7));
+    REQUIRE_FALSE(UnreportedOwnedReset(true,true,7,7,7));
+    REQUIRE_FALSE(UnreportedOwnedReset(true,true,7,0,8));
+    REQUIRE_FALSE(UnreportedOwnedReset(false,true,7,0,7));
+    REQUIRE_FALSE(UnreportedOwnedReset(true,false,7,0,7));
+    REQUIRE_FALSE(UnreportedOwnedReset(true,true,0,0,0));
+}
