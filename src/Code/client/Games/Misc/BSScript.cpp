@@ -13,6 +13,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestService.h>
 #include <StoryTravel.h>
+#include <QuestRecovery.h>
 #include <Services/NativeHomePurchase.h>
 #include <Services/McmGameplaySettings.h>
 #include <CityHouseBinding.h>
@@ -1764,6 +1765,31 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
 #endif
 }
 NativeRewardContext CurrentNativeReward() noexcept {return s_rewardContext;}
+
+bool QuestService::SaarthalPassageOpen(TESQuest* quest) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if (!quest||quest->formID!=QuestRecovery::Saarthal||quest->IsStopped()||
+        !quest->IsStageReached(40)||!quest->IsStageReached(50)) return false;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto handle=HouseHandle(vm,quest);
+    HomeBoundScript bound;
+    if (!handle||!vm->FindBoundObject(handle,"MG02QuestScript",bound.Value)||
+        !bound.Value||bound.Value->GetHandle()!=handle) return false;
+    BSScript::Variable entered;
+    if (!vm->GetPropertyValue(bound.Value,"PlayerVisionReady",entered)||
+        entered.type!=BSScript::Variable::kInteger) return false;
+    auto* marker=static_cast<TESObjectREFR*>(HomePropertyForm(vm,bound,"MG02VisionCollisionPlane",61));
+    const bool known=marker&&!marker->IsDeleted()&&!marker->IsTemporary();
+    // The stage event precedes the actual Disable in the scene end
+    // script. Read its current native marker, not elapsed time.
+    return QuestRecovery::PassageReady(true,true,entered.data.i==1,known,
+        known&&marker->IsDisabled());
+#else
+    return false;
+#endif
+}
 
 uint32_t NativeHomePurchase::ChargeContext() noexcept {return s_cityCharge;}
 

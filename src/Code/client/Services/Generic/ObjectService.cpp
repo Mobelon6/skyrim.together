@@ -5,6 +5,7 @@
 #include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/QuestOriginal.h>
+#include <Services/QuestService.h>
 #include <Games/ActorExtension.h>
 #include <ExtraData/ExtraDataList.h>
 #include <SharedContainerDelta.h>
@@ -993,6 +994,10 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     if (!m_transport.IsConnected())
         return;
 
+    // Local script has already received the actual activation above.
+    // Do not invoke the amulet-taking/collision trigger on a replica.
+    if (QuestService::IsLocalPassageActivation(acEvent.pObject)) return;
+
     // An unavailable or transitioning door state does not establish a
     // safe native toggle on the other client. Keep ordinary activation local
     // in this case; no class-wide exclusion of doors or scripted objects.
@@ -1065,7 +1070,8 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         return;
     }
 
-    if (!pObject->baseForm||NativeTrade::IsServiceContainer(pObject)) return;
+    if (!pObject->baseForm||NativeTrade::IsServiceContainer(pObject)||
+        QuestService::IsLocalPassageActivation(pObject)) return;
     const bool protectedOriginal=!pObject->IsTemporary()&&
         IsInventoryPickupFormType(static_cast<uint8_t>(pObject->baseForm->formType))&&
         pObject->GetExtraDataList()&&pObject->GetExtraDataList()->HasQuestObjectAlias();

@@ -7,6 +7,29 @@ namespace QuestRecovery
 {
 inline constexpr std::size_t MaxPrefix=4096;
 inline constexpr std::size_t MaxTargets=2048;
+// Exact original MG02 scripts, not a generic numeric-stage or geometry rule.
+// MG02AmuletTriggerScript.OnActivate (local Game.GetPlayer) takes the
+// amulet, enables the collision and sets 40. MG02VisionScene ends by
+// setting 50 then disabling its own collision plane. The later original
+// journal stages depend on that local passage and vision.
+inline constexpr uint32_t Saarthal=0x1F252;
+constexpr bool LocalPassageStage(uint32_t quest,uint16_t stage) noexcept
+{
+    return quest==Saarthal&&(stage==40||stage==50);
+}
+constexpr bool RequiresLocalPassage(uint32_t quest,uint16_t stage) noexcept
+{
+    return quest==Saarthal&&(stage==60||stage==70||stage==200);
+}
+constexpr bool PassageReady(bool amuletStage,bool visionStage,bool visionEntered,
+    bool collisionKnown,bool collisionDisabled) noexcept
+{
+    return amuletStage&&visionStage&&visionEntered&&collisionKnown&&collisionDisabled;
+}
+constexpr bool CanMirrorPassage(uint32_t quest,uint16_t stage,bool ready) noexcept
+{
+    return !LocalPassageStage(quest,stage)&&(!RequiresLocalPassage(quest,stage)||ready);
+}
 // A report describes one currently reached stage and its exact native
 // predecessor set/aliases. It is not a request to execute old quest history.
 constexpr bool ValidReport(uint16_t stage,std::string_view prefix,bool repeat,

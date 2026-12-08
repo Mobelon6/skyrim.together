@@ -2096,3 +2096,29 @@ TEST_CASE("STM late repeat targets refresh only the registered native run", "[st
     Buffer buf(256);Buffer::Writer w(&buf);req.SerializeRaw(w);Buffer::Reader rd(&buf);copy.DeserializeRaw(rd);
     REQUIRE(copy==req);
 }
+
+TEST_CASE("STM Saarthal local trap and vision are not ordinary mirrored stages", "[stm.quests]")
+{
+    using namespace QuestRecovery;
+    REQUIRE(LocalPassageStage(Saarthal,40));
+    REQUIRE(LocalPassageStage(Saarthal,50));
+    REQUIRE_FALSE(LocalPassageStage(Saarthal,30));
+    REQUIRE_FALSE(LocalPassageStage(0x1234,40));
+    REQUIRE_FALSE(CanMirrorPassage(Saarthal,40,true));
+    REQUIRE_FALSE(CanMirrorPassage(Saarthal,50,true));
+    REQUIRE(CanMirrorPassage(Saarthal,30,false));
+    REQUIRE(CanMirrorPassage(0x1234,40,false));
+    for (uint16_t stage:{60,70,200})
+    {
+        REQUIRE(RequiresLocalPassage(Saarthal,stage));
+        REQUIRE_FALSE(CanMirrorPassage(Saarthal,stage,false));
+        REQUIRE(CanMirrorPassage(Saarthal,stage,true));
+    }
+    REQUIRE_FALSE(PassageReady(false,true,true,true,true));
+    REQUIRE_FALSE(PassageReady(true,false,true,true,true));
+    REQUIRE_FALSE(PassageReady(true,true,false,true,true));
+    REQUIRE_FALSE(PassageReady(true,true,true,false,true));
+    REQUIRE_FALSE(PassageReady(true,true,true,true,false));
+    REQUIRE(PassageReady(true,true,true,true,true));
+    REQUIRE_FALSE(StartRewardRound(true,true,true,40));
+}

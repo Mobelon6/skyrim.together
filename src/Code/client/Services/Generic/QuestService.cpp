@@ -133,6 +133,32 @@ static bool IsRepeatQuest(const TESQuest* quest)
 {
     return !(quest->flags & TESQuest::RunOnce);
 }
+bool QuestService::IsLocalPassageActivation(TESObjectREFR* ref) noexcept
+{
+    if (!ref||ref->IsTemporary()||ref->IsDeleted()) return false;
+    auto* quest=Cast<TESQuest>(TESForm::GetById(QuestRecovery::Saarthal));
+    if (!quest||quest->IsStopped()||(quest->flags&(TESQuest::Completed|TESQuest::Failed))) return false;
+    const auto& aliases=quest->aliases;
+    if (!aliases.data||aliases.length>aliases.capacity||aliases.length>128) return false;
+    // The trigger is an original quest alias, not a guessed object
+    // form ID or the ordinary door/lever/SpikeTrigger classes.
+    for (auto* raw:aliases)
+    {
+        const auto* alias=static_cast<NativeQuestAlias*>(raw);
+        if (!alias||alias->Owner!=quest) continue;
+        const auto* name=alias->Name.AsAscii();
+        const auto* type=alias->QType().AsAscii();
+        if (name&&type&&!_stricmp(type,"Ref")&&!_stricmp(name,"MG02AmuletTriggerAlias")&&
+            quest->GetAliasedRef(alias->Id)==ref) return true;
+    }
+    return false;
+}
+static bool CanMirrorPassage(TESQuest* quest,uint16_t stage)
+{
+    const auto form=quest->formID;
+    return QuestRecovery::CanMirrorPassage(form,stage,
+        !QuestRecovery::RequiresLocalPassage(form,stage)||QuestService::SaarthalPassageOpen(quest));
+}
 
 // No speculative quest history and no numerical stage comparison. Use
 // the actual native reached-stage set plus the existing resolved alias
@@ -147,7 +173,8 @@ static bool ActiveRecoveryQuest(TESQuest* quest)
 }
 static String CaptureRecoveryPrefix(World& world,TESQuest* quest,uint16_t stage)
 {
-    if (!stage||!ActiveRecoveryQuest(quest)||StoryTravel::EarlyFallback(quest->formID,stage)) return {};
+    if (!stage||!ActiveRecoveryQuest(quest)||StoryTravel::EarlyFallback(quest->formID,stage)||
+        !CanMirrorPassage(quest,stage)) return {};
     const auto targets=CaptureRepeatTargets(world,quest);
     if (targets.empty()) return {}; // no trustworthy matching target identity
     std::set<uint16_t> reached;
@@ -1459,7 +1486,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                                 held.Deadline=StageClock::now()+std::chrono::seconds(60);
                         }
                     }
-                    update.RewardCandidate=stageId&&(quest->flags&TESQuest::RunOnce)&&
+                    update.LocalStage=QuestRecovery::LocalPassageStage(formId,stageId);
+                    update.RewardCandidate=!update.LocalStage&&stageId&&(quest->flags&TESQuest::RunOnce)&&
                         !(quest->flags&TESQuest::AllowRepeatStages)&&quest->GetStageItemCount(stageId)==1;
                     update.JournalQuest=InPlayerJournal(formId);
                     update.Repeat=IsRepeatQuest(quest);
@@ -1751,6 +1779,9 @@ static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
     if (held.Stages.empty()||!held.PendingItems.empty()) return;
     const auto stage=held.Stages.front();
     if (quest->IsStageReached(stage)) {AdvanceHeldFront(held);return;}
+    // Existing bounded dependent-scene queue; a deadline never proves
+    // that the player performed the amulet/vision sequence.
+    if (!CanMirrorPassage(quest,stage)) return;
     if (StageExcludedByLocalBranch(quest,stage))
     {
         AbandonMirrorChain(quest,held,stage,"local branch excludes the incoming stage");
@@ -2058,12 +2089,13 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     if (aUpdate.Status!=NotifyQuestUpdate::Started&&aUpdate.Status!=NotifyQuestUpdate::StageUpdate) return;
 
     ScopedQuestOverride _;
-    // Reserved for a future specifically proven local barrier. There is
-    // currently no automatic producer: geometry alone is not evidence.
-    if (aUpdate.LocalStage) return;
+    // The original amulet trigger and vision end are local native
+    // events. A remote start/current-stage packet must not bypass them.
+    if (aUpdate.LocalStage||QuestRecovery::LocalPassageStage(formId,aUpdate.Stage)) return;
     if (pQuest->IsStopped())
     {
-        if (pQuest->alreadyRun||aUpdate.Repeat) return;
+        if (pQuest->alreadyRun||aUpdate.Repeat||
+            QuestRecovery::RequiresLocalPassage(formId,aUpdate.Stage)) return;
         bool started=false;
         pQuest->EnsureQuestStarted(started,false);
         if (!started||pQuest->IsStopped()) return;
@@ -2074,7 +2106,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // Keep STR's direct native route unless a real local scene checks this
     // stage or there is already a scene-dependent chain. No fragment gate
     // or geometry classification for ordinary stage packets.
-    if (GetHeldStages(formId,pQuest)||IsCheckedByPlayingScene(pQuest,aUpdate.Stage))
+    if (!CanMirrorPassage(pQuest,aUpdate.Stage)||GetHeldStages(formId,pQuest)||
+        IsCheckedByPlayingScene(pQuest,aUpdate.Stage))
         HoldStage(pQuest,aUpdate.Stage);
     else if (StoryTravel::EarlyFallback(formId,aUpdate.Stage))
     {

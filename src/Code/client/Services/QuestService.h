@@ -11,6 +11,7 @@ struct PartyLeftEvent;
 struct UpdateEvent;
 
 struct TESQuest;
+struct TESObjectREFR;
 
 /**
  * @brief Syncs quest starts, stops and stages across the party
@@ -47,6 +48,10 @@ public:
     ~QuestService() = default;
 
     static bool IsNonSyncableQuest(TESQuest* apQuest);
+    // Exact local-player trigger/vision of the original Saarthal quest.
+    // Read native aliases/properties; no general door or activator filter.
+    static bool IsLocalPassageActivation(TESObjectREFR* ref) noexcept;
+    static bool SaarthalPassageOpen(TESQuest* quest) noexcept;
     static void DebugDumpQuests();
     static bool StopQuest(uint32_t aformId);
     // Called by the original native Papyrus movement observation.
