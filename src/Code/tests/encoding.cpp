@@ -2416,3 +2416,12 @@ TEST_CASE("STM old assignment response does not consume a later native reset","[
     REQUIRE_FALSE(UnreportedOwnedReset(true,false,7,0,7));
     REQUIRE_FALSE(UnreportedOwnedReset(true,true,0,0,0));
 }
+
+TEST_CASE("STM quest target identity cannot omit an unresolved assigned alias","[stm.quest]")
+{
+    REQUIRE(QuestRecovery::CanOmitAlias(true,false));
+    REQUIRE_FALSE(QuestRecovery::CanOmitAlias(true,true));
+    REQUIRE_FALSE(QuestRecovery::CanOmitAlias(false,false));
+    REQUIRE_FALSE(QuestRecovery::CanOmitAlias(false,true));
+    REQUIRE_FALSE(QuestRecovery::MatchingRepeatTargets("1:r:15;3:l:42;","1:r:16;3:l:42;"));
+}

@@ -44,6 +44,12 @@ constexpr bool CanRestore(bool active,bool reached,bool hasItems,bool matches,
 {
     return active&&!reached&&!hasItems&&matches&&!localBarrier;
 }
+// A native optional reference may be truly empty. A non-null handle
+// that currently cannot resolve is unknown, not an empty target.
+constexpr bool CanOmitAlias(bool optional,bool assigned) noexcept
+{
+    return optional&&!assigned;
+}
 // A known target tuple may appear or change during the same native
 // repeatable instance. An empty tuple invalidates eligibility, but
 // does not erase the local run identity. Never adopt a different

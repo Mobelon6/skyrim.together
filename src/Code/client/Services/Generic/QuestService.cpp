@@ -85,6 +85,7 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
     const auto& aliases=quest->aliases;
     if (!aliases.data || aliases.length>aliases.capacity || aliases.length>128) return {};
     std::map<uint32_t,std::string> targets;
+    bool hasRunTarget=false;
     for (auto* raw:aliases)
     {
         auto* alias=static_cast<NativeQuestAlias*>(raw);
@@ -93,11 +94,18 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
         if (!type) return {};
         TESForm* form=nullptr;
         char kind{};
+        bool assigned=false;
         if (std::string_view(type)=="Ref")
         {
-            if (alias->FillType==1) continue; // same fixed reference definition
             kind='r';
-            form=quest->GetAliasedRef(alias->Id);
+            // Even a forced-fill alias may have been cleared or changed
+            // by the native quest. Read the actual assignment, not its
+            // definition. An unresolved handle is not an empty alias.
+            const auto* nullHandle=TESObjectREFR::GetNullHandle();
+            if(!nullHandle)return {};
+            const auto handle=quest->GetAliasedHandle(alias->Id);
+            assigned=handle&&handle!=*nullHandle;
+            if(assigned)form=TESObjectREFR::GetByHandle(handle);
         }
         else if (std::string_view(type)=="Loc")
         {
@@ -106,20 +114,27 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
             auto* vm=GameVM::Get();
             if (!method || !vm || !vm->virtualMachine) return {};
             form=PapyrusFunction<TESForm*,NativeQuestAlias>(method)(alias);
+            assigned=form!=nullptr;
         }
         else return {};
         if (!form)
         {
-            if (!(alias->Flags&2u)) return {};
+            if (!QuestRecovery::CanOmitAlias((alias->Flags&2u)!=0,assigned)) return {};
             continue;
         }
         if (kind=='r' && form->formID==0x14) continue;
         GameId id{};
-        if (form->formID>=0xff000000 || !world.GetModSystem().GetServerModId(form->formID,id) || !id)
+        auto& mods=world.GetModSystem();
+        if (form->formID>=0xff000000 || !mods.GetServerModId(form->formID,id) || !id ||
+            id.ModId==0xffffffffu || mods.GetGameId(id)!=form->formID)
             return {};
         if (!targets.emplace(alias->Id,std::string(1,kind)+":"+std::to_string(id.LogFormat())).second)
             return {};
+        // Fixed reference definitions alone cannot establish that two
+        // independently started repeatable encounters share a run.
+        hasRunTarget|=kind=='l'||alias->FillType!=1;
     }
+    if(!hasRunTarget)return {};
     std::string result;
     for (const auto& [id,value]:targets)
     {
@@ -1347,7 +1362,7 @@ void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 
 BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, const EventDispatcher<TESQuestStartStopEvent>*)
 {
-    if (ScopedQuestOverride::IsOverriden())
+    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
     // The quest only failed to start here (e.g. a required alias didn't fill), others may be running it
@@ -1386,7 +1401,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
         m_world.GetRunner().Queue(
             [this, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type, instance=pQuest->currentInstanceID]()
             {
-                if (!m_world.GetPartyService().IsInParty()) return;
+                if (m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
+                    !m_world.GetPartyService().IsInParty()) return;
                 // A start packet must not accidentally execute a paid plot stage.
                 if (CityHouseBinding::NativeEstateStage(stageId)&&NativeHomePurchase::IsPlotQuest(formId)) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
@@ -1419,7 +1435,7 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
     // observed native purchase/build route. Never execute fragments twice.
     if (CityHouseBinding::NativeEstateStage(apEvent->stageId)&&NativeHomePurchase::IsPlotQuest(apEvent->formId))
         return BSTEventResult::kOk;
-    if (ScopedQuestOverride::IsOverriden())
+    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
         return BSTEventResult::kOk;
 
     if (!m_world.Get().GetPartyService().IsInParty())
@@ -1455,7 +1471,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
         m_world.GetRunner().Queue(
             [this, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, instance=pQuest->currentInstanceID]()
             {
-                if (!m_world.GetPartyService().IsInParty()) return;
+                if (m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
+                    !m_world.GetPartyService().IsInParty()) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
                 if (!quest || quest->currentInstanceID!=instance) return;
                 GameId Id;
@@ -1758,7 +1775,16 @@ void QuestService::HoldStage(TESQuest* quest,uint16_t stage) noexcept
     const auto ticket=m_world.GetRunner().WorldTicket();
     if (held.Instance!=quest->currentInstanceID||held.WorldTicket!=ticket) held={};
     held.Instance=quest->currentInstanceID;held.WorldTicket=ticket;
-    if (IsRepeatQuest(quest)) held.Targets=CaptureRepeatTargets(m_world,quest);
+    if (IsRepeatQuest(quest))
+    {
+        const auto targets=CaptureRepeatTargets(m_world,quest);
+        if(targets.empty()||(!held.Targets.empty()&&held.Targets!=targets))
+        {
+            m_heldStages.erase(quest->formID);
+            return;
+        }
+        held.Targets=targets;
+    }
     if (held.Stages.size()>=64)
     {
         const auto blocked=!held.PendingItems.empty()?held.PendingItems.front():held.Stages.front();
@@ -1832,9 +1858,9 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
     auto it=m_heldStages.find(form);
     if (it==m_heldStages.end()) return nullptr;
     auto& held=it.value();
-    if (!quest||quest->IsStopped()||(quest->flags&TESQuest::Completed)||
+    if (!quest||quest->IsStopped()||(quest->flags&(TESQuest::Completed|TESQuest::Failed))||
         quest->currentInstanceID!=held.Instance||held.WorldTicket!=m_world.GetRunner().WorldTicket()||
-        (!held.Targets.empty()&&CaptureRepeatTargets(m_world,quest)!=held.Targets))
+        (IsRepeatQuest(quest)&&(held.Targets.empty()||CaptureRepeatTargets(m_world,quest)!=held.Targets)))
     {m_heldStages.erase(it);return nullptr;}
     if (held.Stages.empty()&&held.PendingItems.empty())
     {m_heldStages.erase(it);return nullptr;}
@@ -2085,7 +2111,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
 
     // Do not force stop or replay a completed one-shot quest.
-    if (aUpdate.Status==NotifyQuestUpdate::Stopped||(!aUpdate.Repeat&&(pQuest->flags&TESQuest::Completed))) return;
+    if (aUpdate.Status==NotifyQuestUpdate::Stopped||
+        (pQuest->flags&(TESQuest::Completed|TESQuest::Failed))) return;
     if (aUpdate.Status!=NotifyQuestUpdate::Started&&aUpdate.Status!=NotifyQuestUpdate::StageUpdate) return;
 
     ScopedQuestOverride _;
