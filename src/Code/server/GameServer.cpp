@@ -17,6 +17,12 @@
 #include <Messages/NotifyPlayerLeft.h>
 #include <Messages/NotifySettingsChange.h>
 #include <Messages/RequestGameplaySetting.h>
+#include <Messages/RequestWorldReload.h>
+#include <Messages/NotifyWorldReload.h>
+#include <Services/ObjectService.h>
+#include <Services/InventoryService.h>
+#include <Services/TradeService.h>
+#include <Messages/NotifyPlayerCellChanged.h>
 #include <GameplaySetting.h>
 #include <console/ConsoleRegistry.h>
 #include <resources/ResourceCollection.h>
@@ -291,6 +297,14 @@ void GameServer::BindMessageHandlers()
     {
         const auto pRealMessage = CastUnique<AuthenticationRequest>(std::move(apMessage));
         HandleAuthenticationRequest(aConnectionId, pRealMessage);
+    };
+
+    m_messageHandlers[RequestWorldReload::Opcode]=[this](UniquePtr<ClientMessage>& message,ConnectionId_t connection)
+    {
+        auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(connection);
+        if(!player)return;
+        const auto request=CastUnique<RequestWorldReload>(std::move(message));
+        if(player->AcceptWorldReload(request->Token))ResetPlayerWorld(*player,request->Token);
     };
 
     // The existing server admin session is the authority, never the party leader.
@@ -636,31 +650,56 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
         notify.Username = pPlayer->GetUsername();
         SendToPlayers(notify);
 
-        entt::entity playerCharacter = pPlayer->GetCharacter().value_or(static_cast<entt::entity>(0));
-
-        // Cleanup all entities that we own
-        auto ownerView = m_pWorld->view<OwnerComponent>();
-        for (auto entity : ownerView)
-        {
-            if (entity == playerCharacter)
-            {
-                m_pWorld->GetDispatcher().enqueue(CharacterRemoveEvent(World::ToInteger(entity)));
-                continue;
-            }
-
-            const auto& [ownerComponent] = ownerView.get(entity);
-            if (ownerComponent.GetOwner() == pPlayer)
-            {
-                m_pWorld->GetDispatcher().enqueue(OwnershipTransferEvent(entity));
-            }
-        }
-
-        m_pWorld->GetDispatcher().update();
+        ReleasePlayerActors(*pPlayer);
 
         m_pWorld->GetPlayerManager().Remove(pPlayer);
     }
 
     UpdateTitle();
+}
+
+void GameServer::ReleasePlayerActors(Player& player)
+{
+    const auto character=player.GetCharacter();
+    auto ownerView=m_pWorld->view<OwnerComponent>();
+    for(auto entity:ownerView)
+    {
+        if(character&&entity==*character)
+        {
+            m_pWorld->GetDispatcher().enqueue(CharacterRemoveEvent(World::ToInteger(entity)));
+            continue;
+        }
+        if(ownerView.get<OwnerComponent>(entity).GetOwner()==&player)
+            m_pWorld->GetDispatcher().enqueue(OwnershipTransferEvent(entity));
+    }
+    m_pWorld->GetDispatcher().update();
+    player.ClearCharacter();
+}
+
+void GameServer::ResetPlayerWorld(Player& player,uint64_t token)
+{
+    // Do not run PlayerLeaveEvent or authentication again: membership, admin
+    // rights, player ID, mod mapping and the peer's game stay intact.
+    m_pWorld->ctx().at<TradeService>().ResetPlayerWorld(player.GetId());
+    m_pWorld->ctx().at<ObjectService>().ResetPlayerWorld(player);
+    m_pWorld->ctx().at<InventoryService>().ResetPlayerWorld(player.GetId());
+    m_pWorld->GetPartyService().ResetPlayerWorld(player);
+    if(const auto& cell=player.GetCellComponent())
+    {
+        const auto old=cell.Cell;
+        player.SetCellComponent(CellIdComponent{{},{},{}});
+        m_pWorld->GetDispatcher().trigger(PlayerLeaveCellEvent(old));
+    }
+    ReleasePlayerActors(player);
+    // Peer removes the old replica and location; discovery registers the new
+    // actor/cell using the normal STR messages after the reliable barrier.
+    NotifyPlayerCellChanged location{};location.PlayerId=player.GetId();
+    SendToPlayers(location,&player);
+    NotifyWorldReload ready;ready.Token=token;player.Send(ready);
+    SendGameplaySettings(player.GetConnectionId());
+    m_pWorld->GetPartyService().RefreshPlayer(player);
+    m_pWorld->GetCalendarService().SendCurrentTime(player);
+    m_pWorld->ctx().at<ObjectService>().RefreshPlayer(player);
 }
 
 void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const

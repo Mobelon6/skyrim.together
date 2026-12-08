@@ -102,10 +102,20 @@ void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
 }
 
+void ObjectService::ResetPlayerWorld(Player& player) noexcept
+{
+    std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==player.GetId();});
+    ReleasePersonalPoints(player.GetId());
+}
+
 void ObjectService::OnPlayerJoin(const PlayerJoinEvent& event) noexcept
 {
-    if (!event.pPlayer) return;
-    for (const auto& [id,owner]:m_personalPoints) PublishPersonalOwner(id,owner,event.pPlayer);
+    if(event.pPlayer)RefreshPlayer(*event.pPlayer);
+}
+
+void ObjectService::RefreshPlayer(Player& player) noexcept
+{
+    for (const auto& [id,owner]:m_personalPoints) PublishPersonalOwner(id,owner,&player);
     // Authentication and mod mapping were sent before PlayerJoinEvent.
     // Send only current known states, one existing snapshot per packet.
     const auto send=[&](ObjectData data)
@@ -115,7 +125,7 @@ void ObjectService::OnPlayerJoin(const PlayerJoinEvent& event) noexcept
         data.IsSenderFirst=false;
         AssignObjectsResponse response{};
         response.Objects.push_back(std::move(data));
-        event.pPlayer->Send(response);
+        player.Send(response);
     };
     for (auto entity:m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>())
         send(Snapshot(entity));

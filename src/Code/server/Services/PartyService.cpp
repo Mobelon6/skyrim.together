@@ -568,3 +568,28 @@ void PartyService::UpdatePairedSave(Party& party,uint64_t now) noexcept
     party.Save.Start(m_lastSaveToken,party.Members[0]->GetId(),party.Members[1]->GetId(),now);
     SendPairedSave(party,PairedSave::Prepare);
 }
+
+void PartyService::ResetPlayerWorld(Player& player) noexcept
+{
+    auto* party=GetPlayerParty(&player);
+    if(!party)return;
+    if(party->Save.Token)
+        SendPairedSave(*party,party->Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+    party->Save={};party->NextSave=0;
+    auto& runs=party->NativeQuestRuns;
+    runs.erase(std::remove_if(runs.begin(),runs.end(),[&](const auto& run){return run.PlayerId==player.GetId();}),runs.end());
+    // Completed shared stages, rewards and live lumber balance are not
+    // invalidated by one player's ESS. Old local reports need a new ticket.
+    if(auto* report=party->Lumber.Find(player.GetId()))
+    {report->Ticket=0;report->Sequence=0;report->Count.reset();}
+}
+
+void PartyService::RefreshPlayer(Player& player) noexcept
+{
+    NotifyPlayerList list;
+    for(auto* peer:m_world.GetPlayerManager())
+        if(peer!=&player)list.Players[peer->GetId()]=peer->GetUsername();
+    player.Send(list);
+    if(auto* party=GetPlayerParty(&player))SendPartyJoinedEvent(*party,&player);
+    else player.Send(NotifyPartyLeft{});
+}

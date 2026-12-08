@@ -22,6 +22,8 @@ class ObjectService
 public:
     ObjectService(World& aWorld, entt::dispatcher& aDispatcher);
     void PublishInventory(entt::entity entity, Player* origin, bool allPeers=false) noexcept;
+    void ResetPlayerWorld(Player& player) noexcept;
+    void RefreshPlayer(Player& player) noexcept;
     void ApplyRetiredInventoryDelta(const GameId& id,const Inventory::Entry& item,Player* origin) noexcept;
 
 private:

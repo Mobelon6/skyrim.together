@@ -63,7 +63,7 @@ void deliver(int status,addrinfo* address){
 }
 struct DisconnectedEvent{bool WorldReplaced; explicit DisconnectedEvent(bool v=false):WorldReplaced(v){}};
 struct ConnectionErrorEvent{std::string ErrorDetail;};
-struct Dispatcher{int game{},errors{};void trigger(DisconnectedEvent){++game;}void trigger(ConnectionErrorEvent){++errors;}};
+struct Dispatcher{int game{},errors{};bool replaced{};void trigger(DisconnectedEvent e){++game;replaced=e.WorldReplaced;}void trigger(ConnectionErrorEvent){++errors;}};
 namespace McmGameplaySettings {int resets{};void Reset(){++resets;}}
 struct Runner{int invalidations{};void InvalidateWorld(){++invalidations;}};
 struct Overlay{int calls{};void ExecuteAsync(const char*){++calls;}};
@@ -74,7 +74,8 @@ struct TransportService {
  using EDisconnectReason=Client::EDisconnectReason;
  static constexpr auto kAborted=Client::kAborted;
  bool m_connected{},m_connectionRequested{},title{};
- bool m_worldReplaced{};
+ bool m_worldReplaced{},m_reloadSent{};
+ std::atomic<bool> m_reloadPending{};
  std::string m_serverPassword="secret";
  unsigned m_localPlayerId=42;
  World m_world;Dispatcher m_dispatcher;
@@ -109,6 +110,8 @@ int main(){
  assert(t.m_world.resets==1&&McmGameplaySettings::resets==2);
  assert(t.m_dispatcher.game==1&&t.m_dispatcher.errors==1);
  t.OnDisconnected(Client::kAborted);assert(t.m_dispatcher.game==1);
+ t.m_connected=true;t.m_connectionRequested=true;t.m_reloadPending=true;t.m_reloadSent=true;
+ t.OnDisconnected(Client::kTimeout);assert(t.m_dispatcher.game==2&&t.m_dispatcher.replaced&&!t.m_reloadPending&&!t.m_reloadSent);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

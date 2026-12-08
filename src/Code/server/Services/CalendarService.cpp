@@ -187,3 +187,10 @@ bool CalendarService::SetTimeScale(float aScale) noexcept
 
     return false;
 }
+
+void CalendarService::SendCurrentTime(Player& player) const noexcept
+{
+    ServerTimeSettings message;
+    message.timeModel=m_dateTime.m_timeModel;message.Revision=m_revision;
+    player.Send(message);
+}

@@ -1942,3 +1942,15 @@ TEST_CASE("STM quick pair shares the current round without requiring a second ho
     REQUIRE_FALSE(SavePool::Parse("Save9_A1234567_0_4E616D65_STMQuick-1796680800000_000000_20261207212000_21_1",
         "A1234567_0_4E616D65",SavePool::Kind::Periodic));
 }
+
+#include <Messages/RequestWorldReload.h>
+#include <Messages/NotifyWorldReload.h>
+TEST_CASE("STM world reload barrier round trips full connection-local token","[stm.saves]")
+{
+    RequestWorldReload req{},decoded{};req.Token=0x123456789abULL;
+    Buffer b(4096);Buffer::Writer w(&b);req.SerializeRaw(w);Buffer::Reader rd(&b);decoded.DeserializeRaw(rd);
+    REQUIRE(decoded.Token==req.Token);
+    NotifyWorldReload msg{},copy{};msg.Token=req.Token;
+    Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);copy.DeserializeRaw(rd2);
+    REQUIRE(copy.Token==msg.Token);
+}

@@ -21,6 +21,7 @@ class InventoryService
 {
 public:
     InventoryService(World& aWorld, entt::dispatcher& aDispatcher);
+    void ResetPlayerWorld(uint32_t player) noexcept;
 
     /**
      * @brief Relays inventory changes to other clients and updates server side inventories.

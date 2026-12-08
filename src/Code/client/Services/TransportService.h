@@ -4,6 +4,7 @@
 #include "Events/DisconnectedEvent.h"
 
 #include <atomic>
+#include <chrono>
 #include <Client.hpp>
 
 struct ImguiService;
@@ -11,6 +12,7 @@ struct UpdateEvent;
 struct ClientMessage;
 struct AuthenticationResponse;
 struct NotifySettingsChange;
+struct NotifyWorldReload;
 
 struct World;
 
@@ -38,6 +40,7 @@ struct TransportService : Client
     void CloseWorld(bool aWorldReplaced=false) noexcept;
     // Called under World's load/frame exclusion; only atomic gates are changed.
     void SuspendForSaveLoad() noexcept;
+    void ResetForSaveLoad(bool worldReplaced) noexcept;
     bool HasWorldSession() const noexcept { return m_connected || m_connectionRequested; }
     bool PrepareWorldFrame() noexcept;
     bool AtTitle() const noexcept {return m_title.load(std::memory_order_acquire);}
@@ -64,12 +67,17 @@ protected:
     // Packet handlers
     void HandleAuthenticationResponse(const AuthenticationResponse& acMessage) noexcept;
     void HandleNotifySettingsChange(const NotifySettingsChange& acMessage) noexcept;
+    void HandleWorldReload(const NotifyWorldReload& message) noexcept;
 
 private:
     World& m_world;
     entt::dispatcher& m_dispatcher;
     std::atomic<bool> m_connected{false};
     std::atomic<bool> m_title{true};
+    std::atomic<bool> m_reloadPending{};
+    bool m_reloadSent{};
+    uint64_t m_reloadToken{};
+    std::chrono::steady_clock::time_point m_reloadDeadline{};
     bool m_worldReplaced{};
     bool m_connectionRequested{};
     String m_serverPassword{};

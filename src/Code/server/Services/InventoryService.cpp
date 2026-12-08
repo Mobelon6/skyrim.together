@@ -40,9 +40,13 @@ void InventoryService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
     bool another=false;
     for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=event.pPlayer) {another=true;break;}
     if (!another) m_liveDrops.clear();
-    else if (event.pPlayer)
-        for (auto& [id,stack]:m_liveDrops)
-            if (stack.Mover==event.pPlayer->GetId()) {stack.Mover=0;stack.MotionUntil=0;}
+    else if (event.pPlayer) ResetPlayerWorld(event.pPlayer->GetId());
+}
+
+void InventoryService::ResetPlayerWorld(uint32_t player) noexcept
+{
+    for (auto& [id,stack]:m_liveDrops)
+        if (stack.Mover==player) {stack.Mover=0;stack.MotionUntil=0;}
 }
 
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept

@@ -334,6 +334,7 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 {
+    if(acEvent.WorldReload)return;
     m_pOverlay->ExecuteAsync("connect");
 
     auto pArguments = CefListValue::Create();
@@ -341,13 +342,13 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
     m_pOverlay->ExecuteAsync("setLocalPlayerId", pArguments);
 }
 
-void OverlayService::OnDisconnectedEvent(const DisconnectedEvent&) noexcept
+void OverlayService::OnDisconnectedEvent(const DisconnectedEvent& event) noexcept
 {
     ClearCarriage();
     m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
     SetActive(false);
-    if (m_pOverlay) m_pOverlay->ExecuteAsync("disconnect");
+    if (!event.KeepSession&&m_pOverlay) m_pOverlay->ExecuteAsync("disconnect");
 }
 
 void OverlayService::OnWaitingFor3DRemoved(entt::registry& aRegistry, entt::entity aEntity) const noexcept

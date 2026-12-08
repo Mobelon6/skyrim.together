@@ -66,6 +66,8 @@ struct PartyService
     bool IsPlayerInParty(Player* const apPlayer) const noexcept;
     bool IsPlayerLeader(const Player* const apPlayer) const noexcept;
     Party* GetPlayerParty(Player* const apPlayer) noexcept;
+    void ResetPlayerWorld(Player& player) noexcept;
+    void RefreshPlayer(Player& player) noexcept;
 
 protected:
     void OnUpdate(const UpdateEvent& acEvent) noexcept;

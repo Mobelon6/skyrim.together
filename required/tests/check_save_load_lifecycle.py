@@ -3,15 +3,15 @@ import subprocess, sys, tempfile
 from pathlib import Path
 root=Path(sys.argv[1])/"Code/client"
 world=(root/"World.cpp").read_text()
-def function(signature):
-    start=world.index(signature)
-    i=world.index("{",start)
+def function(signature,source=world):
+    start=source.index(signature)
+    i=source.index("{",start)
     depth=1
     j=i+1
     while depth:
-        depth+=(world[j]=="{")-(world[j]=="}")
+        depth+=(source[j]=="{")-(source[j]=="}")
         j+=1
-    return world[start:j]+"\n"
+    return source[start:j]+"\n"
 engine=(root/"Games/SaveLoad.cpp").read_text()
 assert '0x610480' in engine and '0x605F90' in engine and '1.6.1170.0' in engine
 assert 'return original(args...);' in engine
@@ -35,9 +35,9 @@ code=r"""
 thread_local uint32_t threadId=1;
 uint32_t GetCurrentThreadId(){return threadId;}
 struct Transport {
-    bool suspended{},replaced{};int closes{};
+    bool suspended{},replaced{};int resets{};
     void SuspendForSaveLoad(){suspended=true;}
-    void CloseWorld(bool late=false){assert(suspended);++closes;replaced=late;}
+    void ResetForSaveLoad(bool late){assert(suspended);++resets;replaced=late;}
     bool AtTitle(){return suspended;}
 };
 struct World {
@@ -62,23 +62,23 @@ int main(){
     World w;
     SavedInventoryEvidence::Remember(0x1234);
     NativeHomePurchase::PendingWaivers.store(1);
-    w.BeginSaveLoad();assert(w.IsLoadingSave()&&w.m_transport.suspended&&w.m_transport.closes==1&&w.resets==1);
+    w.BeginSaveLoad();assert(w.IsLoadingSave()&&w.m_transport.suspended&&w.m_transport.resets==1&&w.resets==1);
     assert(!SavedInventoryEvidence::Known(0x1234));
     assert(NativeHomePurchase::PendingWaivers.load()==0);
     SavedInventoryEvidence::Remember(0x5678);
     NativeHomePurchase::PendingWaivers.store(2);
-    w.BeginSaveLoad();w.NoteWorldLoaded();assert(w.m_transport.closes==1&&!w.m_lateReset);
+    w.BeginSaveLoad();w.NoteWorldLoaded();assert(w.m_transport.resets==1&&!w.m_lateReset);
     assert(SavedInventoryEvidence::Known(0x5678));
     assert(NativeHomePurchase::PendingWaivers.load()==2);
     w.EndSaveLoad();assert(w.IsLoadingSave());
     w.EndSaveLoad();assert(!w.IsLoadingSave());
     World worker;
     std::thread loader([&]{threadId=2;worker.BeginSaveLoad();assert(worker.IsLoadingSave());worker.EndSaveLoad();});loader.join();
-    assert(worker.m_lateReset&&worker.m_transport.suspended&&!worker.resets&&!worker.m_transport.closes&&!worker.IsLoadingSave());
+    assert(worker.m_lateReset&&worker.m_transport.suspended&&!worker.resets&&!worker.m_transport.resets&&!worker.IsLoadingSave());
     assert(!SavedInventoryEvidence::Known(0x5678));
     assert(NativeHomePurchase::PendingWaivers.load()==0);
     World nested;nested.m_inWorldFrame=true;nested.BeginSaveLoad();nested.EndSaveLoad();
-    assert(nested.m_lateReset&&!nested.resets&&!nested.m_transport.closes);
+    assert(nested.m_lateReset&&!nested.resets&&!nested.m_transport.resets);
     World event;SavedInventoryEvidence::Remember(0x4321);
     NativeHomePurchase::PendingWaivers.store(4);
     event.NoteWorldLoaded();assert(event.m_lateReset&&event.m_transport.suspended);
@@ -92,3 +92,82 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(root.resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS early/nested/worker/native-event load boundaries; native load never gated")
+# Exercise the real transport load boundary with the authenticated socket
+# modeled independently of the local world gate.
+assert 'm_transport.CloseWorld' not in function('void World::BeginSaveLoad()')
+assert 'm_transport.ResetForSaveLoad(true)' in world
+assert 'pMessage->GetOpcode()==StringCacheUpdate::Opcode' in transport
+assert 'pMessage->GetOpcode()==NotifyWorldReload::Opcode' in transport
+code=r"""
+#include <atomic>
+#include <chrono>
+#include <cassert>
+#include <cstdint>
+struct Client {bool socket=true;bool IsConnected()const{return socket;}};
+struct RequestWorldReload {uint64_t Token{};};
+struct NotifyWorldReload {uint64_t Token{};};
+struct DisconnectedEvent {bool replaced,keep;};
+struct ConnectedEvent {uint32_t id;bool reload;};
+struct Dispatcher {
+ int resets{},joins{};bool replaced{};uint32_t id{};
+ void trigger(DisconnectedEvent event){assert(event.keep);++resets;replaced=event.replaced;}
+ void trigger(ConnectedEvent event){assert(event.reload);++joins;id=event.id;}
+};
+struct Runner {bool suspended{};void SuspendWorld(){suspended=true;}void ResumeWorld(){suspended=false;}};
+struct World {Runner runner;bool loading{};Runner& GetRunner(){return runner;}bool IsLoadingSave(){return loading;}};
+namespace Utils {void ShowHudMessage(const char*){}}
+namespace spdlog {template<class...T>void info(const char*,T...){}}
+bool titleOpen{},ready=true;
+bool TitleOpen(){return titleOpen;}
+bool ReadyToConnect(){return ready;}
+struct TransportService:Client {
+ World m_world;Dispatcher m_dispatcher;
+ std::atomic<bool> m_connected{true},m_title{},m_reloadPending{};
+ bool m_connectionRequested{true},m_reloadSent{};
+ uint64_t m_reloadToken{},sent{};uint32_t m_localPlayerId{42};
+ std::chrono::steady_clock::time_point m_reloadDeadline{};
+ int closes{};
+ bool AtTitle()const{return m_title;}
+ bool HasWorldSession()const{return m_connected||m_connectionRequested;}
+ void CloseWorld(bool=false){++closes;socket=false;m_connected=false;m_connectionRequested=false;m_reloadPending=false;m_reloadSent=false;}
+ bool Send(const RequestWorldReload& request){assert(m_connected&&AtTitle()&&m_reloadPending);sent=request.Token;return socket;}
+ void SuspendForSaveLoad() noexcept;
+ void ResetForSaveLoad(bool) noexcept;
+ bool PrepareWorldFrame() noexcept;
+ void HandleWorldReload(const NotifyWorldReload&) noexcept;
+};
+"""
+for name in ('void TransportService::SuspendForSaveLoad()', 'void TransportService::ResetForSaveLoad(', 'bool TransportService::PrepareWorldFrame()', 'void TransportService::HandleWorldReload('):
+    code+=function(name,transport)
+code+=r"""
+int main(){
+ TransportService t;
+ t.SuspendForSaveLoad();t.ResetForSaveLoad(false);
+ assert(t.AtTitle()&&t.socket&&t.m_connected&&t.m_world.runner.suspended&&t.m_dispatcher.resets==1&&!t.closes);
+ ready=false;assert(!t.PrepareWorldFrame()&&!t.sent);
+ ready=true;assert(!t.PrepareWorldFrame()&&t.sent==1);
+ t.HandleWorldReload({2});assert(t.AtTitle()&&!t.m_dispatcher.joins);
+ t.HandleWorldReload({1});assert(!t.AtTitle()&&t.socket&&t.m_connected&&t.m_dispatcher.id==42&&t.m_dispatcher.joins==1&&!t.m_world.runner.suspended);
+ t.SuspendForSaveLoad();t.ResetForSaveLoad(true);assert(t.m_dispatcher.replaced&&!t.closes);
+ assert(!t.PrepareWorldFrame()&&t.sent==2);
+ t.SuspendForSaveLoad();t.ResetForSaveLoad(true);assert(!t.PrepareWorldFrame()&&t.sent==3);
+ t.HandleWorldReload({2});assert(t.AtTitle());
+ t.HandleWorldReload({3});assert(!t.AtTitle()&&t.m_dispatcher.joins==2&&!t.closes);
+ t.SuspendForSaveLoad();t.ResetForSaveLoad(false);titleOpen=true;
+ assert(!t.PrepareWorldFrame()&&t.closes==1&&!t.socket);
+ titleOpen=false;
+ TransportService timeout;timeout.SuspendForSaveLoad();timeout.ResetForSaveLoad(false);
+ assert(!timeout.PrepareWorldFrame());
+ timeout.m_reloadDeadline=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+ assert(!timeout.PrepareWorldFrame()&&timeout.closes==1&&!timeout.m_reloadPending);
+ TransportService solo;solo.m_connected=false;solo.socket=false;solo.m_connectionRequested=false;
+ solo.SuspendForSaveLoad();solo.ResetForSaveLoad(false);
+ assert(solo.PrepareWorldFrame()&&!solo.AtTitle()&&!solo.closes&&!solo.sent);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"test.cpp";path.write_text(code)
+    exe=Path(tmp)/"test"
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS authenticated world reload barrier, stale reply, repeated load, title, timeout and solo")

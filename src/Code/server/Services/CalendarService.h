@@ -5,6 +5,7 @@
 #include <Structs/GameId.h>
 
 struct World;
+struct Player;
 struct UpdateEvent;
 struct PlayerJoinEvent;
 struct RequestRestTime;
@@ -35,6 +36,7 @@ public:
 
     float GetTimeScale() const noexcept { return m_dateTime.m_timeModel.TimeScale; }
     bool SetTimeScale(float aScale) noexcept;
+    void SendCurrentTime(Player& player) const noexcept;
 
 private:
     void OnUpdate(const UpdateEvent&) noexcept;

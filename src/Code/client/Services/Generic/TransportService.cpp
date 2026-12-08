@@ -24,6 +24,9 @@
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/ServerMessageFactory.h>
 #include <Messages/NotifySettingsChange.h>
+#include <Messages/RequestWorldReload.h>
+#include <Messages/NotifyWorldReload.h>
+#include <Utils.h>
 #include <Services/McmGameplaySettings.h>
 #include <Packet.hpp>
 #include <steam/isteamnetworkingutils.h>
@@ -110,11 +113,28 @@ void TransportService::CloseWorld(bool aWorldReplaced) noexcept
     m_serverPassword.clear();
     Client::Close(); // cancels pending DNS as well as an established socket
     m_worldReplaced=false;
+    m_reloadPending.store(false,std::memory_order_release);
+    m_reloadSent=false;
 }
 void TransportService::SuspendForSaveLoad() noexcept
 {
     m_title.store(true,std::memory_order_release);
     m_world.GetRunner().SuspendWorld();
+    m_reloadPending.store(m_connected.load(std::memory_order_acquire),std::memory_order_release);
+}
+
+void TransportService::ResetForSaveLoad(bool worldReplaced) noexcept
+{
+    if(!m_connected)
+    {
+        if(HasWorldSession()||Client::IsConnected())CloseWorld(worldReplaced);
+        return;
+    }
+    // Main-thread teardown of old local tracking; no socket close, no
+    // authentication, no resetting party or server session identity.
+    if(++m_reloadToken==0)++m_reloadToken;
+    m_reloadSent=false;
+    m_dispatcher.trigger(DisconnectedEvent(worldReplaced,true));
 }
 
 bool TransportService::PrepareWorldFrame() noexcept
@@ -122,7 +142,8 @@ bool TransportService::PrepareWorldFrame() noexcept
     const bool title=TitleOpen();
     if (title)
     {
-        if (!m_title.exchange(true,std::memory_order_acq_rel))
+        const bool wasTitle=m_title.exchange(true,std::memory_order_acq_rel);
+        if (!wasTitle || m_reloadPending.load(std::memory_order_acquire))
         {
             m_world.GetRunner().SuspendWorld();
             spdlog::info("STM world boundary: entering main menu, invalidating queued work");
@@ -134,6 +155,32 @@ bool TransportService::PrepareWorldFrame() noexcept
     {
         // Do not resume queued work during the new game's initial loading.
         if (!ReadyToConnect()) return false;
+        if(m_reloadPending.load(std::memory_order_acquire))
+        {
+            // The native load is already complete. Ordinary Skyrim gameplay
+            // is not blocked; only stale network events are held off until
+            // the server releases the old character and acknowledges.
+            const auto now=std::chrono::steady_clock::now();
+            if(!m_reloadSent)
+            {
+                RequestWorldReload request;request.Token=m_reloadToken;
+                m_reloadSent=Send(request);
+                m_reloadDeadline=now+std::chrono::seconds(10);
+                if(!m_reloadSent)
+                {
+                    Utils::ShowHudMessage("Не удалось восстановить сетевую привязку после загрузки.");
+                    m_reloadPending.store(false,std::memory_order_release);
+                    CloseWorld(false);
+                }
+            }
+            else if(now>=m_reloadDeadline)
+            {
+                Utils::ShowHudMessage("Сервер не подтвердил загрузку мира. Соединение завершено.");
+                m_reloadPending.store(false,std::memory_order_release);
+                CloseWorld(false);
+            }
+            return false;
+        }
         m_world.GetRunner().ResumeWorld();
         m_title.store(false,std::memory_order_release);
         spdlog::info("STM world boundary: gameplay world ready");
@@ -150,7 +197,8 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
         ~ScopedReset() { s_allocator.Reset(); }
     } allocatorGuard;
 
-    if (!AtTitle() && Client::IsConnected() && (m_connected || acMessage.GetOpcode()==AuthenticationRequest::Opcode))
+    const bool reload=m_reloadPending.load(std::memory_order_acquire)&&acMessage.GetOpcode()==RequestWorldReload::Opcode;
+    if ((!AtTitle()||reload) && Client::IsConnected() && (m_connected || acMessage.GetOpcode()==AuthenticationRequest::Opcode))
     {
         ScopedAllocator _{s_allocator};
 
@@ -171,7 +219,8 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
 
 void TransportService::OnConsume(const void* apData, uint32_t aSize)
 {
-    if (AtTitle() || !m_connectionRequested) return;
+    const bool reloading=m_reloadPending.load(std::memory_order_acquire);
+    if ((AtTitle()&&!reloading) || !m_connectionRequested) return;
     ServerMessageFactory factory;
     TiltedPhoques::ViewBuffer buf((uint8_t*)apData, aSize);
     Buffer::Reader reader(&buf);
@@ -184,7 +233,21 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
     }
 
     if (!m_connected && pMessage->GetOpcode()!=AuthenticationResponse::Opcode) return;
-    m_messageHandlers[pMessage->GetOpcode()](pMessage);
+    if(reloading)
+    {
+        // String cache is connection-scoped, contains no native pointers
+        // and must retain ordered dictionary updates across the boundary.
+        if(pMessage->GetOpcode()==StringCacheUpdate::Opcode)
+            m_messageHandlers[pMessage->GetOpcode()](pMessage);
+        else if(pMessage->GetOpcode()==NotifyWorldReload::Opcode)
+        {
+            auto message=TiltedPhoques::CastUnique<NotifyWorldReload>(std::move(pMessage));
+            HandleWorldReload(*message);
+        }
+        return;
+    }
+    if(pMessage->GetOpcode()!=NotifyWorldReload::Opcode)
+        m_messageHandlers[pMessage->GetOpcode()](pMessage);
 }
 
 void TransportService::OnConnected()
@@ -252,6 +315,8 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
 {
     const bool authenticated=m_connected;
     const bool requested=m_connectionRequested;
+    const bool reloading=m_reloadPending.exchange(false,std::memory_order_acq_rel);
+    m_reloadSent=false;
     m_connected = false;
     m_connectionRequested=false;
     m_serverPassword.clear();
@@ -262,7 +327,7 @@ void TransportService::OnDisconnected(EDisconnectReason aReason)
 
     if (authenticated)
     {
-        m_dispatcher.trigger(DisconnectedEvent(m_worldReplaced));
+        m_dispatcher.trigger(DisconnectedEvent(m_worldReplaced||reloading));
         m_world.MarkTrackingReset();
         return;
     }
@@ -306,7 +371,7 @@ void TransportService::HandleConnected(const ConnectedEvent& acEvent) noexcept
 
 void TransportService::HandleDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
-    m_localPlayerId = NULL;
+    if(!acEvent.KeepSession)m_localPlayerId = NULL;
 }
 
 void TransportService::HandleAuthenticationResponse(const AuthenticationResponse& acMessage) noexcept
@@ -398,4 +463,17 @@ void TransportService::HandleNotifySettingsChange(const NotifySettingsChange& ac
     m_world.SetServerSettings(acMessage.Settings);
     m_dispatcher.trigger(acMessage.Settings);
     McmGameplaySettings::Publish(acMessage.Settings);
+}
+
+void TransportService::HandleWorldReload(const NotifyWorldReload& message) noexcept
+{
+    if(!m_connected||!m_reloadPending.load(std::memory_order_acquire)||!m_reloadSent||
+        !message.Token||message.Token!=m_reloadToken||m_world.IsLoadingSave()||!ReadyToConnect())return;
+    m_reloadSent=false;
+    m_reloadPending.store(false,std::memory_order_release);
+    m_world.GetRunner().ResumeWorld();
+    m_title.store(false,std::memory_order_release);
+    // Reuse the native discovery/registration path, not authentication.
+    m_dispatcher.trigger(ConnectedEvent(m_localPlayerId,true));
+    spdlog::info("STM world reloaded on existing server session {}",m_localPlayerId);
 }

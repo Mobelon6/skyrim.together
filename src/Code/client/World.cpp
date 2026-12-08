@@ -92,7 +92,7 @@ void World::BeginSaveLoad() noexcept
         m_lateReset.store(true,std::memory_order_release);
         return;
     }
-    m_transport.CloseWorld();
+    m_transport.ResetForSaveLoad(false);
     ResetWorldTracking();
 }
 
@@ -139,7 +139,7 @@ void World::Update() noexcept
     if (m_lateReset.exchange(false,std::memory_order_acq_rel))
     {
         m_transport.SuspendForSaveLoad();
-        m_transport.CloseWorld(true);
+        m_transport.ResetForSaveLoad(true);
         ResetWorldTracking();
     }
     const bool wasSuspended=m_transport.AtTitle();

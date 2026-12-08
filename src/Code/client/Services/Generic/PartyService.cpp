@@ -103,6 +103,7 @@ void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
 
 void PartyService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
+    if(acEvent.KeepSession)return;
     DestroyParty();
     m_invitations.clear();
     m_players.clear();

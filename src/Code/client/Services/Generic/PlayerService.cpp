@@ -70,16 +70,18 @@ void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
 {
     // TODO: SkyrimTogether.esm
     TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
-    pKillMove->f = 0.f;
+    if(pKillMove)pKillMove->f = 0.f;
 
     if (auto* enabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1)))
-        enabled->f=0.f;
+        enabled->f=acEvent.WorldReload&&m_world.GetPartyService().IsLeader()?1.f:0.f;
+    if(acEvent.WorldReload)
+        ToggleDeathSystem(m_world.GetServerSettings().DeathSystemEnabled);
 }
 
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
     if (m_godmodeStart) PlayerCharacter::SetGodMode(false);
-    if (!acEvent.WorldReplaced)
+    if (!acEvent.WorldReplaced&&!acEvent.KeepSession)
     {
         if (auto* player=PlayerCharacter::Get())
         {
@@ -92,16 +94,20 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
         if (auto* pWorldEncountersEnabled=Cast<TESGlobal>(TESForm::GetById(0xB8EC1))) pWorldEncountersEnabled->f=1.f;
     }
     // A replacement world is not modified using the old player's state.
-    if (m_previousGreetDistance)
-        if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=*m_previousGreetDistance;
-    m_previousGreetDistance.reset();
+    if(!acEvent.KeepSession)
+    {
+        if (m_previousGreetDistance)
+            if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=*m_previousGreetDistance;
+        m_previousGreetDistance.reset();
+    }
     m_isDeathSystemEnabled=false;
     m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
     m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=m_nativeBrawl=false;
     m_peaceSince={};
     m_entryCell=0;
     m_cachedMainSpellId=m_cachedSecondarySpellId=m_cachedPowerId=0;
-    m_serverDifficulty=m_previousDifficulty=6;
+    m_serverDifficulty=6;
+    if(!acEvent.KeepSession)m_previousDifficulty=6;
 }
 
 void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) noexcept

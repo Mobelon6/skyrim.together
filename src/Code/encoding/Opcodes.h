@@ -61,6 +61,7 @@ enum ClientOpcode : unsigned char
     kRequestRestTime,
     kRequestGameplaySetting,
     kRequestPairedSave,
+    kRequestWorldReload,
     kClientOpcodeMax
 };
 
@@ -126,5 +127,6 @@ enum ServerOpcode : unsigned char
     kNotifyTrade,
     kNotifyPartyTravel,
     kNotifyPairedSave,
+    kNotifyWorldReload,
     kServerOpcodeMax
 };

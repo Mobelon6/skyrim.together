@@ -14,6 +14,7 @@ class TradeService
 {
 public:
     TradeService(World&,entt::dispatcher&);
+    void ResetPlayerWorld(uint32_t player) noexcept {Finish(Find(player));}
 private:
     struct Part {uint32_t Owner{};Inventory::Entry Item{};};
     struct Session

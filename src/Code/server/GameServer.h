@@ -55,6 +55,8 @@ struct GameServer final : Server
     bool PairQuickSavesEnabled() const noexcept;
     bool IsLocalSaveHost(ConnectionId_t connection) const noexcept;
     void SendGameplaySettings(ConnectionId_t connection) const;
+    void ResetPlayerWorld(Player& player,uint64_t token);
+    void ReleasePlayerActors(Player& player);
 
     // Packet dispatching
     void Send(ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
