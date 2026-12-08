@@ -308,7 +308,10 @@ bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32
 int64_t Count(TESObjectREFR& ref,const Inventory::Entry& key)
 {
     int64_t total=0;
-    auto inv=ref.GetInventory();
+    const auto form=World::Get().GetModSystem().GetGameId(key.BaseId);
+    // Keep exact metadata and native readback; avoid rebuilding the
+    // player's entire inventory for one escrow/healing stack.
+    auto inv=ref.GetInventory([form](TESForm& f){return f.formID==form;});
     for (const auto& entry:inv.Entries)
         if (entry.Count>0 && entry.CanBeMerged(key)) total+=entry.Count;
     return total;

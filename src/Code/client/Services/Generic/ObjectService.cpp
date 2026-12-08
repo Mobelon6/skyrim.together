@@ -465,14 +465,16 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
     if (!hasLists && !wanted.ContainsExtraData()) return NativeRemoval{nullptr,wanted.Count};
     return {};
 }
-int64_t MatchingCount(const Inventory& inventory,const Inventory::Entry& item,bool corpse=false) noexcept
+int64_t MatchingCount(TESObjectREFR& ref,uint32_t form,const Inventory::Entry& item,bool corpse=false) noexcept
 {
+    // STR's native filtered reader combines base and extra counts using
+    // the same metadata path as a full snapshot, without decoding,
+    // merging and allocating unrelated stacks for every operation.
+    auto inventory=ref.GetInventory([form](TESForm& f){return f.formID==form;});
+    if(corpse)NormalizeCorpseItems(inventory);
     int64_t total=0;
-    for (auto entry:inventory.Entries)
-    {
-        if (corpse) entry.ExtraWorn=entry.ExtraWornLeft=false;
-        if (entry.Count>0 && entry.CanBeMerged(item)) total+=entry.Count;
-    }
+    for(const auto& entry:inventory.Entries)
+        if(entry.Count>0&&entry.CanBeMerged(item))total+=entry.Count;
     return total;
 }
 bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory& current,const Inventory& desired,bool corpse=false) noexcept
@@ -524,9 +526,10 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     for (const auto& entry:after.Entries)
     {
         if (entry.Count<=0) continue;
-        const auto count=MatchingCount(ref->GetInventory(),entry,corpse);
+        const auto form=mods.GetGameId(entry.BaseId);
+        const auto count=MatchingCount(*ref,form,entry,corpse);
         ref->AddOrRemoveItem(entry);
-        if (MatchingCount(ref->GetInventory(),entry,corpse)!=count+entry.Count) return false;
+        if (MatchingCount(*ref,form,entry,corpse)!=count+entry.Count) return false;
         credited.Entries.push_back(entry);
     }
     auto actualCredit=ref->GetInventory();
@@ -548,11 +551,11 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
         {
             const auto removal=FindNativeRemoval(ref,base,entry,corpse);
             if (!removal || removal->Count<=0) return false;
-            const auto count=MatchingCount(ref->GetInventory(),entry,corpse);
+            const auto count=MatchingCount(*ref,base->formID,entry,corpse);
             if (count<removal->Count) return false;
             ref->RemoveItem(base,removal->Count,ITEM_REMOVE_REASON::kRemove,removal->Extra,nullptr);
             ref->UpdateItemList(nullptr);
-            if (MatchingCount(ref->GetInventory(),entry,corpse)!=count-removal->Count) return false;
+            if (MatchingCount(*ref,base->formID,entry,corpse)!=count-removal->Count) return false;
             entry.Count-=removal->Count;
         }
     }

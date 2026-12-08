@@ -189,6 +189,17 @@ __declspec(dllexport) bool STMCoSaveAny() noexcept
 {
     std::lock_guard lock(mutex);return !pending.empty();
 }
+// Put and Load validate the entire record before publication. Flags
+// are changed only under this same lock. No payload copy or revalidation
+// is needed to inspect this already validated header.
+__declspec(dllexport) U STMCoSaveFlags(U form) noexcept
+{
+    std::lock_guard lock(mutex);
+    const auto it=pending.find(form);
+    if(it==pending.end())return 0;
+    Header h{};size_t pos=0;
+    return Read(it->second,pos,h)?h.Flags:0;
+}
 __declspec(dllexport) U STMCoSaveRead(U form,void* data,U capacity) noexcept
 {
     std::lock_guard lock(mutex);

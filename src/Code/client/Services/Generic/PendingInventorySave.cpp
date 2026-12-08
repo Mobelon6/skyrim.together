@@ -27,6 +27,18 @@ bool Fetch(uint32_t form,Bytes& bytes)
     bytes.resize(size);
     return read(form,bytes.data(),size)==size&&Valid(bytes);
 }
+uint32_t Flags(uint32_t form) noexcept
+{
+    if(const auto flags=API<uint32_t(*)(uint32_t)>("STMCoSaveFlags"))return flags(form);
+    // Older optional adapters remain usable without changing the saved
+    // record format. Only that compatibility path reads the whole record.
+    try
+    {
+        Bytes bytes;Header h{};size_t pos=0;
+        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)?h.Flags:0;
+    }
+    catch(...) {return 0;}
+}
 bool LocalId(ModSystem& mods,const GameId& id,uint32_t& form) noexcept
 {
     if(!id){form=0;return true;}
@@ -127,21 +139,11 @@ bool PendingInventorySave::Has(uint32_t form) noexcept
 }
 bool PendingInventorySave::Restored(uint32_t form) noexcept
 {
-    try
-    {
-        Bytes bytes;Header h{};size_t pos=0;
-        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)&&(h.Flags&STMCoSave::Restored)!=0;
-    }
-    catch(...) {return false;}
+    return (Flags(form)&STMCoSave::Restored)!=0;
 }
 bool PendingInventorySave::Conflicted(uint32_t form) noexcept
 {
-    try
-    {
-        Bytes bytes;Header h{};size_t pos=0;
-        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)&&(h.Flags&Conflict)!=0;
-    }
-    catch(...) {return false;}
+    return (Flags(form)&Conflict)!=0;
 }
 void PendingInventorySave::Detach() noexcept
 {
@@ -217,12 +219,7 @@ bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exa
 }
 bool PendingInventorySave::IsCorpse(uint32_t form) noexcept
 {
-    try
-    {
-        Bytes bytes;Header h{};size_t pos=0;
-        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)&&(h.Flags&Corpse)!=0;
-    }
-    catch(...) {return false;}
+    return (Flags(form)&Corpse)!=0;
 }
 bool PendingInventorySave::Read(ModSystem& mods,uint32_t form,uint32_t cell,bool vendor,
     Inventory& inventory,bool& exactCycle,bool corpse,uint32_t pick,bool* conflict) noexcept
