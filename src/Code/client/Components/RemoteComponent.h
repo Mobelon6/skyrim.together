@@ -24,6 +24,7 @@ struct RemoteComponent
     uint32_t FailedLeveledPick{};
     uint32_t GuardClaimEpoch{}; // once per epoch while the current priority is unchanged
     bool NativeInteractionPriority{}; // latest existing owner movement, never saved
+    bool NativeBrawlPriority{}; // subset that prevents both competing brawl and follower claims
     uint64_t LastCombatTick{}, LastCombatArrival{};
     uint8_t CombatMode{};
     bool BleedingOut{}, AppliedBleedout{}, HasLifeSample{};

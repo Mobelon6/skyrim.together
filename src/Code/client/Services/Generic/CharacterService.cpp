@@ -1214,6 +1214,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             // every frame or take a guard from an active interaction.
             if(priority)remote.GuardClaimEpoch=0;
             remote.NativeInteractionPriority=priority;
+            remote.NativeBrawlPriority=movement.NativeBrawl;
             TryClaimNativeGuardReaction(*itor);
         }
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
@@ -1833,7 +1834,12 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
     // A package ID alone does not carry the original crime target.
     // Replaying it could start a local warning/arrest for the other
     // player. Observe the actual owner's movement/animations/subtitle.
-    if(GuardReaction::IsCrimeInterrupt(NativePackageType(pPackage)))return;
+    const auto type=NativePackageType(pPackage);
+    if(GuardReaction::IsCrimeInterrupt(type))return;
+    // A follow package carries no resolved native target on the wire.
+    // In particular a PlayerRef package can bind to the wrong player
+    // on a replica of a connected or detached foreign follower.
+    if(type==1&&pActor&&IsForeignFollower(pActor->formID))return;
     if (pActor && pActor->GetNiNode() && pPackage && !pActor->IsDead()) pActor->SetPackage(pPackage);
 }
 
@@ -2882,16 +2888,24 @@ void CharacterService::RunNativeBrawlUpdates() noexcept
         const auto& remote=m_world.get<RemoteComponent>(entity);
         if (!remote.OwnershipEpoch || remote.FailedLeveledPick ||
             m_world.any_of<WaitingFor3D>(entity) || m_pendingLeveledConforms.count(form)) return;
+        if (remote.HasLifeSample && remote.NativeBrawlPriority)
+        {
+            // The currently observed opponent is already simulating a
+            // native brawl. Rearm only after that actual priority ends.
+            m_brawlClaimId=m_brawlClaimEpoch=0;
+            return;
+        }
         if (remote.Id==m_brawlClaimId && remote.OwnershipEpoch==m_brawlClaimEpoch) return;
-        // One claim per native encounter/owner generation. Never continually
-        // compete with the other participant or with an unavailable grant.
-        m_brawlClaimId=remote.Id;
-        m_brawlClaimEpoch=remote.OwnershipEpoch;
+        if(IsForeignFollower(form))return;
         RequestOwnershipClaim request{};
         request.ServerId=remote.Id;
         request.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
         request.NativeBrawl=true;
-        m_transport.Send(request);
+        if(m_transport.Send(request))
+        {
+            m_brawlClaimId=remote.Id;
+            m_brawlClaimEpoch=remote.OwnershipEpoch;
+        }
         return;
     }
 }
@@ -2946,9 +2960,22 @@ void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
     {
         const auto form=m_world.GetModSystem().GetGameId(msg.Npc);
         if (!form) return;
-        std::lock_guard lock(m_followerMutex);
-        if (msg.Kind==NotifyFollowerState::Busy) m_foreignFollowers.insert(form);
-        else m_foreignFollowers.erase(form);
+        bool released=false;
+        {
+            std::lock_guard lock(m_followerMutex);
+            if (msg.Kind==NotifyFollowerState::Busy) m_foreignFollowers.insert(form);
+            else released=m_foreignFollowers.erase(form)!=0;
+        }
+        // An earlier native alias report may have been rejected because
+        // a peer still owned the follower. Once that right is no longer
+        // foreign, re-observe and report the actual alias, not a hire.
+        if(released&&form==m_nativeFollower)
+        {
+            m_followerReportKnown=false;
+            m_followerClaimId=m_followerClaimEpoch=0;
+        }
+        if(released&&IsNativeBrawlOpponent(form))
+            m_brawlClaimId=m_brawlClaimEpoch=0;
         return;
     }
     if (!m_hire.Token || msg.Token!=m_hire.Token || msg.Npc!=m_hire.Npc)
@@ -3003,7 +3030,9 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
     if (!m_followerReportKnown || native!=m_reportedFollower)
     {
         RequestFollowerState report{}; report.Npc=native;
-        if (m_transport.Send(report)) { m_reportedFollower=native; m_followerReportKnown=true; }
+        if (!m_transport.Send(report))return;
+        m_reportedFollower=native;
+        m_followerReportKnown=true;
     }
     if (form!=m_nativeFollower)
     {
@@ -3019,14 +3048,21 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
         const auto& remote=m_world.get<RemoteComponent>(entity);
         if (!remote.OwnershipEpoch || remote.FailedLeveledPick ||
             m_world.any_of<WaitingFor3D>(entity) || m_pendingLeveledConforms.count(form)) return;
+        if(remote.HasLifeSample&&remote.NativeBrawlPriority)
+        {
+            m_followerClaimId=m_followerClaimEpoch=0;
+            return;
+        }
         if (remote.Id==m_followerClaimId && remote.OwnershipEpoch==m_followerClaimEpoch) return;
-        m_followerClaimId=remote.Id;
-        m_followerClaimEpoch=remote.OwnershipEpoch;
         RequestOwnershipClaim request{};
         request.ServerId=remote.Id;
         request.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
         request.NativeFollower=true;
-        m_transport.Send(request);
+        if(m_transport.Send(request))
+        {
+            m_followerClaimId=remote.Id;
+            m_followerClaimEpoch=remote.OwnershipEpoch;
+        }
         return;
     }
 }

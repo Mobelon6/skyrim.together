@@ -876,6 +876,11 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
             const auto& right=it->second;
             if (right.Owner==id && right.Confirmed && right.Npc!=req.Npc)
             {
+                // The native alias report removes this right now, not
+                // after the simulator's next unreliable movement sample.
+                for(auto entity:m_world.view<FormIdComponent,OwnerComponent>())
+                    if(m_world.get<FormIdComponent>(entity).Id==right.Npc)
+                        m_world.get<OwnerComponent>(entity).NativeFollower=false;
                 BroadcastFollower(right.Npc,0,false);
                 it=m_followerRights.erase(it);
             }
