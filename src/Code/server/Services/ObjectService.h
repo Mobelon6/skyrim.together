@@ -47,6 +47,7 @@ private:
 
     // Only current state of a placed container; removed when its ECS entity returns.
     std::unordered_map<GameId,ObjectData> m_retiredInventories;
+    std::unordered_map<uint32_t,GameId> m_vendorViews; // current native view only; no saved history
     entt::scoped_connection m_leaveConnection;
     entt::scoped_connection m_joinConnection;
     entt::scoped_connection m_leaveCellConnection;

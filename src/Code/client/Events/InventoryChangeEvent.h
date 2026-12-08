@@ -39,7 +39,8 @@ struct InventoryChangeEvent
     bool UpdateClients = true;
     // The item moved to or from the local player, e.g. looting or pickpocketing an actor owned by someone else
     bool IsPlayerTransfer = false;
+    bool NativeVendorStock = false; // actual barter target at native mutation, not at event delivery
 };
 
 // Native interaction has returned; inspect readiness on the game thread.
-struct NativeContainerObservedEvent { uint32_t FormId{}; };
+struct NativeContainerObservedEvent { uint32_t FormId{}; bool Generated{}; };

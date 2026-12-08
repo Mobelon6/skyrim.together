@@ -62,13 +62,15 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     if (NativeTrade::IsServiceContainer(ref)) return;
     if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container && !ref->IsTemporary())
     {
-        const auto id=m_world.ctx().at<ObjectService>().SharedContainerId(ref);
+        auto& objects=m_world.ctx().at<ObjectService>();
+        const auto id=objects.SharedContainerId(ref,acEvent.NativeVendorStock);
         if (!id) return;
         RequestInventoryChanges request{};
         request.ContainerId=id;
         request.Item=acEvent.Item;
         request.UpdateClients=acEvent.UpdateClients;
         m_transport.Send(request);
+        if(acEvent.NativeVendorStock)objects.ObserveVendorMutation(ref->formID);
         return;
     }
 

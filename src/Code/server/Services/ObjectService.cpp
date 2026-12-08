@@ -94,10 +94,12 @@ void ObjectService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
     {
         std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==event.pPlayer->GetId();});
         ReleasePersonalPoints(event.pPlayer->GetId());
+        m_vendorViews.erase(event.pPlayer->GetId());
     }
     for (auto* peer:m_world.GetPlayerManager())
         if (peer && peer!=event.pPlayer) return;
     m_retiredInventories.clear();
+    m_vendorViews.clear();
     auto view=m_world.view<ObjectComponent>();
     Vector<entt::entity> objects(view.begin(),view.end());
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
@@ -107,6 +109,7 @@ void ObjectService::ResetPlayerWorld(Player& player) noexcept
 {
     std::erase_if(m_workbenches,[&](const auto& entry){return entry.second.PlayerId==player.GetId();});
     ReleasePersonalPoints(player.GetId());
+    m_vendorViews.erase(player.GetId());
 }
 
 void ObjectService::OnPlayerJoin(const PlayerJoinEvent& event) noexcept
@@ -187,6 +190,12 @@ void ObjectService::ApplyRetiredInventoryDelta(const GameId& id,const Inventory:
 
 void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsRequest>& acMessage) noexcept
 {
+    if(acMessage.Packet.HasVendorView)
+    {
+        const auto id=acMessage.Packet.VendorView;
+        if(id&&id.ModId!=0xffffffffu)m_vendorViews.insert_or_assign(acMessage.pPlayer->GetId(),id);
+        else m_vendorViews.erase(acMessage.pPlayer->GetId());
+    }
     auto view = m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>();
     AssignObjectsResponse response{};
     for (const ObjectData& object:acMessage.Packet.Objects)
@@ -267,6 +276,10 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
                         (peer->GetCellComponent().Cell==object.CellId||
                          (hiddenVendor&&peer->GetCellComponent().Cell==senderCell)))
                     {otherInCell=true;break;}
+                if(knownVendor&&object.VendorInventory)
+                    for(const auto& [player,stock]:m_vendorViews)
+                        if(player!=acMessage.pPlayer->GetId()&&stock==object.Id)
+                        {otherInCell=true;break;}
                 if (CanAcceptNativeReset(current.InventoryGeneration,object.InventoryGeneration,
                     sameStock,object.CellId==senderCell,hiddenVendor,otherInCell))
                 {

@@ -48,7 +48,8 @@ struct TESFaction : TESForm
     // existing merchant container is accessed, never the faction's prices.
     uint8_t padA8[0xD0 - 0xA8];
     TESObjectREFR* merchantContainer;
-    uint8_t padD8[0x100 - 0xD8];
+    uint32_t lastDayReset; // native FACTION_VENDOR_DATA +30; read only
+    uint8_t padDC[0x100 - 0xDC];
 };
 
 static_assert(sizeof(TESFaction::CrimeData) == 0x48);
@@ -62,3 +63,5 @@ static_assert(offsetof(TESFaction, crimeData.stolenGoodsContainer) == 0x70);
 static_assert(offsetof(TESFaction, crimeData.playerInventoryContainer) == 0x78);
 
 static_assert(offsetof(TESFaction, merchantContainer) == 0xD0);
+
+static_assert(offsetof(TESFaction, lastDayReset) == 0xD8);

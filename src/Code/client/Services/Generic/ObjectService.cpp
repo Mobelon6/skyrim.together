@@ -9,6 +9,7 @@
 #include <Services/QuestService.h>
 #include <Services/CharacterService.h>
 #include <Games/ActorExtension.h>
+#include <VersionDb.h>
 #include <Systems/OwnershipSystem.h>
 #include <ExtraData/ExtraDataList.h>
 #include <SharedContainerDelta.h>
@@ -294,6 +295,9 @@ void ObjectService::ResetWorldTracking() noexcept
     ReleaseWorkbench();
     m_vendorForm=0;
     m_vendorReady=false;
+    m_advertisedVendor={};
+    m_vendorEvidence.clear();
+    m_vendorMutations.clear();
 }
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -342,22 +346,36 @@ bool ObservedWorkbenchUse(PlayerCharacter* player,TESObjectREFR* ref) noexcept
 // CommonLibSSE-NG BarterMenu::GetTargetRefHandle (AE 403520).
 // Use the actual native barter target and its already-selected vendor
 // faction; do not infer a merchant from dialogue text or a chest catalog.
-TESObjectREFR* CurrentVendorContainer() noexcept
+Actor* CurrentVendorMerchant() noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
+    if(VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0")return nullptr;
     auto* ui=UI::Get();
-    if (!ui || !ui->GetMenuOpen(BSFixedString("BarterMenu"))) return nullptr;
-    POINTER_SKYRIMSE(uint32_t,barterTarget,403520);
-    const auto handle=*barterTarget.Get();
-    auto* merchant=handle?Cast<Actor>(TESObjectREFR::GetByHandle(handle)):nullptr;
-    if (!merchant || merchant->IsDeleted() || !merchant->vendorFaction) return nullptr;
-    auto* ref=merchant->vendorFaction->merchantContainer;
-    if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container ||
-        ref->IsTemporary() || ref->IsDeleted() || ref->IsStillLoading()) return nullptr;
-    return ref;
+    if(!ui||!ui->GetMenuOpen(BSFixedString("BarterMenu")))return nullptr;
+    const auto* target=reinterpret_cast<const uint32_t*>(VersionDb::Get().FindAddressById(403520));
+    auto* merchant=target&&*target?Cast<Actor>(TESObjectREFR::GetByHandle(*target)):nullptr;
+    return merchant&&merchant!=PlayerCharacter::Get()&&!merchant->IsDeleted()&&
+        !merchant->IsStillLoading()&&merchant->vendorFaction?merchant:nullptr;
 #else
     return nullptr;
 #endif
+}
+TESObjectREFR* CurrentVendorContainer() noexcept
+{
+    auto* merchant=CurrentVendorMerchant();
+    auto* ref=merchant?merchant->vendorFaction->merchantContainer:nullptr;
+    if(!ref||!ref->baseForm||ref->baseForm->formType!=FormType::Container||
+       ref->IsTemporary()||ref->IsDeleted()||ref->IsStillLoading())return nullptr;
+    return ref;
+}
+void RefreshVendorItems(TESObjectREFR* stock) noexcept
+{
+    auto* merchant=CurrentVendorMerchant();
+    if(!merchant||!stock||merchant->vendorFaction->merchantContainer!=stock)return;
+    // Use the engine's existing item-list invalidation on the actual
+    // stock and native BarterMenu target. No SWF or synthetic transaction.
+    stock->UpdateItemList(nullptr);
+    merchant->UpdateItemList(nullptr);
 }
 bool IsReadyContainer(TESObjectREFR* ref,bool nativeVendor=false) noexcept
 {
@@ -661,11 +679,23 @@ bool ObjectService::ApplySharedCorpseInventory(Actor* actor,const Inventory& des
     if(!CorpseIdentity(actor,pick)||!m_world.GetCharacterService().CanRecoverCorpse(actor->formID))return false;
     return ApplyNativeSharedInventory(m_world,actor,actor->GetInventory(),desired,true);
 }
-GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
+bool ObjectService::IsNativeVendorStock(TESObjectREFR* ref) noexcept
+{
+    return ref&&World::Exists()&&World::Get().IsGameThread()&&CurrentVendorContainer()==ref;
+}
+void ObjectService::ObserveVendorMutation(uint32_t form) noexcept
+{
+    if(!m_observedGenerations.contains(form))
+    {
+        m_vendorMutations.insert(form);
+        m_nativeObservations.insert_or_assign(form,true);
+    }
+}
+GameId ObjectService::SharedContainerId(TESObjectREFR* ref,bool observedVendor) noexcept
 {
     if (ref)
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end()) return {};
-    const bool nativeVendor=ref && CurrentVendorContainer()==ref;
+    const bool nativeVendor=ref && (observedVendor||CurrentVendorContainer()==ref);
     if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
     GameId id{};
     if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
@@ -675,7 +705,11 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 void ObjectService::OnNativeContainerObserved(const NativeContainerObservedEvent& event) noexcept
 {
     if (!m_world.IsLoadingSave()&&(m_transport.IsOnline()||PendingInventorySave::Has(event.FormId)))
+    {
+        if(event.Generated)
+            if(auto it=m_vendorEvidence.find(event.FormId);it!=m_vendorEvidence.end())it->second.Generated=true;
         m_nativeObservations.try_emplace(event.FormId,false);
+    }
 }
 
 bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept
@@ -827,15 +861,49 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     const auto vendorForm=vendor?vendor->formID:0;
     if (vendorForm!=m_vendorForm) m_vendorReady=false;
     m_vendorForm=vendorForm;
-    // The menu may acquire its real inventory after the target is
-    // selected. Observe readiness once, not a guessed restock interval.
-    if (vendor&&!m_vendorReady)
+    GameId view{};
+    if(online&&vendor&&ShouldSyncObject(vendor,GetPlayerStashContainers()))
+        m_world.GetModSystem().GetServerModId(vendorForm,view);
+    // Only the currently open stock identity is advertised. This lets a
+    // native reset avoid replacing the stock while a peer uses the same
+    // VENC from a different merchant CELL.
+    if(online&&view!=m_advertisedVendor)
     {
-        const auto* changes=vendor->GetContainerChanges();
-        if (changes&&changes->entries)
+        AssignObjectsRequest presence{};
+        presence.HasVendorView=true;presence.VendorView=view;
+        if(m_transport.Send(presence))m_advertisedVendor=view;
+    }
+    // A native generation callback plus an advancing engine vendor
+    // restock marker for the same faction/reference is stronger than a
+    // menu reopen, elapsed time or a changed inventory alone.
+    if(vendor)
+    {
+        auto* merchant=CurrentVendorMerchant();
+        if(merchant&&merchant->vendorFaction->merchantContainer==vendor)
         {
-            m_vendorReady=true;
-            m_nativeObservations.insert_or_assign(vendorForm,true);
+            const auto* faction=merchant->vendorFaction;
+            const auto it=m_vendorEvidence.find(vendorForm);
+            const bool inspect=!m_vendorReady||it==m_vendorEvidence.end()||
+                it->second.Generated||it->second.Faction!=faction->formID||
+                it->second.LastDayReset!=faction->lastDayReset;
+            const auto* changes=inspect?vendor->GetContainerChanges():nullptr;
+            if(changes&&changes->entries)
+            {
+                const bool reset=online&&it!=m_vendorEvidence.end()&&NativeVendorRestockObserved(
+                    faction->formID,it->second.Faction,it->second.LastDayReset,faction->lastDayReset,
+                    it->second.Generated,m_observedGenerations.contains(vendorForm),
+                    m_nativeResets.contains(vendorForm));
+                if(reset)ObserveNativeReset(vendorForm);
+                // Consume native generation evidence at the next ready
+                // observation. Do not retain it until an unrelated future
+                // marker change, or guess reset from either signal alone.
+                m_vendorEvidence.insert_or_assign(vendorForm,VendorEvidence{faction->formID,faction->lastDayReset,false});
+                if(!m_vendorReady)
+                {
+                    m_vendorReady=true;
+                    m_nativeObservations.insert_or_assign(vendorForm,true);
+                }
+            }
         }
     }
     if (m_nativeObservations.empty()) return;
@@ -843,6 +911,8 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     // change events. No periodic scan and no forced inventory generation.
     auto observed=std::move(m_nativeObservations);
     m_nativeObservations.clear();
+    auto vendorMutations=std::move(m_vendorMutations);
+    m_vendorMutations.clear();
     if (m_world.IsLoadingSave()||(!online&&m_transport.HasWorldSession())) return;
     AssignObjectsRequest request{};
     for (const auto& [form,force]:observed)
@@ -855,20 +925,21 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         if(PendingInventorySave::Has(form)&&(!online||PendingInventorySave::Restored(form)))
             RestorePendingInventory(ref);
         if(!online)continue;
+        const bool observedVendor=(vendor&&vendor==ref)||vendorMutations.contains(form);
         const bool resetting=m_nativeResets.contains(form);
         if (resetting && (m_nativeResets.at(form).Conflicted||m_nativeResets.at(form).Sent)) continue;
         GameId id{};
         if (resetting)
         {
-            if (!ref || !IsReadyContainer(ref,vendor&&vendor==ref) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
+            if (!ref || !IsReadyContainer(ref,observedVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
                 !m_world.GetModSystem().GetServerModId(form,id)) continue;
         }
-        else id=SharedContainerId(ref);
+        else id=SharedContainerId(ref,observedVendor);
         if (!id) continue;
         if (!force && m_observedGenerations.contains(form) && !m_pendingInventories.contains(id) &&
             !m_nativeResets.contains(form)) continue;
         ObjectData data{};
-        if (!MakeObjectData(ref,data)) continue;
+        if (!MakeObjectData(ref,data,observedVendor)) continue;
         // An unresolved saved candidate is not an authoritative generated
         // baseline. This does not block the native menu or the rest of play.
         if(PendingInventorySave::Restored(form))data.HasInventory=false;
@@ -880,7 +951,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     SendAssignment(request);
 }
 
-bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
+bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data,bool observedVendor) noexcept
 {
     if (!ref || !ref->baseForm) return false;
     auto* cell=ref->GetParentCellEx();
@@ -901,7 +972,7 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
     if (ref->baseForm->formType==FormType::Container)
     {
         if (ref->IsTemporary()) return false; // no canonical cross-client identity
-        data.VendorInventory=CurrentVendorContainer()==ref;
+        data.VendorInventory=observedVendor||CurrentVendorContainer()==ref;
         data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory,data.VendorInventory);
         if (const auto seen=m_observedGenerations.find(ref->formID);seen!=m_observedGenerations.end())
             data.InventoryGeneration=seen->second;
@@ -937,6 +1008,7 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(formId));
     if (!ref || !ref->baseForm || ref->baseForm->formType!=FormType::Container || ref->IsTemporary() ||
         NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref)) return;
+    m_vendorEvidence.erase(formId); // a real TESResetEvent supersedes marker evidence
     const auto seen=m_observedGenerations.find(formId);
     GameId id{};
     if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
@@ -1003,8 +1075,10 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     auto* cell=ref->GetParentCellEx();
     if (mods.GetGameId(data.CellId)!=cell->formID) return false;
     Inventory current{};
-    if (!ReadContainerInventory(ref,current,nativeVendor) ||
-        !ApplyNativeSharedInventory(m_world,ref,current,data.CurrentInventory)) return false;
+    if (!ReadContainerInventory(ref,current,nativeVendor)) return false;
+    const bool applied=ApplyNativeSharedInventory(m_world,ref,current,data.CurrentInventory);
+    if(nativeVendor)RefreshVendorItems(ref);
+    if(!applied)return false;
     m_observedGenerations.insert_or_assign(ref->formID,data.InventoryGeneration);
     return true;
 }
@@ -1041,6 +1115,7 @@ bool ObjectService::RestorePendingInventory(TESObjectREFR* ref) noexcept
         ModSystem::ScopedLocalForms local;
         applied=apply();
     }
+    if(nativeVendor)RefreshVendorItems(ref);
     if(!applied)return false;
     PendingInventorySave::Erase(ref->formID);
     SavedInventoryEvidence::Remember(ref->formID);
@@ -1110,7 +1185,7 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
     Inventory current{};
     if (seen==m_observedGenerations.end() || seen->second!=message.ContainerGeneration ||
         PendingInventorySave::Has(form)||m_pendingInventories.contains(id) || !SharedContainerId(ref) ||
-        !ReadContainerInventory(ref,current))
+        !ReadContainerInventory(ref,current,CurrentVendorContainer()==ref))
     {
         RequestSharedSnapshot(id);
         return;
@@ -1119,6 +1194,7 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
     if (ApplySharedContainerDelta(desired,message.Item)!=message.Item.Count ||
         !ApplyNativeSharedInventory(m_world,ref,current,desired))
         RequestSharedSnapshot(id);
+    if(CurrentVendorContainer()==ref)RefreshVendorItems(ref);
 }
 
 void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message) noexcept

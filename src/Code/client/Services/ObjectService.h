@@ -39,7 +39,9 @@ public:
     void ObserveLocalCell(TESObjectCELL*) noexcept;
     void FlushNativeResets() noexcept;
     void ResetWorldTracking() noexcept;
-    GameId SharedContainerId(TESObjectREFR* ref) noexcept;
+    GameId SharedContainerId(TESObjectREFR* ref,bool observedVendor=false) noexcept;
+    static bool IsNativeVendorStock(TESObjectREFR*) noexcept;
+    void ObserveVendorMutation(uint32_t form) noexcept;
     void OnSharedInventoryDelta(const NotifyInventoryChanges&) noexcept;
     bool ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept;
     bool RestorePendingCorpse(Actor*) noexcept;
@@ -58,7 +60,7 @@ private:
     void OnWorkbenchReply(const NotifyActivate&) noexcept;
     void OnCellChange(const CellChangeEvent&) noexcept;
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
-    bool MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept;
+    bool MakeObjectData(TESObjectREFR* ref,ObjectData& data,bool observedVendor=false) noexcept;
     bool ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept;
     bool RestorePendingInventory(TESObjectREFR* ref) noexcept;
     void KeepPendingInventory(uint32_t form,const ObjectData& data) noexcept;
@@ -87,6 +89,10 @@ private:
     uint32_t m_pendingLocalCell{};
     uint32_t m_vendorForm{}; // actual native BarterMenu stock observed this frame
     bool m_vendorReady{}; // one observation once the native stock exists
+    GameId m_advertisedVendor{};
+    struct VendorEvidence {uint32_t Faction{},LastDayReset{};bool Generated{};};
+    std::unordered_map<uint32_t,VendorEvidence> m_vendorEvidence;
+    std::unordered_set<uint32_t> m_vendorMutations;
     uint32_t m_nextWorkbenchNonce{};
     struct NativeReset {uint32_t Generation{};bool Sent{},Conflicted{};};
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;

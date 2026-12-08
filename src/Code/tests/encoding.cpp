@@ -2335,3 +2335,35 @@ TEST_CASE("STM corpse snapshot survives a missing network entity","[encoding.stm
     REQUIRE(received.CorpseReference==sent.CorpseReference);
     REQUIRE(received.CorpseGeneration==2);
 }
+
+
+TEST_CASE("STM native vendor restock requires matching engine generation and marker","[stm.vendor]")
+{
+    REQUIRE(NativeVendorRestockObserved(0x123,0x123,12,14,true,true,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x123,12,14,false,true,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x123,12,12,true,true,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x123,14,12,true,true,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x124,12,14,true,true,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x123,12,14,true,false,false));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0x123,0x123,12,14,true,true,true));
+    REQUIRE_FALSE(NativeVendorRestockObserved(0,0,12,14,true,true,false));
+}
+
+TEST_CASE("STM native vendor view opens and closes without an inventory assignment","[encoding.stm.vendor]")
+{
+    for(const GameId id:{GameId(1,0x1234),GameId{}})
+    {
+        AssignObjectsRequest sent{},received{};
+        sent.HasVendorView=true;sent.VendorView=id;
+        Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+        Buffer::Reader r(&b);received.DeserializeRaw(r);
+        REQUIRE(sent==received);
+        REQUIRE(received.Objects.empty());
+        REQUIRE(received.HasVendorView);
+        REQUIRE(received.VendorView==id);
+    }
+    AssignObjectsRequest ordinary{},received{};
+    Buffer b(1024);Buffer::Writer w(&b);ordinary.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(ordinary==received);REQUIRE_FALSE(received.HasVendorView);
+}

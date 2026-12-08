@@ -12,6 +12,15 @@ inline constexpr bool CanAcceptNativeReset(uint32_t current,uint32_t observed,bo
     return current&&current==observed&&current<std::numeric_limits<uint32_t>::max()&&
         sameStock&&(inStockCell||observedHiddenVendor)&&!otherInCell;
 }
+// The faction's engine reset marker alone, or initialization alone, is
+// insufficient. Admit a candidate only after both native observations
+// describe the same previously known stock/faction in this session.
+inline constexpr bool NativeVendorRestockObserved(uint32_t faction,uint32_t previousFaction,
+    uint32_t previousMarker,uint32_t marker,bool generated,bool knownCycle,bool resetPending) noexcept
+{
+    return faction&&faction==previousFaction&&marker>previousMarker&&
+        generated&&knownCycle&&!resetPending;
+}
 inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t received,
     bool senderFirst,bool knownInventory) noexcept
 {

@@ -2,10 +2,12 @@
 
 #include <ExtraData/ExtraContainerChanges.h>
 #include <Services/SavedInventoryEvidence.h>
+#include <Events/InventoryChangeEvent.h>
 #include <Games/Overrides.h>
 #include <SaveLoad.h>
 #include <TESObjectREFR.h>
 #include <World.h>
+#include <VersionDb.h>
 
 void ExtraContainerChanges::Data::Save(BGSSaveFormBuffer* apBuffer)
 {
@@ -63,11 +65,30 @@ void* TP_MAKE_THISCALL(HookNativeContainerLoad,ExtraContainerChanges::Data,BGSLo
         SavedInventoryEvidence::Remember(apThis->parent->formID);
     return result;
 }
+// CommonLibSSE-NG InventoryChanges::InitLeveledItems (AE 16129).
+// Observe the completed native generation; never invoke it to obtain stock.
+TP_THIS_FUNCTION(TNativeLeveledItems,void,ExtraContainerChanges::Data);
+static TNativeLeveledItems* RealNativeLeveledItems{};
+void TP_MAKE_THISCALL(HookNativeLeveledItems,ExtraContainerChanges::Data)
+{
+    TiltedPhoques::ThisCall(RealNativeLeveledItems,apThis);
+    auto* ref=apThis->parent;
+    if(ref&&apThis->entries&&ref->baseForm&&ref->baseForm->formType==FormType::Container&&
+       !ref->IsTemporary()&&!ref->IsDeleted()&&World::Exists()&&
+       !World::Get().IsLoadingSave()&&World::Get().GetTransport().IsOnline()&&
+       !ScopedSaveLoadOverride::IsOverriden()&&!ScopedInventoryOverride::IsOverriden())
+        World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID,true});
+}
 TiltedPhoques::Initializer s_nativeContainerLoad([]()
 {
     POINTER_SKYRIMSE(TNativeContainerLoad,load,16143);
     RealNativeContainerLoad=load.Get();
     TP_HOOK(&RealNativeContainerLoad,HookNativeContainerLoad);
+    if(VersionDb::Get().GetLoadedVersionString()=="1.6.1170.0")
+    {
+        RealNativeLeveledItems=reinterpret_cast<TNativeLeveledItems*>(VersionDb::Get().FindAddressById(16129));
+        if(RealNativeLeveledItems){TP_HOOK(&RealNativeLeveledItems,HookNativeLeveledItems);}
+    }
 });
 }
 #endif

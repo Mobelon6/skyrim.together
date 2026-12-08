@@ -1134,7 +1134,7 @@ struct ContainerCountObservation
     ContainerCountObservation* Previous{};
     TESObjectREFR* Ref{};
     TESBoundObject* Base{};
-    bool Outer{},Network{},Pending{};
+    bool Outer{},Network{},Pending{},Vendor{};
     std::optional<int64_t> Before;
     Inventory::Entry Item{};
     ContainerCountObservation(TESObjectREFR* ref,TESBoundObject* base,ExtraDataList* extra) noexcept
@@ -1151,6 +1151,7 @@ struct ContainerCountObservation
         Active=this;
         Before=NativeContainerCount(ref,base);
         if(!Network)return; // offline evidence must never use network identifiers
+        Vendor=World::Get().IsGameThread()&&ObjectService::IsNativeVendorStock(ref);
         World::Get().GetModSystem().GetServerModId(base->formID,Item.BaseId);
         if (extra)
         {
@@ -1172,7 +1173,9 @@ struct ContainerCountObservation
         if ((added && delta<=0) || (!added && delta>=0) ||
             delta>requested || delta<-int64_t(requested)) return;
         Item.Count=static_cast<int32_t>(delta);
-        QueueReferenceInventoryChange(InventoryChangeEvent(Ref->formID,std::move(Item)),other);
+        InventoryChangeEvent event(Ref->formID,std::move(Item));
+        event.NativeVendorStock=Vendor;
+        QueueReferenceInventoryChange(std::move(event),other);
     }
 };
 }
