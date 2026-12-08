@@ -78,6 +78,7 @@ private:
     };
     WorkbenchUse m_workbench{};
     uint32_t m_vendorForm{}; // actual native BarterMenu stock observed this frame
+    bool m_vendorReady{}; // one observation once the native stock exists
     uint32_t m_nextWorkbenchNonce{};
     struct NativeReset {uint32_t Generation{};bool Sent{},Conflicted{};};
     std::unordered_map<uint32_t,uint32_t> m_observedGenerations;

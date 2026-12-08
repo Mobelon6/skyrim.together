@@ -4,6 +4,23 @@
 #include <cstdint>
 #include <limits>
 
+// A real native reset of an already known physical stock, never an
+// inferred timer, unknown stock or an ordinary inventory assignment.
+inline constexpr bool CanAcceptNativeReset(uint32_t current,uint32_t observed,bool sameStock,
+    bool inStockCell,bool observedHiddenVendor,bool otherInCell) noexcept
+{
+    return current&&current==observed&&current<std::numeric_limits<uint32_t>::max()&&
+        sameStock&&(inStockCell||observedHiddenVendor)&&!otherInCell;
+}
+inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t received,
+    bool senderFirst,bool knownInventory) noexcept
+{
+    // A newer snapshot from a competing reset is not acknowledgement
+    // of our own candidate. Preserve the disputed native inventory.
+    return knownInventory&&senderFirst&&oldGeneration&&
+        oldGeneration<std::numeric_limits<uint32_t>::max()&&received==oldGeneration+1;
+}
+
 // Only the shared remainder; never a veto or player-inventory correction.
 inline int32_t ApplySharedContainerDelta(Inventory& inventory,const Inventory::Entry& item) noexcept
 {

@@ -2157,3 +2157,20 @@ TEST_CASE("STM explicit item names survive wire and distinguish shared instances
     REQUIRE_FALSE(a.HasUsableNameData());
     REQUIRE_FALSE(TradeWire::Supported(a));
 }
+
+TEST_CASE("STM native merchant stock reset requires the exact known cycle and actual acknowledgement", "[stm.inventory]")
+{
+    REQUIRE(CanAcceptNativeReset(3,3,true,true,false,false));
+    REQUIRE(CanAcceptNativeReset(3,3,true,false,true,false));
+    REQUIRE_FALSE(CanAcceptNativeReset(3,3,true,false,false,false));
+    REQUIRE_FALSE(CanAcceptNativeReset(3,3,false,false,true,false));
+    REQUIRE_FALSE(CanAcceptNativeReset(3,2,true,false,true,false));
+    REQUIRE_FALSE(CanAcceptNativeReset(3,3,true,false,true,true));
+    REQUIRE_FALSE(CanAcceptNativeReset(0,0,true,false,true,false));
+    REQUIRE_FALSE(CanAcceptNativeReset(UINT32_MAX,UINT32_MAX,true,false,true,false));
+    REQUIRE(NativeResetAccepted(3,4,true,true));
+    REQUIRE_FALSE(NativeResetAccepted(3,4,false,true));
+    REQUIRE_FALSE(NativeResetAccepted(3,5,true,true));
+    REQUIRE_FALSE(NativeResetAccepted(3,3,true,true));
+    REQUIRE_FALSE(NativeResetAccepted(3,4,true,false));
+}

@@ -287,6 +287,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_nativeObservations.clear();
     ReleaseWorkbench();
     m_vendorForm=0;
+    m_vendorReady=false;
 }
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -553,7 +554,7 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 {
     if (ref)
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end()) return {};
-    const bool nativeVendor=ref && (ref->formID==m_vendorForm || CurrentVendorContainer()==ref);
+    const bool nativeVendor=ref && CurrentVendorContainer()==ref;
     if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
     GameId id{};
     if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
@@ -702,9 +703,19 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     UpdateWorkbench();
     auto* vendor=m_transport.IsOnline()&&!m_world.IsLoadingSave()?CurrentVendorContainer():nullptr;
     const auto vendorForm=vendor?vendor->formID:0;
-    if (vendorForm && vendorForm!=m_vendorForm)
-        m_nativeObservations.insert_or_assign(vendorForm,true);
+    if (vendorForm!=m_vendorForm) m_vendorReady=false;
     m_vendorForm=vendorForm;
+    // The menu may acquire its real inventory after the target is
+    // selected. Observe readiness once, not a guessed restock interval.
+    if (vendor&&!m_vendorReady)
+    {
+        const auto* changes=vendor->GetContainerChanges();
+        if (changes&&changes->entries)
+        {
+            m_vendorReady=true;
+            m_nativeObservations.insert_or_assign(vendorForm,true);
+        }
+    }
     if (m_nativeObservations.empty()) return;
     // Consume actual observations once, after RunnerService drains native
     // change events. No periodic scan and no forced inventory generation.
@@ -716,11 +727,11 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     {
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
         const bool resetting=m_nativeResets.contains(form);
-        if (resetting && m_nativeResets.at(form).Conflicted) continue;
+        if (resetting && (m_nativeResets.at(form).Conflicted||m_nativeResets.at(form).Sent)) continue;
         GameId id{};
         if (resetting)
         {
-            if (!ref || !IsReadyContainer(ref) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
+            if (!ref || !IsReadyContainer(ref,vendor&&vendor==ref) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
                 !m_world.GetModSystem().GetServerModId(form,id)) continue;
         }
         else id=SharedContainerId(ref);
@@ -757,15 +768,17 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept
     if (ref->baseForm->formType==FormType::Container)
     {
         if (ref->IsTemporary()) return false; // no canonical cross-client identity
-        data.VendorInventory=ref->formID==m_vendorForm && CurrentVendorContainer()==ref;
+        data.VendorInventory=CurrentVendorContainer()==ref;
         data.HasInventory=ReadContainerInventory(ref,data.CurrentInventory,data.VendorInventory);
         if (const auto seen=m_observedGenerations.find(ref->formID);seen!=m_observedGenerations.end())
             data.InventoryGeneration=seen->second;
         else if (data.HasInventory && SavedInventoryEvidence::Known(ref->formID))
             data.InventoryBasis=ObjectData::SavedInventory;
-        if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end() &&
-            !reset->second.Sent && data.HasInventory)
+        if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end())
         {
+            // No ordinary assignment may disguise an unresolved native
+            // cycle or produce a second response while reset is in flight.
+            if (reset->second.Sent||reset->second.Conflicted||!data.HasInventory) return false;
             data.NativeReset=true;
             data.InventoryGeneration=reset->second.Generation;
         }
@@ -795,7 +808,12 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
     GameId id{};
     if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
     if (seen!=m_observedGenerations.end())
+    {
         m_nativeResets.try_emplace(formId,NativeReset{seen->second,false});
+        // If this is the current native merchant stock, let the existing
+        // menu readiness observation submit the real reset result.
+        if (ref==CurrentVendorContainer()) m_vendorReady=false;
+    }
 }
 
 void ObjectService::FlushNativeResets() noexcept
@@ -808,11 +826,11 @@ void ObjectService::FlushNativeResets() noexcept
     AssignObjectsRequest request{};
     for (const auto& [form,reset]:m_nativeResets)
     {
-        if (reset.Sent) continue;
+        if (reset.Sent||reset.Conflicted) continue;
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
         ObjectData data{};
-        if (!ref || ref->GetParentCellEx()!=cell || !ShouldSyncObject(ref,stashes) ||
-            !MakeObjectData(ref,data) || !data.NativeReset) continue;
+        if (!ref || (ref->GetParentCellEx()!=cell&&CurrentVendorContainer()!=ref) ||
+            !ShouldSyncObject(ref,stashes) || !MakeObjectData(ref,data) || !data.NativeReset) continue;
         request.Objects.push_back(std::move(data));
     }
     SendAssignment(request);
@@ -938,8 +956,9 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         if (ref) CreateObjectEntity(form,data.ServerId);
         if (auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Sent)
         {
-            const bool rejected=data.InventoryGeneration<=reset->second.Generation;
-            if (rejected && data.HasInventory)
+            const bool accepted=NativeResetAccepted(reset->second.Generation,
+                data.InventoryGeneration,data.IsSenderFirst,data.HasInventory);
+            if (!accepted)
             {
                 reset->second.Conflicted=true;
                 m_observedGenerations.erase(form);

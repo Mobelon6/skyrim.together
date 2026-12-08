@@ -234,7 +234,8 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             current.CurrentLockData=object.CurrentLockData;
             current.HasLockState=true;
         }
-        current.VendorInventory=current.VendorInventory || object.VendorInventory;
+        const bool knownVendor=current.VendorInventory;
+        current.VendorInventory=knownVendor || object.VendorInventory;
         bool firstInventory=false,changedSaved=false,unresolvedSaved=false;
         if (object.HasInventory && object.Id.ModId!=0xffffffffu)
         {
@@ -246,15 +247,26 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
                     ObjectData::SavedInventory:ObjectData::GeneratedInventory;
                 firstInventory=true;
             }
-            else if (object.NativeReset && object.InventoryGeneration==current.InventoryGeneration &&
-                     object.CellId==acMessage.pPlayer->GetCellComponent().Cell &&
-                     current.InventoryGeneration<std::numeric_limits<uint32_t>::max())
+            else if (object.NativeReset)
             {
+                const auto& location=m_world.get<CellIdComponent>(entity);
+                const auto& senderCell=acMessage.pPlayer->GetCellComponent().Cell;
+                const bool sameStock=location.Cell==object.CellId &&
+                    location.WorldSpaceId==object.WorldSpaceId;
+                const bool hiddenVendor=knownVendor&&object.VendorInventory&&senderCell&&
+                    senderCell!=object.CellId;
+                // VENC is a physical reference in a hidden cell. Only
+                // the actually observed barter stock may use this route.
+                // Keep the normal shared-cell exclusion, and also the
+                // merchant's active player cell for a hidden stock reset.
                 bool otherInCell=false;
                 for (auto* peer:m_world.GetPlayerManager())
-                    if (peer && peer!=acMessage.pPlayer && peer->GetCellComponent().Cell==object.CellId)
+                    if (peer && peer!=acMessage.pPlayer &&
+                        (peer->GetCellComponent().Cell==object.CellId||
+                         (hiddenVendor&&peer->GetCellComponent().Cell==senderCell)))
                     {otherInCell=true;break;}
-                if (!otherInCell)
+                if (CanAcceptNativeReset(current.InventoryGeneration,object.InventoryGeneration,
+                    sameStock,object.CellId==senderCell,hiddenVendor,otherInCell))
                 {
                     ++current.InventoryGeneration;
                     inventory=object.CurrentInventory;
