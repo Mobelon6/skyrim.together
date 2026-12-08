@@ -140,6 +140,13 @@ constexpr bool ReversibleBuild(uint16_t slot) noexcept {return slot==LayoutSlot|
 constexpr bool ValidBuildPiece(uint32_t plot,uint16_t slot,uint16_t index) noexcept
 {return FindPlot(plot)&&((slot<=StewardRoomCount&&index<StewardPartLimit)||
     ((UsesBuildMaster(slot)||slot==RemodelSlot)&&index<1024));}
+// Only currently present positive facts; reversible bench switches and
+// remodel are not ordinary saved construction additions.
+constexpr bool ValidSavedBuildPiece(uint32_t plot,uint16_t slot,uint16_t index) noexcept
+{
+    return ValidBuildPiece(plot,slot,index)&&
+        (slot<=StewardRoomCount||slot==StructureSlot||slot==LayoutSlot);
+}
 constexpr bool StructureStage(uint16_t stage) noexcept
 {return stage==120||stage==130||(stage>=1010&&stage<=1120&&stage%10==0);}
 constexpr bool NativeEstateStage(uint16_t stage) noexcept
@@ -169,6 +176,19 @@ constexpr BuildState ClassifyStructure(bool effects,bool stages,bool canBuild,bo
     // Never re-run a room-completing operation once its stage exists.
     if (finishedRoom) return BuildState::Conflict;
     return canBuild?BuildState::Ready:BuildState::Unknown;
+}
+// A saved structural fact is not proof that the receiver can craft it.
+// A missing token for confirmed geometry is safe; a missing structure
+// requires independently established native prerequisites.
+constexpr BuildState ClassifySavedStructure(BuildState native,bool additiveCabin) noexcept
+{
+    return native==BuildState::Ready&&!additiveCabin?BuildState::Conflict:native;
+}
+// A layout selection from another ESS may fill only a known empty choice.
+// Existing conflicting/partial choices are never replaced during recovery.
+constexpr BuildState ClassifySavedLayout(BuildState native,bool knownEmpty) noexcept
+{
+    return native==BuildState::Ready&&!knownEmpty?BuildState::Conflict:native;
 }
 // Layout selection is reversible. Its native token is separate from the crafted recipe.
 constexpr BuildState ClassifyLayout(bool effects,int64_t tokens) noexcept

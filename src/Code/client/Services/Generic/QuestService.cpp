@@ -467,7 +467,7 @@ struct PendingResident {NativeHomePurchase::ResidentPurchase Purchase;StageClock
 std::map<std::pair<uint32_t,uint16_t>,PendingResident> s_incomingResidents;
 struct PendingStewardAlias {NativeHomePurchase::StewardChange Change;StageClock::time_point Deadline;};
 std::map<uint32_t,PendingStewardAlias> s_observedAliases,s_incomingAliases;
-struct PendingBuildPiece {NativeHomePurchase::BuildPiece Piece;StageClock::time_point Deadline;bool Dispatched{};};
+struct PendingBuildPiece {NativeHomePurchase::BuildPiece Piece;StageClock::time_point Deadline;bool Dispatched{},Recovery{};};
 std::vector<PendingBuildPiece> s_observedBuilds,s_incomingBuilds;
 std::atomic<uint64_t> s_homeGeneration{1};
 std::atomic_bool s_homeEnabled{};
@@ -626,16 +626,16 @@ void PumpHomeState(World& world)
             // Reuse the same validated native result routes as live
             // construction: an existing permanent piece is a fact, not
             // a new craft, a material debit or a time-dependent order.
-            for (const auto& fact:NativeHomePurchase::ReadSavedInterior(id))
+            for (const auto& fact:NativeHomePurchase::ReadSavedBuildFacts(id))
             {
                 RequestQuestUpdate packet{};
                 const auto& piece=fact.Piece;
                 if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||!packet.Id) continue;
                 packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
-                using Kind=NativeHomePurchase::InteriorFactKind;
+                using Kind=NativeHomePurchase::BuildFactKind;
                 switch(fact.Kind)
                 {
-                    case Kind::Built:packet.Status=RequestQuestUpdate::HomeConstructionPiece;break;
+                    case Kind::Built:packet.Status=RequestQuestUpdate::HomeSavedConstructionPiece;break;
                     case Kind::Ordered:packet.Status=RequestQuestUpdate::HomeStewardOrdered;break;
                     case Kind::Furnished:packet.Status=RequestQuestUpdate::HomeStewardPiece;break;
                     case Kind::Completed:packet.Status=RequestQuestUpdate::HomeStewardCompleted;break;
@@ -677,7 +677,7 @@ void PumpCityPurchases(World& world)
         if (CityHouseBinding::UsesBuildMaster(it->Piece.Slot)&&structureInFlight) {++it;continue;}
         if (!workingPlots.insert(it->Piece.Plot).second) {++it;continue;}
         using B=CityHouseBinding::BuildState;
-        const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece);
+        const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece,it->Recovery);
         if (state==B::Complete||state==B::NeedsToken)
         {
             if ((state==B::NeedsToken||it->Dispatched)&&
@@ -692,7 +692,7 @@ void PumpCityPurchases(World& world)
         }
         if (state==B::Ready&&!it->Dispatched)
         {
-            if (!NativeHomePurchase::DispatchBuildPiece(it->Piece))
+            if (!NativeHomePurchase::DispatchBuildPiece(it->Piece,it->Recovery))
             {
                 Utils::ShowHudMessage("Не удалось вызвать штатное строительство.");
                 it=s_incomingBuilds.erase(it);continue;
@@ -1721,23 +1721,37 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         }
         return;
     }
-    if (aUpdate.Status==NotifyQuestUpdate::HomeConstructionPiece)
+    if (aUpdate.Status==NotifyQuestUpdate::HomeConstructionPiece||
+        aUpdate.Status==NotifyQuestUpdate::HomeSavedConstructionPiece)
     {
+        const bool recovery=aUpdate.Status==NotifyQuestUpdate::HomeSavedConstructionPiece;
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&aUpdate.HomePart&&!aUpdate.Repeat&&
-            CityHouseBinding::ValidBuildPiece(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
+            (recovery?CityHouseBinding::ValidSavedBuildPiece(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex):
+                CityHouseBinding::ValidBuildPiece(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex)))
         {
             auto& mods=m_world.GetModSystem();
             const auto plot=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
             if (NativeHomePurchase::IsPlotQuest(plot)&&token)
             {
                 const NativeHomePurchase::BuildPiece piece{plot,token,aUpdate.Stage,aUpdate.HomeIndex};
+                // A genuine new choice supersedes undispatched saved
+                // choices for that plot. Saved notices are positive facts,
+                // never a stream of historical A -> B -> A selections.
+                if (!recovery&&CityHouseBinding::ReversibleBuild(piece.Slot))
+                    std::erase_if(s_incomingBuilds,[&](const auto& p){
+                        return p.Recovery&&!p.Dispatched&&p.Piece.Plot==plot&&p.Piece.Slot==piece.Slot;
+                    });
                 const auto duplicate=std::find_if(s_incomingBuilds.begin(),s_incomingBuilds.end(),[&](const auto& p){
-                    return p.Piece.Plot==plot&&p.Piece.Slot==piece.Slot&&p.Piece.Index==piece.Index;
+                    return p.Piece.Plot==plot&&p.Piece.Slot==piece.Slot&&p.Piece.Index==piece.Index&&
+                        p.Piece.Token==piece.Token;
                 });
-                // A -> B -> A is a legitimate sequence of layout choices.
-                // The native readback makes repeated selections idempotent.
-                if (CityHouseBinding::ReversibleBuild(piece.Slot)||duplicate==s_incomingBuilds.end())
-                    s_incomingBuilds.push_back({piece,StageClock::now()+std::chrono::seconds(30),false});
+                if ((!recovery&&CityHouseBinding::ReversibleBuild(piece.Slot))||duplicate==s_incomingBuilds.end())
+                    s_incomingBuilds.push_back({piece,StageClock::now()+std::chrono::seconds(30),false,recovery});
+                else if (!recovery&&duplicate->Recovery&&!duplicate->Dispatched)
+                {
+                    duplicate->Recovery=false;
+                    duplicate->Deadline=StageClock::now()+std::chrono::seconds(30);
+                }
             }
         }
         return;

@@ -772,6 +772,7 @@ struct BuildPieceBinding
     TESBoundObject* LayoutToken{};
     BGSListForm *LayoutRecipes{},*LayoutTokens{};
     TESBoundObject* OppositeBenchToken{};
+    bool SavedCabinAddition{};
 };
 std::optional<uint32_t> HomeInteger(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
 {
@@ -784,6 +785,16 @@ std::optional<bool> HomeBoolean(BSScript::IVirtualMachine* vm,HomeBoundScript& b
     BSScript::Variable value;
     if (!vm->GetPropertyValue(bound.Value,name,value)||value.type!=BSScript::Variable::kBoolean) return {};
     return value.data.b;
+}
+std::optional<float> ReadHomeRoomFlag(BSScript::IVirtualMachine* vm,HomeBoundScript& estate,
+    const char* property,uint32_t index)
+{
+    auto* list=static_cast<BGSListForm*>(HomePropertyForm(vm,estate,property,0x5B));
+    if (!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+        list->ArrayOfForms.length>1024||index>=list->ArrayOfForms.length) return {};
+    auto* form=list->ArrayOfForms[index];
+    if (!form||static_cast<uint32_t>(form->formType)!=9||form->IsDeleted()||form->IsTemporary()) return {};
+    return static_cast<TESGlobal*>(form)->f;
 }
 bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding& out,bool storage)
 {
@@ -830,7 +841,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         list->ArrayOfForms[e.Index]!=token)) return false;
     TESObjectREFR* marker=nullptr;
     uint32_t finish=0,start=0;
-    bool effects=false,canBuild=false,remodeled=false;
+    bool effects=false,canBuild=false,remodeled=false,savedCabinAddition=false;
     TESBoundObject* layoutToken=nullptr;
     BGSListForm *layoutRecipes=nullptr,*layoutTokens=nullptr;
     TESBoundObject* oppositeBenchToken=nullptr;
@@ -923,7 +934,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
                   (HomeForm(vm,second,32)==token&&!first.GetObject()))) return false;
         }
         finish=*f;start=*s;
-        bool all=true,missingEnable=false;
+        bool all=true,missingEnable=false,hasDisable=false;
         TESObjectREFR *benchEnable=nullptr,*benchDisable=nullptr,*otherEnable=nullptr,*otherDisable=nullptr;
         for (const auto* name:{"EnableList","EnableList2","EnableList3","EnableList4","DisableList","DisableList2"})
         {
@@ -953,6 +964,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
             auto* ref=static_cast<TESObjectREFR*>(HomeForm(vm,value,61));
             if (!ref||ref->IsDeleted()||ref->IsTemporary()) return false;
             const bool disable=name[0]=='D';
+            hasDisable|=disable;
             if (benchChoice)
             {
                 auto*& dest=disable?benchDisable:benchEnable;
@@ -982,6 +994,19 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         if (!marker) return false;
         effects=all;
         canBuild=missingEnable;
+        // The original house script has one initial cabin exterior up
+        // through Room1MaxIndex; RemodelEntryRoom disables that range.
+        // Only a purely additive non-start/non-finish part in a known
+        // already-started, unremodeled cabin can be added from saved
+        // facts without inventing a recipe order or changing a wing.
+        if (!layoutChoice&&!benchChoice&&!hasDisable&&!finish&&!start)
+        {
+            const auto last=HomeInteger(vm,estate,"Room1MaxIndex");
+            const auto changed=HomeBoolean(vm,estate,"bRoom1Remodeled");
+            const auto started=ReadHomeRoomFlag(vm,estate,"RoomStartedFlags",0);
+            savedCabinAddition=last&&e.Index<=*last&&changed&&!*changed&&
+                started&&*started==1.f&&house->IsStageReached(130);
+        }
     }
     else
     {
@@ -995,7 +1020,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         if (!remodeled||*remodeled!=(e.Slot==2)) return false;
     }
     out={vm,hh,mh,house,master,token,marker,nullptr,location,*part,false,
-        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens,oppositeBenchToken};
+        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens,oppositeBenchToken,savedCabinAddition};
     if (!storage) return true;
     if (structure)
     {
@@ -1092,6 +1117,54 @@ CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t to
     if (!b.Structure) return CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),tokens);
     return CityHouseBinding::ClassifyStructure(b.Effects,StructureStages(b),b.CanBuild,
         b.Finish&&b.House->IsStageReached(CityHouseBinding::FinishStage(b.Finish)),tokens);
+}
+// The original layout method disables the entire layout range and removes
+// both native lists from the holder AND player. It may fill an absent
+// choice only when the actual destination has no selected layout, no
+// started wing and no token in either inventory. Do not treat unreadable
+// data as empty or use the method to resolve competing saved choices.
+bool EmptySavedLayout(const NativeHomePurchase::BuildPiece& e,const BuildPieceBinding& b)
+{
+    if (!b.Layout||!b.House||!b.House->IsStageReached(CityHouseBinding::FinishStage(2))||
+        !b.LayoutRecipes||!b.LayoutTokens) return false;
+    HomeBoundScript estate;
+    if (!b.Vm->FindBoundObject(b.HouseHandle,"BYOHHouseScript",estate.Value)||
+        !estate.Value||estate.Value->GetHandle()!=b.HouseHandle) return false;
+    const auto first=HomeInteger(b.Vm,estate,"AdditionLayoutIndexMin");
+    const auto last=HomeInteger(b.Vm,estate,"AdditionLayoutIndexMax");
+    if (!first||!last||*first>*last||*last>=1024||e.Index<*first||e.Index>*last) return false;
+    for (uint32_t i=*first;i<=*last;++i)
+    {
+        const auto* marker=static_cast<TESObjectREFR*>(HomeArrayEntry(b.Vm,estate,"EnableList",i,61));
+        if (!marker||marker->IsDeleted()||marker->IsTemporary()||!marker->IsDisabled()) return false;
+    }
+    // The original IsHouseComplete uses addition room IDs 3..11;
+    // 12 is basement, not a wing.
+    for (uint32_t room=3;room<12;++room)
+    {
+        const auto started=ReadHomeRoomFlag(b.Vm,estate,"RoomStartedFlags",room);
+        const auto done=ReadHomeRoomFlag(b.Vm,estate,"RoomDoneFlags",room);
+        if (!started||!done||*started!=0.f||*done!=0.f) return false;
+    }
+    for (auto* list:{b.LayoutRecipes,b.LayoutTokens})
+        for (uint32_t i=0;i<list->ArrayOfForms.length;++i)
+        {
+            auto* token=Cast<TESBoundObject>(list->ArrayOfForms[i]);
+            const auto held=BuildCount(b.Holding,token);
+            const auto carried=BuildCount(PlayerCharacter::Get(),token);
+            if (!held||!carried||*held||*carried) return false;
+        }
+    return true;
+}
+CityHouseBinding::BuildState BuildReadbackFor(const NativeHomePurchase::BuildPiece& e,
+    const BuildPieceBinding& b,int64_t tokens,bool recovery)
+{
+    using namespace CityHouseBinding;
+    const auto native=BuildReadback(b,tokens);
+    if (!recovery||native!=BuildState::Ready) return native;
+    if (e.Slot==StructureSlot) return ClassifySavedStructure(native,b.SavedCabinAddition);
+    if (e.Slot==LayoutSlot) return ClassifySavedLayout(native,EmptySavedLayout(e,b));
+    return e.Slot<=StewardRoomCount?native:BuildState::Conflict;
 }
 // Capture after the native master has performed all lower effects,
 // native room stages, style, adoption scheduling and achievements, just
@@ -1770,23 +1843,23 @@ bool NativeHomePurchase::ConfirmBuiltPiece(const BuildPiece& e) noexcept
     return false;
 #endif
 }
-CityHouseBinding::BuildState NativeHomePurchase::ReadBuildPiece(const BuildPiece& e) noexcept
+CityHouseBinding::BuildState NativeHomePurchase::ReadBuildPiece(const BuildPiece& e,bool recovery) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     BuildPieceBinding b;
     if (ResolveBuildPiece(e,b,true))
         if (const auto tokens=BuildTokens(b))
-            return BuildReadback(b,*tokens);
+            return BuildReadbackFor(e,b,*tokens,recovery);
 #endif
     return CityHouseBinding::BuildState::Unknown;
 }
-bool NativeHomePurchase::DispatchBuildPiece(const BuildPiece& e) noexcept
+bool NativeHomePurchase::DispatchBuildPiece(const BuildPiece& e,bool recovery) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     BuildPieceBinding b;
     if (!ResolveBuildPiece(e,b,true)) return false;
     const auto tokens=BuildTokens(b);
-    if (!tokens||BuildReadback(b,*tokens)!=CityHouseBinding::BuildState::Ready) return false;
+    if (!tokens||BuildReadbackFor(e,b,*tokens,recovery)!=CityHouseBinding::BuildState::Ready) return false;
     if (b.Remodel)
     {
         auto* memory=Memory::Allocate(sizeof(BuildPieceArguments));
@@ -1906,9 +1979,9 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
     return false;
 #endif
 }
-std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInterior(uint32_t plot) noexcept
+std::vector<NativeHomePurchase::BuildFact> NativeHomePurchase::ReadSavedBuildFacts(uint32_t plot) noexcept
 {
-    std::vector<InteriorFact> result;
+    std::vector<BuildFact> result;
 #ifdef TP_SKYRIM_1_6_1170
     using namespace CityHouseBinding;
     if (!RuntimePlot(plot)||ReadPlot(plot)!=State::Owned) return result;
@@ -1930,6 +2003,46 @@ std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInter
     for (uint32_t i=0;i<Plots.size();++i)
         if (HomeArrayEntry(vm,building,"HouseQuests",i,kQuestType)==house) ++matches;
     if (matches!=1) return result;
+    // The original outside parts are independent EnableNoWait effects.
+    // Permanent structures and selected layout tokens share the master
+    // list; report only the actual current marker effects plus a saved
+    // token. Do not report superseded structural geometry.
+    auto* holder=static_cast<TESObjectREFR*>(HomePropertyForm(vm,estate,"HouseHoldingChest",61));
+    const auto layoutFirst=HomeInteger(vm,estate,"AdditionLayoutIndexMin");
+    const auto layoutLast=HomeInteger(vm,estate,"AdditionLayoutIndexMax");
+    auto readList=[&](uint16_t slot,const char* property)
+    {
+        auto* list=static_cast<BGSListForm*>(HomePropertyForm(vm,building,property,0x5B));
+        const uint32_t limit=slot?1024:StewardPartLimit;
+        if (!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+            !list->ArrayOfForms.length||list->ArrayOfForms.length>limit) return;
+        for (uint16_t index=0;index<list->ArrayOfForms.length;++index)
+        {
+            auto* token=Cast<TESBoundObject>(list->ArrayOfForms[index]);
+            if (!token||static_cast<uint32_t>(token->formType)!=32) continue;
+            uint16_t kind=slot;
+            if (slot==StructureSlot&&layoutFirst&&layoutLast&&
+                *layoutFirst<=index&&index<=*layoutLast) kind=LayoutSlot;
+            if (kind!=LayoutSlot)
+            {
+                // Cheap positive candidate filter. The exact trigger and
+                // holder are still validated by ResolveBuildPiece below;
+                // another plot's carried token cannot become this fact.
+                const auto held=BuildCount(holder,token);
+                const auto carried=BuildCount(PlayerCharacter::Get(),token);
+                if ((!held||!*held)&&(!carried||!*carried)) continue;
+            }
+            const BuildPiece piece{plot,token->formID,kind,index};
+            BuildPieceBinding b;
+            if (!ResolveBuildPiece(piece,b,true)) continue;
+            const auto count=BuildTokens(b);
+            if (!count||*count!=1||BuildReadback(b,*count)!=BuildState::Complete) continue;
+            if (b.Structure&&(!b.Effects||!StructureStages(b))) continue;
+            result.push_back({BuildFactKind::Built,piece});
+        }
+    };
+    readList(0,"ExteriorMasterList");
+    readList(StructureSlot,"BuildingMasterList");
     for (uint16_t room=1;room<=StewardRoomCount;++room)
     {
         // The native room must exist and be the current A/B variant.
@@ -1937,7 +2050,7 @@ std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInter
         const auto* flag=StewardFlag(plot,room);
         if (!flag||(flag->f!=1.f&&flag->f!=2.f&&flag->f!=3.f)) continue;
         const bool ordered=flag->f==2.f||flag->f==3.f;
-        if (ordered) result.push_back({InteriorFactKind::Ordered,{plot,0,room,0}});
+        if (ordered) result.push_back({BuildFactKind::Ordered,{plot,0,room,0}});
         auto* list=static_cast<BGSListForm*>(HomeArrayEntry(vm,building,"RoomMasterLists",room-1,0x5B));
         if (!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
             !list->ArrayOfForms.length||list->ArrayOfForms.length>StewardPartLimit) continue;
@@ -1954,7 +2067,7 @@ std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInter
                     if (const auto count=StewardTokenCount(b);
                         count&&ConfirmedSavedFurniture(b.Marker->IsDisabled(),*count))
                     {
-                        result.push_back({InteriorFactKind::Furnished,piece});
+                        result.push_back({BuildFactKind::Furnished,piece});
                         continue; // one native route per exact item
                     }
             }
@@ -1963,12 +2076,12 @@ std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInter
                 if (const auto count=BuildTokens(b);
                     count&&ConfirmedSavedFurniture(b.Marker->IsDisabled(),*count)&&
                     BuildReadback(b,*count)==BuildState::Complete)
-                    result.push_back({InteriorFactKind::Built,piece});
+                    result.push_back({BuildFactKind::Built,piece});
         }
         // Completion is independent of the number of reports. The
         // receiver still verifies its entire actual native enable array.
         if (ReadStewardCompletion(plot,room)==PieceState::Complete)
-            result.push_back({InteriorFactKind::Completed,{plot,0,room,0}});
+            result.push_back({BuildFactKind::Completed,{plot,0,room,0}});
     }
 #endif
     return result;

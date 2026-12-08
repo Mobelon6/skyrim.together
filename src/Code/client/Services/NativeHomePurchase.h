@@ -79,13 +79,13 @@ void ObservedStewardChange(const StewardChange&) noexcept;
 // grant or a list of world objects to be copied indiscriminately.
 struct BuildPiece {uint32_t Plot{},Token{};uint16_t Slot{},Index{};};
 bool ConfirmBuiltPiece(const BuildPiece&) noexcept;
-CityHouseBinding::BuildState ReadBuildPiece(const BuildPiece&) noexcept;
-bool DispatchBuildPiece(const BuildPiece&) noexcept;
+CityHouseBinding::BuildState ReadBuildPiece(const BuildPiece&,bool recovery=false) noexcept;
+bool DispatchBuildPiece(const BuildPiece&,bool recovery=false) noexcept;
 bool FinishBuildPiece(const BuildPiece&,bool completion) noexcept;
 void ObservedBuildPiece(const BuildPiece&) noexcept;
-// One read of present, permanent native interior results on pair/world
+// One read of present, confirmed native estate results on pair/world
 // recovery. No history, recipe catalog or saved network state.
-enum class InteriorFactKind:uint8_t {Built,Ordered,Furnished,Completed};
-struct InteriorFact {InteriorFactKind Kind;BuildPiece Piece;};
-std::vector<InteriorFact> ReadSavedInterior(uint32_t plot) noexcept;
+enum class BuildFactKind:uint8_t {Built,Ordered,Furnished,Completed};
+struct BuildFact {BuildFactKind Kind;BuildPiece Piece;};
+std::vector<BuildFact> ReadSavedBuildFacts(uint32_t plot) noexcept;
 }

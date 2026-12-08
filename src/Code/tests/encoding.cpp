@@ -1993,3 +1993,32 @@ TEST_CASE("STM saved interior evidence requires an actual marker and exactly one
     REQUIRE_FALSE(ValidStewardPart(Plots[0].Quest,StewardRoomCount+1,0));
     REQUIRE_FALSE(ValidStewardPart(Plots[0].Quest,1,StewardPartLimit));
 }
+
+TEST_CASE("STM saved construction cannot replace an existing layout or invent structural prerequisites","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    const auto plot=Plots[0].Quest;
+    REQUIRE(ValidSavedBuildPiece(plot,0,1));
+    REQUIRE(ValidSavedBuildPiece(plot,StructureSlot,1));
+    REQUIRE(ValidSavedBuildPiece(plot,LayoutSlot,1));
+    REQUIRE_FALSE(ValidSavedBuildPiece(plot,RemodelSlot,1));
+    REQUIRE_FALSE(ValidSavedBuildPiece(plot,BenchSlot,1));
+    REQUIRE(ClassifySavedStructure(BuildState::Ready,false)==BuildState::Conflict);
+    REQUIRE(ClassifySavedStructure(BuildState::Ready,true)==BuildState::Ready);
+    REQUIRE(ClassifySavedStructure(BuildState::NeedsToken,false)==BuildState::NeedsToken);
+    REQUIRE(ClassifySavedStructure(BuildState::Complete,false)==BuildState::Complete);
+    REQUIRE(ClassifySavedLayout(BuildState::Ready,false)==BuildState::Conflict);
+    REQUIRE(ClassifySavedLayout(BuildState::Ready,true)==BuildState::Ready);
+    REQUIRE(ClassifySavedLayout(BuildState::Complete,false)==BuildState::Complete);
+    REQUIRE(ClassifySavedLayout(BuildState::Unknown,true)==BuildState::Unknown);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,plot);request.Status=RequestQuestUpdate::HomeSavedConstructionPiece;
+    request.Stage=LayoutSlot;request.HomeIndex=17;request.HomePart=GameId(3,0x2345);
+    Buffer rb(256);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+    NotifyQuestUpdate notice{},read{};
+    notice.Id=request.Id;notice.Status=NotifyQuestUpdate::HomeSavedConstructionPiece;
+    notice.Stage=request.Stage;notice.HomeIndex=request.HomeIndex;notice.HomePart=request.HomePart;
+    Buffer nb(256);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
+}

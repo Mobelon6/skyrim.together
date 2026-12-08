@@ -42,13 +42,17 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
     }
-    if (!message.Id || message.Status>RequestQuestUpdate::HomeConstructionPiece) return;
-    if (message.Status==RequestQuestUpdate::HomeConstructionPiece)
+    if (!message.Id || message.Status>RequestQuestUpdate::HomeSavedConstructionPiece) return;
+    if (message.Status==RequestQuestUpdate::HomeConstructionPiece||
+        message.Status==RequestQuestUpdate::HomeSavedConstructionPiece)
     {
+        const bool recovery=message.Status==RequestQuestUpdate::HomeSavedConstructionPiece;
         if (pParty->Members.size()!=2||message.Repeat||!message.HomePart||
-            !CityHouseBinding::ValidBuildPiece(message.Id.BaseId,message.Stage,message.HomeIndex)) return;
+            !(recovery?CityHouseBinding::ValidSavedBuildPiece(message.Id.BaseId,message.Stage,message.HomeIndex):
+                CityHouseBinding::ValidBuildPiece(message.Id.BaseId,message.Stage,message.HomeIndex))) return;
         NotifyQuestUpdate notice{};
-        notice.Id=message.Id;notice.Status=NotifyQuestUpdate::HomeConstructionPiece;
+        notice.Id=message.Id;notice.Status=recovery?NotifyQuestUpdate::HomeSavedConstructionPiece:
+            NotifyQuestUpdate::HomeConstructionPiece;
         notice.HomePart=message.HomePart;notice.Stage=message.Stage;notice.HomeIndex=message.HomeIndex;
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
