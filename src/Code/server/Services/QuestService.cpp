@@ -7,6 +7,7 @@
 #include <Messages/RequestQuestUpdate.h>
 #include <Messages/NotifyQuestUpdate.h>
 #include <CityHouseBinding.h>
+#include <QuestRecovery.h>
 #include <LumberSync.h>
 
 #include <Setting.h>
@@ -39,6 +40,25 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         NotifyQuestUpdate notice{};
         notice.Status=request?NotifyQuestUpdate::HomeStateRequest:NotifyQuestUpdate::HomeStateReport;
         notice.Id=message.Id;notice.Stage=message.Stage;
+        GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
+        return;
+    }
+    if (message.Status==RequestQuestUpdate::QuestStateReport)
+    {
+        // Old solo progress is not a shared result. Use only a stage
+        // actually observed in this live two-person party; no new
+        // server quest history, reward ticket or quest-start notice.
+        if (pParty->Members.size()!=2||!message.Id||!message.JournalQuest||
+            !QuestRecovery::ValidReport(message.Stage,message.Targets.c_str(),
+                message.Repeat,message.LocalStage,message.RewardCandidate)) return;
+        const auto observed=pParty->QuestStages.find(message.Id);
+        if (observed==pParty->QuestStages.end()||
+            observed.value().find(message.Stage)==observed.value().end()) return;
+        NotifyQuestUpdate notice{};
+        notice.Id=message.Id;notice.Stage=message.Stage;
+        notice.Status=NotifyQuestUpdate::QuestStateReport;
+        notice.ClientQuestType=message.ClientQuestType;
+        notice.JournalQuest=true;notice.Targets=message.Targets;
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;
     }
@@ -351,18 +371,18 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     const auto& partyComponent = acMessage.pPlayer->GetParty();
 
-    // Party members' scripts often reach the same stage on their own, only relay it once
-    if (message.Status == RequestQuestUpdate::StageUpdate)
-    {
-        if (!pParty->QuestStages[message.Id].insert(message.Stage).second)
-        {
-            spdlog::debug("Dropped duplicate quest stage from player {}, quest: {:X}, stage: {}", pPlayer->GetId(), message.Id.LogFormat(), message.Stage);
-            return;
-        }
-    }
-    // RunOnce stages do not become new rewards on a duplicate start or stop.
-    if (message.Status==RequestQuestUpdate::StageUpdate&&!message.LocalStage&&message.RewardCandidate&&
-        message.Stage&&pParty->Members.size()==2&&rewards.size()<32)
+    // A real native event may arrive again after a player loads an
+    // earlier ESS. Let the receiver's native IsStageReached decide
+    // whether it is still needed. The existing observed-stage set is
+    // now also the evidence for recovery, so never record solo or local-
+    // only results as shared. Duplicate events do not start a reward round.
+    bool first=false;
+    if (message.Status==RequestQuestUpdate::StageUpdate&&!message.LocalStage&&
+        pParty->Members.size()==2)
+        first=pParty->QuestStages[message.Id].insert(message.Stage).second;
+    if (message.Status==RequestQuestUpdate::StageUpdate&&
+        QuestRecovery::StartRewardRound(first,message.LocalStage,message.RewardCandidate,message.Stage)&&
+        pParty->Members.size()==2&&rewards.size()<32)
     {
         auto* peer=pParty->Members[0]==pPlayer?pParty->Members[1]:pParty->Members[0];
         auto token=++pParty->NextRewardToken;

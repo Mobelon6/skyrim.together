@@ -24,6 +24,7 @@
 #include <Services/QuestRewardClient.h>
 #include <Services/NativeHomePurchase.h>
 #include <CityHouseBinding.h>
+#include <QuestRecovery.h>
 #include <StoryTravel.h>
 #include <LumberSync.h>
 #include <Components/BGSKeywordForm.h>
@@ -131,6 +132,89 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
 static bool IsRepeatQuest(const TESQuest* quest)
 {
     return !(quest->flags & TESQuest::RunOnce);
+}
+
+// No speculative quest history and no numerical stage comparison. Use
+// the actual native reached-stage set plus the existing resolved alias
+// identity, with the single candidate omitted. A missing stage entry,
+// unknown alias tuple or fragment-bearing stage cannot authorize recovery.
+static bool ActiveRecoveryQuest(TESQuest* quest)
+{
+    return quest&&!quest->IsStopped()&&!IsRepeatQuest(quest)&&
+        !(quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))&&
+        !QuestService::IsNonSyncableQuest(quest)&&InPlayerJournal(quest->formID)&&
+        !NativeHomePurchase::IsPlotQuest(quest->formID);
+}
+static String CaptureRecoveryPrefix(World& world,TESQuest* quest,uint16_t stage)
+{
+    if (!stage||!ActiveRecoveryQuest(quest)||StoryTravel::EarlyFallback(quest->formID,stage)) return {};
+    const auto targets=CaptureRepeatTargets(world,quest);
+    if (targets.empty()) return {}; // no trustworthy matching target identity
+    std::set<uint16_t> reached;
+    unsigned visited=0;
+    bool found=false;
+    for (auto* entry:quest->stages)
+    {
+        if (++visited>1024||!entry) return {};
+        if (entry->stageIndex==stage)
+        {
+            if (found||quest->GetStageItemCount(stage)!=0) return {};
+            found=true;
+        }
+        else if (quest->IsStageReached(entry->stageIndex))
+            reached.insert(entry->stageIndex);
+    }
+    if (!found||reached.empty()) return {};
+    // The local current stage must be one of the known predecessor states
+    // (or the current reported result on the source).
+    if (quest->currentStage!=stage&&!reached.count(quest->currentStage)) return {};
+    std::string prefix;
+    for (auto value:reached)
+    {
+        prefix+=std::to_string(value)+";";
+        if (prefix.size()>QuestRecovery::MaxPrefix) return {};
+    }
+    prefix+="|";
+    prefix+=targets.c_str();
+    if (prefix.size()>QuestRecovery::MaxPrefix) return {};
+    return prefix.c_str();
+}
+
+static void ReportNativeQuestState(World& world)
+{
+    auto* player=PlayerCharacter::Get();
+    if (!player) return;
+    std::set<uint32_t> visited;
+    for (const auto& entry:player->objectives)
+    {
+        auto* quest=entry.instance?entry.instance->quest:nullptr;
+        if (!quest||quest->IsStopped()||(quest->flags&(TESQuest::Completed|TESQuest::Failed))||
+            QuestService::IsNonSyncableQuest(quest)||!visited.insert(quest->formID).second) continue;
+        RequestQuestUpdate packet{};
+        if (!world.GetModSystem().GetServerModId(quest->formID,packet.Id)||!packet.Id) continue;
+        packet.Stage=quest->currentStage;
+        packet.ClientQuestType=static_cast<uint8_t>(quest->type);
+        packet.JournalQuest=true;
+        if (IsRepeatQuest(quest))
+        {
+            // Re-register the actual loaded run, not a remote start or
+            // stage replay. The existing server checks matching targets
+            // and the receiver checks its own actual instance and aliases.
+            packet.Targets=CaptureRepeatTargets(world,quest);
+            if (packet.Targets.empty()) continue;
+            packet.Status=RequestQuestUpdate::Started;
+            packet.Repeat=true;
+            packet.Instance=quest->currentInstanceID;
+        }
+        else
+        {
+            if (!quest->IsStageReached(packet.Stage)) continue;
+            packet.Targets=CaptureRecoveryPrefix(world,quest,packet.Stage);
+            if (!QuestRecovery::ValidReport(packet.Stage,packet.Targets.c_str(),false,false,false)) continue;
+            packet.Status=RequestQuestUpdate::QuestStateReport;
+        }
+        world.GetTransport().Send(packet);
+    }
 }
 
 namespace
@@ -605,6 +689,7 @@ void PumpHomeState(World& world)
     s_homeStatePending=false;
     if (reportHome)
     {
+        ReportNativeQuestState(world);
         const auto report=[&](uint32_t form,uint16_t kind)
         {
             if (!form||NativeHomePurchase::Read(form)!=NativeHomePurchase::State::Owned) return;
@@ -1913,6 +1998,33 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
                 if (!inserted&&!it->second.Dispatched) it->second.Recovery=false;
             }
         }
+        return;
+    }
+    // Recovery reports have their own guarded path: never pass through
+    // reward handling, EnsureQuestStarted or the ordinary Started route.
+    if (aUpdate.Status==NotifyQuestUpdate::QuestStateReport)
+    {
+        const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
+        const auto oldTicket=s_stageWorldTicket;
+        if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
+        if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
+            m_heldStages.clear();
+        if (!aUpdate.Id||!aUpdate.JournalQuest||
+            !QuestRecovery::ValidReport(aUpdate.Stage,aUpdate.Targets.c_str(),
+                aUpdate.Repeat,aUpdate.LocalStage,aUpdate.RewardCandidate)) return;
+        const auto form=m_world.GetModSystem().GetGameId(aUpdate.Id);
+        auto* quest=Cast<TESQuest>(TESForm::GetById(form));
+        if (!ActiveRecoveryQuest(quest)||static_cast<uint8_t>(quest->type)!=aUpdate.ClientQuestType||
+            quest->IsStageReached(aUpdate.Stage)) return;
+        const auto prefix=CaptureRecoveryPrefix(m_world,quest,aUpdate.Stage);
+        bool waiting=GetHeldStages(form,quest)!=nullptr||StoryTravel::EarlyFallback(form,aUpdate.Stage);
+        for (auto* scene:quest->scenes)
+            if (scene&&scene->isPlaying) {waiting=true;break;}
+        if (!QuestRecovery::CanRestore(true,false,quest->GetStageItemCount(aUpdate.Stage)!=0,
+            !prefix.empty()&&prefix==aUpdate.Targets,waiting)) return;
+        ScopedQuestOverride _;
+        if (!quest->ScriptSetStage(aUpdate.Stage))
+            spdlog::warn("STM quest {:X}: native recovery stage {} was not accepted",form,aUpdate.Stage);
         return;
     }
     if (ReceiveReward(m_world,aUpdate)) return;

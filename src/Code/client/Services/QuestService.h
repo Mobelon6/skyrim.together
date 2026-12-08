@@ -22,8 +22,9 @@ struct TESQuest;
  * update may prompt the overlay to suggest one). Failed starts, quests without stages and those in
  * kNonSyncableQuestIds are never sent, and the server drops None/Miscellaneous ones unless bEnableMiscQuestSync is set.
  *
- * Relaying: the server sends updates to the rest of the party as NotifyQuestUpdate. Members' scripts often reach the
- * same stage on their own, so it relays each once, from whoever reaches it first, until the quest next starts or stops.
+ * Relaying: actual native events are delivered to the rest of the party. An already observed one-shot stage does
+ * not restart its reward round; the receiver skips reached stages. After a reload, a current native report is
+ * accepted only for a stage observed in the live pair and a matching incomplete run without stage items.
  *
  * Applying: stages go through ScriptSetStage so their fragments run (and a stopped quest restarts), skipping those
  * already reached. Stops skip scripts. ScopedQuestOverride keeps the events this fires from being sent back.

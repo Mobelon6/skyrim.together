@@ -40,7 +40,8 @@ struct NotifyQuestUpdate final : ServerMessage
         HomeConstructionPiece,
         HomeStateRequest,
         HomeStateReport,
-        HomeSavedConstructionPiece
+        HomeSavedConstructionPiece,
+        QuestStateReport
     };
 
     GameId Id;
@@ -50,7 +51,7 @@ struct NotifyQuestUpdate final : ServerMessage
     bool JournalQuest{};
     bool Repeat{};
     uint32_t Instance{};
-    TiltedPhoques::String Targets{};
+    TiltedPhoques::String Targets{}; // repeat target tuple or exact QuestStateReport prefix
     bool RewardCandidate{};
     bool LocalStage{}; // actual geometry or unconfirmed native fragments; do not execute remotely
     uint32_t RewardToken{};

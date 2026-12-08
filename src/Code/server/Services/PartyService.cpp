@@ -161,6 +161,7 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
             {
                 if (otherPlayer->GetId() != player->GetId())
                 {
+                    party.QuestStages.clear();
                     party.Members.push_back(otherPlayer);
                     otherPlayer->GetParty().JoinedPartyId = partyId;
 
@@ -262,6 +263,7 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
                 auto& playerPartyComponent = player->GetParty();
                 Party& party = m_parties[*playerPartyComponent.JoinedPartyId];
 
+                party.QuestStages.clear();
                 party.Members.push_back(acEvent.pPlayer);
                 acEvent.pPlayer->GetParty().JoinedPartyId = *playerPartyComponent.JoinedPartyId;
 
@@ -365,6 +367,7 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
             return;
         }
 
+        party.QuestStages.clear();
         party.Members.push_back(pSelf);
         selfPartyComponent.JoinedPartyId = partyId;
 

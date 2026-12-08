@@ -2044,3 +2044,35 @@ TEST_CASE("STM saved permanent purchases exclude reversible resident states","[e
     Buffer buf(256);Buffer::Writer w(&buf);req.SerializeRaw(w);Buffer::Reader rd(&buf);copy.DeserializeRaw(rd);
     REQUIRE(req==copy);
 }
+
+#include <QuestRecovery.h>
+TEST_CASE("STM quest recovery is a distinct present native fact, not a start or reward", "[stm.quests]")
+{
+    using namespace QuestRecovery;
+    REQUIRE(ValidReport(40,"10;20;|1:r:123;",false,false,false));
+    REQUIRE_FALSE(ValidReport(0,"10;|1:r:123;",false,false,false));
+    REQUIRE_FALSE(ValidReport(40,"",false,false,false));
+    REQUIRE_FALSE(ValidReport(40,"10;|1:r:123;",true,false,false));
+    REQUIRE_FALSE(ValidReport(40,"10;|1:r:123;",false,true,false));
+    REQUIRE_FALSE(ValidReport(40,"10;|1:r:123;",false,false,true));
+    REQUIRE(CanRestore(true,false,false,true,false));
+    REQUIRE_FALSE(CanRestore(false,false,false,true,false));
+    REQUIRE_FALSE(CanRestore(true,true,false,true,false));
+    REQUIRE_FALSE(CanRestore(true,false,true,true,false));
+    REQUIRE_FALSE(CanRestore(true,false,false,false,false));
+    REQUIRE_FALSE(CanRestore(true,false,false,true,true));
+    REQUIRE(StartRewardRound(true,false,true,40));
+    REQUIRE_FALSE(StartRewardRound(false,false,true,40));
+    REQUIRE_FALSE(StartRewardRound(true,true,true,40));
+    REQUIRE_FALSE(StartRewardRound(true,false,false,40));
+    RequestQuestUpdate req{},copy{};
+    req.Id=GameId(1,0x1234);req.Stage=40;req.ClientQuestType=8;req.JournalQuest=true;
+    req.Status=RequestQuestUpdate::QuestStateReport;req.Targets="10;20;|1:r:123;";
+    Buffer buf(4096);Buffer::Writer w(&buf);req.SerializeRaw(w);Buffer::Reader rd(&buf);copy.DeserializeRaw(rd);
+    REQUIRE(copy==req);
+    NotifyQuestUpdate msg{},read{};
+    msg.Id=req.Id;msg.Stage=req.Stage;msg.ClientQuestType=req.ClientQuestType;msg.JournalQuest=true;
+    msg.Status=NotifyQuestUpdate::QuestStateReport;msg.Targets=req.Targets;
+    Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);read.DeserializeRaw(rd2);
+    REQUIRE(read==msg);
+}
