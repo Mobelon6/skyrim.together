@@ -22,6 +22,7 @@ struct RemoteComponent
     std::optional<float> LastHealth{};
     // A failed native rebuild must not start again on every grant/snapshot.
     uint32_t FailedLeveledPick{};
+    uint32_t GuardClaimEpoch{}; // at most one actual guard-interaction claim per owner epoch
     uint64_t LastCombatTick{}, LastCombatArrival{};
     uint8_t CombatMode{};
     bool BleedingOut{}, AppliedBleedout{}, HasLifeSample{};

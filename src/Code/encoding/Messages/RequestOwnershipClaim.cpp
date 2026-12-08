@@ -6,6 +6,7 @@ void RequestOwnershipClaim::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
     Serialization::WriteVarInt(aWriter, ExpectedOwnershipEpoch);
     Serialization::WriteBool(aWriter,NativeBrawl);
     Serialization::WriteBool(aWriter,NativeFollower);
+    Serialization::WriteBool(aWriter,NativeGuard);
 }
 
 void RequestOwnershipClaim::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -16,4 +17,5 @@ void RequestOwnershipClaim::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     ExpectedOwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     NativeBrawl=Serialization::ReadBool(aReader);
     NativeFollower=Serialization::ReadBool(aReader);
+    NativeGuard=Serialization::ReadBool(aReader);
 }

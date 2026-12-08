@@ -32,6 +32,7 @@ struct Movement
     bool BleedingOut{};
     bool NativeBrawl{};
     bool NativeFollower{};
+    bool NativeGuard{}; // current native guard interaction, not a copied bounty
     bool HasLookAt{};
     Vector3_NetQuantize LookOffset{}; // From the head to the look-at target
 };

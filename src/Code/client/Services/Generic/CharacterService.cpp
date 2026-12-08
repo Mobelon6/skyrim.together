@@ -14,6 +14,8 @@
 #include <Games/Misc/SubtitleManager.h>
 
 #include <Forms/TESNPC.h>
+#include <Forms/TESFaction.h>
+#include <GuardReaction.h>
 #include <Interface/UI.h>
 #include <Forms/TESQuest.h>
 
@@ -85,6 +87,54 @@
 namespace
 {
 std::atomic_uint32_t s_nativeBrawlOpponent{};
+
+// Observe the installed game's actual local guard interaction. Never
+// replay StealAlarm, ModCrimeGold, arrest dialogue or a witness record.
+// Native guard AI continues on the client where this interaction exists.
+bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* player=PlayerCharacter::Get();
+    if (!player||!actor||actor==player||actor->IsTemporary()||actor->IsDead()||
+        actor->IsDeleted()||actor->IsDisabled()||actor->IsStillLoading()||
+        !actor->currentProcess||!actor->GetNiNode()||!actor->GetExtension()||
+        actor->GetExtension()->IsPlayer()||actor->IsMount()||actor->IsPlayerSummon()||
+        player->IsDead()||player->actorState.IsBleedingOut()||!player->currentProcess||
+        !player->GetNiNode()||world.IsLoadingSave()) return false;
+    auto* cell=actor->GetParentCellEx();
+    if (!cell||!cell->IsAttached()||cell!=player->GetParentCellEx()) return false;
+    const auto& party=world.GetPartyService();
+    if (!party.IsInParty()||party.GetPartyMembers().size()!=2) return false;
+    const bool target=actor->IsInCombat()&&actor->GetCombatTarget()==player;
+    bool arrest=false;
+    const auto* menu=MenuTopicManager::Get();
+    if (!target&&menu&&menu->menuOpen&&menu->IsCurrentSpeaker(actor->GetHandle()))
+    {
+        auto* ui=UI::Get();
+        auto* game=GameVM::Get();
+        if (ui&&ui->GetMenuOpen(BSFixedString("Dialogue Menu"))&&game&&game->virtualMachine)
+        {
+            const auto* method=world.ctx().at<PapyrusService>().Get("Actor","IsArrested");
+            arrest=method&&PapyrusFunction<bool,Actor>{method}(player);
+        }
+    }
+    if (!target&&!arrest) return false;
+    auto* game=GameVM::Get();
+    if (!game||!game->virtualMachine) return false;
+    auto& papyrus=world.ctx().at<PapyrusService>();
+    const auto* isGuard=papyrus.Get("Actor","IsGuard");
+    const auto* crimeFaction=papyrus.Get("Actor","GetCrimeFaction");
+    const auto* crimeGold=papyrus.Get("Faction","GetCrimeGold");
+    if (!isGuard||!crimeFaction||!crimeGold||
+        !PapyrusFunction<bool,Actor>{isGuard}(actor)) return false;
+    auto* faction=PapyrusFunction<TESFaction*,Actor>{crimeFaction}(actor);
+    if (!faction||faction->formType!=static_cast<FormType>(0x0B)) return false;
+    const auto bounty=PapyrusFunction<int32_t,TESFaction>{crimeGold}(faction);
+    return GuardReaction::LocalEvidence(target,arrest,true,true,bounty);
+#else
+    return false;
+#endif
+}
 
 // Native alias layout already verified by the donor for 1.6.1170. Resolve
 // the actual running quest's Opponent alias, not a catalog of brawl NPCs.
@@ -1058,6 +1108,26 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             if (movement.CombatMode!=3 || remote.CombatMode!=2) remote.CombatMode=movement.CombatMode;
             remote.BleedingOut=movement.BleedingOut;
             remote.HasLifeSample=true;
+            // Do not steal a guard already serving another native
+            // interaction. Claim at most once per remote ownership epoch,
+            // on the existing movement path, without a new polling loop.
+            if (m_transport.IsOnline()&&!movement.NativeGuard&&!movement.NativeBrawl&&
+                !movement.NativeFollower&&remote.GuardClaimEpoch!=remote.OwnershipEpoch&&
+                !remote.FailedLeveledPick&&!m_world.any_of<WaitingFor3D>(*itor)&&
+                !m_world.any_of<LocalComponent>(*itor))
+            {
+                const auto* form=m_world.try_get<FormIdComponent>(*itor);
+                auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+                if (actor&&!m_pendingLeveledConforms.count(form->Id)&&
+                    HasNativeGuardReaction(m_world,actor))
+                {
+                    RequestOwnershipClaim claim{};
+                    claim.ServerId=remote.Id;
+                    claim.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
+                    claim.NativeGuard=true;
+                    if (m_transport.Send(claim)) remote.GuardClaimEpoch=remote.OwnershipEpoch;
+                }
+            }
         }
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
         if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
@@ -2883,6 +2953,8 @@ void CharacterService::RunLocalUpdates() const noexcept
         movement.BleedingOut=pActor->actorState.IsBleedingOut();
         movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
         movement.NativeFollower=m_nativeFollower && pActor->formID==m_nativeFollower && !IsForeignFollower(pActor->formID);
+        movement.NativeGuard=!movement.NativeBrawl&&!movement.NativeFollower&&
+            HasNativeGuardReaction(m_world,pActor);
         if (pActor==pPlayer)
             movement.CombatMode=pActor->IsInCombat()&&!movement.BleedingOut?2:1;
         else if (!pActor->IsDead())

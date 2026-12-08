@@ -26,5 +26,6 @@ struct OwnerComponent
     uint32_t OwnershipEpoch;
     bool NativeBrawl{}; // actual native opponent of this simulator, not a persistent lock
     bool NativeFollower{}; // actual native follower alias of this simulator
+    bool NativeGuard{}; // current native local guard reaction; cleared by owner sample/handoff
     Vector<const Player*> InvalidOwners{};
 };

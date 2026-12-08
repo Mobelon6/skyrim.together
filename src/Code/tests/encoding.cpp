@@ -17,6 +17,7 @@
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/RequestInventoryChanges.h>
 #include "../common/SharedContainerDelta.h"
+#include "../common/GuardReaction.h"
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
@@ -2173,4 +2174,30 @@ TEST_CASE("STM native merchant stock reset requires the exact known cycle and ac
     REQUIRE_FALSE(NativeResetAccepted(3,5,true,true));
     REQUIRE_FALSE(NativeResetAccepted(3,3,true,true));
     REQUIRE_FALSE(NativeResetAccepted(3,4,true,false));
+}
+
+TEST_CASE("STM guard reactions preserve the native participant without copying crime gold", "[encoding.stm.npc]")
+{
+    using namespace GuardReaction;
+    REQUIRE(LocalEvidence(true,false,true,true,40));
+    REQUIRE(LocalEvidence(false,true,true,true,40));
+    REQUIRE_FALSE(LocalEvidence(false,false,true,true,40));
+    REQUIRE_FALSE(LocalEvidence(true,false,false,true,40));
+    REQUIRE_FALSE(LocalEvidence(true,false,true,false,40));
+    REQUIRE_FALSE(LocalEvidence(true,false,true,true,0));
+    REQUIRE_FALSE(LocalEvidence(false,true,true,true,-1));
+    REQUIRE(ValidClaimFlags(false,false,true));
+    REQUIRE_FALSE(ValidClaimFlags(true,false,true));
+    REQUIRE_FALSE(ValidClaimFlags(false,true,true));
+    REQUIRE(ProtectsOwner(true,false,false));
+    REQUIRE_FALSE(ProtectsOwner(false,false,false));
+    REQUIRE_FALSE(ProtectsOwner(true,true,false));
+    REQUIRE_FALSE(ProtectsOwner(true,false,true));
+    RequestOwnershipClaim claim{},read{};
+    claim.ServerId=42;claim.ExpectedOwnershipEpoch=8;claim.NativeGuard=true;
+    Buffer b(256);Buffer::Writer w(&b);claim.SerializeRaw(w);Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read==claim);REQUIRE(read.NativeGuard);
+    Movement move{},decoded{};move.OwnershipEpoch=9;move.CombatMode=2;move.NativeGuard=true;
+    Buffer mb(4096);Buffer::Writer mw(&mb);move.Serialize(mw);Buffer::Reader mr(&mb);decoded.Deserialize(mr);
+    REQUIRE(decoded==move);REQUIRE(decoded.NativeGuard);
 }

@@ -52,6 +52,7 @@ protected:
         LeaderClaim,
         NativeBrawl,
         NativeFollower,
+        NativeGuard,
         Mount,
         Relinquish,
         OwnerUnavailable
