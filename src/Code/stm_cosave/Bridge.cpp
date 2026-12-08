@@ -45,6 +45,9 @@ constexpr U Unique=0x534D5443,Record=0x504E4449,Version=1;
 constexpr size_t MaxTotal=64u*1024u*1024u;
 std::mutex mutex;
 std::unordered_map<U,Bytes> pending;
+std::unordered_map<U,DropBinding> drops;
+constexpr U DropRecord=0x44524F50;
+constexpr size_t MaxDrops=65536;
 size_t total{};
 void Warn(const char* message) noexcept {OutputDebugStringA(message);}
 bool Put(Bytes bytes)
@@ -58,9 +61,17 @@ bool Put(Bytes bytes)
     pending.insert_or_assign(h.Form,std::move(bytes));total=total-old+size;
     return true;
 }
+bool PutDrop(const DropBinding& d)
+{
+    if(!ValidDrop(d)||(!drops.contains(d.Form)&&drops.size()>=MaxDrops))return false;
+    if(const auto it=drops.find(d.Form);it!=drops.end()&&it->second.Token!=d.Token)return false;
+    for(const auto& [form,old]:drops)
+        if(form!=d.Form&&old.Token==d.Token)return false;
+    drops.insert_or_assign(d.Form,d);return true;
+}
 void Revert(Serialization*) noexcept
 {
-    std::lock_guard lock(mutex);pending.clear();total=0;
+    std::lock_guard lock(mutex);pending.clear();drops.clear();total=0;
 }
 void Save(Serialization* s) noexcept
 {
@@ -68,15 +79,25 @@ void Save(Serialization* s) noexcept
     for(const auto& [id,bytes]:pending)
         if(!s->WriteRecord(Record,Version,bytes.data(),static_cast<U>(bytes.size())))
             Warn("STMCoSave: pending inventory write failed\n");
+    for(const auto& [form,d]:drops)
+        if(!s->WriteRecord(DropRecord,Version,&d,sizeof(d)))Warn("STMCoSave: drop binding write failed\n");
 }
 void Load(Serialization* s) noexcept
 {
-    std::lock_guard lock(mutex);pending.clear();total=0;
+    std::lock_guard lock(mutex);pending.clear();drops.clear();total=0;
     try
     {
         U type{},version{},length{};
         while(s->GetNextRecordInfo(&type,&version,&length))
         {
+            if(type==DropRecord&&version==Version&&length==sizeof(DropBinding))
+            {
+                DropBinding d{};
+                if(s->ReadRecordData(&d,sizeof(d))!=sizeof(d)||
+                   !RemapDrop(d,[&](U in,U& out){return s->ResolveFormId(in,&out);})||
+                   !PutDrop(d))Warn("STMCoSave: invalid drop binding skipped\n");
+                continue;
+            }
             if(type!=Record||version!=Version||length<sizeof(Header)||length>MaxRecord)
                 continue;
             Bytes bytes(length);
@@ -108,6 +129,43 @@ __declspec(dllexport) bool SKSEPlugin_Load(const SKSEInterface* skse)
     s->SetSaveCallback(handle,Save);
     s->SetLoadCallback(handle,Load);
     return true;
+}
+__declspec(dllexport) bool STMCoSaveDropPut(const DropBinding* d) noexcept
+{
+    try {std::lock_guard lock(mutex);return d&&PutDrop(*d);} catch(...) {return false;}
+}
+__declspec(dllexport) bool STMCoSaveDropRead(U form,DropBinding* out) noexcept
+{
+    std::lock_guard lock(mutex);
+    const auto it=drops.find(form);
+    if(it==drops.end()||!out)return false;
+    *out=it->second;return true;
+}
+__declspec(dllexport) bool STMCoSaveDropFind(uint64_t token,DropBinding* out) noexcept
+{
+    std::lock_guard lock(mutex);
+    if(!out)return false;
+    for(const auto& [form,d]:drops)if(d.Token==token){*out=d;return true;}
+    return false;
+}
+__declspec(dllexport) bool STMCoSaveDropSeen(uint64_t token) noexcept
+{
+    std::lock_guard lock(mutex);
+    for(const auto& [form,d]:drops)if(d.Token==token)return true;
+    return false;
+}
+__declspec(dllexport) void STMCoSaveDropErase(U form,uint64_t token) noexcept
+{
+    std::lock_guard lock(mutex);
+    if(auto it=drops.find(form);it!=drops.end()&&it->second.Token==token)drops.erase(it);
+}
+__declspec(dllexport) U STMCoSaveDropList(U cell,DropBinding* out,U capacity) noexcept
+{
+    std::lock_guard lock(mutex);
+    U count{};
+    for(const auto& [form,d]:drops)
+        if(d.Cell==cell){if(out&&count<capacity)out[count]=d;++count;}
+    return count;
 }
 __declspec(dllexport) bool STMCoSavePut(const void* data,U length) noexcept
 {

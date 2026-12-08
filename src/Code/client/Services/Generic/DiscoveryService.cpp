@@ -4,6 +4,7 @@
 #include <Services/ObjectService.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/PendingInventorySave.h>
+#include <Services/LiveDropClient.h>
 #include <Games/TES.h>
 
 #include <Games/References.h>
@@ -328,6 +329,7 @@ BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventD
     {
         SavedInventoryEvidence::Forget(ref->formID);
         PendingInventorySave::Erase(ref->formID); // real reset invalidates this exact local reference
+        LiveDropClient::ForgetNative(ref->formID);
     }
     if (!ref || ref->formID==0x14 || ref->formID>=0xff000000 ||
         m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;

@@ -130,16 +130,45 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return placement.World==location.WorldSpaceId&&
             (placement.World||placement.Cell==location.Cell);
     };
+    if(ground.Motion==LiveDropWire::Restore)
+    {
+        if(!bEnableItemDrops||!ownPlayer||message.Drop||message.Item.Count||ground.PreviousRemaining||
+           !ground.ValidPlacement()||!ground.Remaining||ground.Remaining>32767||!sameSpace(ground)||
+           ground.Cell!=location.Cell)return;
+        auto it=m_liveDrops.find(ground.Token);
+        if(it==m_liveDrops.end())
+        {
+            if(m_liveDrops.size()>=65536)return;
+            auto current=ground;current.Motion=LiveDropWire::None;
+            m_liveDrops.emplace(ground.Token,LiveStack{message.Item.BaseId,current});
+            return; // observation, never a new drop or backpack credit
+        }
+        auto& current=it->second;
+        if(current.Base!=message.Item.BaseId||current.Ground.Cell!=ground.Cell||
+           current.Ground.World!=ground.World)return;
+        if(current.Ground.Remaining==ground.Remaining)return;
+        if(!current.Ambiguous&&current.PickupBaseline==ground.Remaining&&current.Ground.Remaining<ground.Remaining)
+        {
+            // A confirmed pickup in this live session can retire only the
+            // positively identified restored native copy, not a new item.
+            NotifyInventoryChanges status{};
+            status.Ground=current.Ground;
+            status.Ground.PreviousRemaining=ground.Remaining;
+            acMessage.pPlayer->Send(status);
+        }
+        else current.Ambiguous=true; // differing saved counts: no guessed debit
+        return;
+    }
     if (ground.Motion!=LiveDropWire::None)
     {
         if (!bEnableItemDrops||!ownPlayer||message.Drop||message.Item.Count||!ground.ValidPlacement()||
-            !ground.Remaining||ground.Motion>LiveDropWire::Released||!sameSpace(ground)) return;
+            !ground.Remaining||ground.PreviousRemaining||ground.Motion>LiveDropWire::Released||!sameSpace(ground)) return;
         const auto it=m_liveDrops.find(ground.Token);
         // Look up the actor movement through the existing inventory entity.
         if (it==m_liveDrops.end()) return;
         auto& stack=it->second;
         const auto* actorMove=m_world.try_get<MovementComponent>(static_cast<entt::entity>(message.ServerId));
-        if (!actorMove||stack.Base!=message.Item.BaseId||stack.Ground.Remaining!=ground.Remaining||
+        if (!actorMove||stack.Ambiguous||stack.Base!=message.Item.BaseId||stack.Ground.Remaining!=ground.Remaining||
             stack.Ground.Cell!=ground.Cell||stack.Ground.World!=ground.World) return;
         const auto delta=static_cast<const glm::vec3&>(ground.Position)-actorMove->Position;
         const auto distance=glm::dot(delta,delta);
@@ -170,7 +199,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     if (bEnableItemDrops&&ownPlayer&&ground.Token&&!message.Item.IsQuestItem)
     {
         if (message.Drop&&message.Item.Count<0&&ground.ValidPlacement()&&sameSpace(ground)&&
-            ground.Cell==location.Cell&&(ground.Token>>32)==acMessage.pPlayer->GetId()&&
+            ground.Cell==location.Cell&&!ground.PreviousRemaining&&
             ground.Remaining==static_cast<uint32_t>(-message.Item.Count))
         {
             if (m_liveDrops.contains(ground.Token)) return;
@@ -179,15 +208,27 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         }
         else if (!message.Drop&&message.Item.Count>0)
         {
-            const auto it=m_liveDrops.find(ground.Token);
-            if (it!=m_liveDrops.end()&&it->second.Base==message.Item.BaseId&&sameSpace(it->second.Ground))
+            auto it=m_liveDrops.find(ground.Token);
+            // A player can pick up a restored item before its first ready
+            // frame report. The native pre-pickup observation is sufficient
+            // to register its identity, never to materialize another copy.
+            if(it==m_liveDrops.end()&&m_liveDrops.size()<65536&&ground.ValidPlacement()&&
+               ground.Remaining&&ground.Remaining<=32767&&!ground.PreviousRemaining&&sameSpace(ground))
+                it=m_liveDrops.emplace(ground.Token,LiveStack{message.Item.BaseId,ground}).first;
+            if (it!=m_liveDrops.end()&&!it->second.Ambiguous&&it->second.Base==message.Item.BaseId&&
+                sameSpace(it->second.Ground)&&it->second.Ground.Cell==ground.Cell&&
+                it->second.Ground.World==ground.World&&it->second.Ground.Remaining==ground.Remaining&&
+                static_cast<uint32_t>(message.Item.Count)<=ground.Remaining)
             {
                 auto& stack=it->second.Ground;
                 const auto count=static_cast<uint32_t>(message.Item.Count);
-                stack.Remaining=count>=stack.Remaining?0:stack.Remaining-count;
+                const auto before=stack.Remaining;
+                stack.Remaining-=count;
+                if(!it->second.PickupBaseline)it->second.PickupBaseline=before;
                 if (!stack.Remaining) {it->second.Mover=0;it->second.MotionUntil=0;}
                 NotifyInventoryChanges status{};
                 status.Ground=stack;
+                status.Ground.PreviousRemaining=before;
                 // Status can retire a saved reference outside the picker grid;
                 // it never adds items to anyone's inventory.
                 for (auto* peer:m_world.GetPlayerManager()) if (peer) peer->Send(status);

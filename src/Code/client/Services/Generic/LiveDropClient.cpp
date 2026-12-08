@@ -17,7 +17,9 @@
 #include <ExtraData/ExtraDataList.h>
 #include <ExtraData/ExtraCount.h>
 #include <Games/Overrides.h>
-#include <atomic>
+#include <STMCoSaveFormat.h>
+#include <Windows.h>
+#include <random>
 #include <climits>
 #include <map>
 #include <mutex>
@@ -33,7 +35,54 @@ struct Stack
 };
 std::mutex guard;
 std::map<uint64_t,Stack> stacks;
-std::atomic<uint32_t> sequence{0};
+using STMCoSave::DropBinding;
+template<class T> T API(const char* name) noexcept
+{
+    const auto dll=GetModuleHandleW(L"STMCoSave.dll");
+    return dll?reinterpret_cast<T>(GetProcAddress(dll,name)):nullptr;
+}
+bool ReadBinding(uint32_t form,DropBinding& d) noexcept
+{
+    const auto read=API<bool(*)(uint32_t,DropBinding*)>("STMCoSaveDropRead");
+    return read&&read(form,&d)&&STMCoSave::ValidDrop(d);
+}
+void EraseBinding(uint32_t form,uint64_t token) noexcept
+{
+    if(auto erase=API<void(*)(uint32_t,uint64_t)>("STMCoSaveDropErase"))erase(form,token);
+}
+bool Persist(const Stack& s,TESObjectREFR* ref) noexcept
+{
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    if(!cell||!s.Count)return false;
+    const DropBinding d{s.Wire.Token,s.Form,s.Base,cell->formID,s.Count};
+    const auto put=API<bool(*)(const DropBinding*)>("STMCoSaveDropPut");
+    return put&&put(&d);
+}
+void UpdateBindingCount(uint32_t form,uint64_t token,uint32_t count) noexcept
+{
+    DropBinding d{};
+    if(!ReadBinding(form,d)||d.Token!=token)return;
+    if(!count){EraseBinding(form,token);return;}
+    d.Count=count;d.Target=STMCoSave::NoDropTarget;
+    if(auto put=API<bool(*)(const DropBinding*)>("STMCoSaveDropPut"))put(&d);
+}
+void SaveTarget(uint64_t token,uint32_t previous,uint32_t remaining) noexcept
+{
+    DropBinding d{};
+    const auto find=API<bool(*)(uint64_t,DropBinding*)>("STMCoSaveDropFind");
+    if(!find||!find(token,&d)||!STMCoSave::ValidDrop(d)||
+        (d.Target==STMCoSave::NoDropTarget?d.Count:d.Target)!=previous||remaining>=previous)return;
+    d.Target=remaining;
+    if(auto put=API<bool(*)(const DropBinding*)>("STMCoSaveDropPut"))put(&d);
+}
+uint64_t NewToken()
+{
+    std::random_device random;
+    return (uint64_t(random())<<32)|uint64_t(random());
+}
+uint32_t restoredCell{},soloCell{};
+bool wasOnline{};
+std::map<uint64_t,bool> restoredReports; // one report per ready connection, no saved history
 // Latest desired state only, and only for already identified native stacks.
 std::map<uint64_t,uint32_t> pendingCounts;
 std::map<uint64_t,LiveDropWire> pendingPoses;
@@ -77,6 +126,37 @@ bool SamePhysicalName(TESObjectREFR* ref,const Inventory::Entry& item) noexcept
     if (auto* extra=ref->GetExtraDataList()) TESObjectREFR::GetItemFromExtraData(actual,extra);
     return actual.HasUsableNameData()&&actual.ExtraName==item.ExtraName;
 }
+bool MatchesBinding(TESObjectREFR* ref,const DropBinding& d) noexcept
+{
+    auto* cell=ref?ref->GetParentCellEx():nullptr;
+    return ref&&ref->IsTemporary()&&!ref->IsDeleted()&&!ref->IsDisabled()&&
+        !ref->IsStillLoading()&&ref->formID==d.Form&&ref->baseForm&&ref->baseForm->formID==d.Base&&
+        cell&&cell->IsAttached()&&cell->formID==d.Cell&&!Protected(ref)&&Count(ref)==d.Count;
+}
+bool BindSaved(World& world,TESObjectREFR* ref,const DropBinding& d) noexcept
+{
+    if(!MatchesBinding(ref,d))return false;
+    if(!world.GetTransport().IsOnline())return false;
+    auto& mods=world.GetModSystem();
+    auto* space=ref->GetWorldSpace();
+    LiveDropWire wire{};wire.Token=d.Token;wire.Remaining=d.Count;
+    if(!mods.GetServerModId(d.Cell,wire.Cell)||(space&&!mods.GetServerModId(space->formID,wire.World)))return false;
+    wire.Position=static_cast<const glm::vec3&>(ref->position);
+    wire.X=ref->rotation.x;wire.Y=ref->rotation.y;wire.Z=ref->rotation.z;
+    const auto handle=ref->GetHandle().handle.iBits;
+    if(!handle||!wire.ValidPlacement())return false;
+    std::scoped_lock lock(guard);
+    if(auto it=stacks.find(d.Token);it!=stacks.end())
+    {
+        if(it->second.Form!=d.Form||it->second.Base!=d.Base||it->second.Count!=d.Count)return false;
+        it->second.Handle=handle;return true;
+    }
+    if(stacks.size()>=65536)return false;
+    stacks.emplace(d.Token,Stack{wire,handle,d.Form,d.Base,d.Count});
+    restoredReports.emplace(d.Token,false);
+    if(d.Target!=STMCoSave::NoDropTarget)pendingCounts.insert_or_assign(d.Token,d.Target);
+    return true;
+}
 }
 LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inventory::Entry& item) noexcept
 {
@@ -98,17 +178,15 @@ LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inven
             (space&&!mods.GetServerModId(space->formID,wire.World))) return {};
         wire.Position=static_cast<const glm::vec3&>(ref->position);
         wire.X=ref->rotation.x;wire.Y=ref->rotation.y;wire.Z=ref->rotation.z;
-        const auto player=world.GetTransport().GetLocalPlayerId();
-        auto next=++sequence;
-        if (!next) next=++sequence;
-        wire.Token=(static_cast<uint64_t>(player)<<32)|next;
+        wire.Token=NewToken();
         wire.Remaining=count;
-        if (!player||!wire.ValidPlacement()) return {};
+        if(!world.GetTransport().GetLocalPlayerId()||!wire.ValidPlacement())return {};
         {
             std::scoped_lock lock(guard);
             for (const auto& [id,s]:stacks)
                 if (s.Count&&s.Handle==handle&&s.Form==ref->formID&&s.Base==base) return {};
             if (stacks.size()>=65536||!stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second) return {};
+            if(!Persist(stacks.at(wire.Token),ref))spdlog::debug("STM drop {}: co-save binding unavailable",wire.Token);
         }
         // Keep the native inventory instance data used to create the drop.
         // Count is set by the caller from the observed physical reference.
@@ -121,11 +199,23 @@ LiveDropWire DescribePickup(TESObjectREFR* ref) noexcept
     if (!ref||!ref->IsTemporary()||!ref->baseForm) return {};
     const auto handle=ref->GetHandle().handle.iBits;
     if (!handle) return {};
+    {
+        std::scoped_lock lock(guard);
+        for (const auto& [id,s]:stacks)
+            if (s.Count&&s.Handle==handle&&s.Form==ref->formID&&s.Base==ref->baseForm->formID)
+                return s.Wire;
+    }
+    DropBinding d{};
+    if(!World::Exists()||World::Get().IsLoadingSave()||!ReadBinding(ref->formID,d)||!MatchesBinding(ref,d))return {};
+    auto& world=World::Get();
+    if(!world.GetTransport().IsOnline())
+    {
+        LiveDropWire wire{};wire.Token=d.Token;wire.Remaining=d.Count;return wire;
+    }
+    if(!BindSaved(world,ref,d))return {};
     std::scoped_lock lock(guard);
-    for (const auto& [id,s]:stacks)
-        if (s.Count&&s.Handle==handle&&s.Form==ref->formID&&s.Base==ref->baseForm->formID)
-            return s.Wire;
-    return {};
+    const auto it=stacks.find(d.Token);
+    return it==stacks.end()?LiveDropWire{}:it->second.Wire;
 }
 void ObservedPickup(uint64_t token,uint32_t count) noexcept
 {
@@ -136,13 +226,23 @@ void ObservedPickup(uint64_t token,uint32_t count) noexcept
         auto& s=it->second;
         s.Count=count>=s.Count?0:s.Count-count;
         s.Wire.Remaining=s.Count;
-        if (!s.Count) {pendingCounts.erase(token);pendingPoses.erase(token);}
+        UpdateBindingCount(s.Form,token,s.Count);
+        if (!s.Count) {pendingCounts.erase(token);pendingPoses.erase(token);restoredReports.erase(token);}
     }
+}
+void ObserveSoloPickup(uint32_t form,uint64_t token,uint32_t count) noexcept
+{
+    DropBinding d{};
+    if(!token||!count||!ReadBinding(form,d)||d.Token!=token)return;
+    UpdateBindingCount(form,token,count>=d.Count?0:d.Count-count);
 }
 bool Seen(uint64_t token) noexcept
 {
     std::scoped_lock lock(guard);
-    return token&&stacks.contains(token);
+    if(!token)return false;
+    if(stacks.contains(token))return true;
+    const auto seen=API<bool(*)(uint64_t)>("STMCoSaveDropSeen");
+    return seen&&seen(token);
 }
 bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t count,const Inventory::Entry& item) noexcept
 {
@@ -153,7 +253,9 @@ bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t 
             !ref->baseForm||ref->baseForm->formID!=base||Count(ref)!=count||Protected(ref)||!SamePhysicalName(ref,item)) return false;
         // Real native dropped references remain eligible for ordinary saves.
         std::scoped_lock lock(guard);
-        return stacks.size()<65536&&stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second;
+        if(stacks.size()>=65536||!stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second)return false;
+        if(!Persist(stacks.at(wire.Token),ref))spdlog::debug("STM drop {}: co-save binding unavailable",wire.Token);
+        return true;
     }
     catch (...) {return false;}
 }
@@ -206,7 +308,7 @@ Applied Retire(uint64_t token,uint32_t remaining) noexcept
     std::scoped_lock lock(guard);
     if (auto it=stacks.find(token);it!=stacks.end()&&it->second.Handle==s.Handle&&
         it->second.Form==s.Form&&it->second.Count==s.Count)
-    {it->second.Count=remaining;it->second.Wire.Remaining=remaining;}
+    {it->second.Count=remaining;it->second.Wire.Remaining=remaining;UpdateBindingCount(s.Form,token,remaining);}
     return Applied::Done;
 }
 
@@ -302,17 +404,26 @@ Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
 }
 }
 
-void ApplyRemaining(uint64_t token,uint32_t remaining) noexcept
+void ApplyRemaining(uint64_t token,uint32_t remaining,uint32_t previous) noexcept
 {
     {
         std::scoped_lock lock(guard);
         auto it=stacks.find(token);
         if (it==stacks.end()||remaining>=it->second.Count)
         {
+            if(it==stacks.end()&&previous)SaveTarget(token,previous,remaining);
             if (auto pending=pendingCounts.find(token);pending!=pendingCounts.end()&&
                 (it==stacks.end()||pending->second>=it->second.Count)) pendingCounts.erase(pending);
             return;
         }
+        // A live pickup is only authority over the matching previous count.
+        // An older/different ESS may have a conflicting native remainder.
+        if(previous&&previous!=it->second.Count)
+        {
+            const auto prior=pendingCounts.find(token);
+            if(prior==pendingCounts.end()||prior->second!=previous)return;
+        }
+        if(previous)SaveTarget(token,previous,remaining);
         auto [p,inserted]=pendingCounts.emplace(token,remaining);
         if (!inserted) p->second=std::min(p->second,remaining);
         remaining=p->second;
@@ -325,7 +436,13 @@ void ApplyRemaining(uint64_t token,uint32_t remaining) noexcept
         const auto p=pendingCounts.find(token);
         if (p!=pendingCounts.end()&&p->second==remaining) pendingCounts.erase(p);
         if (result==Applied::Conflict)
+        {
+            // The earlier proof no longer describes the local item. Retain
+            // the native reference and do not replay this debit on next load.
+            if(const auto it=stacks.find(token);it!=stacks.end())
+                UpdateBindingCount(it->second.Form,token,it->second.Count);
             spdlog::warn("STM drop {}: local count or quest state differs, retaining native item",token);
+        }
     }
 }
 
@@ -352,9 +469,96 @@ void ReceiveMotion(const LiveDropWire& wire) noexcept
 
 void Update(World& world) noexcept
 {
-    if (world.IsLoadingSave()||!world.GetTransport().IsOnline()) return;
+    if(world.IsLoadingSave())return;
+    const bool online=world.GetTransport().IsOnline();
+    if(!online&&wasOnline){Clear();wasOnline=false;}
+    if(online&&!wasOnline){restoredCell=0;wasOnline=true;}
     auto* player=PlayerCharacter::Get();
-    if (!player) return;
+    if(!player)return;
+    if(!online)
+    {
+        if(world.GetTransport().HasWorldSession())return;
+        auto* cell=player->GetParentCellEx();
+        if(!cell||!cell->IsAttached()||soloCell==cell->formID)return;
+        soloCell=cell->formID;
+        try
+        {
+            const auto list=API<uint32_t(*)(uint32_t,DropBinding*,uint32_t)>("STMCoSaveDropList");
+            if(!list)return;
+            const auto n=list(soloCell,nullptr,0);
+            if(!n||n>65536)return;
+            std::vector<DropBinding> records(n);
+            const auto actual=list(soloCell,records.data(),n);
+            if(actual>n)return;
+            for(uint32_t i=0;i<actual;++i)
+            {
+                const auto& d=records[i];
+                if(d.Target==STMCoSave::NoDropTarget)continue;
+                auto* ref=Cast<TESObjectREFR>(TESForm::GetById(d.Form));
+                if(!MatchesBinding(ref,d))continue;
+                const auto handle=ref->GetHandle().handle.iBits;
+                if(!handle)continue;
+                {
+                    std::scoped_lock lock(guard);
+                    LiveDropWire wire{};wire.Token=d.Token;wire.Remaining=d.Count;
+                    if(!stacks.emplace(d.Token,Stack{wire,handle,d.Form,d.Base,d.Count}).second)continue;
+                }
+                Retire(d.Token,d.Target);
+                std::scoped_lock lock(guard);stacks.erase(d.Token);
+            }
+        }
+        catch(...) {}
+        return;
+    }
+    // Only visit saved bindings for the actual ready cell. No global
+    // reference scan and no creation from an unavailable saved reference.
+    if(auto* cell=player->GetParentCellEx();cell&&cell->IsAttached()&&restoredCell!=cell->formID)
+    {
+        restoredCell=cell->formID;
+        try
+        {
+            const auto list=API<uint32_t(*)(uint32_t,DropBinding*,uint32_t)>("STMCoSaveDropList");
+            if(list)
+            {
+                const auto n=list(restoredCell,nullptr,0);
+                if(n&&n<=65536)
+                {
+                    std::vector<DropBinding> records(n);
+                    const auto actual=list(restoredCell,records.data(),n);
+                    if(actual<=n)
+                        for(uint32_t i=0;i<actual;++i)
+                            BindSaved(world,Cast<TESObjectREFR>(TESForm::GetById(records[i].Form)),records[i]);
+                }
+            }
+        }
+        catch(...) {}
+    }
+    // Register a recovered reference only after native actor assignment.
+    // The report itself never changes either player's inventory.
+    for(auto entity:world.view<FormIdComponent,LocalComponent>())
+    {
+        if(world.get<FormIdComponent>(entity).Id!=player->formID)continue;
+        const auto owner=OwnershipSystem::GetOutgoingOwnership(world,entity,false);
+        if(!owner)break;
+        std::scoped_lock lock(guard);
+        for(auto reportIt=restoredReports.begin();reportIt!=restoredReports.end();)
+        {
+            const auto token=reportIt++->first;
+            if(pendingCounts.contains(token))continue;
+            const auto it=stacks.find(token);
+            if(it==stacks.end()||!it->second.Count)continue;
+            auto* ref=Resolve(it->second);
+            if(!ref||ref->IsDisabled()||Protected(ref)||Count(ref)!=it->second.Count)continue;
+            auto* cell=ref->GetParentCellEx();
+            if(!cell||!cell->IsAttached()||cell!=player->GetParentCellEx())continue;
+            RequestInventoryChanges report{};
+            report.ServerId=owner->ServerId;report.OwnershipEpoch=owner->OwnershipEpoch;
+            report.Ground=it->second.Wire;report.Ground.Motion=LiveDropWire::Restore;
+            if(!world.GetModSystem().GetServerModId(it->second.Base,report.Item.BaseId))continue;
+            if(world.GetTransport().Send(report))restoredReports.erase(token);
+        }
+        break;
+    }
     const auto now=Clock::now();
     if (now>=nextPending)
     {
@@ -394,10 +598,23 @@ void Update(World& world) noexcept
     {moving=0;settleUntil={};}
 }
 
+void ForgetNative(uint32_t form) noexcept
+{
+    if(form<0xff000000u)return;
+    std::scoped_lock lock(guard);
+    DropBinding d{};
+    if(ReadBinding(form,d))EraseBinding(form,d.Token);
+    for(auto it=stacks.begin();it!=stacks.end();)
+    {
+        if(it->second.Form!=form){++it;continue;}
+        pendingCounts.erase(it->first);pendingPoses.erase(it->first);restoredReports.erase(it->first);
+        it=stacks.erase(it);
+    }
+}
 void Clear() noexcept
 {
     std::scoped_lock lock(guard);
-    stacks.clear();pendingCounts.clear();pendingPoses.clear();
+    stacks.clear();pendingCounts.clear();pendingPoses.clear();restoredReports.clear();restoredCell=soloCell=0;wasOnline=false;
     moving=0;nextMotion={};settleUntil={};nextPending={}; // never delete native references on disconnect/load
 }
 }

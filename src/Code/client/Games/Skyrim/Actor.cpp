@@ -1281,6 +1281,23 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         }
         return result;
     }
+    // A native solo pickup must retire the matching saved drop binding as
+    // well, without publishing any network event or relying on a mod map.
+    if(!ScopedInventoryOverride::IsOverriden()&&World::Exists()&&!World::Get().IsLoadingSave()&&
+        !World::Get().GetTransport().IsOnline()&&apThis==PlayerCharacter::Get()&&apObject->IsTemporary())
+    {
+        const auto wire=LiveDropClient::DescribePickup(apObject);
+        if(wire.Token)
+        {
+            const auto form=apObject->formID;
+            auto* base=apObject->baseForm;
+            const auto before=apThis->GetItemCountInInventory(base);
+            auto* result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+            const auto credit=static_cast<int64_t>(apThis->GetItemCountInInventory(base))-before;
+            if(credit>0&&credit<=INT32_MAX)LiveDropClient::ObserveSoloPickup(form,wire.Token,static_cast<uint32_t>(credit));
+            return result;
+        }
+    }
     if (!ScopedInventoryOverride::IsOverriden())
     {
         auto& modSystem = World::Get().GetModSystem();

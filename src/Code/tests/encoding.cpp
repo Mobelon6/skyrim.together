@@ -1344,7 +1344,7 @@ TEST_CASE("STM physical drop token and placement roundtrip independently of base
     Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
     Buffer::Reader r(&b);received.DeserializeRaw(r);REQUIRE(received==sent);
     NotifyInventoryChanges status{},read{};
-    status.Ground=sent.Ground;status.Ground.Remaining=0;
+    status.Ground=sent.Ground;status.Ground.Remaining=0;status.Ground.PreviousRemaining=2;
     Buffer b2(1024);Buffer::Writer w2(&b2);status.SerializeRaw(w2);
     Buffer::Reader r2(&b2);read.DeserializeRaw(r2);REQUIRE(read==status);
     REQUIRE(read.ServerId==0);REQUIRE(read.Item.Count==0);
@@ -2259,4 +2259,41 @@ TEST_CASE("STM pending co-save local form remapping and bounded validation","[st
     bad=item;bad.Effects=MaxEffects+1;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
     bad=item;bad.Charge=std::numeric_limits<float>::quiet_NaN();invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
     bad=item;bad.Enchant=0x1234;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
+}
+
+TEST_CASE("STM stable native drop binding remaps only local FormIDs","[stm.cosave]")
+{
+    using namespace STMCoSave;
+    DropBinding d{0x9ca1fbb21a34b77full,0xff000012u,0xfe004123u,0x01000020u,4};
+    REQUIRE(ValidDrop(d));
+    REQUIRE(d.Target==NoDropTarget);
+    d.Target=0; // confirmed full pickup, native deletion still pending
+    REQUIRE(ValidDrop(d));
+    const auto token=d.Token;
+    REQUIRE(RemapDrop(d,[](uint32_t in,uint32_t& out){out=in>=0xff000000u?in:(in>>24)==0xfe?in+0x1000:in+0x1000000;return true;}));
+    REQUIRE(d.Token==token);
+    REQUIRE(d.Form==0xff000012u);
+    REQUIRE(d.Base==0xfe005123u);
+    REQUIRE(d.Cell==0x02000020u);
+    REQUIRE(d.Target==0);
+    auto bad=d;bad.Target=4;REQUIRE_FALSE(ValidDrop(bad));
+    bad=d;bad.Count=0;REQUIRE_FALSE(ValidDrop(bad));
+    bad=d;bad.Form=0x01000012u;REQUIRE_FALSE(ValidDrop(bad));
+    bad=d;bad.Base=0xff000001u;REQUIRE_FALSE(ValidDrop(bad));
+    REQUIRE_FALSE(RemapDrop(d,[](uint32_t in,uint32_t& out){out=in;return in!=0xfe005123u;}));
+    REQUIRE(d.Base==0xfe005123u); // failed remap cannot partially replace binding
+}
+
+TEST_CASE("STM restored drop report does not represent an inventory change","[encoding.stm.drop]")
+{
+    RequestInventoryChanges sent{},received{};
+    sent.ServerId=12;sent.OwnershipEpoch=3;sent.Item.BaseId=GameId(1,0x1234);
+    sent.Ground.Token=0x9ca1fbb21a34b77full;sent.Ground.Cell=GameId(1,0x2345);
+    sent.Ground.Position=glm::vec3(100,200,30);sent.Ground.Remaining=3;
+    sent.Ground.Motion=LiveDropWire::Restore;
+    Buffer b(1024);Buffer::Writer w(&b);sent.SerializeRaw(w);
+    Buffer::Reader r(&b);received.DeserializeRaw(r);
+    REQUIRE(received==sent);REQUIRE_FALSE(received.Drop);REQUIRE(received.Item.Count==0);
+    REQUIRE(received.Ground.Motion==LiveDropWire::Restore);
+    REQUIRE(received.Ground.PreviousRemaining==0);
 }

@@ -49,8 +49,7 @@ InventoryService::InventoryService(World& aWorld, entt::dispatcher& aDispatcher,
 void InventoryService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
 {
     RunWeaponStateUpdates();
-    if (!m_transport.IsOnline()) LiveDropClient::Clear();
-    else LiveDropClient::Update(m_world);
+    LiveDropClient::Update(m_world);
 }
 
 void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEvent) noexcept
@@ -177,7 +176,8 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     {
         if (acMessage.Ground.Motion!=LiveDropWire::None)
             LiveDropClient::ReceiveMotion(acMessage.Ground);
-        else LiveDropClient::ApplyRemaining(acMessage.Ground.Token,acMessage.Ground.Remaining);
+        else if(acMessage.Ground.PreviousRemaining)
+            LiveDropClient::ApplyRemaining(acMessage.Ground.Token,acMessage.Ground.Remaining,acMessage.Ground.PreviousRemaining);
         return;
     }
     if (acMessage.Drop&&acMessage.Ground.Token&&LiveDropClient::Seen(acMessage.Ground.Token)) return;

@@ -42,7 +42,7 @@ public:
 
 private:
     World& m_world;
-    struct LiveStack { GameId Base{}; LiveDropWire Ground{}; uint32_t Mover{}; uint64_t MotionUntil{}; };
+    struct LiveStack { GameId Base{}; LiveDropWire Ground{}; uint32_t Mover{}; uint64_t MotionUntil{}; uint32_t PickupBaseline{}; bool Ambiguous{}; };
     std::map<uint64_t,LiveStack> m_liveDrops;
     void OnPlayerLeave(const PlayerLeaveEvent&) noexcept;
     entt::scoped_connection m_leaveConnection;

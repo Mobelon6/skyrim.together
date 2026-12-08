@@ -28,6 +28,26 @@ struct Item
 struct Effect {uint32_t Form;float Magnitude,RawCost;int32_t Area,Duration;};
 static_assert(sizeof(Header)==16 && sizeof(Item)==48 && sizeof(Effect)==20);
 inline bool StaticForm(uint32_t form) noexcept {return form && form<0xff000000u;}
+struct DropBinding
+{
+    uint64_t Token;
+    uint32_t Form,Base,Cell,Count;
+    uint32_t Target=0xffffffffu; // optional confirmed unapplied pickup remainder
+    uint32_t Reserved{};
+};
+static_assert(sizeof(DropBinding)==32);
+inline constexpr uint32_t NoDropTarget=0xffffffffu;
+inline bool ValidDrop(const DropBinding& d) noexcept
+{return d.Token&&d.Form>=0xff000000u&&StaticForm(d.Base)&&StaticForm(d.Cell)&&d.Count&&d.Count<=32767&&!d.Reserved&&
+    (d.Target==NoDropTarget||d.Target<d.Count);}
+template<class Resolver> bool RemapDrop(DropBinding& d,Resolver resolve) noexcept
+{
+    if(!ValidDrop(d))return false;
+    auto copy=d;
+    if(!resolve(d.Form,copy.Form)||!resolve(d.Base,copy.Base)||!resolve(d.Cell,copy.Cell)||
+        !ValidDrop(copy))return false;
+    d=copy;return true;
+}
 template<class T> bool Read(const Bytes& bytes,size_t& pos,T& value) noexcept
 {
     static_assert(std::is_trivially_copyable_v<T>);
