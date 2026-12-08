@@ -1387,7 +1387,10 @@ uint32_t Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* ap
         spdlog::warn("Object to drop not found, {:X}:{:X}.", arEntry.BaseId.ModId, arEntry.BaseId.BaseId);
         return 0;
     }
-    return DropObject(pObject,GetExtraDataFromItem(arEntry),-arEntry.Count,apLocation,apRotation);
+    if (!arEntry.HasUsableNameData()) return 0;
+    auto* extra=GetExtraDataFromItem(arEntry);
+    if (!arEntry.ExtraName.empty()&&!extra) return 0;
+    return DropObject(pObject,extra,-arEntry.Count,apLocation,apRotation);
 }
 
 uint32_t Actor::DropObject(TESBoundObject* apObject, ExtraDataList* apExtraData, int32_t aCount, NiPoint3* apLocation, NiPoint3* apRotation) noexcept

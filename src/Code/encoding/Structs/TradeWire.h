@@ -30,7 +30,7 @@ struct Event
 inline bool Supported(const Inventory::Entry& e) noexcept
 {
     if (!e.BaseId || e.BaseId.ModId==0xffffffffu || e.Count<=0 ||
-        e.IsQuestItem || e.IsWorn() || !std::isfinite(e.ExtraCharge) ||
+        e.IsQuestItem || e.IsWorn() || !e.HasUsableNameData() || !std::isfinite(e.ExtraCharge) ||
         e.ExtraCharge<0 || !std::isfinite(e.ExtraHealth) || e.ExtraHealth<0 ||
         e.ExtraSoulLevel<0 || e.ExtraSoulLevel>5 ||
         e.ExtraPoisonId.ModId==0xffffffffu || e.EnchantData.Effects.size()>16 ||

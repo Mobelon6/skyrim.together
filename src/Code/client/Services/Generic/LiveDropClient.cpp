@@ -70,6 +70,13 @@ bool Protected(TESObjectREFR* ref) noexcept
     auto* extra=ref?ref->GetExtraDataList():nullptr;
     return extra&&extra->HasQuestObjectAlias();
 }
+bool SamePhysicalName(TESObjectREFR* ref,const Inventory::Entry& item) noexcept
+{
+    if (!ref||!item.HasUsableNameData()) return false;
+    Inventory::Entry actual{};
+    if (auto* extra=ref->GetExtraDataList()) TESObjectREFR::GetItemFromExtraData(actual,extra);
+    return actual.HasUsableNameData()&&actual.ExtraName==item.ExtraName;
+}
 }
 LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inventory::Entry& item) noexcept
 {
@@ -79,7 +86,7 @@ LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inven
             World::Get().IsLoadingSave()||!requested||item.IsQuestItem) return {};
         auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
         if (!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
-            ref->baseForm->formID!=base||Protected(ref)) return {};
+            ref->baseForm->formID!=base||Protected(ref)||!SamePhysicalName(ref,item)) return {};
         const auto count=Count(ref);
         if (!count||count>requested||count>INT16_MAX) return {};
         auto& world=World::Get();
@@ -137,13 +144,13 @@ bool Seen(uint64_t token) noexcept
     std::scoped_lock lock(guard);
     return token&&stacks.contains(token);
 }
-bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t count) noexcept
+bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t count,const Inventory::Entry& item) noexcept
 {
     try
     {
         auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
         if (!wire.ValidPlacement()||!count||!ref||!ref->IsTemporary()||ref->IsDeleted()||
-            !ref->baseForm||ref->baseForm->formID!=base||Count(ref)!=count||Protected(ref)) return false;
+            !ref->baseForm||ref->baseForm->formID!=base||Count(ref)!=count||Protected(ref)||!SamePhysicalName(ref,item)) return false;
         // Real native dropped references remain eligible for ordinary saves.
         std::scoped_lock lock(guard);
         return stacks.size()<65536&&stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second;

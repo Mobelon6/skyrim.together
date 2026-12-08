@@ -278,7 +278,8 @@ bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item)
         switch(p->GetType())
         {
             case ExtraDataType::Count:case ExtraDataType::Health:case ExtraDataType::Charge:
-            case ExtraDataType::Enchantment:case ExtraDataType::Poison:case ExtraDataType::Soul:break;
+            case ExtraDataType::Enchantment:case ExtraDataType::Poison:case ExtraDataType::Soul:
+            case ExtraDataType::TextDisplayData:break;
             default:valid=false;break;
         }
         if(!valid)break;
@@ -286,7 +287,7 @@ bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item)
     extra->lock.UnlockRead();
     if(!valid)return false;
     TESObjectREFR::GetItemFromExtraData(item,extra);
-    return !item.IsQuestItem && !item.IsWorn();
+    return !item.IsQuestItem && !item.IsWorn() && item.HasUsableNameData();
 }
 bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32_t count,Inventory::Entry& item)
 {

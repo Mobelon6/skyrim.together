@@ -49,6 +49,8 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
     Serialization::WriteBool(aWriter, ExtraWorn);
     Serialization::WriteBool(aWriter, ExtraWornLeft);
     Serialization::WriteBool(aWriter, IsQuestItem);
+    Serialization::WriteBool(aWriter, !HasUsableNameData());
+    Serialization::WriteString(aWriter, HasUsableNameData()?ExtraName:String{});
 }
 
 void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
@@ -82,6 +84,9 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
     ExtraWorn = Serialization::ReadBool(aReader);
     ExtraWornLeft = Serialization::ReadBool(aReader);
     IsQuestItem = Serialization::ReadBool(aReader);
+    ExtraNameUnresolved=Serialization::ReadBool(aReader);
+    ExtraName=Serialization::ReadString(aReader);
+    if (!HasUsableNameData()) {ExtraNameUnresolved=true;ExtraName.clear();}
 }
 
 bool Inventory::operator==(const Inventory& acRhs) const noexcept
@@ -149,6 +154,7 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
 // TODO: unit testing
 void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
 {
+    if (!acEntry.HasUsableNameData()) return; // not an interchangeable native instance
     auto duplicate = std::find_if(Entries.begin(), Entries.end(), [acEntry](Entry& entry) { return entry.CanBeMerged(acEntry); });
 
     if (duplicate != Entries.end())

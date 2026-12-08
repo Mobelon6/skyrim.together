@@ -235,7 +235,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
                 NiPoint3 rotation(glm::vec3(ground.X,ground.Y,ground.Z));
                 const auto before=pActor->GetItemCountInInventory(base);
                 const auto handle=pActor->DropOrPickUpObject(acMessage.Item,&position,&rotation);
-                if (LiveDropClient::BindRemote(ground,handle,base->formID,ground.Remaining)) return;
+                if (LiveDropClient::BindRemote(ground,handle,base->formID,ground.Remaining,acMessage.Item)) return;
                 // Do not retry native drop or double debit.
                 if (handle||pActor->GetItemCountInInventory(base)!=before) return;
             }

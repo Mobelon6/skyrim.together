@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MagicEquipment.h"
+#include <cstddef>
 
 using TiltedPhoques::Buffer;
 using TiltedPhoques::String;
@@ -57,6 +58,16 @@ struct Inventory
         bool ExtraWorn{};
         bool ExtraWornLeft{};
         bool IsQuestItem{};
+        // Only the explicit custom prefix, not Skyrim's derived temper
+        // suffix, translated base name or a quest-owned display message.
+        String ExtraName{};
+        bool ExtraNameUnresolved{};
+        static constexpr std::size_t MaxNameBytes=1024;
+        bool HasUsableNameData() const noexcept
+        {
+            return !ExtraNameUnresolved&&ExtraName.size()<=MaxNameBytes&&
+                ExtraName.find('\0')==String::npos;
+        }
 
         bool operator==(const Entry& acRhs) const noexcept;
         bool operator!=(const Entry& acRhs) const noexcept;
@@ -93,7 +104,8 @@ struct Inventory
         {
             if ((ExtraEnchantId.ModId == 0xFFFFFFFFu && !HasResolvedEnchantEffects()) ||
                 (acRhs.ExtraEnchantId.ModId == 0xFFFFFFFFu && !acRhs.HasResolvedEnchantEffects())) return false;
-            return BaseId == acRhs.BaseId && IsExtraDataEquals(acRhs);
+            return HasUsableNameData() && acRhs.HasUsableNameData() &&
+                BaseId == acRhs.BaseId && IsExtraDataEquals(acRhs);
         }
 
         bool IsExtraDataEquals(const Entry& acRhs) const noexcept
@@ -102,7 +114,8 @@ struct Inventory
             // since many of these things can and will change, like poison id or charge
             // or the fact that the enchant id can be temp
             return HasChargeData() == acRhs.HasChargeData() && ExtraCharge == acRhs.ExtraCharge && EnchantmentEquals(acRhs) && ExtraEnchantCharge == acRhs.ExtraEnchantCharge && ExtraEnchantRemoveUnequip == acRhs.ExtraEnchantRemoveUnequip && ExtraHealth == acRhs.ExtraHealth && ExtraPoisonId == acRhs.ExtraPoisonId &&
-                   ExtraPoisonCount == acRhs.ExtraPoisonCount && ExtraSoulLevel == acRhs.ExtraSoulLevel && ExtraWorn == acRhs.ExtraWorn && ExtraWornLeft == acRhs.ExtraWornLeft && IsQuestItem == acRhs.IsQuestItem;
+                   ExtraPoisonCount == acRhs.ExtraPoisonCount && ExtraSoulLevel == acRhs.ExtraSoulLevel && ExtraWorn == acRhs.ExtraWorn && ExtraWornLeft == acRhs.ExtraWornLeft && IsQuestItem == acRhs.IsQuestItem &&
+                   ExtraNameUnresolved == acRhs.ExtraNameUnresolved && ExtraName == acRhs.ExtraName;
         }
 
         bool IsWorn() const noexcept { return ExtraWorn || ExtraWornLeft; }

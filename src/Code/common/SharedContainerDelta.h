@@ -7,7 +7,7 @@
 // Only the shared remainder; never a veto or player-inventory correction.
 inline int32_t ApplySharedContainerDelta(Inventory& inventory,const Inventory::Entry& item) noexcept
 {
-    if (!item.BaseId || item.Count==0 || item.Count==std::numeric_limits<int32_t>::min()) return 0;
+    if (!item.BaseId || !item.HasUsableNameData() || item.Count==0 || item.Count==std::numeric_limits<int32_t>::min()) return 0;
     if (item.Count>0)
     {
         for (auto& entry:inventory.Entries)
@@ -71,7 +71,7 @@ inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) no
 {
     const auto comparable=[](const Inventory::Entry& e)
     {
-        return e.IsQuestItem || (e.BaseId && e.Count>0 &&
+        return e.IsQuestItem || (e.BaseId && e.Count>0 && e.HasUsableNameData() &&
             (e.ExtraEnchantId.ModId!=0xffffffffu || e.HasResolvedEnchantEffects()));
     };
     if (!std::all_of(current.Entries.begin(),current.Entries.end(),comparable) ||

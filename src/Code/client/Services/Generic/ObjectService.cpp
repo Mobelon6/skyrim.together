@@ -386,7 +386,7 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeV
     return true;
 }
 
-// Unknown extra data (custom names, ownership, aliases, etc.) is not
+// Unknown extra data (unresolved display names, ownership, aliases, etc.) is not
 // evidence of an interchangeable stack. Only remove from an actual native
 // list whose represented properties can be matched; never manufacture a
 // removal ExtraDataList or clear/rebuild the whole container.
@@ -414,7 +414,8 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
                 {
                     case ExtraDataType::Count: case ExtraDataType::Health:
                     case ExtraDataType::Charge: case ExtraDataType::Enchantment:
-                    case ExtraDataType::Poison: case ExtraDataType::Soul: break;
+                    case ExtraDataType::Poison: case ExtraDataType::Soul:
+                    case ExtraDataType::TextDisplayData: break; // Readback below rejects unresolved text
                     case ExtraDataType::Worn: case ExtraDataType::WornLeft:
                         if (!corpse) supported=false;break;
                     default: supported=false;break;
@@ -453,7 +454,7 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     const auto supported=[&](const Inventory::Entry& entry)
     {
         if (entry.IsQuestItem) return true; // preserve local native originals
-        if (!entry.BaseId || entry.Count<=0 || (!corpse && entry.IsWorn()) ||
+        if (!entry.BaseId || entry.Count<=0 || !entry.HasUsableNameData() || (!corpse && entry.IsWorn()) ||
             !std::isfinite(entry.ExtraCharge) || entry.ExtraCharge<0 ||
             !std::isfinite(entry.ExtraHealth) || entry.ExtraHealth<0 ||
             !Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId)))) return false;

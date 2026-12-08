@@ -2122,3 +2122,38 @@ TEST_CASE("STM Saarthal local trap and vision are not ordinary mirrored stages",
     REQUIRE(PassageReady(true,true,true,true,true));
     REQUIRE_FALSE(StartRewardRound(true,true,true,40));
 }
+
+TEST_CASE("STM explicit item names survive wire and distinguish shared instances", "[stm.inventory]")
+{
+    Inventory::Entry a{},b{},plain{};
+    a.BaseId=b.BaseId=plain.BaseId=GameId(1,0x1234);
+    a.Count=b.Count=plain.Count=2;
+    a.ExtraName="Named blade";b.ExtraName="Another blade";
+    REQUIRE(a.ContainsExtraData());
+    REQUIRE_FALSE(a.CanBeMerged(b));
+    REQUIRE_FALSE(a.CanBeMerged(plain));
+    REQUIRE(a.CanBeMerged(a));
+    Buffer buf(4096);Buffer::Writer w(&buf);a.Serialize(w);
+    Buffer::Reader r(&buf);Inventory::Entry received{};received.Deserialize(r);
+    REQUIRE(received==a);
+    Inventory current{},incoming{};
+    current.Entries={a};incoming.Entries={b};
+    REQUIRE(MergeSavedInventory(current,incoming));
+    REQUIRE(current.Entries.size()==2);
+    auto debit=a;debit.Count=-1;
+    REQUIRE(ApplySharedContainerDelta(current,debit)==-1);
+    REQUIRE(current.Entries[0].Count==1);
+    REQUIRE(current.Entries[1].Count==2);
+    auto unknown=a;unknown.ExtraName.clear();unknown.ExtraNameUnresolved=true;
+    REQUIRE_FALSE(unknown.CanBeMerged(plain));
+    REQUIRE_FALSE(unknown.CanBeMerged(unknown));
+    REQUIRE_FALSE(TradeWire::Supported(unknown));
+    REQUIRE(TradeWire::Supported(a));
+    REQUIRE(ApplySharedContainerDelta(current,unknown)==0);
+    incoming.Entries={unknown};auto original=current;
+    REQUIRE_FALSE(MergeSavedInventory(current,incoming));
+    REQUIRE(current==original);
+    a.ExtraName.assign(Inventory::Entry::MaxNameBytes+1,'x');
+    REQUIRE_FALSE(a.HasUsableNameData());
+    REQUIRE_FALSE(TradeWire::Supported(a));
+}

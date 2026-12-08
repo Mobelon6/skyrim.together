@@ -11,6 +11,10 @@
 
 #include <Games/References.h>
 #include <Games/Overrides.h>
+#include <Games/Memory.h>
+#include <VersionDb.h>
+#include <cstring>
+#include <new>
 
 #include <World.h>
 #include <Services/PapyrusService.h>
@@ -590,15 +594,22 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
         arEntry.ExtraSoulLevel = (int32_t)pExtraSoul->cSoul;
     }
 
-    /*
-    if (ExtraTextDisplayData* pExtraTextDisplayData = Cast<ExtraTextDisplayData>(apExtraDataList->GetByType(ExtraDataType::TextDisplayData)))
+    arEntry.ExtraName.clear();
+    arEntry.ExtraNameUnresolved=false;
+    // The installed engine stores the custom prefix length separately
+    // from its cached/generated temper suffix. Never copy quest aliases,
+    // message pointers or a localized generated default name.
+    if (auto* name=static_cast<ExtraTextDisplayData*>(apExtraDataList->GetByType(ExtraDataType::TextDisplayData)))
     {
-        if (pExtraTextDisplayData->DisplayName)
-            arEntry.ExtraTextDisplayName = pExtraTextDisplayData->DisplayName;
-        else
-            arEntry.ExtraTextDisplayName = "";
+        const auto* value=name->DisplayName.AsAscii();
+        const auto length=name->usCustomNameLength;
+        if (!name->pDisplayNameText&&!name->pOwnerQuest&&name->iOwnerInstance==-2&&
+            value&&length&&length<=Inventory::Entry::MaxNameBytes&&std::strlen(value)>=length)
+            arEntry.ExtraName.assign(value,length);
+        else if (name->pDisplayNameText||name->pOwnerQuest||name->iOwnerInstance!=-1)
+            arEntry.ExtraNameUnresolved=true;
+        // An uninitialized/generated display cache is not custom data.
     }
-    */
 
     arEntry.ExtraWorn = apExtraDataList->Contains(ExtraDataType::Worn);
     arEntry.ExtraWornLeft = apExtraDataList->Contains(ExtraDataType::WornLeft);
@@ -606,16 +617,55 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
     arEntry.IsQuestItem = apExtraDataList->HasQuestObjectAlias();
 }
 
+namespace
+{
+// Match the original 1.6.1170 native extra layout and allocator/string
+// ownership (CommonLibSSE-NG/SKSE). Do NOT restore the disabled STR
+// fixed-image-address implementation or assign into uninitialized string
+// storage. This is the verified layout construction, not a guessed ctor.
+bool AddExplicitName(ExtraDataList& list,const Inventory::Entry& item) noexcept
+{
+    if (!item.HasUsableNameData()) return false;
+    if (item.ExtraName.empty()) return true;
+#ifdef TP_SKYRIM_1_6_1170
+    if (VersionDb::Get().GetLoadedVersionString()!="1.6.1170.0") return false;
+    const auto table=VersionDb::Get().FindAddressById(186855); // AE VTABLE_ExtraTextDisplayData
+    if (!table) return false;
+    static_assert(sizeof(ExtraTextDisplayData)==0x38);
+    static_assert(offsetof(ExtraTextDisplayData,DisplayName)==0x10);
+    static_assert(offsetof(ExtraTextDisplayData,usCustomNameLength)==0x30);
+    auto* text=Memory::Allocate<ExtraTextDisplayData>();
+    if (!text) return false;
+    std::memset(static_cast<void*>(text),0,sizeof(*text));
+    *reinterpret_cast<uintptr_t*>(text)=reinterpret_cast<uintptr_t>(table);
+    new (&text->DisplayName) BSFixedString(item.ExtraName.c_str());
+    text->iOwnerInstance=-2;
+    text->fTemperFactor=1.f;
+    text->usCustomNameLength=static_cast<uint16_t>(item.ExtraName.size());
+    const auto* name=text->DisplayName.AsAscii();
+    if (name&&item.ExtraName==name&&list.Add(ExtraDataType::TextDisplayData,text)) return true;
+    if (name) text->DisplayName.Release();
+    Memory::Free(text);
+#endif
+    return false;
+}
+}
 ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEntry) noexcept
 {
     auto& modSystem = World::Get().GetModSystem();
 
     ExtraDataList* pExtraDataList = nullptr;
 
-    if (!arEntry.ContainsExtraData())
+    if (!arEntry.HasUsableNameData()||!arEntry.ContainsExtraData())
         return pExtraDataList;
 
     pExtraDataList = ExtraDataList::New();
+    if (!AddExplicitName(*pExtraDataList,arEntry))
+    {
+        Memory::Delete(pExtraDataList->bitfield);
+        Memory::Delete(pExtraDataList);
+        return nullptr;
+    }
 
     if (arEntry.HasChargeData() && arEntry.ExtraCharge >= 0.f)
     {
@@ -674,21 +724,6 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
     {
         pExtraDataList->SetWorn(true);
     }
-
-    // TODO: this is causing crashes
-    /*
-    if (!arEntry.ExtraTextDisplayName.empty())
-    {
-        ExtraTextDisplayData* pExtraText = Memory::Allocate<ExtraTextDisplayData>();
-        *((uint64_t*)pExtraText) = 0x1416244D0;
-        pExtraText->next = nullptr;
-        pExtraText->DisplayName = arEntry.ExtraTextDisplayName.c_str();
-        pExtraText->usCustomNameLength = arEntry.ExtraTextDisplayName.length();
-        pExtraText->iOwnerInstance = -2;
-        pExtraText->fTemperFactor = 1.0F;
-        pExtraDataList->Add(ExtraDataType::TextDisplayData, pExtraText);
-    }
-    */
 
     if (pExtraDataList->data == nullptr)
     {
@@ -911,7 +946,9 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
         return;
     }
 
+    if (!arEntry.HasUsableNameData()) return;
     ExtraDataList* pExtraDataList = GetExtraDataFromItem(arEntry);
+    if (!arEntry.ExtraName.empty()&&!pExtraDataList) return; // never substitute the unnamed base
 
     if (arEntry.Count > 0)
     {
