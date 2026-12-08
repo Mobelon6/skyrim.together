@@ -201,7 +201,8 @@ static void ReportNativeQuestState(World& world)
             // stage replay. The existing server checks matching targets
             // and the receiver checks its own actual instance and aliases.
             packet.Targets=CaptureRepeatTargets(world,quest);
-            if (packet.Targets.empty()) continue;
+            // Register even when native aliases are not filled yet.
+            // An empty tuple cannot pair the run.
             packet.Status=RequestQuestUpdate::Started;
             packet.Repeat=true;
             packet.Instance=quest->currentInstanceID;
@@ -1465,8 +1466,9 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                     update.Instance=update.Repeat?instance:0;
                     if (update.Repeat)
                     {
+                        // Send the current tuple even when unknown, so
+                        // the server can invalidate stale target evidence.
                         update.Targets=CaptureRepeatTargets(m_world,quest);
-                        if (update.Targets.empty()) return;
                     }
                     m_world.GetTransport().Send(update);
                 }
@@ -2046,7 +2048,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     if (!m_world.GetPartyService().IsInParty() || IsNonSyncableQuest(pQuest)) return;
     if (aUpdate.Repeat!=IsRepeatQuest(pQuest)) return;
     if (aUpdate.Repeat && (aUpdate.Status!=NotifyQuestUpdate::StageUpdate ||
-        pQuest->IsStopped() || pQuest->currentInstanceID!=aUpdate.Instance ||
+        pQuest->IsStopped() || (pQuest->flags&(TESQuest::Completed|TESQuest::Failed)) ||
+        pQuest->currentInstanceID!=aUpdate.Instance ||
         aUpdate.Targets.empty() || CaptureRepeatTargets(m_world,pQuest)!=aUpdate.Targets))
         return;
 

@@ -251,9 +251,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     }
 
     // Repeatable/radiant quests are never remotely started. Pair only
-    // actual starts from both clients with the same resolved native targets.
+    // registered native instances with the same current resolved targets.
     if (message.Repeat)
     {
+        if (pParty->Members.size()!=2) return;
         auto& runs=pParty->NativeQuestRuns;
         const auto own=std::find_if(runs.begin(),runs.end(),[&](const auto& r) {
             return r.Quest==message.Id && r.PlayerId==pPlayer->GetId();
@@ -266,25 +267,35 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         }
         if (message.Status==RequestQuestUpdate::Started)
         {
+            if (message.Targets.size()>QuestRecovery::MaxTargets) return;
             if (own!=runs.end())
             {
-                if (own->Instance==message.Instance) return;
+                if (own->Instance==message.Instance)
+                {
+                    own->Targets=message.Targets;
+                    return;
+                }
                 // A restart is not the previous pair, even for equal targets.
                 std::erase_if(runs,[&](const auto& r){return r.Quest==message.Id;});
             }
-            if (!message.Targets.empty() && message.Targets.size()<=2048)
-                runs.push_back({message.Id,pPlayer->GetId(),message.Instance,message.Targets});
+            // Keep the native run identity even before aliases resolve.
+            runs.push_back({message.Id,pPlayer->GetId(),message.Instance,message.Targets});
             return;
         }
-        if (own==runs.end() || own->Instance!=message.Instance ||
-            message.Targets.empty() || own->Targets!=message.Targets) return;
+        if (message.Status!=RequestQuestUpdate::StageUpdate||own==runs.end()||
+            !QuestRecovery::RefreshRepeatTargets(own->Instance,message.Instance,message.Targets.c_str())) return;
+        // The current real stage observation is sufficient to refresh
+        // this already registered run; it is not a new native start.
+        own->Targets=message.Targets;
+        if (own->Targets.empty()) return;
         if ((message.ClientQuestType==0 || message.ClientQuestType==6) && !message.JournalQuest && !bEnableMiscQuestSync)
             return;
         for (auto* peer:pParty->Members)
         {
             if (peer==pPlayer) continue;
             const auto match=std::find_if(runs.begin(),runs.end(),[&](const auto& r) {
-                return r.Quest==message.Id && r.PlayerId==peer->GetId() && r.Targets==own->Targets;
+                return r.Quest==message.Id && r.PlayerId==peer->GetId() &&
+                    QuestRecovery::MatchingRepeatTargets(own->Targets.c_str(),r.Targets.c_str());
             });
             if (match==runs.end()) continue;
             NotifyQuestUpdate notify{};

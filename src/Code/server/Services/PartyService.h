@@ -32,8 +32,9 @@ struct PartyService
         // Actual ordinary stages observed in the current two-player pair.
         // Clear on membership change, retain across same-session ESS reload.
         Map<GameId, TiltedPhoques::Set<uint16_t>> QuestStages{};
-        // Only observed native repeat starts in the current party. Local
-        // instance IDs are never compared across clients or saved to disk.
+        // Only actual native repeat runs registered in the current pair.
+        // Empty targets mean not eligible; later events may resolve them.
+        // Instance IDs are never compared across clients or saved to disk.
         struct NativeQuestRun
         {
             GameId Quest{};

@@ -2045,7 +2045,7 @@ TEST_CASE("STM saved permanent purchases exclude reversible resident states","[e
     REQUIRE(req==copy);
 }
 
-#include <QuestRecovery.h>
+#include "../common/QuestRecovery.h"
 TEST_CASE("STM quest recovery is a distinct present native fact, not a start or reward", "[stm.quests]")
 {
     using namespace QuestRecovery;
@@ -2075,4 +2075,24 @@ TEST_CASE("STM quest recovery is a distinct present native fact, not a start or 
     msg.Status=NotifyQuestUpdate::QuestStateReport;msg.Targets=req.Targets;
     Buffer b2(4096);Buffer::Writer w2(&b2);msg.SerializeRaw(w2);Buffer::Reader rd2(&b2);read.DeserializeRaw(rd2);
     REQUIRE(read==msg);
+}
+
+TEST_CASE("STM late repeat targets refresh only the registered native run", "[stm.quests]")
+{
+    using namespace QuestRecovery;
+    REQUIRE(RefreshRepeatTargets(7,7,""));
+    REQUIRE(RefreshRepeatTargets(7,7,"2:r:123;"));
+    REQUIRE_FALSE(RefreshRepeatTargets(7,8,"2:r:123;"));
+    REQUIRE_FALSE(RefreshRepeatTargets(7,7,std::string(MaxTargets+1,'x')));
+    REQUIRE_FALSE(MatchingRepeatTargets("",""));
+    REQUIRE_FALSE(MatchingRepeatTargets("2:r:123;",""));
+    REQUIRE_FALSE(MatchingRepeatTargets("2:r:123;","2:r:124;"));
+    REQUIRE(MatchingRepeatTargets("2:r:123;","2:r:123;"));
+    // Unknown-target native registration has a real local instance,
+    // not a synthesized remote quest or a replayed stage.
+    RequestQuestUpdate req{},copy{};
+    req.Id=GameId(1,0x1234);req.Status=RequestQuestUpdate::Started;
+    req.Repeat=true;req.Instance=7;
+    Buffer buf(256);Buffer::Writer w(&buf);req.SerializeRaw(w);Buffer::Reader rd(&buf);copy.DeserializeRaw(rd);
+    REQUIRE(copy==req);
 }
