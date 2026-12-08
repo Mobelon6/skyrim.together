@@ -147,6 +147,11 @@ constexpr bool NativeEstateStage(uint16_t stage) noexcept
 constexpr uint16_t FinishStage(uint32_t room) noexcept
 {return static_cast<uint16_t>(1000+10*room);}
 enum class BuildState:uint8_t {Unknown,Ready,NeedsToken,Complete,Conflict};
+// A saved positive furniture fact requires its actual enabled marker
+// and exactly one corresponding original native token. Neither alone
+// nor an ambiguous surplus is evidence for a new remote operation.
+constexpr bool ConfirmedSavedFurniture(bool disabled,int64_t tokens) noexcept
+{return !disabled&&tokens==1;}
 constexpr BuildState ClassifyBuildPiece(bool disabled,int64_t tokens) noexcept
 {
     if (tokens<0) return BuildState::Unknown;

@@ -296,11 +296,11 @@ TESGlobal* StewardFlag(uint32_t plot,uint16_t room)
     HomeBoundScript house;
     if (!handle||!vm->FindBoundObject(handle,"BYOHHouseScript",house.Value)||
         !house.Value||house.Value->GetHandle()!=handle) return nullptr;
-    if (room==1)
+    if (room==1||room==2)
     {
         BSScript::Variable remodeled;
         if (!vm->GetPropertyValue(house.Value,"bRoom1Remodeled",remodeled)||
-            remodeled.type!=BSScript::Variable::kBoolean||remodeled.data.b) return nullptr;
+            remodeled.type!=BSScript::Variable::kBoolean||remodeled.data.b!=(room==2)) return nullptr;
     }
     BSScript::Variable flags;
     if (!vm->GetPropertyValue(house.Value,"RoomDoneFlags",flags)) return nullptr;
@@ -1905,6 +1905,73 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
 #else
     return false;
 #endif
+}
+std::vector<NativeHomePurchase::InteriorFact> NativeHomePurchase::ReadSavedInterior(uint32_t plot) noexcept
+{
+    std::vector<InteriorFact> result;
+#ifdef TP_SKYRIM_1_6_1170
+    using namespace CityHouseBinding;
+    if (!RuntimePlot(plot)||ReadPlot(plot)!=State::Owned) return result;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    if (!dlc||!dlc->IsLoaded()||!vm) return result;
+    auto* master=Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(StewardMaster)));
+    auto* house=Cast<TESQuest>(TESForm::GetById(plot));
+    const auto mh=HouseHandle(vm,master),hh=HouseHandle(vm,house);
+    HomeBoundScript building,estate;
+    if (!master||master->IsStopped()||!mh||!hh||
+        !vm->FindBoundObject(mh,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=mh||
+        !vm->FindBoundObject(hh,"BYOHHouseScript",estate.Value)||
+        !estate.Value||estate.Value->GetHandle()!=hh) return result;
+    uint32_t matches=0;
+    for (uint32_t i=0;i<Plots.size();++i)
+        if (HomeArrayEntry(vm,building,"HouseQuests",i,kQuestType)==house) ++matches;
+    if (matches!=1) return result;
+    for (uint16_t room=1;room<=StewardRoomCount;++room)
+    {
+        // The native room must exist and be the current A/B variant.
+        // Never reconstruct a superseded room using its old recipe tokens.
+        const auto* flag=StewardFlag(plot,room);
+        if (!flag||(flag->f!=1.f&&flag->f!=2.f&&flag->f!=3.f)) continue;
+        const bool ordered=flag->f==2.f||flag->f==3.f;
+        if (ordered) result.push_back({InteriorFactKind::Ordered,{plot,0,room,0}});
+        auto* list=static_cast<BGSListForm*>(HomeArrayEntry(vm,building,"RoomMasterLists",room-1,0x5B));
+        if (!list||list->iScriptAddedFormCount||!list->ArrayOfForms.data||
+            !list->ArrayOfForms.length||list->ArrayOfForms.length>StewardPartLimit) continue;
+        for (uint16_t index=0;index<list->ArrayOfForms.length;++index)
+        {
+            auto* token=Cast<TESBoundObject>(list->ArrayOfForms[index]);
+            const auto* marker=static_cast<TESObjectREFR*>(HomeArrayEntry(vm,estate,StewardEnableList(room),index,61));
+            if (!token||!marker||marker->IsDeleted()||marker->IsTemporary()||marker->IsDisabled()) continue;
+            const BuildPiece piece{plot,token->formID,room,index};
+            if (ordered)
+            {
+                StewardPieceBinding b;
+                if (ResolveStewardPiece({plot,token->formID,room,index},b))
+                    if (const auto count=StewardTokenCount(b);
+                        count&&ConfirmedSavedFurniture(b.Marker->IsDisabled(),*count))
+                    {
+                        result.push_back({InteriorFactKind::Furnished,piece});
+                        continue; // one native route per exact item
+                    }
+            }
+            BuildPieceBinding b;
+            if (ResolveBuildPiece(piece,b,true))
+                if (const auto count=BuildTokens(b);
+                    count&&ConfirmedSavedFurniture(b.Marker->IsDisabled(),*count)&&
+                    BuildReadback(b,*count)==BuildState::Complete)
+                    result.push_back({InteriorFactKind::Built,piece});
+        }
+        // Completion is independent of the number of reports. The
+        // receiver still verifies its entire actual native enable array.
+        if (ReadStewardCompletion(plot,room)==PieceState::Complete)
+            result.push_back({InteriorFactKind::Completed,{plot,0,room,0}});
+    }
+#endif
+    return result;
 }
 bool NativeHomePurchase::IsConstructionHoldingContainer(const TESObjectREFR* ref) noexcept
 {

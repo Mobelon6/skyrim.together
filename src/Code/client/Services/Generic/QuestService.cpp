@@ -620,7 +620,31 @@ void PumpHomeState(World& world)
             report(dlc->GetFormId(decoration.Info),CityHouseBinding::OwnedDecoration);
     if (dlc&&dlc->IsLoaded())
         for (const auto& plot:CityHouseBinding::Plots)
-            report(dlc->GetFormId(plot.Quest),CityHouseBinding::OwnedPlot);
+        {
+            const auto id=dlc->GetFormId(plot.Quest);
+            report(id,CityHouseBinding::OwnedPlot);
+            // Reuse the same validated native result routes as live
+            // construction: an existing permanent piece is a fact, not
+            // a new craft, a material debit or a time-dependent order.
+            for (const auto& fact:NativeHomePurchase::ReadSavedInterior(id))
+            {
+                RequestQuestUpdate packet{};
+                const auto& piece=fact.Piece;
+                if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||!packet.Id) continue;
+                packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
+                using Kind=NativeHomePurchase::InteriorFactKind;
+                switch(fact.Kind)
+                {
+                    case Kind::Built:packet.Status=RequestQuestUpdate::HomeConstructionPiece;break;
+                    case Kind::Ordered:packet.Status=RequestQuestUpdate::HomeStewardOrdered;break;
+                    case Kind::Furnished:packet.Status=RequestQuestUpdate::HomeStewardPiece;break;
+                    case Kind::Completed:packet.Status=RequestQuestUpdate::HomeStewardCompleted;break;
+                }
+                if (piece.Token&&(!world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)||!packet.HomePart))
+                    continue;
+                world.GetTransport().Send(packet);
+            }
+        }
 }
 void PumpCityPurchases(World& world)
 {

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <atomic>
 #include <optional>
+#include <vector>
 namespace CityHouseBinding { enum class PieceState:uint8_t; enum class TrophyState:uint8_t; enum class ResidentState:uint8_t; enum class BuildState:uint8_t; }
 
 struct TESObjectREFR;
@@ -82,4 +83,9 @@ CityHouseBinding::BuildState ReadBuildPiece(const BuildPiece&) noexcept;
 bool DispatchBuildPiece(const BuildPiece&) noexcept;
 bool FinishBuildPiece(const BuildPiece&,bool completion) noexcept;
 void ObservedBuildPiece(const BuildPiece&) noexcept;
+// One read of present, permanent native interior results on pair/world
+// recovery. No history, recipe catalog or saved network state.
+enum class InteriorFactKind:uint8_t {Built,Ordered,Furnished,Completed};
+struct InteriorFact {InteriorFactKind Kind;BuildPiece Piece;};
+std::vector<InteriorFact> ReadSavedInterior(uint32_t plot) noexcept;
 }

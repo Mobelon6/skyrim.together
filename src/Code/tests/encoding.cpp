@@ -1978,3 +1978,18 @@ TEST_CASE("STM home recovery requests and current ownership facts have distinct 
         Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==sent);
     }
 }
+
+TEST_CASE("STM saved interior evidence requires an actual marker and exactly one native token","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(ConfirmedSavedFurniture(false,1));
+    REQUIRE_FALSE(ConfirmedSavedFurniture(true,1));
+    REQUIRE_FALSE(ConfirmedSavedFurniture(false,0));
+    REQUIRE_FALSE(ConfirmedSavedFurniture(false,-1));
+    REQUIRE_FALSE(ConfirmedSavedFurniture(false,2));
+    REQUIRE(ClassifyBuildPiece(false,1)==BuildState::Complete);
+    REQUIRE(ClassifyStewardPiece(true,false,1)==PieceState::Complete);
+    REQUIRE_FALSE(ValidStewardPart(Plots[0].Quest,0,0));
+    REQUIRE_FALSE(ValidStewardPart(Plots[0].Quest,StewardRoomCount+1,0));
+    REQUIRE_FALSE(ValidStewardPart(Plots[0].Quest,1,StewardPartLimit));
+}
