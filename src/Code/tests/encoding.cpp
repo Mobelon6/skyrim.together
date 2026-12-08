@@ -17,6 +17,8 @@
 #include <Messages/ClientMessageFactory.h>
 #include <Messages/RequestInventoryChanges.h>
 #include "../common/SharedContainerDelta.h"
+#include "../common/STMCoSaveFormat.h"
+#include <limits>
 #include "../common/GuardReaction.h"
 #include <Messages/AssignObjectsResponse.h>
 #include <Messages/AssignObjectsRequest.h>
@@ -2200,4 +2202,61 @@ TEST_CASE("STM guard reactions preserve the native participant without copying c
     Movement move{},decoded{};move.OwnershipEpoch=9;move.CombatMode=2;move.NativeGuard=true;
     Buffer mb(4096);Buffer::Writer mw(&mb);move.Serialize(mw);Buffer::Reader mr(&mb);decoded.Deserialize(mr);
     REQUIRE(decoded==move);REQUIRE(decoded.NativeGuard);
+}
+
+
+TEST_CASE("STM pending co-save local form remapping and bounded validation","[stm.cosave]")
+{
+    using namespace STMCoSave;
+    Bytes empty;
+    Append(empty,Header{0x01000010,0x01000020,0,ExactCycle});
+    REQUIRE(Valid(empty));
+    REQUIRE(Remap(empty,[](uint32_t in,uint32_t& out){out=in+0x1000000;return true;}));
+    size_t pos=0;Header h{};
+    REQUIRE(Read(empty,pos,h));
+    REQUIRE(h.Form==0x02000010);
+    REQUIRE(h.Cell==0x02000020);
+    REQUIRE(h.Count==0); // present known empty, not missing
+
+    Bytes named;
+    Append(named,Header{0x01000010,0x01000020,1,Restored});
+    Item item{};
+    item.Base=0xfe004123;item.Poison=0x01000200;item.Count=3;
+    item.Charge=0;item.Health=1.5f;item.PoisonCount=1;
+    item.EnchantCharge=10;item.Soul=2;item.Flags=ChargePresent|DynamicEnchant|Weapon;
+    item.Effects=1;item.NameBytes=3;Append(named,item);
+    Append(named,Effect{0x01000300,4,0,0,2});
+    named.insert(named.end(),{'A','B','C'});
+    REQUIRE(Valid(named));
+    auto remapped=named;
+    REQUIRE(Remap(remapped,[](uint32_t in,uint32_t& out)
+    {out=(in>>24)==0xfe?in+0x1000:in+0x1000000;return true;}));
+    pos=0;Item actual{};Effect effect{};
+    REQUIRE(Read(remapped,pos,h));
+    REQUIRE(Read(remapped,pos,actual));
+    REQUIRE(Read(remapped,pos,effect));
+    REQUIRE(h.Form==0x02000010);
+    REQUIRE(actual.Base==0xfe005123);
+    REQUIRE(actual.Poison==0x02000200);
+    REQUIRE(effect.Form==0x02000300);
+    REQUIRE(actual.Count==3);
+    REQUIRE(actual.Charge==0);
+    REQUIRE(actual.Flags==item.Flags);
+    REQUIRE(actual.NameBytes==3);
+    REQUIRE(remapped[pos]=='A');
+
+    auto missing=named;
+    REQUIRE_FALSE(Remap(missing,[](uint32_t in,uint32_t& out){out=in;return in!=0x01000300;}));
+    for(size_t n=0;n<named.size();++n)
+    {
+        auto cut=named;cut.resize(n);
+        REQUIRE_FALSE(Valid(cut));
+    }
+    auto invalid=named;invalid.push_back(0);REQUIRE_FALSE(Valid(invalid));
+    invalid=named;invalid.back()=0;REQUIRE_FALSE(Valid(invalid));
+    auto bad=item;bad.Base=0xff000001;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
+    bad=item;bad.Count=0;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
+    bad=item;bad.Effects=MaxEffects+1;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
+    bad=item;bad.Charge=std::numeric_limits<float>::quiet_NaN();invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
+    bad=item;bad.Enchant=0x1234;invalid=named;Replace(invalid,sizeof(Header),bad);REQUIRE_FALSE(Valid(invalid));
 }

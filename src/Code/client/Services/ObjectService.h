@@ -21,6 +21,7 @@ struct ScriptAnimationEvent;
 struct AssignObjectsResponse;
 struct AssignObjectsRequest;
 struct TESObjectREFR;
+struct TESObjectCELL;
 struct Actor;
 struct NativeContainerObservedEvent;
 struct UpdateEvent;
@@ -34,6 +35,7 @@ class ObjectService final : public BSTEventSink<TESActivateEvent>
 public:
     ObjectService(World&, entt::dispatcher&, TransportService&);
     void ObserveNativeReset(uint32_t formId) noexcept;
+    void ObserveLocalCell(TESObjectCELL*) noexcept;
     void FlushNativeResets() noexcept;
     void ResetWorldTracking() noexcept;
     GameId SharedContainerId(TESObjectREFR* ref) noexcept;
@@ -55,6 +57,8 @@ private:
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     bool MakeObjectData(TESObjectREFR* ref,ObjectData& data) noexcept;
     bool ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept;
+    bool RestorePendingInventory(TESObjectREFR* ref) noexcept;
+    void KeepPendingInventory(uint32_t form,const ObjectData& data) noexcept;
     void SendAssignment(AssignObjectsRequest& request) noexcept;
     void RequestSharedSnapshot(const GameId& id) noexcept;
     void OnActivate(const ActivateEvent&) noexcept;
@@ -77,6 +81,7 @@ private:
         std::chrono::steady_clock::time_point Deadline{};
     };
     WorkbenchUse m_workbench{};
+    uint32_t m_pendingLocalCell{};
     uint32_t m_vendorForm{}; // actual native BarterMenu stock observed this frame
     bool m_vendorReady{}; // one observation once the native stock exists
     uint32_t m_nextWorkbenchNonce{};

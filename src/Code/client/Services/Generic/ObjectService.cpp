@@ -4,6 +4,7 @@
 #include <Services/PapyrusService.h>
 #include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
+#include <Services/PendingInventorySave.h>
 #include <Services/QuestOriginal.h>
 #include <Services/QuestService.h>
 #include <Games/ActorExtension.h>
@@ -285,6 +286,7 @@ void ObjectService::ResetWorldTracking() noexcept
     m_pendingInventories.clear();
     m_snapshotRequests.clear();
     m_nativeObservations.clear();
+    m_pendingLocalCell=0;
     ReleaseWorkbench();
     m_vendorForm=0;
     m_vendorReady=false;
@@ -292,6 +294,8 @@ void ObjectService::ResetWorldTracking() noexcept
 
 void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    // Preserve unapplied native results independently of the network namespace.
+    PendingInventorySave::Detach();
     ResetWorldTracking();
     const auto view=m_world.view<ObjectComponent>();
     Vector<entt::entity> objects(view.begin(),view.end());
@@ -563,7 +567,7 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref) noexcept
 
 void ObjectService::OnNativeContainerObserved(const NativeContainerObservedEvent& event) noexcept
 {
-    if (m_transport.IsOnline() && !m_world.IsLoadingSave())
+    if (!m_world.IsLoadingSave()&&(m_transport.IsOnline()||PendingInventorySave::Has(event.FormId)))
         m_nativeObservations.try_emplace(event.FormId,false);
 }
 
@@ -698,10 +702,21 @@ void ObjectService::UpdateWorkbench() noexcept
     else if (m_workbench.Observed || now>=m_workbench.Deadline) ReleaseWorkbench();
 }
 
+void ObjectService::ObserveLocalCell(TESObjectCELL* cell) noexcept
+{
+    if(!PendingInventorySave::Any()){m_pendingLocalCell=0;return;}
+    if(!cell||!cell->IsAttached()||cell->formID==m_pendingLocalCell)return;
+    m_pendingLocalCell=cell->formID;
+    const Vector<FormType> types={FormType::Container};
+    for(auto* ref:cell->GetRefsByFormTypes(types))
+        if(ref&&PendingInventorySave::Has(ref->formID))
+            m_nativeObservations.insert_or_assign(ref->formID,true);
+}
 void ObjectService::OnUpdate(const UpdateEvent&) noexcept
 {
     UpdateWorkbench();
-    auto* vendor=m_transport.IsOnline()&&!m_world.IsLoadingSave()?CurrentVendorContainer():nullptr;
+    const bool online=m_transport.IsOnline();
+    auto* vendor=!m_world.IsLoadingSave()&&(online||PendingInventorySave::Any())?CurrentVendorContainer():nullptr;
     const auto vendorForm=vendor?vendor->formID:0;
     if (vendorForm!=m_vendorForm) m_vendorReady=false;
     m_vendorForm=vendorForm;
@@ -721,11 +736,18 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     // change events. No periodic scan and no forced inventory generation.
     auto observed=std::move(m_nativeObservations);
     m_nativeObservations.clear();
-    if (!m_transport.IsOnline() || m_world.IsLoadingSave()) return;
+    if (m_world.IsLoadingSave()||(!online&&m_transport.HasWorldSession())) return;
     AssignObjectsRequest request{};
     for (const auto& [form,force]:observed)
     {
         auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+        // A previous ESS/session's pending data is a saved candidate, not
+        // a fresh server generation. Materialize it before advertising the
+        // local native inventory. Current-session pending snapshots use the
+        // existing authoritative assignment route instead.
+        if(PendingInventorySave::Has(form)&&(!online||PendingInventorySave::Restored(form)))
+            RestorePendingInventory(ref);
+        if(!online)continue;
         const bool resetting=m_nativeResets.contains(form);
         if (resetting && (m_nativeResets.at(form).Conflicted||m_nativeResets.at(form).Sent)) continue;
         GameId id{};
@@ -739,7 +761,11 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         if (!force && m_observedGenerations.contains(form) && !m_pendingInventories.contains(id) &&
             !m_nativeResets.contains(form)) continue;
         ObjectData data{};
-        if (!MakeObjectData(ref,data) || (!force && !data.HasInventory)) continue;
+        if (!MakeObjectData(ref,data)) continue;
+        // An unresolved saved candidate is not an authoritative generated
+        // baseline. This does not block the native menu or the rest of play.
+        if(PendingInventorySave::Restored(form))data.HasInventory=false;
+        if(!force&&!data.HasInventory)continue;
         // The server returns its latest shared state, not an old client
         // pending snapshot; first native results are admitted normally.
         request.Objects.push_back(std::move(data));
@@ -807,6 +833,7 @@ void ObjectService::ObserveNativeReset(uint32_t formId) noexcept
     const auto seen=m_observedGenerations.find(formId);
     GameId id{};
     if (m_world.GetModSystem().GetServerModId(formId,id)) m_pendingInventories.erase(id);
+    PendingInventorySave::Erase(formId);
     if (seen!=m_observedGenerations.end())
     {
         m_nativeResets.try_emplace(formId,NativeReset{seen->second,false});
@@ -875,6 +902,62 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     return true;
 }
 
+bool ObjectService::RestorePendingInventory(TESObjectREFR* ref) noexcept
+{
+    if(m_world.IsLoadingSave()||!ref||!PendingInventorySave::Has(ref->formID))return false;
+    const bool nativeVendor=CurrentVendorContainer()==ref;
+    if(!IsReadyContainer(ref,nativeVendor)||!ShouldSyncObject(ref,GetPlayerStashContainers()))return false;
+    auto* cell=ref->GetParentCellEx();
+    auto& mods=m_world.GetModSystem();
+    const auto apply=[&]() noexcept
+    {
+        Inventory pending{},current{};
+        bool exact{};
+        if(!PendingInventorySave::Read(mods,ref->formID,cell->formID,nativeVendor,pending,exact)||
+           !ReadContainerInventory(ref,current,nativeVendor))return false;
+        // Only a positively observed, unchanged local session cycle
+        // permits exact replacement. Across ESS/restart the fallback is
+        // D-12 non-destructive merge, including a known empty record.
+        auto desired=pending;
+        if(!exact)
+        {
+            desired=current;
+            if(!MergeSavedInventory(desired,pending))return false;
+        }
+        if(!ApplyNativeSharedInventory(m_world,ref,current,desired))return false;
+        return true;
+    };
+    bool applied=false;
+    if(m_transport.IsOnline())applied=apply();
+    else if(!m_transport.HasWorldSession())
+    {
+        ModSystem::ScopedLocalForms local;
+        applied=apply();
+    }
+    if(!applied)return false;
+    PendingInventorySave::Erase(ref->formID);
+    SavedInventoryEvidence::Remember(ref->formID);
+    m_observedGenerations.erase(ref->formID);
+    return true;
+}
+
+void ObjectService::KeepPendingInventory(uint32_t form,const ObjectData& data) noexcept
+{
+    const bool first=!m_pendingInventories.contains(data.Id);
+    m_pendingInventories.insert_or_assign(data.Id,data);
+    const auto seen=m_observedGenerations.find(form);
+    const bool exact=seen!=m_observedGenerations.end()&&seen->second==data.InventoryGeneration&&
+        !m_nativeResets.contains(form);
+    if(!PendingInventorySave::Store(m_world.GetModSystem(),data,exact))
+    {
+        // Do not save an older snapshot as current after a confirmed live
+        // change. The latest result is still available in this session.
+        if(data.InventoryBasis==ObjectData::LiveInventory&&exact)PendingInventorySave::Erase(form);
+        else PendingInventorySave::MarkConflict(form);
+        if(first||PendingInventorySave::Has(form))spdlog::warn("STM container {:X}: pending inventory could not be stored in optional SKSE co-save",form);
+    }
+}
+
 void ObjectService::RequestSharedSnapshot(const GameId& id) noexcept
 {
     if (!id || m_snapshotRequests.contains(id) || !m_transport.IsOnline()) return;
@@ -899,13 +982,27 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
     if (NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref))
     {
         m_pendingInventories.erase(id);
+        PendingInventorySave::Erase(form);
         m_snapshotRequests.erase(id);
         m_observedGenerations.erase(form);
         return;
     }
+    if(auto it=m_pendingInventories.find(id);it!=m_pendingInventories.end()&&
+        it->second.InventoryGeneration==message.ContainerGeneration)
+    {
+        auto next=it->second;
+        if(ApplySharedContainerDelta(next.CurrentInventory,message.Item)==message.Item.Count)
+        {
+            next.InventoryBasis=ObjectData::LiveInventory;
+            KeepPendingInventory(form,next);
+        }
+        else PendingInventorySave::MarkConflict(form);
+        RequestSharedSnapshot(id);
+        return;
+    }
     Inventory current{};
     if (seen==m_observedGenerations.end() || seen->second!=message.ContainerGeneration ||
-        m_pendingInventories.contains(id) || !SharedContainerId(ref) ||
+        PendingInventorySave::Has(form)||m_pendingInventories.contains(id) || !SharedContainerId(ref) ||
         !ReadContainerInventory(ref,current))
     {
         RequestSharedSnapshot(id);
@@ -929,23 +1026,32 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         if (NativeTrade::IsServiceContainer(ref)||NativeHomePurchase::IsConstructionHoldingContainer(ref))
         {
             m_pendingInventories.erase(data.Id);
+            PendingInventorySave::Erase(form);
             m_observedGenerations.erase(form);
             m_nativeResets.erase(form);
             continue;
         }
         const auto seen=m_observedGenerations.find(form);
+        const bool currentCycle=seen!=m_observedGenerations.end()&&seen->second==data.InventoryGeneration;
         if (data.HasInventory && seen!=m_observedGenerations.end() &&
             data.InventoryGeneration<seen->second) continue;
+        if(const auto prior=m_pendingInventories.find(data.Id);data.HasInventory&&
+            prior!=m_pendingInventories.end()&&data.InventoryGeneration<prior->second.InventoryGeneration)continue;
         if (const auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Conflicted)
             continue; // a rejected reset is not permission to overwrite the new native cycle
         if (data.InventoryOnly)
         {
             if (!data.HasInventory) continue; // read-only query found no known baseline
             if (seen!=m_observedGenerations.end() && !m_nativeResets.contains(form) &&
-                ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
+                (!PendingInventorySave::Restored(form)||(currentCycle&&data.InventoryBasis==ObjectData::LiveInventory))&&
+                ApplySharedInventory(ref,data))
+            {
+                m_pendingInventories.erase(data.Id);
+                PendingInventorySave::Erase(form);
+            }
             else
             {
-                m_pendingInventories.insert_or_assign(data.Id,data);
+                KeepPendingInventory(form,data);
                 // Only an actual ready local reference can ask for normal
                 // assignment. No forced loading and no retry loop.
                 if (seen==m_observedGenerations.end() && !m_nativeResets.contains(form) &&
@@ -963,6 +1069,7 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
                 reset->second.Conflicted=true;
                 m_observedGenerations.erase(form);
                 m_pendingInventories.erase(data.Id);
+                PendingInventorySave::Erase(form);
                 spdlog::warn("STM container {:X}: native reset conflicts with current shared cycle",form);
                 continue; // preserve native state for this disputed reference
             }
@@ -970,18 +1077,24 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         }
         if (data.IsSenderFirst)
         {
-            if (data.HasInventory)
+            if (data.HasInventory&&!PendingInventorySave::Restored(form))
             {
                 m_observedGenerations.insert_or_assign(form,data.InventoryGeneration);
                 m_pendingInventories.erase(data.Id);
+                PendingInventorySave::Erase(form);
             }
             continue;
         }
         if (data.HasLockState) ApplyNativeLockState(ref,data.CurrentLockData);
         if (data.HasInventory)
         {
-            if (ApplySharedInventory(ref,data)) m_pendingInventories.erase(data.Id);
-            else m_pendingInventories.insert_or_assign(data.Id,data);
+            if((!PendingInventorySave::Restored(form)||(currentCycle&&data.InventoryBasis==ObjectData::LiveInventory))&&
+                ApplySharedInventory(ref,data))
+            {
+                m_pendingInventories.erase(data.Id);
+                PendingInventorySave::Erase(form);
+            }
+            else KeepPendingInventory(form,data);
         }
     }
 }
@@ -1237,7 +1350,8 @@ BSTEventResult ObjectService::OnEvent(const TESActivateEvent* event,const EventD
 {
     const auto* ref=event?event->object:nullptr;
     if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
-        !ref->IsTemporary() && m_transport.IsOnline() && !m_world.IsLoadingSave())
+        !ref->IsTemporary() && !m_world.IsLoadingSave()&&
+        (m_transport.IsOnline()||PendingInventorySave::Has(ref->formID)))
         m_world.GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
     return BSTEventResult::kOk;
 }

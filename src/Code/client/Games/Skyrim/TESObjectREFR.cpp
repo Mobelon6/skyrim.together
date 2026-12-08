@@ -3,6 +3,7 @@
 #include <Services/QuestOriginal.h>
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
+#include <Services/PendingInventorySave.h>
 #include <Services/NativeTrade.h>
 #include <Services/NativePersonalStorage.h>
 #include <Services/NativeHomePurchase.h>
@@ -58,7 +59,8 @@ void ObserveNativeContainer(TESObjectREFR* ref) noexcept
 {
     if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
         !ref->IsTemporary() && !NativeTrade::IsServiceContainer(ref) && !ScopedInventoryOverride::IsOverriden() &&
-        World::Exists() && World::Get().GetTransport().IsOnline() && !World::Get().IsLoadingSave())
+        World::Exists() && !World::Get().IsLoadingSave()&&
+        (World::Get().GetTransport().IsOnline()||PendingInventorySave::Has(ref->formID)))
         World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
 }
 
@@ -1132,18 +1134,23 @@ struct ContainerCountObservation
     ContainerCountObservation* Previous{};
     TESObjectREFR* Ref{};
     TESBoundObject* Base{};
-    bool Outer{};
+    bool Outer{},Network{},Pending{};
     std::optional<int64_t> Before;
     Inventory::Entry Item{};
     ContainerCountObservation(TESObjectREFR* ref,TESBoundObject* base,ExtraDataList* extra) noexcept
         : Previous(Active),Ref(ref),Base(base)
     {
-        if (!IsObservedCommonContainer(ref,base)) return;
+        Network=IsObservedCommonContainer(ref,base);
+        Pending=ref&&base&&ref->baseForm&&ref->baseForm->formType==FormType::Container&&
+            !ref->IsTemporary()&&!ref->IsDeleted()&&!ScopedInventoryOverride::IsOverriden()&&
+            World::Exists()&&!World::Get().IsLoadingSave()&&PendingInventorySave::Has(ref->formID);
+        if(!Network&&!Pending)return;
         for (auto* p=Previous;p;p=p->Previous)
             if (p->Ref==ref && p->Base==base && p->Outer) return;
         Outer=true;
         Active=this;
         Before=NativeContainerCount(ref,base);
+        if(!Network)return; // offline evidence must never use network identifiers
         World::Get().GetModSystem().GetServerModId(base->formID,Item.BaseId);
         if (extra)
         {
@@ -1154,9 +1161,13 @@ struct ContainerCountObservation
     ~ContainerCountObservation(){if (Outer) Active=Previous;}
     void Publish(bool added,TESObjectREFR* other,int32_t requested) noexcept
     {
-        if (!Outer || !Before || !Item.BaseId || Item.IsQuestItem || requested<=0) return;
+        if(!Outer)return;
         const auto after=NativeContainerCount(Ref,Base);
-        if (!after) return;
+        // A later actual local mutation (or unknown result) must not be
+        // undone by replaying a stale pending snapshot in solo play.
+        if(Pending&&(!Before||!after||*after!=*Before))
+            PendingInventorySave::MarkConflict(Ref->formID);
+        if(!Network||!Before||!after||!Item.BaseId||Item.IsQuestItem||requested<=0)return;
         const auto delta=*after-*Before;
         if ((added && delta<=0) || (!added && delta>=0) ||
             delta>requested || delta<-int64_t(requested)) return;

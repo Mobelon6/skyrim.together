@@ -3,6 +3,7 @@
 #include <Services/DiscoveryService.h>
 #include <Services/ObjectService.h>
 #include <Services/SavedInventoryEvidence.h>
+#include <Services/PendingInventorySave.h>
 #include <Games/TES.h>
 
 #include <Games/References.h>
@@ -69,6 +70,8 @@ void DiscoveryService::VisitCell(bool aForceTrigger) noexcept
     if (!pPlayer)
         return;
 
+    // Local native cell readiness also works without a negotiated mod map.
+    m_world.ctx().at<ObjectService>().ObserveLocalCell(pPlayer->GetParentCellEx());
     if (pPlayer->GetWorldSpace())
         VisitExteriorCell(aForceTrigger);
     else if (pPlayer->GetParentCellEx())
@@ -321,7 +324,11 @@ BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventD
 {
     const auto ticket=m_world.GetRunner().WorldTicket();
     const auto* ref=event?event->Object:nullptr;
-    if (ref && !m_world.IsLoadingSave()) SavedInventoryEvidence::Forget(ref->formID);
+    if (ref && !m_world.IsLoadingSave())
+    {
+        SavedInventoryEvidence::Forget(ref->formID);
+        PendingInventorySave::Erase(ref->formID); // real reset invalidates this exact local reference
+    }
     if (!ref || ref->formID==0x14 || ref->formID>=0xff000000 ||
         m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;
     if (ref->formType!=FormType::Character &&

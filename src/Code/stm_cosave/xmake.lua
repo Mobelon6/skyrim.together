@@ -1,0 +1,6 @@
+target("STMCoSave")
+    set_kind("shared")
+    set_languages("cxx20")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_files("Bridge.cpp")
+    add_includedirs("../common")
