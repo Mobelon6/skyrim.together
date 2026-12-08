@@ -17,6 +17,11 @@
 #include <Forms/TESNPC.h>
 #include <Forms/TESFaction.h>
 #include <GuardReaction.h>
+#include <AI/AIProcess.h>
+#include <Misc/MiddleProcess.h>
+#include <Forms/TESPackage.h>
+#include <BSCore/BSAtomic.h>
+#include <cstring>
 #include <Interface/UI.h>
 #include <Forms/TESQuest.h>
 
@@ -89,9 +94,58 @@ namespace
 {
 std::atomic_uint32_t s_nativeBrawlOpponent{};
 
-// Observe the installed game's actual local guard interaction. Never
-// replay StealAlarm, ModCrimeGold, arrest dialogue or a witness record.
-// Native guard AI continues on the client where this interaction exists.
+// Native TESPackage::packData.packType is PKDT +4 (offset 24).
+// CommonLibSSE-NG ActorPackage: lock +0, package +8, actual target +18.
+// AIProcess::GetRunningPackage prefers middleHigh.runOncePackage (+58)
+// over currentPackage (+18). Observe these native values without calling
+// or reconstructing alarm, crime records, targets or packages.
+uint8_t NativePackageType(const TESPackage* package) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if(package)
+    {
+        uint8_t type{};
+        std::memcpy(&type,reinterpret_cast<const uint8_t*>(package)+0x24,sizeof(type));
+        return type;
+    }
+#endif
+    return 0xff;
+}
+bool HasNativeCrimePackage(Actor* actor,const Actor* player) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    static_assert(offsetof(AIProcess,packageLock)==0x18 && offsetof(AIProcess,package)==0x20);
+    struct PackageObservation {bool Present{};uint8_t Type{0xff};uint32_t Target{};};
+    const auto observe=[](void* block) noexcept
+    {
+        PackageObservation observed{};
+        if(!block)return observed;
+        auto* bytes=static_cast<uint8_t*>(block);
+        // Same engine lock used by this native ActorPackage. Copy only
+        // scalar values; no Papyrus, handle lookup or network call under it.
+        BSSpinLockGuard lock(*reinterpret_cast<BSSpinLock*>(bytes));
+        TESPackage* package{};
+        std::memcpy(&package,bytes+0x08,sizeof(package));
+        if(!package)return observed;
+        observed.Present=true;
+        observed.Type=NativePackageType(package);
+        if(GuardReaction::IsCrimeInterrupt(observed.Type))
+            std::memcpy(&observed.Target,bytes+0x18,sizeof(observed.Target));
+        return observed;
+    };
+    auto* process=actor?actor->currentProcess:nullptr;
+    if(!process||!player)return false;
+    auto observed=process->middleProcess?observe(reinterpret_cast<uint8_t*>(process->middleProcess)+0x58):PackageObservation{};
+    if(!observed.Present)observed=observe(reinterpret_cast<uint8_t*>(process)+0x18);
+    return observed.Target&&GuardReaction::NativePackageEvidence(observed.Type,
+        TESObjectREFR::GetByHandle(observed.Target)==player);
+#else
+    return false;
+#endif
+}
+// Observe actual native reactions, including warnings before bounty or
+// combat starts. Never replay StealAlarm, ModCrimeGold, arrest dialogue
+// or a witness record. Native AI continues on the originating client.
 bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
@@ -100,12 +154,16 @@ bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
         actor->IsDeleted()||actor->IsDisabled()||actor->IsStillLoading()||
         !actor->currentProcess||!actor->GetNiNode()||!actor->GetExtension()||
         actor->GetExtension()->IsPlayer()||actor->IsMount()||actor->IsPlayerSummon()||
+        actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None||
         player->IsDead()||player->actorState.IsBleedingOut()||!player->currentProcess||
         !player->GetNiNode()||world.IsLoadingSave()) return false;
     auto* cell=actor->GetParentCellEx();
     if (!cell||!cell->IsAttached()||cell!=player->GetParentCellEx()) return false;
     const auto& party=world.GetPartyService();
     if (!party.IsInParty()||party.GetPartyMembers().size()!=2) return false;
+    // A real native alarm/warning package addressed to this player is
+    // sufficient even for a civilian and before a fine is assessed.
+    if(HasNativeCrimePackage(actor,player))return true;
     const bool target=actor->IsInCombat()&&actor->GetCombatTarget()==player;
     bool arrest=false;
     const auto* menu=MenuTopicManager::Get();
@@ -1077,6 +1135,24 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 #endif
 }
 
+void CharacterService::TryClaimNativeGuardReaction(entt::entity entity) const noexcept
+{
+    auto* remote=m_world.try_get<RemoteComponent>(entity);
+    const auto* form=m_world.try_get<FormIdComponent>(entity);
+    if(!m_transport.IsOnline()||!remote||!form||!remote->HasLifeSample||
+       remote->NativeInteractionPriority||!remote->OwnershipEpoch||
+       remote->GuardClaimEpoch==remote->OwnershipEpoch||remote->FailedLeveledPick||
+       m_world.any_of<WaitingFor3D,LocalComponent>(entity)||m_pendingLeveledConforms.count(form->Id)||
+       m_localQuestActors.contains(form->Id))return;
+    auto* actor=Cast<Actor>(TESForm::GetById(form->Id));
+    if(!HasNativeGuardReaction(m_world,actor))return;
+    RequestOwnershipClaim claim{};
+    claim.ServerId=remote->Id;
+    claim.ExpectedOwnershipEpoch=remote->OwnershipEpoch;
+    claim.NativeGuard=true;
+    if(m_transport.Send(claim))remote->GuardClaimEpoch=remote->OwnershipEpoch;
+}
+
 void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest& acMessage) const noexcept
 {
     // When it came off the network, not when this frame got to it. Otherwise a long frame on our side would look like
@@ -1118,26 +1194,13 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             if (movement.CombatMode!=3 || remote.CombatMode!=2) remote.CombatMode=movement.CombatMode;
             remote.BleedingOut=movement.BleedingOut;
             remote.HasLifeSample=true;
-            // Do not steal a guard already serving another native
-            // interaction. Claim at most once per remote ownership epoch,
-            // on the existing movement path, without a new polling loop.
-            if (m_transport.IsOnline()&&!movement.NativeGuard&&!movement.NativeBrawl&&
-                !movement.NativeFollower&&remote.GuardClaimEpoch!=remote.OwnershipEpoch&&
-                !remote.FailedLeveledPick&&!m_world.any_of<WaitingFor3D>(*itor)&&
-                !m_world.any_of<LocalComponent>(*itor))
-            {
-                const auto* form=m_world.try_get<FormIdComponent>(*itor);
-                auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
-                if (actor&&!m_pendingLeveledConforms.count(form->Id)&&
-                    HasNativeGuardReaction(m_world,actor))
-                {
-                    RequestOwnershipClaim claim{};
-                    claim.ServerId=remote.Id;
-                    claim.ExpectedOwnershipEpoch=remote.OwnershipEpoch;
-                    claim.NativeGuard=true;
-                    if (m_transport.Send(claim)) remote.GuardClaimEpoch=remote.OwnershipEpoch;
-                }
-            }
+            const bool priority=movement.NativeGuard||movement.NativeBrawl||movement.NativeFollower;
+            // A previously rejected claim may become relevant only when
+            // the actual owner's native priority has ended. Do not retry
+            // every frame or take a guard from an active interaction.
+            if(priority)remote.GuardClaimEpoch=0;
+            remote.NativeInteractionPriority=priority;
+            TryClaimNativeGuardReaction(*itor);
         }
         auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
         if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
@@ -1706,6 +1769,15 @@ void CharacterService::OnInitPackageEvent(const InitPackageEvent& acEvent) const
 
     const entt::entity cActorEntity = *actorIt;
 
+    const auto* package=Cast<TESPackage>(TESForm::GetById(acEvent.PackageId));
+    if(GuardReaction::IsCrimeInterrupt(NativePackageType(package)))
+    {
+        // Use the ordinary owner claim immediately if this event occurs
+        // on a replica. The actual running package/target is rechecked.
+        // Do not replay a crime package with no target in NewPackageRequest.
+        TryClaimNativeGuardReaction(cActorEntity);
+        return;
+    }
     const auto ownership=OwnershipSystem::GetOutgoingOwnership(m_world,cActorEntity,false);
     if (!ownership) return;
     NewPackageRequest request;
@@ -1744,6 +1816,10 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
 
     TESPackage* pPackage = Cast<TESPackage>(pPackageForm);
 
+    // A package ID alone does not carry the original crime target.
+    // Replaying it could start a local warning/arrest for the other
+    // player. Observe the actual owner's movement/animations/subtitle.
+    if(GuardReaction::IsCrimeInterrupt(NativePackageType(pPackage)))return;
     if (pActor && pActor->GetNiNode() && pPackage && !pActor->IsDead()) pActor->SetPackage(pPackage);
 }
 

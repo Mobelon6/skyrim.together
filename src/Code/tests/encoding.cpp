@@ -2388,3 +2388,21 @@ TEST_CASE("STM disputed pending stock retires only if native inventory covers ev
     auto invalid=ordinary;invalid.Count=-1;pending.Entries.push_back(invalid);
     REQUIRE_FALSE(PendingInventoryCovered(current,pending));
 }
+
+
+TEST_CASE("STM crime package priority requires actual native package and local target","[stm.crime]")
+{
+    for(uint8_t type:{21,23,34,35})
+    {
+        REQUIRE(GuardReaction::NativePackageEvidence(type,true));
+        REQUIRE_FALSE(GuardReaction::NativePackageEvidence(type,false));
+    }
+    for(uint8_t type:{0,14,15,28,30,31,255})
+        REQUIRE_FALSE(GuardReaction::NativePackageEvidence(type,true));
+    REQUIRE_FALSE(GuardReaction::LocalEvidence(false,false,true,true,1000));
+    REQUIRE_FALSE(GuardReaction::LocalEvidence(true,false,true,true,0));
+    REQUIRE(GuardReaction::LocalEvidence(true,false,true,true,1));
+    REQUIRE(GuardReaction::LocalEvidence(false,true,true,true,1));
+    REQUIRE(GuardReaction::ProtectsOwner(true,false,false));
+    REQUIRE_FALSE(GuardReaction::ProtectsOwner(false,false,false));
+}
