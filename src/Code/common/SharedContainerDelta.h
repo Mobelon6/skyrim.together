@@ -113,6 +113,25 @@ inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) no
 }
 
 
+// A disputed pending result can be retired without native mutation only
+// when every comparable common stack is already present in the actual
+// native inventory. Extra local items and protected originals stay local.
+inline bool PendingInventoryCovered(Inventory current,Inventory pending) noexcept
+{
+    const auto comparable=[](const Inventory::Entry& e)
+    {
+        return e.IsQuestItem||(e.BaseId&&e.Count>0&&e.HasUsableNameData()&&
+            (e.ExtraEnchantId.ModId!=0xffffffffu||e.HasResolvedEnchantEffects()));
+    };
+    if(!std::all_of(current.Entries.begin(),current.Entries.end(),comparable)||
+       !std::all_of(pending.Entries.begin(),pending.Entries.end(),comparable))return false;
+    current.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    pending.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
+    MatchSharedStacks(current,pending);
+    return std::all_of(pending.Entries.begin(),pending.Entries.end(),
+        [](const auto& e){return e.Count==0;});
+}
+
 // Worn markers are not a second loot instance. Do not copy equipment state
 // from a different saved corpse or change any other item property.
 inline void NormalizeCorpseItems(Inventory& inventory) noexcept

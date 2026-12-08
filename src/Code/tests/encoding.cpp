@@ -2367,3 +2367,24 @@ TEST_CASE("STM native vendor view opens and closes without an inventory assignme
     Buffer::Reader r(&b);received.DeserializeRaw(r);
     REQUIRE(ordinary==received);REQUIRE_FALSE(received.HasVendorView);
 }
+
+
+TEST_CASE("STM disputed pending stock retires only if native inventory covers every represented stack","[stm.pending]")
+{
+    Inventory::Entry ordinary{};ordinary.BaseId=GameId(1,0x1234);ordinary.Count=5;
+    Inventory::Entry named=ordinary;named.Count=1;named.ExtraName="Named";
+    Inventory pending{};pending.Entries={ordinary,named};
+    Inventory current=pending;
+    REQUIRE(PendingInventoryCovered(current,pending));
+    current.Entries[0].Count=2;
+    auto split=ordinary;split.Count=4;current.Entries.push_back(split);
+    REQUIRE(PendingInventoryCovered(current,pending)); // surplus local property is preserved
+    REQUIRE_FALSE(PendingInventoryCovered(pending,current)); // not an equal canonical result
+    current.Entries.erase(current.Entries.begin()+1);
+    REQUIRE_FALSE(PendingInventoryCovered(current,pending)); // same BaseID is not same named item
+    Inventory empty{};
+    REQUIRE(PendingInventoryCovered(current,empty)); // no missing positive property
+    REQUIRE_FALSE(PendingInventoryCovered(empty,pending));
+    auto invalid=ordinary;invalid.Count=-1;pending.Entries.push_back(invalid);
+    REQUIRE_FALSE(PendingInventoryCovered(current,pending));
+}

@@ -583,7 +583,20 @@ bool CorpseIdentity(Actor* actor,uint32_t& pick) noexcept
     return changes&&changes->entries;
 }
 }
-bool ObjectService::RestorePendingCorpse(Actor* actor) noexcept
+void ObjectService::PreparePendingActivation(TESObjectREFR* ref) noexcept
+{
+    if(!ref||m_world.IsLoadingSave()||!PendingInventorySave::Has(ref->formID))return;
+    auto* player=PlayerCharacter::Get();
+    auto* ui=UI::Get();
+    if(!player||!ui||ui->GetMenuOpen(BSFixedString("ContainerMenu"))||
+       ui->GetMenuOpen(BSFixedString("BarterMenu"))||
+       ref->GetParentCellEx()!=player->GetParentCellEx()||m_nativeResets.contains(ref->formID))return;
+    // Do not touch active native inventory rows or redirect a private
+    // storage activation. Only already-ready pending common property.
+    if(auto* actor=Cast<Actor>(ref))RestorePendingCorpse(actor);
+    else RestorePendingInventory(ref);
+}
+bool ObjectService::RestorePendingCorpse(Actor* actor,const Inventory* confirmed) noexcept
 {
     if(m_world.IsLoadingSave()||!actor||!PendingInventorySave::Has(actor->formID)||
        !PendingInventorySave::IsCorpse(actor->formID)||
@@ -595,9 +608,19 @@ bool ObjectService::RestorePendingCorpse(Actor* actor) noexcept
     const auto apply=[&]() noexcept
     {
         Inventory pending{};
-        bool exact{};
-        if(!PendingInventorySave::Read(mods,form,actor->GetParentCellEx()->formID,false,pending,exact,true,pick))
+        bool exact{},conflict{};
+        if(!PendingInventorySave::Read(mods,form,actor->GetParentCellEx()->formID,false,pending,exact,true,pick,&conflict))
             return false;
+        if(conflict)
+        {
+            auto current=actor->GetInventory();
+            NormalizeCorpseItems(current);NormalizeCorpseItems(pending);
+            if(!PendingInventoryCovered(current,pending))return false;
+            if(!m_transport.IsOnline())return true;
+            if(!confirmed)return false;
+            auto canonical=*confirmed;NormalizeCorpseItems(canonical);
+            return PendingInventoryCovered(current,canonical)&&PendingInventoryCovered(canonical,current);
+        }
         // A saved native corpse is necessary when the session cycle is
         // unknown. A new living/dead incarnation is not a saved candidate.
         if(!exact&&!SavedInventoryEvidence::Known(form))return false;
@@ -652,7 +675,7 @@ void ObjectService::OnSharedCorpseSnapshot(const NotifyInventorySnapshot& messag
         if(entity)
             if(const auto* local=m_world.try_get<FormIdComponent>(*entity))associated=local->Id==form;
     }
-    if(associated&&(!PendingInventorySave::Has(form)||exact)&&
+    if(associated&&!PendingInventorySave::Conflicted(form)&&(!PendingInventorySave::Has(form)||exact)&&
        ApplySharedCorpseInventory(actor,message.CurrentInventory))
     {
         PendingInventorySave::Erase(form);
@@ -671,12 +694,13 @@ void ObjectService::OnSharedCorpseSnapshot(const NotifyInventorySnapshot& messag
         spdlog::warn("STM corpse {:X}: pending snapshot not stored",form);
         return;
     }
-    if(ready)RestorePendingCorpse(actor);
+    if(ready)RestorePendingCorpse(actor,associated?&message.CurrentInventory:nullptr);
 }
 bool ObjectService::ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept
 {
     uint32_t pick{};
-    if(!CorpseIdentity(actor,pick)||!m_world.GetCharacterService().CanRecoverCorpse(actor->formID))return false;
+    if(!CorpseIdentity(actor,pick)||!m_world.GetCharacterService().CanRecoverCorpse(actor->formID)||
+        PendingInventorySave::Conflicted(actor->formID))return false;
     return ApplyNativeSharedInventory(m_world,actor,actor->GetInventory(),desired,true);
 }
 bool ObjectService::IsNativeVendorStock(TESObjectREFR* ref) noexcept
@@ -922,7 +946,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         // a fresh server generation. Materialize it before advertising the
         // local native inventory. Current-session pending snapshots use the
         // existing authoritative assignment route instead.
-        if(PendingInventorySave::Has(form)&&(!online||PendingInventorySave::Restored(form)))
+        if(PendingInventorySave::Has(form)&&(!online||PendingInventorySave::Restored(form)||PendingInventorySave::Conflicted(form)))
             RestorePendingInventory(ref);
         if(!online)continue;
         const bool observedVendor=(vendor&&vendor==ref)||vendorMutations.contains(form);
@@ -1070,6 +1094,7 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
 {
     const bool nativeVendor=data.VendorInventory && ref && CurrentVendorContainer()==ref;
     if (!data.HasInventory || !data.InventoryGeneration || !IsReadyContainer(ref,nativeVendor) ||
+        PendingInventorySave::Conflicted(ref->formID) ||
         !ShouldSyncObject(ref,GetPlayerStashContainers())) return false;
     auto& mods=m_world.GetModSystem();
     auto* cell=ref->GetParentCellEx();
@@ -1083,7 +1108,7 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     return true;
 }
 
-bool ObjectService::RestorePendingInventory(TESObjectREFR* ref) noexcept
+bool ObjectService::RestorePendingInventory(TESObjectREFR* ref,const ObjectData* confirmed) noexcept
 {
     if(m_world.IsLoadingSave()||!ref||!PendingInventorySave::Has(ref->formID))return false;
     const bool nativeVendor=CurrentVendorContainer()==ref;
@@ -1093,9 +1118,20 @@ bool ObjectService::RestorePendingInventory(TESObjectREFR* ref) noexcept
     const auto apply=[&]() noexcept
     {
         Inventory pending{},current{};
-        bool exact{};
-        if(!PendingInventorySave::Read(mods,ref->formID,cell->formID,nativeVendor,pending,exact)||
+        bool exact{},conflict{};
+        if(!PendingInventorySave::Read(mods,ref->formID,cell->formID,nativeVendor,pending,exact,false,0,&conflict)||
            !ReadContainerInventory(ref,current,nativeVendor))return false;
+        if(conflict)
+        {
+            if(!PendingInventoryCovered(current,pending))return false;
+            if(!m_transport.IsOnline())return true;
+            // Do not retire a conflict and then accept an unrelated
+            // canonical snapshot which could delete the local additions.
+            return confirmed&&confirmed->HasInventory&&confirmed->InventoryGeneration&&
+                mods.GetGameId(confirmed->CellId)==cell->formID&&
+                PendingInventoryCovered(current,confirmed->CurrentInventory)&&
+                PendingInventoryCovered(confirmed->CurrentInventory,current);
+        }
         // Only a positively observed, unchanged local session cycle
         // permits exact replacement. Across ESS/restart the fallback is
         // D-12 non-destructive merge, including a known empty record.
@@ -1119,7 +1155,14 @@ bool ObjectService::RestorePendingInventory(TESObjectREFR* ref) noexcept
     if(!applied)return false;
     PendingInventorySave::Erase(ref->formID);
     SavedInventoryEvidence::Remember(ref->formID);
-    m_observedGenerations.erase(ref->formID);
+    if(confirmed&&confirmed->InventoryGeneration)m_observedGenerations.insert_or_assign(ref->formID,confirmed->InventoryGeneration);
+    else m_observedGenerations.erase(ref->formID);
+    if(m_transport.IsOnline())
+    {
+        GameId id{};
+        if(mods.GetServerModId(ref->formID,id))m_pendingInventories.erase(id);
+        if(!confirmed)m_nativeObservations.insert_or_assign(ref->formID,true);
+    }
     return true;
 }
 
@@ -1132,10 +1175,10 @@ void ObjectService::KeepPendingInventory(uint32_t form,const ObjectData& data) n
         !m_nativeResets.contains(form);
     if(!PendingInventorySave::Store(m_world.GetModSystem(),data,exact))
     {
-        // Do not save an older snapshot as current after a confirmed live
-        // change. The latest result is still available in this session.
-        if(data.InventoryBasis==ObjectData::LiveInventory&&exact)PendingInventorySave::Erase(form);
-        else PendingInventorySave::MarkConflict(form);
+        // A failed encoding must not discard the only recoverable
+        // previous known property. Retain it as disputed, not exact.
+        // The latest result is still available in this session.
+        PendingInventorySave::MarkConflict(form);
         if(first||PendingInventorySave::Has(form))spdlog::warn("STM container {:X}: pending inventory could not be stored in optional SKSE co-save",form);
     }
 }
@@ -1225,7 +1268,14 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
         if (data.InventoryOnly)
         {
             if (!data.HasInventory) continue; // read-only query found no known baseline
+            if(PendingInventorySave::Conflicted(form))
+            {
+                KeepPendingInventory(form,data);
+                RestorePendingInventory(ref,&data);
+                continue;
+            }
             if (seen!=m_observedGenerations.end() && !m_nativeResets.contains(form) &&
+                !PendingInventorySave::Conflicted(form)&&
                 (!PendingInventorySave::Restored(form)||(currentCycle&&data.InventoryBasis==ObjectData::LiveInventory))&&
                 ApplySharedInventory(ref,data))
             {
@@ -1258,20 +1308,28 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
             }
             m_nativeResets.erase(reset);
         }
+        if(data.HasInventory&&PendingInventorySave::Conflicted(form))
+        {
+            KeepPendingInventory(form,data);
+            RestorePendingInventory(ref,&data);
+            continue;
+        }
         if (data.IsSenderFirst)
         {
-            if (data.HasInventory&&!PendingInventorySave::Restored(form))
+            if (data.HasInventory&&!PendingInventorySave::Restored(form)&&!PendingInventorySave::Conflicted(form))
             {
                 m_observedGenerations.insert_or_assign(form,data.InventoryGeneration);
                 m_pendingInventories.erase(data.Id);
                 PendingInventorySave::Erase(form);
             }
+            else if(data.HasInventory)KeepPendingInventory(form,data);
             continue;
         }
         if (data.HasLockState) ApplyNativeLockState(ref,data.CurrentLockData);
         if (data.HasInventory)
         {
-            if((!PendingInventorySave::Restored(form)||(currentCycle&&data.InventoryBasis==ObjectData::LiveInventory))&&
+            if(!PendingInventorySave::Conflicted(form)&&
+                (!PendingInventorySave::Restored(form)||(currentCycle&&data.InventoryBasis==ObjectData::LiveInventory))&&
                 ApplySharedInventory(ref,data))
             {
                 m_pendingInventories.erase(data.Id);

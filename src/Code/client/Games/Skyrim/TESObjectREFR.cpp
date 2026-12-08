@@ -1087,6 +1087,9 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
     if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
         !apObjectToGet && aCount==1 && NativeTrade::TryActivate(apThis)) return true;
+    if(!ScopedActivateOverride::IsOverriden()&&pActivator==PlayerCharacter::Get()&&
+       !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
+        World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);
 
     // Exclude books from activation since only reading them removes them from the cell
     // Note: Books are now unsynced 

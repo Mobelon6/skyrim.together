@@ -134,6 +134,15 @@ bool PendingInventorySave::Restored(uint32_t form) noexcept
     }
     catch(...) {return false;}
 }
+bool PendingInventorySave::Conflicted(uint32_t form) noexcept
+{
+    try
+    {
+        Bytes bytes;Header h{};size_t pos=0;
+        return Fetch(form,bytes)&&STMCoSave::Read(bytes,pos,h)&&(h.Flags&Conflict)!=0;
+    }
+    catch(...) {return false;}
+}
 void PendingInventorySave::Detach() noexcept
 {
     if(auto detach=API<void(*)()>("STMCoSaveDetach"))detach();
@@ -171,9 +180,25 @@ bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exa
             if(!STMCoSave::Read(previous,pos,old)||old.Cell!=h.Cell||
                 ((old.Flags&Corpse)!=0)!=corpse)return false;
             if(corpse&&(!STMCoSave::Read(previous,pos,oldPick)||oldPick!=pick))return false;
-            if((old.Flags&Conflict)&&!(data.InventoryBasis==ObjectData::LiveInventory&&exactCycle))
-            {h.Flags|=Conflict;h.Flags&=~ExactCycle;}
-            if((old.Flags&STMCoSave::Restored)&&
+            // A confirmed local mutation after the pending snapshot
+            // invalidates its exact-cycle evidence. A subsequent server
+            // snapshot alone cannot establish that the mutation is included.
+            if(old.Flags&Conflict)
+            {
+                // Latest confirmed live remainder supersedes the older
+                // pending remainder for this established shared cycle.
+                // Keep the conflict with local native state nonetheless.
+                if(data.InventoryBasis!=ObjectData::LiveInventory||!exactCycle)
+                {
+                    if(!Decode(mods,previous,old,saved,oldPick))return false;
+                    if(data.InventoryBasis!=ObjectData::GeneratedInventory&&!MergeSavedInventory(saved,candidate))
+                        return false;
+                    candidate=std::move(saved);
+                }
+                h.Flags|=Conflict|STMCoSave::Restored;
+                h.Flags&=~ExactCycle;
+            }
+            else if((old.Flags&STMCoSave::Restored)&&
                 (data.InventoryBasis!=ObjectData::LiveInventory||!exactCycle))
             {
                 if(!Decode(mods,previous,old,saved,oldPick))return false;
@@ -200,14 +225,15 @@ bool PendingInventorySave::IsCorpse(uint32_t form) noexcept
     catch(...) {return false;}
 }
 bool PendingInventorySave::Read(ModSystem& mods,uint32_t form,uint32_t cell,bool vendor,
-    Inventory& inventory,bool& exactCycle,bool corpse,uint32_t pick) noexcept
+    Inventory& inventory,bool& exactCycle,bool corpse,uint32_t pick,bool* conflict) noexcept
 {
     try
     {
         Bytes bytes;Header h{};uint32_t savedPick{};
         if(!Fetch(form,bytes)||!Decode(mods,bytes,h,inventory,savedPick)||h.Form!=form||h.Cell!=cell||
-           ((h.Flags&Vendor)!=0&&!vendor)||(h.Flags&Conflict)||
+           ((h.Flags&Vendor)!=0&&!vendor)||((h.Flags&Conflict)&&!conflict)||
            ((h.Flags&Corpse)!=0)!=corpse||(corpse&&savedPick!=pick))return false;
+        if(conflict)*conflict=(h.Flags&Conflict)!=0;
         exactCycle=(h.Flags&ExactCycle)!=0&&(h.Flags&Conflict)==0;
         return true;
     }

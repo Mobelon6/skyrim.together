@@ -2,6 +2,7 @@
 
 #include <ExtraData/ExtraContainerChanges.h>
 #include <Services/SavedInventoryEvidence.h>
+#include <Services/PendingInventorySave.h>
 #include <Events/InventoryChangeEvent.h>
 #include <Games/Overrides.h>
 #include <SaveLoad.h>
@@ -75,7 +76,7 @@ void TP_MAKE_THISCALL(HookNativeLeveledItems,ExtraContainerChanges::Data)
     auto* ref=apThis->parent;
     if(ref&&apThis->entries&&ref->baseForm&&ref->baseForm->formType==FormType::Container&&
        !ref->IsTemporary()&&!ref->IsDeleted()&&World::Exists()&&
-       !World::Get().IsLoadingSave()&&World::Get().GetTransport().IsOnline()&&
+       !World::Get().IsLoadingSave()&&(World::Get().GetTransport().IsOnline()||PendingInventorySave::Has(ref->formID))&&
        !ScopedSaveLoadOverride::IsOverriden()&&!ScopedInventoryOverride::IsOverriden())
         World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID,true});
 }

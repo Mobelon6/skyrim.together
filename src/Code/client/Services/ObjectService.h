@@ -44,7 +44,8 @@ public:
     void ObserveVendorMutation(uint32_t form) noexcept;
     void OnSharedInventoryDelta(const NotifyInventoryChanges&) noexcept;
     bool ApplySharedCorpseInventory(Actor* actor,const Inventory& desired) noexcept;
-    bool RestorePendingCorpse(Actor*) noexcept;
+    bool RestorePendingCorpse(Actor*,const Inventory* confirmed=nullptr) noexcept;
+    void PreparePendingActivation(TESObjectREFR*) noexcept;
     void OnSharedCorpseSnapshot(const NotifyInventorySnapshot&) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
     bool CanAssignPersonalStorage(TESObjectREFR* ref) noexcept;
@@ -62,7 +63,7 @@ private:
     void OnAssignObjectsResponse(const AssignObjectsResponse&) noexcept;
     bool MakeObjectData(TESObjectREFR* ref,ObjectData& data,bool observedVendor=false) noexcept;
     bool ApplySharedInventory(TESObjectREFR* ref,const ObjectData& data) noexcept;
-    bool RestorePendingInventory(TESObjectREFR* ref) noexcept;
+    bool RestorePendingInventory(TESObjectREFR* ref,const ObjectData* confirmed=nullptr) noexcept;
     void KeepPendingInventory(uint32_t form,const ObjectData& data) noexcept;
     void SendAssignment(AssignObjectsRequest& request) noexcept;
     void RequestSharedSnapshot(const GameId& id) noexcept;
