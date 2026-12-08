@@ -244,13 +244,14 @@ constexpr TrophyState ClassifyTrophy(bool attached,bool destroyed,bool idleReady
 }
 // Exact native BYOHHouseScript paid resident effects. These automatic
 // conditional properties are the game's existing resident/animal state.
-struct ResidentBinding {const char* Method;const char* Property;bool Count;};
-inline constexpr std::array<ResidentBinding,5> Residents{{
-    {"HireCarriageDriver","bBoughtCarriage",false},
-    {"HireBard","bBoughtBard",false},
-    {"BuyHorse","bBoughtHorse",false},
-    {"BuyCow","numCows",true},
-    {"BuyChicken","numChickens",true}
+struct ResidentBinding {const char* Method;const char* Property;bool Count;bool Permanent;};
+inline constexpr std::array<ResidentBinding,6> Residents{{
+    {"HireCarriageDriver","bBoughtCarriage",false,true},
+    {"HireBard","bBoughtBard",false,false},
+    {"BuyHorse","bBoughtHorse",false,false},
+    {"BuyCow","numCows",true,false},
+    {"BuyChicken","numChickens",true,false},
+    {"BuyGarden","bBoughtGarden",false,true}
 }};
 constexpr const ResidentBinding* FindResident(uint16_t kind) noexcept
 {return kind&&kind<=Residents.size()?&Residents[kind-1]:nullptr;}
@@ -258,6 +259,13 @@ constexpr bool ValidResident(uint32_t plot,uint16_t kind,uint16_t value) noexcep
 {
     const auto* binding=FindResident(kind);
     return FindPlot(plot)&&binding&&value&&(binding->Count||value==1);
+}
+// The original garden/carriage purchases are positive permanent facts.
+// A saved hire/count is not evidence that a later dismissal/death failed.
+constexpr bool ValidSavedResident(uint32_t plot,uint16_t kind,uint16_t value) noexcept
+{
+    const auto* binding=FindResident(kind);
+    return ValidResident(plot,kind,value)&&binding&&binding->Permanent;
 }
 enum class ResidentState:uint8_t {Unknown,Ready,Complete,Conflict};
 constexpr ResidentState ClassifyResident(uint16_t current,uint16_t confirmed) noexcept

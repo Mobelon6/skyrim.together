@@ -1092,7 +1092,9 @@ TEST_CASE("STM native resident purchases preserve exact plot and conditional sta
     REQUIRE_FALSE(ValidResident(0x305E,1,2));
     REQUIRE(ValidResident(0xBE09,4,2));
     REQUIRE_FALSE(ValidResident(0xBE09,4,0));
-    REQUIRE_FALSE(ValidResident(0xBE09,6,1));
+    REQUIRE(ValidResident(0xBE09,6,1));
+    REQUIRE_FALSE(ValidResident(0xBE09,6,2));
+    REQUIRE_FALSE(ValidResident(0xBE09,7,1));
     REQUIRE(ClassifyResident(1,2)==ResidentState::Ready);
     REQUIRE(ClassifyResident(2,2)==ResidentState::Complete);
     REQUIRE(ClassifyResident(0,2)==ResidentState::Conflict);
@@ -2021,4 +2023,24 @@ TEST_CASE("STM saved construction cannot replace an existing layout or invent st
     notice.Stage=request.Stage;notice.HomeIndex=request.HomeIndex;notice.HomePart=request.HomePart;
     Buffer nb(256);Buffer::Writer nw(&nb);notice.SerializeRaw(nw);
     Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
+}
+
+TEST_CASE("STM saved permanent purchases exclude reversible resident states","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    const auto plot=Plots[0].Quest;
+    REQUIRE(ValidSavedResident(plot,1,1));
+    REQUIRE(ValidSavedResident(plot,6,1));
+    for (uint16_t kind=2;kind<=5;++kind) REQUIRE_FALSE(ValidSavedResident(plot,kind,1));
+    REQUIRE_FALSE(ValidSavedResident(plot,6,0));
+    REQUIRE_FALSE(ValidSavedResident(plot,6,2));
+    REQUIRE_FALSE(ValidSavedResident(0,6,1));
+    REQUIRE(ClassifyResident(0,1)==ResidentState::Ready);
+    REQUIRE(ClassifyResident(1,1)==ResidentState::Complete);
+    REQUIRE(ClassifyTrophy(true,true,true,false,1,0)==TrophyState::Complete);
+    REQUIRE(ClassifyTrophy(true,true,true,false,1,1)==TrophyState::Conflict);
+    RequestQuestUpdate req{},copy{};
+    req.Id=GameId(3,plot);req.Status=RequestQuestUpdate::HomeResidentPurchased;req.Stage=6;req.HomeIndex=1;
+    Buffer buf(256);Buffer::Writer w(&buf);req.SerializeRaw(w);Buffer::Reader rd(&buf);copy.DeserializeRaw(rd);
+    REQUIRE(req==copy);
 }

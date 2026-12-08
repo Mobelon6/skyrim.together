@@ -642,11 +642,12 @@ struct TrophyBinding
 {
     BSScript::IVirtualMachine* Vm{};
     TESObjectREFR *Base{},*Build{},*Idle{};
-    BGSListForm* PlaceList{};
+    TESQuest* Master{};
+    BGSListForm *RecipeList{},*PlaceList{};
     TESForm* Placed{};
     uint32_t Part{};
 };
-bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
+bool BindTrophyBase(uint32_t baseId,TrophyBinding& out)
 {
     auto* mods=ModManager::Get();
     auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
@@ -655,12 +656,10 @@ bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
     auto* policy=vm?vm->GetObjectHandlePolicy():nullptr;
     if (!dlc||!dlc->IsLoaded()||dlc->IsLite()||!policy||
         !s_trophyLinked.load(std::memory_order_acquire)) return false;
-    auto* base=Cast<TESObjectREFR>(TESForm::GetById(e.Base));
-    auto* token=TESForm::GetById(e.Token);
+    auto* base=Cast<TESObjectREFR>(TESForm::GetById(baseId));
     auto* cell=base?base->GetParentCellEx():nullptr;
     if (!base||base->IsDeleted()||base->IsTemporary()||!base->baseForm||
-        static_cast<uint32_t>(base->baseForm->formType)!=40||!cell||
-        !token||token->IsDeleted()||token->IsTemporary()||static_cast<uint32_t>(token->formType)!=32) return false;
+        static_cast<uint32_t>(base->baseForm->formType)!=40||!cell) return false;
     const auto local=cell->formID&0xFFFFFFu;
     const auto plot=CityHouseBinding::PlotByInteriorCell(local);
     if (!plot||dlc->GetFormId(local)!=cell->formID||
@@ -687,6 +686,21 @@ bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
         list->iScriptAddedFormCount||placed->iScriptAddedFormCount||!list->ArrayOfForms.data||
         !placed->ArrayOfForms.data||!list->ArrayOfForms.length||list->ArrayOfForms.length>1024||
         list->ArrayOfForms.length!=placed->ArrayOfForms.length) return false;
+    out={vm,base,build,idle,master,list,placed,nullptr,0};
+    return true;
+}
+bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
+{
+    TrophyBinding b;
+    auto* token=TESForm::GetById(e.Token);
+    if (!token||token->IsDeleted()||token->IsTemporary()||static_cast<uint32_t>(token->formType)!=32||
+        !BindTrophyBase(e.Base,b)) return false;
+    auto* vm=b.Vm;
+    auto* master=b.Master;
+    auto* list=b.RecipeList;
+    auto* placed=b.PlaceList;
+    auto* policy=vm->GetObjectHandlePolicy();
+    if (!policy) return false;
     auto part=[&](TESForm* form)->std::optional<uint32_t>{
         if (!form||static_cast<uint32_t>(form->formType)!=32) return {};
         const auto h=policy->GetHandleForObject(32,form);
@@ -712,10 +726,18 @@ bool ResolveTrophy(const NativeHomePurchase::Trophy& e,TrophyBinding& out)
         if (*id!=*wanted) continue;
         auto* placedForm=placed->ArrayOfForms[i];
         if (form!=token||!placedForm||placedForm->IsDeleted()||placedForm->IsTemporary()) return false;
-        out={vm,base,build,idle,placed,placedForm,*wanted};
+        b.Placed=placedForm;b.Part=*wanted;out=b;
         return true;
     }
     return false;
+}
+bool TrophyAtMarker(TESObjectREFR* ref,TESObjectCELL* cell,const TrophyBinding& b)
+{
+    if (!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
+        ref->GetParentCellEx()!=cell) return false;
+    const float dx=ref->position.x-b.Build->position.x,dy=ref->position.y-b.Build->position.y,
+        dz=ref->position.z-b.Build->position.z;
+    return std::isfinite(dx)&&std::isfinite(dy)&&std::isfinite(dz)&&dx*dx+dy*dy+dz*dz<=256.f;
 }
 CityHouseBinding::TrophyState TrophyReadback(const TrophyBinding& b)
 {
@@ -730,11 +752,7 @@ CityHouseBinding::TrophyState TrophyReadback(const TrophyBinding& b)
     for (uint32_t i=0;i<cell->refData.capacity;++i)
     {
         auto* ref=cell->refData.refArray[i].Get();
-        if (!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
-            ref->GetParentCellEx()!=cell) continue;
-        const float dx=ref->position.x-b.Build->position.x,dy=ref->position.y-b.Build->position.y,
-            dz=ref->position.z-b.Build->position.z;
-        if (!std::isfinite(dx)||!std::isfinite(dy)||!std::isfinite(dz)||dx*dx+dy*dy+dz*dz>256.f) continue;
+        if (!TrophyAtMarker(ref,cell,b)) continue;
         for (uint32_t k=0;k<b.PlaceList->ArrayOfForms.length;++k)
             if (b.PlaceList->ArrayOfForms[k]==ref->baseForm)
             {
@@ -2284,6 +2302,72 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
 #endif
 }
 
+uint32_t NativeHomePurchase::TrophyRecoveryCell() noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    if (cell&&cell->IsAttached()&&CityHouseBinding::PlotByInteriorCell(cell->formID&0xFFFFFFu))
+        return cell->formID;
+#endif
+    return 0;
+}
+std::vector<NativeHomePurchase::Trophy> NativeHomePurchase::ReadSavedTrophies(uint32_t id) noexcept
+{
+    std::vector<Trophy> result;
+#ifdef TP_SKYRIM_1_6_1170
+    if (!id||TrophyRecoveryCell()!=id) return result;
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    if (!cell||!cell->refData.refArray||!dlc||!dlc->IsLoaded()||dlc->IsLite()||
+        dlc->GetFormId(id&0xFFFFFFu)!=id) return result;
+    const auto plot=CityHouseBinding::PlotByInteriorCell(id&0xFFFFFFu);
+    if (!plot||ReadPlot(dlc->GetFormId(plot))!=State::Owned) return result;
+    for (uint32_t i=0;i<cell->refData.capacity;++i)
+    {
+        auto* base=cell->refData.refArray[i].Get();
+        if (!base||base->IsTemporary()||base->IsDeleted()||!(base->flags&(1u<<23))||
+            !base->baseForm||static_cast<uint32_t>(base->baseForm->formType)!=40) continue;
+        TrophyBinding b;
+        if (!BindTrophyBase(base->formID,b)||b.Build->GetParentCellEx()!=cell||
+            (b.Idle&&b.Idle->IsDisabled())) continue;
+        // Discover the actual unique current placed result once. An
+        // ambiguous/disabled duplicate is not an empty workbench.
+        TESForm* occupant=nullptr;
+        bool ambiguous=false;
+        for (uint32_t j=0;j<cell->refData.capacity&&!ambiguous;++j)
+        {
+            auto* candidate=cell->refData.refArray[j].Get();
+            if (!TrophyAtMarker(candidate,cell,b)) continue;
+            for (uint32_t k=0;k<b.PlaceList->ArrayOfForms.length;++k)
+                if (b.PlaceList->ArrayOfForms[k]==candidate->baseForm)
+                {
+                    if (occupant||candidate->IsDisabled()) ambiguous=true;
+                    else occupant=candidate->baseForm;
+                    break;
+                }
+        }
+        if (ambiguous||!occupant) continue;
+        // Resolve the original token from the installed paired lists;
+        // more than one matching recipe is not a unique saved identity.
+        TESForm* recipe=nullptr;
+        for (uint32_t k=0;k<b.PlaceList->ArrayOfForms.length;++k)
+            if (b.PlaceList->ArrayOfForms[k]==occupant)
+            {
+                if (recipe) {ambiguous=true;break;}
+                recipe=b.RecipeList->ArrayOfForms[k];
+                if (!recipe) {ambiguous=true;break;}
+            }
+        if (ambiguous||!recipe) continue;
+        const Trophy e{base->formID,recipe->formID};
+        if (ReadTrophy(e)==CityHouseBinding::TrophyState::Complete)
+            result.push_back(e);
+    }
+#endif
+    return result;
+}
 CityHouseBinding::TrophyState NativeHomePurchase::ReadTrophy(const Trophy& e) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170

@@ -64,6 +64,10 @@ struct Trophy {uint32_t Base{},Token{};};
 CityHouseBinding::TrophyState ReadTrophy(const Trophy&) noexcept;
 bool ApplyTrophy(const Trophy&) noexcept;
 void ObservedTrophy(const Trophy&) noexcept;
+// Inspect only the current attached native estate cell on entry or
+// explicit peer state request. Never force-load distant interiors.
+uint32_t TrophyRecoveryCell() noexcept;
+std::vector<Trophy> ReadSavedTrophies(uint32_t cell) noexcept;
 struct ResidentPurchase {uint32_t Plot{};uint16_t Kind{},Value{};};
 ResidentPurchase ResidentChargeContext() noexcept;
 CityHouseBinding::ResidentState ReadResident(const ResidentPurchase&) noexcept;

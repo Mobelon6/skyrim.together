@@ -453,6 +453,7 @@ uint32_t s_stageOwn{},s_stagePeer{};
 struct PaidHouse { bool FragmentDone{}; StageClock::time_point Deadline{}; };
 struct IncomingHouse { bool Dispatched{}; StageClock::time_point Deadline{}; bool Recovery{}; };
 bool s_homeStateRequested{},s_homeStatePending{};
+uint32_t s_homeTrophyCell{};
 std::map<uint32_t,PaidHouse> s_paidHouses;
 std::map<uint32_t,IncomingHouse> s_incomingHouses;
 struct RoomChange {uint16_t Choice{};bool Dispatched{};StageClock::time_point Deadline{};};
@@ -491,6 +492,7 @@ void ClearNativeStages()
     s_homeGeneration.fetch_add(1,std::memory_order_acq_rel);
     s_paidHouses.clear(); s_incomingHouses.clear();
     s_homeStateRequested=s_homeStatePending=false;
+    s_homeTrophyCell=0;
     s_observedRooms.clear(); s_incomingRooms.clear(); s_incomingSteward.clear();s_incomingPieces.clear();
     s_incomingStewardDone.clear();s_incomingTrophies.clear();s_incomingResidents.clear();
     s_observedAliases.clear();s_incomingAliases.clear();
@@ -599,52 +601,80 @@ void PumpHomeState(World& world)
         s_homeStateRequested=true;
         s_homeStatePending=true;
     }
-    if (!s_homeStatePending) return;
+    const bool reportHome=s_homeStatePending;
     s_homeStatePending=false;
-    const auto report=[&](uint32_t form,uint16_t kind)
+    if (reportHome)
     {
-        if (!form||NativeHomePurchase::Read(form)!=NativeHomePurchase::State::Owned) return;
-        RequestQuestUpdate packet{};
-        if (!world.GetModSystem().GetServerModId(form,packet.Id)||!packet.Id) return;
-        packet.Status=RequestQuestUpdate::HomeStateReport;packet.Stage=kind;
-        world.GetTransport().Send(packet);
-    };
-    for (const auto& house:CityHouseBinding::Houses)
-        report(house.Cell,CityHouseBinding::OwnedCity);
-    auto* manager=ModManager::Get();
-    auto* dlc=manager?manager->GetByName("HearthFires.esm"):nullptr;
-    for (const auto& decoration:CityHouseBinding::Furniture)
-        if (!decoration.Hearthfire)
-            report(decoration.Info,CityHouseBinding::OwnedDecoration);
-        else if (dlc&&dlc->IsLoaded())
-            report(dlc->GetFormId(decoration.Info),CityHouseBinding::OwnedDecoration);
-    if (dlc&&dlc->IsLoaded())
-        for (const auto& plot:CityHouseBinding::Plots)
+        const auto report=[&](uint32_t form,uint16_t kind)
         {
-            const auto id=dlc->GetFormId(plot.Quest);
-            report(id,CityHouseBinding::OwnedPlot);
-            // Reuse the same validated native result routes as live
-            // construction: an existing permanent piece is a fact, not
-            // a new craft, a material debit or a time-dependent order.
-            for (const auto& fact:NativeHomePurchase::ReadSavedBuildFacts(id))
+            if (!form||NativeHomePurchase::Read(form)!=NativeHomePurchase::State::Owned) return;
+            RequestQuestUpdate packet{};
+            if (!world.GetModSystem().GetServerModId(form,packet.Id)||!packet.Id) return;
+            packet.Status=RequestQuestUpdate::HomeStateReport;packet.Stage=kind;
+            world.GetTransport().Send(packet);
+        };
+        for (const auto& house:CityHouseBinding::Houses)
+            report(house.Cell,CityHouseBinding::OwnedCity);
+        auto* manager=ModManager::Get();
+        auto* dlc=manager?manager->GetByName("HearthFires.esm"):nullptr;
+        for (const auto& decoration:CityHouseBinding::Furniture)
+            if (!decoration.Hearthfire)
+                report(decoration.Info,CityHouseBinding::OwnedDecoration);
+            else if (dlc&&dlc->IsLoaded())
+                report(dlc->GetFormId(decoration.Info),CityHouseBinding::OwnedDecoration);
+        if (dlc&&dlc->IsLoaded())
+            for (const auto& plot:CityHouseBinding::Plots)
             {
-                RequestQuestUpdate packet{};
-                const auto& piece=fact.Piece;
-                if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||!packet.Id) continue;
-                packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
-                using Kind=NativeHomePurchase::BuildFactKind;
-                switch(fact.Kind)
+                const auto id=dlc->GetFormId(plot.Quest);
+                report(id,CityHouseBinding::OwnedPlot);
+                // Only permanent paid properties are safe positive saved
+                // facts. Do not resurrect a dismissed bard or dead animal.
+                for (uint16_t kind=1;kind<=CityHouseBinding::Residents.size();++kind)
                 {
-                    case Kind::Built:packet.Status=RequestQuestUpdate::HomeSavedConstructionPiece;break;
-                    case Kind::Ordered:packet.Status=RequestQuestUpdate::HomeStewardOrdered;break;
-                    case Kind::Furnished:packet.Status=RequestQuestUpdate::HomeStewardPiece;break;
-                    case Kind::Completed:packet.Status=RequestQuestUpdate::HomeStewardCompleted;break;
+                    if (!CityHouseBinding::ValidSavedResident(plot.Quest,kind,1)||
+                        NativeHomePurchase::ReadResident({id,kind,1})!=CityHouseBinding::ResidentState::Complete) continue;
+                    RequestQuestUpdate packet{};
+                    if (!world.GetModSystem().GetServerModId(id,packet.Id)||!packet.Id) continue;
+                    packet.Status=RequestQuestUpdate::HomeResidentPurchased;
+                    packet.Stage=kind;packet.HomeIndex=1;
+                    world.GetTransport().Send(packet);
                 }
-                if (piece.Token&&(!world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)||!packet.HomePart))
-                    continue;
-                world.GetTransport().Send(packet);
+                // Reuse the same validated native result routes as live
+                // construction: an existing permanent piece is a fact, not
+                // a new craft, a material debit or a time-dependent order.
+                for (const auto& fact:NativeHomePurchase::ReadSavedBuildFacts(id))
+                {
+                    RequestQuestUpdate packet{};
+                    const auto& piece=fact.Piece;
+                    if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||!packet.Id) continue;
+                    packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
+                    using Kind=NativeHomePurchase::BuildFactKind;
+                    switch(fact.Kind)
+                    {
+                        case Kind::Built:packet.Status=RequestQuestUpdate::HomeSavedConstructionPiece;break;
+                        case Kind::Ordered:packet.Status=RequestQuestUpdate::HomeStewardOrdered;break;
+                        case Kind::Furnished:packet.Status=RequestQuestUpdate::HomeStewardPiece;break;
+                        case Kind::Completed:packet.Status=RequestQuestUpdate::HomeStewardCompleted;break;
+                    }
+                    if (piece.Token&&(!world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)||!packet.HomePart))
+                        continue;
+                    world.GetTransport().Send(packet);
+                }
             }
+    }
+    const auto cell=NativeHomePurchase::TrophyRecoveryCell();
+    if (cell!=s_homeTrophyCell||reportHome)
+    {
+        s_homeTrophyCell=cell;
+        for (const auto& trophy:NativeHomePurchase::ReadSavedTrophies(cell))
+        {
+            RequestQuestUpdate packet{};
+            if (!world.GetModSystem().GetServerModId(trophy.Base,packet.Id)||!packet.Id||
+                !world.GetModSystem().GetServerModId(trophy.Token,packet.HomePart)||!packet.HomePart) continue;
+            packet.Status=RequestQuestUpdate::HomeTrophyBuilt;
+            world.GetTransport().Send(packet);
         }
+    }
 }
 void PumpCityPurchases(World& world)
 {
