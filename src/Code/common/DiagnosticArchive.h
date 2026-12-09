@@ -39,7 +39,8 @@ inline uint64_t DirectoryCapture(const fs::path& dir,std::string_view role)
 // Select only recorder-created directory names; no arbitrary UI path.
 // Recovery uses newest modification time, not random capture ID ordering.
 // If timestamps tie, refuse rather than silently choose the wrong report.
-inline fs::path SelectLocalReport(const fs::path& root,std::string_view role,uint64_t exact,uint64_t excluded)
+inline fs::path SelectLocalReport(const fs::path& root,std::string_view role,uint64_t exact,uint64_t excluded,
+    fs::file_time_type before=fs::file_time_type::max())
 {
     if(!root.is_absolute()||(role!="client"&&role!="server")||!fs::is_directory(root))return {};
     if(exact)
@@ -59,6 +60,7 @@ inline fs::path SelectLocalReport(const fs::path& root,std::string_view role,uin
         const auto file=item.path()/"Report.tsv";
         if(!SafeChild(item.path(),file,false))continue;
         const auto stamp=fs::last_write_time(file);
+        if(stamp>=before)continue;
         if(best.empty()||stamp>latest){best=file;latest=stamp;ambiguous=false;}
         else if(stamp==latest)ambiguous=true;
     }
@@ -67,7 +69,7 @@ inline fs::path SelectLocalReport(const fs::path& root,std::string_view role,uin
 struct ReportInfo
 {
     std::string Role,Capture,Build,Revision;
-    bool Complete{};
+    bool Complete{},Ended{};
     std::string Loss{"null"},IoError{"null"};
 };
 inline std::string_view Field(std::string_view value,std::string_view key)
@@ -148,6 +150,7 @@ inline ReportInfo InspectReport(std::string_view text,std::string_view role,uint
             info.IoError=JsonNumber(Field(parts[4],"io_error"));
         }
     }
+    info.Ended=ended;
     info.Complete=valid&&ended&&info.Loss=="0"&&info.IoError=="0";
     return info;
 }
@@ -324,7 +327,8 @@ inline std::string SourceJson(const ReportInfo& info,std::string_view entry)
 {
     return "{\"role\":\""+info.Role+"\",\"capture\":\""+info.Capture+
         "\",\"build\":\""+info.Build+"\",\"source_revision\":\""+info.Revision+"\",\"file\":\""+std::string(entry)+
-        "\",\"complete\":"+(info.Complete?"true":"false")+",\"lost\":"+info.Loss+",\"io_error\":"+info.IoError+"}";
+        "\",\"complete\":"+(info.Complete?"true":"false")+",\"end_observed\":"+(info.Ended?"true":"false")+
+        ",\"lost\":"+info.Loss+",\"io_error\":"+info.IoError+"}";
 }
 // Compact native summary; the full developer analyzer remains the detailed
 // rule engine. Only exact outcomes and references, never whole-scenario PASS.
@@ -359,6 +363,8 @@ inline std::string NativeSummary(const ArchiveReport& report,std::string_view en
             const auto a=value("actual"),e=value("expected");
             status=Digits(a)&&Digits(e)?(a==e?"PASS_OBSERVED":"FAIL_OBSERVED"):"INCOMPLETE";
         }
+        else if(stage=="crash_evidence"||(stage=="native"&&!CrashEvidence(fields).empty()))
+            status="NOT_VERIFIED"; // exception observed, not necessarily a fatal crash
         else if(stage=="world_reload_timeout")status="BLOCKED";
         else if(stage=="npc_spawn_unavailable"||stage=="home_build_remote_unresolved")status="BLOCKED";
         else if((stage=="quest_stage_native"||stage=="native_load_return"||stage=="native_save_return")&&
@@ -374,10 +380,42 @@ inline std::string NativeSummary(const ArchiveReport& report,std::string_view en
     return "{\"file\":\""+std::string(entry)+"\",\"observations\":["+out+
            "],\"omitted_observations\":"+std::to_string(omitted)+"}";
 }
+// Filter persisted crash records only; no scanning unrelated raw logs or
+// dumps. Retain the report's evidence coordinates and do not infer CTD from
+// missing END. Older schema-3 captures used the native log event.
+inline std::string CrashSummary(const ArchiveReport& report,std::string_view entry)
+{
+    std::string out;
+    unsigned count=0,omitted=0;
+    EachReportRow(report.Bytes,[&](const auto& p,uint64_t line){
+        std::string safe;
+        if(p[3]=="native")safe=CrashEvidence(p[4]);
+        else if(p[3]=="crash_evidence")
+        {
+            const auto kind=SpaceField(p[4],"kind");
+            if(kind=="exception_handler_entered"||kind=="dump_may_have_failed"||
+               kind=="dump_reported_created"||kind=="external_filter_invoked")safe="kind="+std::string(kind);
+            else if(kind=="exception_observed")
+            {
+                const auto code=SpaceField(p[4],"code"),flags=SpaceField(p[4],"flags");
+                // Reuse the same strict validation, without copying an address.
+                safe=CrashEvidence("VectoredExceptionHandler: exception code is "+std::string(code)+
+                                   ", at address omitted, flags "+std::string(flags));
+            }
+        }
+        if(safe.empty())return;
+        if(count>=64){++omitted;return;}
+        if(count++)out+=",";
+        out+="{\"seq\":"+JsonNumber(p[0])+",\"line\":"+std::to_string(line)+",\"evidence\":\""+safe+"\"}";
+    });
+    return "{\"file\":\""+std::string(entry)+"\",\"end_observed\":"+
+        (report.Info.Ended?"true":"false")+",\"observations\":["+out+
+        "],\"omitted_observations\":"+std::to_string(omitted)+"}";
+}
 struct ArchiveSource {std::string_view Entry;const ArchiveReport* Report;};
 inline fs::path WriteArchive(const fs::path& root,const std::array<ArchiveSource,3>& sources,std::string_view scope)
 {
-    std::string metadata,missing,summaries;
+    std::string metadata,missing,summaries,crashes;
     bool complete=true;
     const ArchiveReport* primary=nullptr;
     for(const auto& item:sources)
@@ -389,15 +427,16 @@ inline fs::path WriteArchive(const fs::path& root,const std::array<ArchiveSource
             continue;
         }
         if(!primary)primary=item.Report;
-        if(!metadata.empty()){metadata+=",";summaries+=",";}
+        if(!metadata.empty()){metadata+=",";summaries+=",";crashes+=",";}
         metadata+=SourceJson(item.Report->Info,item.Entry);
         summaries+=NativeSummary(*item.Report,item.Entry);
+        crashes+=CrashSummary(*item.Report,item.Entry);
         complete=complete&&item.Report->Info.Complete;
     }
     if(!primary)throw std::runtime_error("empty archive");
     const auto& info=primary->Info;
     const std::string manifest="{\"schema_version\":3,\"scope\":\""+std::string(scope)+"\",\"sources\":["+metadata+
-        "],\"missing_sources\":["+missing+"],\"crash_stack\":\"not_included\",\"raw_logs\":false,\"memory_dump\":false}";
+        "],\"missing_sources\":["+missing+"],\"crash_evidence\":\"CrashEvidence.json\",\"crash_stack\":\"not_included\",\"raw_logs\":false,\"memory_dump\":false}";
     const std::string results="{\"schema_version\":3,\"status\":\""+std::string(complete?"NOT_VERIFIED":"INCOMPLETE")+
         "\",\"analysis_pending\":true,\"scope\":\""+std::string(scope)+"\",\"sources\":["+metadata+
         "],\"findings\":[],\"native_summaries\":["+summaries+
@@ -413,11 +452,13 @@ inline fs::path WriteArchive(const fs::path& root,const std::array<ArchiveSource
         LocalZip zip(temp);
         zip.Add("Manifest.json",manifest);
         zip.Add("Results.json",results);
+        zip.Add("CrashEvidence.json","{\"schema_version\":3,\"sources\":["+crashes+
+            "],\"note\":\"Existing handler observations only. Missing END is an interrupted stream, not proof of CTD; no stack, raw log or dump included. Last queued events may be lost.\"}");
         zip.Add("MODEL-README.md",
             "# STM diagnostics (schema 3)\nSee Manifest.json for the actual source composition. "
             "Missing END, loss or malformed rows are incomplete. Read per-source sequence and recorded revision. "
             "Native summary is a bounded list of individual results and manual markers, not full game verification. "
-            "Use the detailed schema-3 analyzer or inspect structured events. No crash stack/dump is included. "
+            "Use the detailed schema-3 analyzer or inspect structured events. CrashEvidence.json contains only persisted handler observations; no stack/dump. "
             "Review report content (including notes and plugin names) before sharing.\n");
         for(const auto& item:sources)if(item.Report)zip.Add(std::string(item.Entry),item.Report->Bytes);
         zip.Finish();
@@ -458,6 +499,29 @@ inline fs::path ExportLinkedDuo(const fs::path& root,const ArchiveReport& a,cons
     return WriteArchive(root,{{{"Client-A/Report.tsv",&a},{"Client-B/Report.tsv",&b},
                                {"Server/Report.tsv",&server}}},"linked_duo");
 }
+// Previous server capture recovery is local only. Do not select any file
+// written since this startup began, or repeat an already exported capture.
+// A missing END remains a snapshot of an incomplete stream, not proof of CTD.
+inline fs::path RecoverPreviousServer(const fs::path& root,fs::file_time_type before)
+{
+    const auto report=SelectLocalReport(root,"server",0,0,before);
+    if(report.empty())return {};
+    const auto id=DirectoryCapture(report.parent_path(),"server");
+    if(!id)return {};
+    const auto exports=root/"Exports";
+    if(fs::is_directory(exports)&&SafeChild(root,exports,true))
+    {
+        const auto prefix="server-"+std::to_string(id)+"-";
+        for(const auto& item:fs::directory_iterator(exports))
+        {
+            const auto name=item.path().filename().u8string();
+            if(std::string(name.begin(),name.end()).starts_with(prefix)&&
+               SafeChild(exports,item.path(),true)&&SafeChild(item.path(),item.path()/"STM-Diagnostics.zip",false))
+                return {}; // earlier archive preserved, not revalidated or overwritten
+        }
+    }
+    return ExportLocalReport(root,"server",id,0);
+}
 enum class ExportState { Idle, Working, Complete, Failed };
 class ExportJob
 {
@@ -466,12 +530,13 @@ class ExportJob
     std::filesystem::path Result;
     std::thread Worker;
 public:
-    ~ExportJob(){if(Worker.joinable())Worker.join();}
+    ~ExportJob(){Wait();}
+    void Wait() noexcept{if(Worker.joinable())Worker.join();}
     ExportState GetState()const noexcept{return Status.load();}
     fs::path Path()
     {std::lock_guard lock(Mutex);return Result;}
     // Called only by the local control thread. Worker owns filesystem work.
-    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0,bool includeLocalServer=false) noexcept
+    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0,bool includeLocalServer=false,bool recoverServer=false) noexcept
     {
         if(GetState()==ExportState::Working)return false;
         try
@@ -479,10 +544,13 @@ public:
             if(Worker.joinable())Worker.join();
             {std::lock_guard lock(Mutex);Result.clear();}
             Status=ExportState::Working;
-            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded,includeLocalServer]{
+            const auto before=fs::file_time_type::clock::now();
+            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded,includeLocalServer,recoverServer,before]{
                 try
                 {
-                    auto path=includeLocalServer&&role=="client"?ExportWithLocalServer(root,exact,excluded):ExportLocalReport(root,role,exact,excluded);
+                    auto path=recoverServer&&role=="server"?RecoverPreviousServer(root,before):
+                        includeLocalServer&&role=="client"?ExportWithLocalServer(root,exact,excluded):ExportLocalReport(root,role,exact,excluded);
+                    if(path.empty()){Status=ExportState::Idle;return;}
                     {std::lock_guard lock(Mutex);Result=std::move(path);}
                     Status=ExportState::Complete;
                 }

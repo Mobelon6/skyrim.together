@@ -119,6 +119,7 @@ private:
     std::map<ConnectionId_t,DiagnosticParticipant> m_diagnosticClients;
     DiagnosticTransfer::Cohort<ConnectionId_t> m_diagnosticCohort;
     DiagnosticTransfer::Flow m_diagnosticFlow;
+    uint64_t m_diagnosticArchived{};
     std::shared_ptr<RuntimeDiagnostics::TransferReadJob> m_diagnosticRead;
     std::chrono::steady_clock::time_point m_diagnosticDeadline{};
     bool m_diagnosticReady{};

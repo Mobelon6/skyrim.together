@@ -120,20 +120,42 @@ int main(int argc,char** argv)
     try{(void)ExportWithLocalServer(joined,101,0);}catch(...){refused=true;}
     assert(refused);
     assert(fs::is_regular_file(clientA)&&fs::is_regular_file(clientB));
+
+    const auto recovery=root/"recovery";
+    const auto crashed=recovery/"server-801"/"Report.tsv";
+    Write(crashed,begin("server",801)+"1\t101\t2\tparticipant_join\tplayer=10 client_capture=101 server_capture=801 party=8\n2\t102");
+    fs::last_write_time(crashed,old);
+    const auto newer=recovery/"server-802"/"Report.tsv";
+    Write(newer,begin("server",802));
+    const auto cutoff=fs::file_time_type::clock::now();
+    fs::last_write_time(newer,cutoff+std::chrono::hours(1));
+    const auto recovered=RecoverPreviousServer(recovery,cutoff);
+    assert(!recovered.empty()&&fs::is_regular_file(recovered));
+    assert(RecoverPreviousServer(recovery,cutoff).empty());
+    assert(fs::is_regular_file(crashed)&&fs::is_regular_file(newer));
+    const auto crashClient=recovery/"client-803"/"Report.tsv";
+    Write(crashClient,begin("client",803)+
+        "1\t101\t2\tcrash_evidence\tkind=exception_handler_entered\n"
+        "2\t102\t3\tcrash_evidence\tkind=exception_observed code=c0000005 flags=0\n"
+        "3\t103\t4\tnative\tVectoredExceptionHandler: coredump created -> flush logs.\n"
+        "4\t104\t5\tnative\tVectoredExceptionHandler: exception code is c0000005, at address 0x1234, flags 0 \n"
+        "5\t105\t6\tcrash_evidence\tkind=exception_observed code=bad/path flags=0\n");
+    const auto crashZip=ExportLocalReport(recovery,"client",803,0);
+    std::cout<<recovered.string()<<"\n"<<crashZip.string()<<"\n";
 }
 ''',encoding="utf-8")
     exe=tmp/"archive"
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
                     "-I",str(root/"common"),str(source),"-lz","-o",str(exe)],check=True)
     outputs=subprocess.check_output([str(exe),temp],text=True).splitlines()
-    assert len(outputs)==5
+    assert len(outputs)==7
     for output,role,capture,complete,lost in zip(outputs,("client","client","server"),(101,202,303),(True,False,False),(0,None,2)):
         path=Path(output)
         assert path.name=="STM-Diagnostics.zip"
         entry="Server/Report.tsv" if role=="server" else "Client-A/Report.tsv"
         with zipfile.ZipFile(path) as archive:
             assert archive.testzip() is None
-            assert set(archive.namelist())=={"Manifest.json","Results.json","MODEL-README.md",entry}
+            assert set(archive.namelist())=={"Manifest.json","Results.json","CrashEvidence.json","MODEL-README.md",entry}
             actual=archive.read(entry)
             assert actual==(tmp/"Diagnostics"/f"{role}-{capture}"/"Report.tsv").read_bytes()
             manifest=json.loads(archive.read("Manifest.json"))
@@ -145,7 +167,7 @@ int main(int argc,char** argv)
             assert result["analysis_pending"] and not result["findings"]
             assert result["status"]==("NOT_VERIFIED" if complete else "INCOMPLETE")
             assert str(tmp).encode() not in archive.read("Manifest.json")
-    for output,scope,missing in zip(outputs[3:],("local_client_server","linked_duo"),(["Client-B"],[])):
+    for output,scope,missing in zip(outputs[3:5],("local_client_server","linked_duo"),(["Client-B"],[])):
         with zipfile.ZipFile(output) as archive:
             assert archive.testzip() is None
             manifest=json.loads(archive.read("Manifest.json"))
@@ -161,5 +183,17 @@ int main(int argc,char** argv)
             if scope=="linked_duo":
                 assert summaries[1]["observations"][0]["status"]=="FAIL_OBSERVED"
             assert result["analysis_pending"]
+    with zipfile.ZipFile(outputs[5]) as archive:
+        src=json.loads(archive.read("Manifest.json"))["sources"][0]
+        assert src["capture"]=="801" and not src["complete"] and not src["end_observed"]
+        crash=json.loads(archive.read("CrashEvidence.json"))["sources"][0]
+        assert not crash["end_observed"] and not crash["observations"]
+    with zipfile.ZipFile(outputs[6]) as archive:
+        data=archive.read("CrashEvidence.json")
+        crash=json.loads(data)["sources"][0]
+        assert not crash["end_observed"]
+        assert [x["seq"] for x in crash["observations"]]==[1,2,3,4]
+        assert b"0x1234" not in data and b"bad/path" not in data
+        assert crash["observations"][1]["evidence"]=="kind=exception_observed code=c0000005 flags=0"
     assert not list((tmp/"Diagnostics"/"Exports").rglob("Report.partial"))
 print("PASS native ZIP CRC, manifest, exact/recovery selection, aborted/lost streams, limits, async export and refusal")

@@ -11,7 +11,10 @@ protected:
         auto& recorder=Recorder();
         if(!recorder.Accepting())return;
         const std::string_view payload(message.payload.data(),message.payload.size());
-        if(Relevant(payload))recorder.Record("native",payload);
+        // Use the already-installed handler and log sink; do not install
+        // another crash hook or block waiting for the diagnostic writer.
+        if(auto crash=CrashEvidence(payload);!crash.empty())recorder.Record("crash_evidence",crash);
+        else if(Relevant(payload))recorder.Record("native",payload);
     }
     void flush_() override {}
 };

@@ -222,8 +222,32 @@ GameServer::GameServer(Console::ConsoleRegistry& aConsole) noexcept
 GameServer::~GameServer()
 {
     // Shutdown may drain the writer; no game update waits for disk I/O.
-    RuntimeDiagnostics::Recorder().Stop();
-    RuntimeDiagnostics::Recorder().Wait();
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    recorder.Stop();
+    recorder.Wait();
+    try
+    {
+        auto& exporter=RuntimeDiagnostics::LocalExporter();
+        exporter.Wait();
+        const auto id=recorder.Id();
+        // On normal shutdown the final writer may close after the last
+        // server update. Export that exact capture while leaving all
+        // original reports intact; do not read an unrelated capture.
+        if(id&&m_diagnosticArchived!=id)
+        {
+            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ReportRoot(),"server",id,0);
+            const auto utf8=path.u8string();
+            spdlog::info("STM local diagnostic ZIP: {}",std::string(utf8.begin(),utf8.end()));
+        }
+        else if(id&&exporter.GetState()==RuntimeDiagnostics::ExportState::Failed)
+        {
+            // Retry an unsuccessful current-capture export once at shutdown.
+            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ReportRoot(),"server",id,0);
+            const auto utf8=path.u8string();
+            spdlog::info("STM local diagnostic ZIP: {}",std::string(utf8.begin(),utf8.end()));
+        }
+    }
+    catch(...){} // report failure must not block server shutdown
     s_pInstance = nullptr;
 }
 
@@ -250,6 +274,10 @@ void GameServer::Initialize()
 
     BindServerCommands();
     m_pWorld->GetScriptService().Initialize(*m_pResources);
+    // Previous local opt-in capture, if any. No network transfer or
+    // startup requirement; the worker handles missing/partial files.
+    try{RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"server",0,0,false,true);}
+    catch(...){}
 }
 
 void GameServer::Kill()
@@ -820,16 +848,15 @@ void GameServer::OnUpdate()
         // transmit it or infer peer consent from its existence.
         auto& diagnostic=RuntimeDiagnostics::Recorder();
         const auto diagnosticState=diagnostic.GetState();
-        static uint64_t archivedCapture{};
         static auto priorExport=RuntimeDiagnostics::ExportState::Idle;
         auto& exporter=RuntimeDiagnostics::LocalExporter();
         if((diagnosticState==RuntimeDiagnostics::State::Complete||
             diagnosticState==RuntimeDiagnostics::State::Incomplete||
             diagnosticState==RuntimeDiagnostics::State::Failed)&&diagnostic.Id()&&
-            diagnostic.Id()!=archivedCapture&&exporter.GetState()!=RuntimeDiagnostics::ExportState::Working)
+            diagnostic.Id()!=m_diagnosticArchived&&exporter.GetState()!=RuntimeDiagnostics::ExportState::Working)
         {
-            archivedCapture=diagnostic.Id();
-            exporter.Start(RuntimeDiagnostics::ReportRoot(),"server",archivedCapture);
+            m_diagnosticArchived=diagnostic.Id();
+            exporter.Start(RuntimeDiagnostics::ReportRoot(),"server",m_diagnosticArchived);
             priorExport=RuntimeDiagnostics::ExportState::Working;
         }
         const auto exportState=exporter.GetState();

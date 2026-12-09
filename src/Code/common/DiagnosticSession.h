@@ -41,10 +41,34 @@ inline bool Relevant(std::string_view s) noexcept
     for(auto prefix:{"STM trade ContainerMenu open refused:","STM trade escrow ",
         "STM drop ","STM quest ","STM corpse ","STM world boundary:",
         "STM world reloaded on existing server session ",
-        "Cancelled leveled conform:","VectoredExceptionHandler: crash occurred",
-        "VectoredExceptionHandler: exception code"})
+        "Cancelled leveled conform:"})
         if(s.starts_with(prefix))return true;
     return false;
+}
+// Parse only the exact existing STR crash-handler messages. Never copy
+// an address, arbitrary log payload, filesystem path, or memory dump.
+// An access violation noticed by a vectored handler is not proof of CTD.
+inline std::string CrashEvidence(std::string_view text)
+{
+    constexpr std::string_view prefix="VectoredExceptionHandler: exception code is ";
+    if(text=="VectoredExceptionHandler: crash occurred!")return "kind=exception_handler_entered";
+    if(text=="VectoredExceptionHandler: coredump may have failed.")return "kind=dump_may_have_failed";
+    if(text=="VectoredExceptionHandler: coredump created -> flush logs.")return "kind=dump_reported_created";
+    if(text=="VectoredExceptionHandler: UnhandledExceptionFilter() workaround triggered.")return "kind=external_filter_invoked";
+    if(!text.starts_with(prefix))return {};
+    text.remove_prefix(prefix.size());
+    const auto end=text.find(", at address ");
+    if(end==text.npos)return {};
+    const auto code=text.substr(0,end);
+    const auto flagPos=text.find(", flags ",end);
+    if(flagPos==text.npos)return {};
+    auto flags=text.substr(flagPos+8);
+    while(!flags.empty()&&flags.back()==' ')flags.remove_suffix(1);
+    const auto hex=[](std::string_view v){
+        return !v.empty()&&v.size()<=8&&v.find_first_not_of("0123456789abcdefABCDEF")==v.npos;
+    };
+    if(!hex(code)||!hex(flags))return {};
+    return "kind=exception_observed code="+std::string(code)+" flags="+std::string(flags);
 }
 inline std::string SourceRevision(const std::filesystem::path& marker)
 {

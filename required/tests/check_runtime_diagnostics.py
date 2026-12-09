@@ -18,6 +18,11 @@ int main(int argc,char** argv){
  assert(!plan.Begin(s,"DROP"));
  s.Record("ignored","secret");
  assert(!Relevant("connect secret")&&!Relevant("password")&&Relevant("STM drop 17: native count differs"));
+ assert(CrashEvidence("VectoredExceptionHandler: crash occurred!")=="kind=exception_handler_entered");
+ assert(CrashEvidence("VectoredExceptionHandler: exception code is c0000005, at address 0000ABCD, flags 0 ")=="kind=exception_observed code=c0000005 flags=0");
+ assert(CrashEvidence("VectoredExceptionHandler: exception code is password, at address 123, flags 0").empty());
+ assert(CrashEvidence("VectoredExceptionHandler: exception code is c0000005, at address 123, flags secret").empty());
+ assert(!Relevant("VectoredExceptionHandler: exception code is private"));
  assert(!s.Start("relative","client","build"));
  const auto marker=root/"BUILD-REVISION.txt";
  {std::ofstream f(marker);f<<"0123456789abcdef0123456789abcdef01234567\n";}
