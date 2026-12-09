@@ -232,4 +232,15 @@ __declspec(dllexport) void STMCoSaveLocalAddition(U form) noexcept
         Header h{};size_t pos=0;Read(it->second,pos,h);h.Flags=AfterLocalMutation(h.Flags,true);Replace(it->second,0,h);
     }
 }
+__declspec(dllexport) void STMCoSaveLocalWithdrawal(U form,U base) noexcept
+{
+    std::lock_guard lock(mutex);
+    if(const auto it=pending.find(form);it!=pending.end())
+    {
+        Header h{};size_t pos=0;Read(it->second,pos,h);
+        if(h.Flags&Conflict)return; // already disputed; do not clear earlier evidence
+        h.Flags=AfterLocalMutation(h.Flags,PendingExcludesBase(it->second,base));
+        Replace(it->second,0,h);
+    }
+}
 }

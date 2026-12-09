@@ -14,10 +14,10 @@ using Bytes=std::vector<uint8_t>;
 inline constexpr uint32_t MaxRecord=1024u*1024u;
 inline constexpr uint32_t MaxEntries=8192,MaxEffects=128,MaxName=1024;
 inline constexpr uint32_t Vendor=1u,Conflict=2u,ExactCycle=4u,Restored=8u,Corpse=16u;
-// A later confirmed solo addition permits only the existing saved merge.
-// A prior conflict is sticky; a withdrawal or unknown mutation is still disputed.
-inline constexpr uint32_t AfterLocalMutation(uint32_t flags,bool additionOnly) noexcept
-{return (flags|Restored|(additionOnly?0u:Conflict))&~ExactCycle;}
+// A confirmed solo addition or withdrawal unrelated to the pending
+// property permits only the existing saved merge. Prior conflicts are sticky.
+inline constexpr uint32_t AfterLocalMutation(uint32_t flags,bool mergeSafe) noexcept
+{return (flags|Restored|(mergeSafe?0u:Conflict))&~ExactCycle;}
 enum ItemFlags : uint32_t { ChargePresent=1, DynamicEnchant=2, Weapon=4, RemoveUnequip=8 };
 struct Header {uint32_t Form,Cell,Count,Flags;};
 struct Item
@@ -66,6 +66,26 @@ template<class T> void Append(Bytes& bytes,const T& value)
 }
 template<class T> void Replace(Bytes& bytes,size_t pos,const T& value) noexcept
 {std::memcpy(bytes.data()+pos,&value,sizeof(T));}
+
+// Called on a record already validated and published by the bridge, under
+// its lock. Check the actual base forms, not enchantments, effects or names.
+// Unknown/malformed layout or any matching base remains conservative.
+inline bool PendingExcludesBase(const Bytes& bytes,uint32_t base) noexcept
+{
+    if(!StaticForm(base))return false;
+    size_t pos=0;Header h{};
+    if(!Read(bytes,pos,h)||h.Count>MaxEntries||(h.Flags&Corpse))return false;
+    for(uint32_t i=0;i<h.Count;++i)
+    {
+        Item item{};
+        if(!Read(bytes,pos,item)||item.Base==base||
+            item.Effects>MaxEffects||item.NameBytes>MaxName)return false;
+        const size_t skip=size_t(item.Effects)*sizeof(Effect)+item.NameBytes;
+        if(skip>bytes.size()-pos)return false;
+        pos+=skip;
+    }
+    return pos==bytes.size();
+}
 
 // Validate the entire record before it can enter native application. The
 // resolver is SKSE ResolveFormId on load, or identity for local validation.

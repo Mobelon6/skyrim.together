@@ -1176,15 +1176,22 @@ struct ContainerCountObservation
     {
         if(!Outer)return;
         const auto after=NativeContainerCount(Ref,Base);
-        // A confirmed solo addition does not invalidate missing shared
-        // stacks. Lose exact-cycle authority, then use the existing saved
-        // merge (never replace the local inventory). A withdrawal, unknown
-        // result or live-session mutation keeps the conservative conflict.
+        // A confirmed solo mutation loses exact-cycle authority. An
+        // addition or withdrawal of a base absent from the pending record
+        // cannot re-credit that withdrawn base through the saved merge.
+        // Overlapping withdrawals, unknown results and live-session
+        // changes remain disputed.
         if(Pending&&(!Before||!after||*after!=*Before))
         {
-            if(added&&Before&&after&&requested>0&&*after>*Before&&
-               *after-*Before<=requested&&!World::Get().GetTransport().HasWorldSession())
-                PendingInventorySave::MarkLocalAddition(Ref->formID);
+            if(Before&&after&&requested>0&&!World::Get().GetTransport().HasWorldSession())
+            {
+                const auto delta=*after-*Before;
+                if(added&&delta>0&&delta<=requested)
+                    PendingInventorySave::MarkLocalAddition(Ref->formID);
+                else if(!added&&delta<0&&delta>=-int64_t(requested))
+                    PendingInventorySave::MarkLocalWithdrawal(Ref->formID,Base->formID);
+                else PendingInventorySave::MarkConflict(Ref->formID);
+            }
             else PendingInventorySave::MarkConflict(Ref->formID);
         }
         if(!Network||!Before||!after||!Item.BaseId||Item.IsQuestItem||requested<=0)return;

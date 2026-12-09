@@ -2355,6 +2355,46 @@ TEST_CASE("STM confirmed solo additions preserve pending credit without exact re
     REQUIRE(PendingInventoryCovered(current,soloAddition));
 }
 
+TEST_CASE("STM unrelated solo withdrawal does not strand pending common stacks","[stm.cosave]")
+{
+    using namespace STMCoSave;
+    constexpr uint32_t withdrawn=0x01000030,kept=0x01000040,second=0x01000050;
+    Bytes bytes;
+    Append(bytes,Header{0x01000010,0x01000020,2,ExactCycle});
+    Item named{};
+    named.Base=kept;named.Count=3;named.Flags=DynamicEnchant;
+    named.Effects=1;named.NameBytes=4;
+    Append(bytes,named);
+    Append(bytes,Effect{withdrawn,1.f,0.f,0,1});
+    bytes.insert(bytes.end(),{'N','a','m','e'});
+    Item ordinary{};ordinary.Base=second;ordinary.Count=2;
+    Append(bytes,ordinary);
+    REQUIRE(Valid(bytes));
+    REQUIRE(PendingExcludesBase(bytes,withdrawn)); // effect ID is not a base
+    REQUIRE_FALSE(PendingExcludesBase(bytes,kept));
+    REQUIRE_FALSE(PendingExcludesBase(bytes,second)); // after variable length entry
+    REQUIRE_FALSE(PendingExcludesBase(bytes,0));
+    REQUIRE_FALSE(PendingExcludesBase(bytes,0xff000001));
+    REQUIRE(AfterLocalMutation(ExactCycle,PendingExcludesBase(bytes,withdrawn))==Restored);
+    REQUIRE(AfterLocalMutation(ExactCycle,PendingExcludesBase(bytes,kept))==(Restored|Conflict));
+    REQUIRE(AfterLocalMutation(Restored|Conflict,PendingExcludesBase(bytes,withdrawn))==(Restored|Conflict));
+    auto remapped=bytes;
+    REQUIRE(Remap(remapped,[](uint32_t in,uint32_t& out){out=in+0x01000000;return true;}));
+    REQUIRE_FALSE(PendingExcludesBase(remapped,second+0x01000000));
+    REQUIRE(PendingExcludesBase(remapped,withdrawn+0x01000000));
+    bytes.pop_back();
+    REQUIRE_FALSE(PendingExcludesBase(bytes,withdrawn));
+    Bytes empty;
+    Append(empty,Header{0x01000010,0x01000020,0,Restored});
+    REQUIRE(Valid(empty));
+    REQUIRE(PendingExcludesBase(empty,withdrawn));
+    Bytes corpse;
+    Append(corpse,Header{0x01000010,0x01000020,0,Corpse});
+    Append(corpse,uint32_t{0});
+    REQUIRE(Valid(corpse));
+    REQUIRE_FALSE(PendingExcludesBase(corpse,withdrawn));
+}
+
 TEST_CASE("STM pending co-save local form remapping and bounded validation","[stm.cosave]")
 {
     using namespace STMCoSave;

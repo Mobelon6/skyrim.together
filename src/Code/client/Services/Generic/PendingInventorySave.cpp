@@ -162,6 +162,11 @@ void PendingInventorySave::MarkLocalAddition(uint32_t form) noexcept
     if(auto addition=API<FormAPI>("STMCoSaveLocalAddition"))addition(form);
     else MarkConflict(form); // older optional adapter retains its conservative behavior
 }
+void PendingInventorySave::MarkLocalWithdrawal(uint32_t form,uint32_t base) noexcept
+{
+    if(auto withdrawal=API<void(*)(uint32_t,uint32_t)>("STMCoSaveLocalWithdrawal"))withdrawal(form,base);
+    else MarkConflict(form);
+}
 bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exactCycle,bool corpse,uint32_t pick) noexcept
 {
     try
