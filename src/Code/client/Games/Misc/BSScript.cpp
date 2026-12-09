@@ -3,6 +3,7 @@
 
 #include <World.h>
 #include <Events/PapyrusFunctionRegisterEvent.h>
+#include <Services/PapyrusService.h>
 #include <Forms/TESForm.h>
 #include <Misc/GameVM.h>
 #include <Actor.h>
@@ -2960,12 +2961,15 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         s_cityFactionOwner.store(apFunction->functionAddress,std::memory_order_release);
     }
 #endif
-    auto& runner = World::Get().GetRunner();
-
-    PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(), apFunction->typeName.AsAscii(), apFunction->functionAddress);
-
-    runner.Trigger(std::move(event));
-
+    // Native callback bindings belong to the VM/process, not to an ESS or
+    // multiplayer world. The world runner deliberately rejects work at title,
+    // during load and across disconnect; it must never discard registration.
+    // Publish before the original registration makes the callback callable.
+    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress)
+    {
+        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress);
+        World::Get().ctx().at<PapyrusService>().HandlePapyrusFunctionEvent(event);
+    }
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
 }
 

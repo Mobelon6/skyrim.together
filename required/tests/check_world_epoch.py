@@ -35,3 +35,93 @@ int main(){
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS world task generation, suspension, resume, disconnect invalidation")
+
+
+# Regression reported in paired acceptance: GetOpenState attempted to
+# execute address zero from the AI door activation path. Compile the actual
+# production registry methods and door wrapper with small native API stubs.
+client=Path(sys.argv[1],"Code/client")
+binding=(client/"Games/Misc/BSScript.cpp").read_text(encoding="utf-8")
+start=binding.index("void TP_MAKE_THISCALL(HookRegisterPapyrusFunction,")
+end=binding.index("\nnamespace\n{",start)
+hook=binding[start:end]
+assert "HandlePapyrusFunctionEvent(event)" in hook
+assert "runner.Trigger(" not in hook and "GetRunner()" not in hook
+registry=(client/"Services/Generic/PapyrusService.cpp").read_text(encoding="utf-8")
+start=registry.index("const void* PapyrusService::Get(")
+methods=registry[start:]
+refr=(client/"Games/Skyrim/TESObjectREFR.cpp").read_text(encoding="utf-8")
+start=refr.index("TESObjectREFR::OpenState TESObjectREFR::GetOpenState()")
+end=refr.index("\nExtraContainerChanges::Data*",start)
+door=refr[start:end]
+start=refr.index("bool TP_MAKE_THISCALL(HookActivate,")
+end=refr.index("\nnamespace\n{",start)
+activation=refr[start:end]
+assert activation.index("GetTransport().IsOnline()")<activation.index("apThis->GetOpenState()")
+assert "return TiltedPhoques::ThisCall(RealActivate" in activation
+
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"papyrus.cpp")
+    src.write_text(r"""
+#include <cassert>
+#include <mutex>
+#include <map>
+#include <string>
+#include <thread>
+#include "WorldTaskEpoch.h"
+using String=std::string;
+struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function;};
+struct PapyrusService{
+    const void* Get(const String&,const String&)const noexcept;
+    void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&)noexcept;
+    mutable std::mutex m_functionsMutex;
+    std::map<String,void*> m_functions;
+};
+struct GameVM{
+    void* virtualMachine{};
+    static inline GameVM* current{};
+    static GameVM* Get(){return current;}
+};
+struct World{
+    static bool Exists(){return exists;}
+    static World& Get(){static World w;return w;}
+    World& ctx(){return *this;}
+    template<class T>T& at(){return registry;}
+    static inline bool exists=true;
+    PapyrusService registry;
+};
+struct TESObjectREFR{enum OpenState{kNone,kOpen,kClosed};OpenState GetOpenState()noexcept;};
+template<class Return,class Type>struct PapyrusFunction{
+    explicit PapyrusFunction(const void* ptr):address(ptr){}
+    Return operator()(Type*)const{return *static_cast<const Return*>(address);}
+    const void* address;
+};
+"""+methods+"\n"+door+r"""
+int main(){
+ TESObjectREFR ref;
+ WorldTaskEpoch world;
+ auto& papyrus=World::Get().registry;
+ GameVM vm;GameVM::current=&vm;vm.virtualMachine=&vm;
+ assert(ref.GetOpenState()==TESObjectREFR::kNone);
+ assert(world.Suspend());
+ TESObjectREFR::OpenState open=TESObjectREFR::kOpen,closed=TESObjectREFR::kClosed;
+ std::thread registerAtTitle([&]{papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&open});});
+ registerAtTitle.join();
+ // Binding is available even though ordinary world tasks are still suspended.
+ assert(!world.Allows(world.Ticket()));
+ assert(ref.GetOpenState()==TESObjectREFR::kOpen);
+ world.Invalidate();assert(world.Resume());
+ assert(ref.GetOpenState()==TESObjectREFR::kOpen);
+ papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",nullptr});
+ assert(ref.GetOpenState()==TESObjectREFR::kOpen);
+ papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&closed});
+ assert(ref.GetOpenState()==TESObjectREFR::kClosed);
+ vm.virtualMachine=nullptr;assert(ref.GetOpenState()==TESObjectREFR::kNone);
+ GameVM::current=nullptr;assert(ref.GetOpenState()==TESObjectREFR::kNone);
+ World::exists=false;assert(ref.GetOpenState()==TESObjectREFR::kNone);
+}
+""",encoding="utf-8")
+    exe=Path(tmp,"papyrus")
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS Papyrus bindings survive world suspension, missing door callback remains unknown, registration replaces failed lookup")

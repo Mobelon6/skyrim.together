@@ -464,9 +464,16 @@ TESObjectREFR::OpenState TESObjectREFR::GetOpenState() noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(TESObjectREFR::OpenState, ObjectReference, GetOpenState);
-
-    return s_pGetOpenState(this);
+    // This can be reached from an AI job while the VM is starting. Never
+    // cache a failed lookup or jump through a null callback. kNone means
+    // unknown; ObjectService already refuses a speculative remote toggle.
+    if(!World::Exists())return kNone;
+    const auto* vm=GameVM::Get();
+    if(!vm||!vm->virtualMachine)return kNone;
+    const auto* address=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","GetOpenState");
+    if(!address)return kNone;
+    PapyrusFunction<OpenState,ObjectReference> getOpenState(address);
+    return getOpenState(this);
 }
 
 ExtraContainerChanges::Data* TESObjectREFR::GetContainerChanges() const noexcept
@@ -1106,7 +1113,13 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
         apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
-    if (!ScopedActivateOverride::IsOverriden() && pActivator && apThis->baseForm && apThis->baseForm->formType != FormType::Book && !protectedOriginal && !LiveDropClient::DescribePickup(apThis).Token)
+    // Offline/native loading must not require a multiplayer door snapshot
+    // or enqueue a redundant activation. Local workbench/trade/pending paths
+    // above are unchanged and the original activation always runs below.
+    if (!ScopedActivateOverride::IsOverriden() && pActivator && apThis->baseForm &&
+        apThis->baseForm->formType != FormType::Book && !protectedOriginal &&
+        World::Exists() && !World::Get().IsLoadingSave() && World::Get().GetTransport().IsOnline() &&
+        !LiveDropClient::DescribePickup(apThis).Token)
     {
         auto openState = TESObjectREFR::kNone;
         if (apThis->baseForm->formType == FormType::Door)
