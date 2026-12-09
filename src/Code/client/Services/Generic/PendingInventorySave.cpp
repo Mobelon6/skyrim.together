@@ -157,6 +157,11 @@ void PendingInventorySave::MarkConflict(uint32_t form) noexcept
 {
     if(auto conflict=API<FormAPI>("STMCoSaveConflict"))conflict(form);
 }
+void PendingInventorySave::MarkLocalAddition(uint32_t form) noexcept
+{
+    if(auto addition=API<FormAPI>("STMCoSaveLocalAddition"))addition(form);
+    else MarkConflict(form); // older optional adapter retains its conservative behavior
+}
 bool PendingInventorySave::Store(ModSystem& mods,const ObjectData& data,bool exactCycle,bool corpse,uint32_t pick) noexcept
 {
     try

@@ -2335,6 +2335,26 @@ TEST_CASE("STM guard reactions preserve the native participant without copying c
 }
 
 
+TEST_CASE("STM confirmed solo additions preserve pending credit without exact replacement","[stm.cosave]")
+{
+    using namespace STMCoSave;
+    REQUIRE(AfterLocalMutation(ExactCycle,true)==Restored);
+    REQUIRE(AfterLocalMutation(Vendor|ExactCycle,true)==(Vendor|Restored));
+    REQUIRE(AfterLocalMutation(Conflict|Restored,true)==(Conflict|Restored));
+    REQUIRE(AfterLocalMutation(ExactCycle,false)==(Conflict|Restored));
+    REQUIRE(AfterLocalMutation(Corpse|Restored,false)==(Corpse|Restored|Conflict));
+
+    Inventory::Entry ordinary{},added{};
+    ordinary.BaseId=GameId(1,0x100);ordinary.Count=3;
+    added.BaseId=GameId(1,0x200);added.Count=2;
+    Inventory current{},pending{};
+    current.Entries={added};pending.Entries={ordinary};
+    REQUIRE(MergeSavedInventory(current,pending));
+    REQUIRE(PendingInventoryCovered(current,pending));
+    Inventory soloAddition{};soloAddition.Entries={added};
+    REQUIRE(PendingInventoryCovered(current,soloAddition));
+}
+
 TEST_CASE("STM pending co-save local form remapping and bounded validation","[stm.cosave]")
 {
     using namespace STMCoSave;

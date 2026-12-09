@@ -14,6 +14,10 @@ using Bytes=std::vector<uint8_t>;
 inline constexpr uint32_t MaxRecord=1024u*1024u;
 inline constexpr uint32_t MaxEntries=8192,MaxEffects=128,MaxName=1024;
 inline constexpr uint32_t Vendor=1u,Conflict=2u,ExactCycle=4u,Restored=8u,Corpse=16u;
+// A later confirmed solo addition permits only the existing saved merge.
+// A prior conflict is sticky; a withdrawal or unknown mutation is still disputed.
+inline constexpr uint32_t AfterLocalMutation(uint32_t flags,bool additionOnly) noexcept
+{return (flags|Restored|(additionOnly?0u:Conflict))&~ExactCycle;}
 enum ItemFlags : uint32_t { ChargePresent=1, DynamicEnchant=2, Weapon=4, RemoveUnequip=8 };
 struct Header {uint32_t Form,Cell,Count,Flags;};
 struct Item

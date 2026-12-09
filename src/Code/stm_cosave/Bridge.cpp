@@ -221,7 +221,15 @@ __declspec(dllexport) void STMCoSaveConflict(U form) noexcept
     std::lock_guard lock(mutex);
     if(const auto it=pending.find(form);it!=pending.end())
     {
-        Header h{};size_t pos=0;Read(it->second,pos,h);h.Flags=(h.Flags|Conflict|Restored)&~ExactCycle;Replace(it->second,0,h);
+        Header h{};size_t pos=0;Read(it->second,pos,h);h.Flags=AfterLocalMutation(h.Flags,false);Replace(it->second,0,h);
+    }
+}
+__declspec(dllexport) void STMCoSaveLocalAddition(U form) noexcept
+{
+    std::lock_guard lock(mutex);
+    if(const auto it=pending.find(form);it!=pending.end())
+    {
+        Header h{};size_t pos=0;Read(it->second,pos,h);h.Flags=AfterLocalMutation(h.Flags,true);Replace(it->second,0,h);
     }
 }
 }

@@ -1176,10 +1176,17 @@ struct ContainerCountObservation
     {
         if(!Outer)return;
         const auto after=NativeContainerCount(Ref,Base);
-        // A later actual local mutation (or unknown result) must not be
-        // undone by replaying a stale pending snapshot in solo play.
+        // A confirmed solo addition does not invalidate missing shared
+        // stacks. Lose exact-cycle authority, then use the existing saved
+        // merge (never replace the local inventory). A withdrawal, unknown
+        // result or live-session mutation keeps the conservative conflict.
         if(Pending&&(!Before||!after||*after!=*Before))
-            PendingInventorySave::MarkConflict(Ref->formID);
+        {
+            if(added&&Before&&after&&requested>0&&*after>*Before&&
+               *after-*Before<=requested&&!World::Get().GetTransport().HasWorldSession())
+                PendingInventorySave::MarkLocalAddition(Ref->formID);
+            else PendingInventorySave::MarkConflict(Ref->formID);
+        }
         if(!Network||!Before||!after||!Item.BaseId||Item.IsQuestItem||requested<=0)return;
         const auto delta=*after-*Before;
         if ((added && delta<=0) || (!added && delta>=0) ||
