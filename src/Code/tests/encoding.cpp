@@ -1812,6 +1812,17 @@ TEST_CASE("STM saved personal access requires the live claim while connected","[
     REQUIRE(DecideAccess(true,false,0,0,false)==AccessAction::Open);
 }
 
+TEST_CASE("STM rental storage uses the native grant rather than a manual claim","[stm.home]")
+{
+    using namespace PersonalStorageHud;
+    REQUIRE(MenuAccess(true,true,false)==MenuAccessAction::Rental);
+    REQUIRE(MenuAccess(true,true,true)==MenuAccessAction::Rental);
+    REQUIRE(MenuAccess(true,false,false)==MenuAccessAction::Expired);
+    REQUIRE(MenuAccess(true,false,true)==MenuAccessAction::Expired);
+    REQUIRE(MenuAccess(false,false,true)==MenuAccessAction::Busy);
+    REQUIRE(MenuAccess(false,false,false)==MenuAccessAction::Normal);
+}
+
 TEST_CASE("STM retained party travel wire round trip","[encoding.stm.travel]")
 {
     PartyTravelRequest sent{},received{};

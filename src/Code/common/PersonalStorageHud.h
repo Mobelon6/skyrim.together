@@ -13,6 +13,14 @@ constexpr AccessAction DecideAccess(bool valid,bool online,uint32_t owner,uint32
     if (!owner||!self) return AccessAction::Wait;
     return owner==self?AccessAction::Open:AccessAction::Busy;
 }
+// A proven individual rental supersedes a live manual claim, but only
+// while the original bed ownership remains valid.
+enum class MenuAccessAction:uint8_t {Normal,Rental,Expired,Busy};
+constexpr MenuAccessAction MenuAccess(bool rented,bool rentalValid,bool occupied) noexcept
+{
+    if(rented)return rentalValid?MenuAccessAction::Rental:MenuAccessAction::Expired;
+    return occupied?MenuAccessAction::Busy:MenuAccessAction::Normal;
+}
 enum class SwitchPhase:uint8_t {Idle,Claiming,Closing,Opening};
 enum class SwitchAction:uint8_t {Wait,Open,Complete,Cancel};
 // Only the native menu lifecycle authorizes the next single open.

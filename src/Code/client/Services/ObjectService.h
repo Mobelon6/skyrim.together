@@ -50,6 +50,8 @@ public:
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
     bool CanAssignPersonalStorage(TESObjectREFR* ref) noexcept;
     bool IsRentedStorage(TESObjectREFR* ref) noexcept;
+    TESObjectREFR* FindRentalBed(TESObjectREFR* ref) noexcept;
+    bool HasRentalBedAccess(TESObjectREFR* bed) noexcept;
 
 private:
     void OnDisconnected(const DisconnectedEvent&) noexcept;

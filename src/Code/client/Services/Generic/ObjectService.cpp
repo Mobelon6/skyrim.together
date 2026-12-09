@@ -185,7 +185,7 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
     return false;
 }
 
-bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
+TESObjectREFR* ObjectService::FindRentalBed(TESObjectREFR* ref) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     // RentRoomScript grants the native bed owner, not the entire cell.
@@ -196,17 +196,17 @@ bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
         cell!=player->GetParentCellEx()||!(cell->cellFlags&1)||
         !ref->baseForm||ref->baseForm->formType!=FormType::Container||
         ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()||
-        ref->IsStillLoading()||!ref->GetNiNode()) return false;
+        ref->IsStillLoading()||!ref->GetNiNode()) return nullptr;
     auto* manager=ModManager::Get();
     auto* game=GameVM::Get();
-    if (!manager||!game||game->inactive||!game->virtualMachine) return false;
+    if (!manager||!game||game->inactive||!game->virtualMachine) return nullptr;
     auto& papyrus=m_world.ctx().at<PapyrusService>();
     const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
     const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
     const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
     const auto* link=papyrus.Get("ObjectReference","GetLinkedRef");
     const auto* allowed=papyrus.Get("ObjectReference","IsOffLimits");
-    if (!actorOwner||!factionOwner||!cellFactionOwner||!allowed) return false;
+    if (!actorOwner||!factionOwner||!cellFactionOwner||!allowed) return nullptr;
     const auto stashes=GetPlayerStashContainers();
     const auto* cellFaction=PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell);
     const auto owns=[&](const TESForm* owner)
@@ -242,6 +242,7 @@ bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
         return (!owner||owns(owner)||owner==keeper->baseForm)&&(!faction||faction==cellFaction);
     };
     TESObjectREFR* selected=nullptr;
+    TESObjectREFR* selectedBed=nullptr;
     for (auto* entry:cell->GetRefsByFormTypes({FormType::Npc,FormType::LeveledCharacter}))
     {
         auto* keeper=Cast<Actor>(entry);
@@ -274,10 +275,38 @@ bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
             }
         }
         if (!candidate) continue;
-        if (selected&&selected!=candidate) return false;
+        if (selected&&(selected!=candidate||selectedBed!=bed)) return nullptr;
         selected=candidate;
+        selectedBed=bed;
     }
-    return selected==ref;
+    return selected==ref?selectedBed:nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+bool ObjectService::IsRentedStorage(TESObjectREFR* ref) noexcept
+{
+    return FindRentalBed(ref)!=nullptr;
+}
+bool ObjectService::HasRentalBedAccess(TESObjectREFR* bed) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    // Recheck the exact bed already identified by FindRentalBed, never
+    // enumerate rooms, actors or containers during an open menu.
+    auto* player=PlayerCharacter::Get();
+    auto* cell=bed?bed->GetParentCellEx():nullptr;
+    auto* game=GameVM::Get();
+    if(m_world.IsLoadingSave()||!player||!cell||!cell->IsAttached()||
+        cell!=player->GetParentCellEx()||bed->IsDeleted()||bed->IsDisabled()||
+        !game||game->inactive||!game->virtualMachine)return false;
+    auto& papyrus=m_world.ctx().at<PapyrusService>();
+    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
+    const auto* allowed=papyrus.Get("ObjectReference","IsOffLimits");
+    if(!actorOwner||!allowed)return false;
+    const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed);
+    return owner&&(owner->formID==7||owner==player->baseForm)&&
+        !PapyrusFunction<bool,TESObjectREFR>(allowed)(bed);
 #else
     return false;
 #endif

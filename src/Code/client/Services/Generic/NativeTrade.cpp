@@ -858,7 +858,8 @@ namespace NativePersonalStorage
 namespace
 {
 uint32_t menuPoint{}; // transient UI origin only, never persisted
-bool personalMenuSeen{},rentalMenu{}; // automatic rental view is not a permanent designation
+bool personalMenuSeen{};
+uint32_t rentalBed{}; // exact native bed for this transient automatic rental view
 std::atomic<uint64_t> hudFrame{}; // high word: menu generation, low word: mode
 uint32_t hudPoint{},hudGeneration{}; // game thread only
 std::atomic<uint32_t> indicatorMode{};
@@ -953,7 +954,7 @@ void CancelSwitch() noexcept
 }
 void ResetSession() noexcept
 {
-    switching={};pendingAccess={};pointOwners.clear();announced=false;menuPoint=0;personalMenuSeen=false;rentalMenu=false;closingOccupied=0;hudFrame.store(0);indicatorMode.store(0);
+    switching={};pendingAccess={};pointOwners.clear();announced=false;menuPoint=0;personalMenuSeen=false;rentalBed=0;closingOccupied=0;hudFrame.store(0);indicatorMode.store(0);
 }
 void OnOwner(const NotifyActivate& message) noexcept
 {
@@ -993,7 +994,7 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
 }
 namespace
 {
-bool OpenPersonal(TESObjectREFR* point,bool rented) noexcept
+bool OpenPersonal(TESObjectREFR* point,uint32_t bed) noexcept
 {
     auto* storage=Storage();
     auto* open=NativeTrade::Address<void(const TESObjectREFR*,int32_t)>(51140);
@@ -1005,7 +1006,7 @@ bool OpenPersonal(TESObjectREFR* point,bool rented) noexcept
     }
     menuPoint=point->formID;
     personalMenuSeen=false;
-    rentalMenu=rented;
+    rentalBed=bed;
     open(storage,0);
     return true;
 }
@@ -1019,7 +1020,7 @@ bool TryActivate(TESObjectREFR* point) noexcept
     AnnounceSaved();
     auto& objects=World::Get().ctx().at<ObjectService>();
     // The automatic rental is an individual access, not an exclusive claim.
-    if (objects.IsRentedStorage(point)) return OpenPersonal(point,true);
+    if (auto* bed=objects.FindRentalBed(point)) return OpenPersonal(point,bed->formID);
     if (Occupied(point->formID))
     {
         Utils::ShowHudMessage("Это личное хранилище другого игрока.");
@@ -1037,7 +1038,7 @@ bool TryActivate(TESObjectREFR* point) noexcept
         else Utils::ShowHudMessage("Личное назначение не подтверждено.");
         return true;
     }
-    return OpenPersonal(point,false);
+    return OpenPersonal(point,0);
 }
 TESObjectREFR* MenuPoint() noexcept
 {
@@ -1050,12 +1051,12 @@ TESObjectREFR* MenuPoint() noexcept
     {
         // A menu-open request is asynchronous. Do not lose the origin
         // before ContainerMenu actually appears.
-        if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;rentalMenu=false;}
+        if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;rentalBed=0;}
         return nullptr;
     }
     personalMenuSeen=true;
     auto* point=menuPoint?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):nullptr;
-    return !rentalMenu&&Assigned(point)==std::optional<bool>{true}?point:nullptr;
+    return !rentalBed&&Assigned(point)==std::optional<bool>{true}?point:nullptr;
 }
 
 namespace
@@ -1099,7 +1100,7 @@ void AdvanceAccess() noexcept
         std::chrono::steady_clock::now()>=request.Deadline);
     if (action==AccessAction::Wait) return;
     pendingAccess={};
-    if (action==AccessAction::Open) OpenPersonal(point,false);
+    if (action==AccessAction::Open) OpenPersonal(point,0);
     else if (action==AccessAction::Busy) Utils::ShowHudMessage("Это личное хранилище другого игрока.");
     else if (action==AccessAction::Cancel) Utils::ShowHudMessage("Личное назначение не подтверждено.");
 }
@@ -1118,11 +1119,16 @@ void ObserveMenuIndicator() noexcept
     const bool personal=storage&&target==storage&&menuPoint;
     auto* point=personal?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):target;
     if (!point||NativeTrade::IsServiceContainer(point)) return;
-    if (personal&&rentalMenu) {indicatorMode.store(Personal);return;}
-    if (Occupied(point->formID))
+    if (personal) personalMenuSeen=true;
+    const bool rented=personal&&rentalBed;
+    const bool rentalValid=rented&&World::Get().ctx().at<ObjectService>().HasRentalBedAccess(
+        Cast<TESObjectREFR>(TESForm::GetById(rentalBed)));
+    const auto access=PersonalStorageHud::MenuAccess(rented,rentalValid,Occupied(point->formID));
+    if (access==MenuAccessAction::Rental) {closingOccupied=0;indicatorMode.store(Personal);return;}
+    if (access!=MenuAccessAction::Normal)
     {
-        // Finish a native quantity selection before closing; the real
-        // common inventory remains common and no private data is exposed.
+        // Native ClearRoom restores the bed owner. Close just this open
+        // view after any quantity dialog, without touching either stock.
         if (closingOccupied!=point->formID&&!ui->GetMenuOpen(BSFixedString("Quantity Menu"))&&
             !ui->GetMenuOpen(BSFixedString("MessageBoxMenu")))
         {
@@ -1132,7 +1138,9 @@ void ObserveMenuIndicator() noexcept
             {
                 closingOccupied=point->formID;
                 add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
-                Utils::ShowHudMessage("Это личное хранилище другого игрока.");
+                Utils::ShowHudMessage(access==MenuAccessAction::Expired?
+                    "Право аренды больше не действует; личное имущество сохранено.":
+                    "Это личное хранилище другого игрока.");
             }
         }
         return;
@@ -1242,7 +1250,7 @@ void AdvanceSwitch() noexcept
         SendPoint(ActivateRequest::PersonalRelease,pending.Point);
     menuPoint=pending.WasAssigned?0:pending.Point;
     personalMenuSeen=false;
-    rentalMenu=false;
+    rentalBed=0;
     switching.Phase=SwitchPhase::Opening;
     switching.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     open(target,0);
@@ -1314,7 +1322,7 @@ void UpdateHud() noexcept
 {
     if (!Ready())
     {
-        switching={};pendingAccess={};menuPoint=0;personalMenuSeen=false;rentalMenu=false;hudPoint=0;closingOccupied=0;hudFrame.store(0);indicatorMode.store(0);return;
+        switching={};pendingAccess={};menuPoint=0;personalMenuSeen=false;rentalBed=0;hudPoint=0;closingOccupied=0;hudFrame.store(0);indicatorMode.store(0);return;
     }
     if (!World::Get().GetTransport().IsOnline())
     {pointOwners.clear();announced=false;}
