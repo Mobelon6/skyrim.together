@@ -451,7 +451,7 @@ void GameServer::BindServerCommands()
             }
             else
             {
-                out->error("Day must be between 0 and 31, month must be between 0 and 11, and year must be between 0 and 999.");
+                out->error("Day must be from 1 through the last day of the selected month, month from 0 to 11, and year from 0 to 999.");
             }
         });
 

@@ -1904,6 +1904,34 @@ TEST_CASE("STM rest clock uses actual latest arrival, not summed concurrent wait
     arrival.Month=12;
     REQUIRE_FALSE(RestClock::Valid(arrival,days));
 }
+TEST_CASE("STM calendar uses valid native days and fractional hours","[stm.time]")
+{
+    const auto days=[](uint32_t month){
+        constexpr uint32_t lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+        return lengths[month];
+    };
+    for(uint32_t month=0;month<12;++month)
+    {
+        REQUIRE(RestClock::ValidDate(1,month,days));
+        REQUIRE(RestClock::ValidDate(days(month),month,days));
+        REQUIRE_FALSE(RestClock::ValidDate(0,month,days));
+        REQUIRE_FALSE(RestClock::ValidDate(days(month)+1,month,days));
+    }
+    REQUIRE_FALSE(RestClock::ValidDate(1,12,days));
+    for(int hour=0;hour<24;++hour)
+        for(int minute=0;minute<60;++minute)
+        {
+            float time=-1.f;
+            REQUIRE(RestClock::SetTimeOfDay(time,hour,minute));
+            REQUIRE(RestClock::MinuteOfDay(time)==hour*60+minute);
+        }
+    float time=12.f;
+    REQUIRE_FALSE(RestClock::SetTimeOfDay(time,24,0));
+    REQUIRE_FALSE(RestClock::SetTimeOfDay(time,23,60));
+    REQUIRE(time==12.f);
+    REQUIRE(RestClock::MinuteOfDay(std::nextafter(24.f,0.f))==1439);
+}
+
 TEST_CASE("STM rest clock messages round trip","[encoding.stm.time]")
 {
     RequestRestTime req{},read{};

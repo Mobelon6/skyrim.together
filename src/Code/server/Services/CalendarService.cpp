@@ -97,40 +97,31 @@ void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 
 bool CalendarService::SetTime(int aHours, int aMinutes, float aScale) noexcept
 {
+    // Skyrim stores a fractional hour. Reject invalid input before mutating
+    // either time or scale, and do not send a 24:00 model to the clients.
+    if (!(aScale >= 0.f && aScale <= 1000.f) ||
+        !RestClock::SetTimeOfDay(m_dateTime.m_timeModel.Time,aHours,aMinutes))
+        return false;
     m_dateTime.m_timeModel.TimeScale = aScale;
+    ++m_revision;
+    SendTimeResync();
 
-    if (aHours >= 0 && aHours <= 23 && aMinutes >= 0 && aMinutes <= 59)
-    {
-        // encode time as skyrim time
-        auto minutes = static_cast<float>(aMinutes) * 0.17f;
-        minutes = floor(minutes * 100) / 1000;
-        m_dateTime.m_timeModel.Time = static_cast<float>(aHours) + minutes;
-
-        ++m_revision;
-        SendTimeResync();
-
-        GameServer::Get()->GetWorld().GetScriptService().HandleSetTime(aHours, aMinutes, aScale);
-        return true;
-    }
-    return false;
+    GameServer::Get()->GetWorld().GetScriptService().HandleSetTime(aHours, aMinutes, aScale);
+    return true;
 }
 
 bool CalendarService::SetDate(int aDay, int aMonth, float aYear) noexcept
 {
-    if (aMonth >= 0 && aMonth < 12 && aYear >= 0 && aYear <= 999)
-    {
-        auto maxDays = m_dateTime.GetNumberOfDaysByMonthIndex(aMonth);
-        if (aDay >= 0 && aDay < maxDays)
-        {
-            m_dateTime.m_timeModel.Day = aDay;
-            m_dateTime.m_timeModel.Month = aMonth;
-            m_dateTime.m_timeModel.Year = aYear;
-            ++m_revision;
-        SendTimeResync();
-            return true;
-        }
-    }
-    return false;
+    if (!(aYear >= 0 && aYear <= 999) ||
+        !RestClock::ValidDate(static_cast<uint32_t>(aDay),static_cast<uint32_t>(aMonth),
+            DateTime::GetNumberOfDaysByMonthIndex))
+        return false;
+    m_dateTime.m_timeModel.Day = aDay;
+    m_dateTime.m_timeModel.Month = aMonth;
+    m_dateTime.m_timeModel.Year = aYear;
+    ++m_revision;
+    SendTimeResync();
+    return true;
 }
 
 void CalendarService::SendTimeResync(bool rest) noexcept
@@ -147,11 +138,8 @@ void CalendarService::SendTimeResync(bool rest) noexcept
 
 CalendarService::TTime CalendarService::GetTime() const noexcept
 {
-    const auto hour = floor(m_dateTime.m_timeModel.Time);
-    const auto minutes = (m_dateTime.m_timeModel.Time - hour) / 17.f;
-
-    const auto flatMinutes = static_cast<int>(ceil((minutes * 100.f) * 10.f));
-    return {static_cast<int>(hour), flatMinutes};
+    const auto minutes=RestClock::MinuteOfDay(m_dateTime.m_timeModel.Time);
+    return {minutes/60,minutes%60};
 }
 
 CalendarService::TTime CalendarService::GetRealTime() noexcept
