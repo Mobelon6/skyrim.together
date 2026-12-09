@@ -2589,6 +2589,12 @@ TEST_CASE("STM crime package priority requires actual native package and local t
     }
     for(uint8_t type:{0,14,15,28,30,31,255})
         REQUIRE_FALSE(GuardReaction::NativePackageEvidence(type,true));
+    REQUIRE(GuardReaction::LocalScope(true,true,true,false,false));
+    REQUIRE_FALSE(GuardReaction::LocalScope(true,false,true,false,true)); // different interiors
+    REQUIRE(GuardReaction::LocalScope(true,false,true,true,true)); // adjacent loaded exterior
+    REQUIRE_FALSE(GuardReaction::LocalScope(true,false,true,true,false)); // out of range
+    REQUIRE_FALSE(GuardReaction::LocalScope(true,true,false,true,true)); // different worldspaces
+    REQUIRE_FALSE(GuardReaction::LocalScope(false,true,true,true,true)); // detached
     REQUIRE_FALSE(GuardReaction::LocalEvidence(false,false,true,true,1000));
     REQUIRE_FALSE(GuardReaction::LocalEvidence(true,false,true,true,0));
     REQUIRE(GuardReaction::LocalEvidence(true,false,true,true,1));

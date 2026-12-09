@@ -17,6 +17,7 @@
 #include <Forms/TESNPC.h>
 #include <Forms/TESFaction.h>
 #include <GuardReaction.h>
+#include <Structs/GridCellCoords.h>
 #include <LeveledGeneration.h>
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
@@ -159,7 +160,21 @@ bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
         player->IsDead()||player->actorState.IsBleedingOut()||!player->currentProcess||
         !player->GetNiNode()||world.IsLoadingSave()) return false;
     auto* cell=actor->GetParentCellEx();
-    if (!cell||!cell->IsAttached()||cell!=player->GetParentCellEx()) return false;
+    auto* playerCell=player->GetParentCellEx();
+    if(!cell||!playerCell||!cell->IsAttached()||!playerCell->IsAttached())return false;
+    const auto* space=actor->GetWorldSpace();
+    const auto* playerSpace=player->GetWorldSpace();
+    if(space!=playerSpace)return false;
+    bool inRange=false;
+    if(space)
+    {
+        if(!std::isfinite(actor->position.x)||!std::isfinite(actor->position.y)||
+           !std::isfinite(player->position.x)||!std::isfinite(player->position.y))return false;
+        const auto origin=GridCellCoords::CalculateGridCellCoords(player->position.x,player->position.y);
+        const auto target=GridCellCoords::CalculateGridCellCoords(actor->position.x,actor->position.y);
+        inRange=GridCellCoords::IsCellInGridCell(target,origin,false);
+    }
+    if(!GuardReaction::LocalScope(true,cell==playerCell,true,space!=nullptr,inRange))return false;
     const auto& party=world.GetPartyService();
     if (!party.IsInParty()||party.GetPartyMembers().size()!=2) return false;
     // A real native alarm/warning package addressed to this player is
@@ -2034,6 +2049,12 @@ void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
         spdlog::error("{}: server id not found for form id {:X}", __FUNCTION__, acEvent.ActorID);
         return;
     }
+
+    // The existing native speech hook also observes player dialogue with
+    // remotely simulated NPCs. Recheck actual arrest/target evidence now,
+    // instead of waiting for the next movement packet. No new crime event
+    // or payment/dialogue replay is generated.
+    TryClaimNativeGuardReaction(*entityIt);
 
     DialogueRequest request{};
     request.ServerId = serverIdRes.value();
