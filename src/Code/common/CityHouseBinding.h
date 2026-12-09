@@ -153,6 +153,12 @@ constexpr bool NativeEstateStage(uint16_t stage) noexcept
 {return stage==PlotPurchaseStage||StructureStage(stage);}
 constexpr uint16_t FinishStage(uint32_t room) noexcept
 {return static_cast<uint16_t>(1000+10*room);}
+// BYOHHouseScript.BuildHousePart uses index 0 for the original small
+// house (room ID 1), and the actual room ID for rooms 2..12.
+constexpr uint32_t StructureRoomFlagIndex(uint32_t room) noexcept
+{return room==1?0:room;}
+constexpr bool RoomStarted(float flag) noexcept {return flag==1.f;}
+constexpr bool RoomFinished(float flag) noexcept {return flag==1.f||flag==2.f||flag==3.f;}
 enum class BuildState:uint8_t {Unknown,Ready,NeedsToken,Complete,Conflict};
 // A saved positive furniture fact requires its actual enabled marker
 // and exactly one corresponding original native token. Neither alone
@@ -166,15 +172,20 @@ constexpr BuildState ClassifyBuildPiece(bool disabled,int64_t tokens) noexcept
     if (disabled) return BuildState::Ready;
     return tokens?BuildState::Complete:BuildState::NeedsToken;
 }
-constexpr BuildState ClassifyStructure(bool effects,bool stages,bool canBuild,bool finishedRoom,int64_t tokens) noexcept
+constexpr BuildState ClassifyStructure(bool effects,bool stages,bool canBuild,bool transitionRecorded,
+    int64_t tokens,bool roomTransition=false) noexcept
 {
     if (tokens<0) return BuildState::Unknown;
     if (tokens>1) return BuildState::Conflict;
+    // The original lower script enables geometry before setting the
+    // room-specific globals and stage. Use the existing pending readback,
+    // never finalize a token or dispatch the same partial transition.
+    if (roomTransition&&!stages&&(effects||tokens==1||transitionRecorded)) return BuildState::Unknown;
     // Later construction can legitimately disable an earlier piece.
     if (tokens==1) return stages?BuildState::Complete:BuildState::Conflict;
     if (effects) return stages?BuildState::NeedsToken:BuildState::Conflict;
-    // Never re-run a room-completing operation once its stage exists.
-    if (finishedRoom) return BuildState::Conflict;
+    // Do not re-run a recorded start/finish after later native changes.
+    if (transitionRecorded) return BuildState::Conflict;
     return canBuild?BuildState::Ready:BuildState::Unknown;
 }
 // A saved structural fact is not proof that the receiver can craft it.

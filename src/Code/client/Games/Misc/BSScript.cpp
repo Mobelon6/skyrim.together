@@ -794,6 +794,7 @@ struct BuildPieceBinding
     BGSListForm *LayoutRecipes{},*LayoutTokens{};
     TESBoundObject* OppositeBenchToken{};
     bool SavedCabinAddition{};
+    bool StartRecorded{},FinishRecorded{}; // actual native per-room globals
 };
 std::optional<uint32_t> HomeInteger(BSScript::IVirtualMachine* vm,HomeBoundScript& bound,const char* name)
 {
@@ -863,6 +864,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
     TESObjectREFR* marker=nullptr;
     uint32_t finish=0,start=0;
     bool effects=false,canBuild=false,remodeled=false,savedCabinAddition=false;
+    bool startRecorded=false,finishRecorded=false;
     TESBoundObject* layoutToken=nullptr;
     BGSListForm *layoutRecipes=nullptr,*layoutTokens=nullptr;
     TESBoundObject* oppositeBenchToken=nullptr;
@@ -955,6 +957,21 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
                   (HomeForm(vm,second,32)==token&&!first.GetObject()))) return false;
         }
         finish=*f;start=*s;
+        // Stage 130 only means that SOME room was started. Read the
+        // original room-specific globals, including the small-house A
+        // index, instead of treating a different room as confirmation.
+        if(start)
+        {
+            const auto flag=ReadHomeRoomFlag(vm,estate,"RoomStartedFlags",CityHouseBinding::StructureRoomFlagIndex(start));
+            if(!flag||(*flag!=0.f&&!CityHouseBinding::RoomStarted(*flag)))return false;
+            startRecorded=CityHouseBinding::RoomStarted(*flag);
+        }
+        if(finish)
+        {
+            const auto flag=ReadHomeRoomFlag(vm,estate,"RoomDoneFlags",CityHouseBinding::StructureRoomFlagIndex(finish));
+            if(!flag||(*flag!=0.f&&!CityHouseBinding::RoomFinished(*flag)))return false;
+            finishRecorded=CityHouseBinding::RoomFinished(*flag);
+        }
         bool all=true,missingEnable=false,hasDisable=false;
         TESObjectREFR *benchEnable=nullptr,*benchDisable=nullptr,*otherEnable=nullptr,*otherDisable=nullptr;
         for (const auto* name:{"EnableList","EnableList2","EnableList3","EnableList4","DisableList","DisableList2"})
@@ -1041,7 +1058,7 @@ bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece& e,BuildPieceBinding
         if (!remodeled||*remodeled!=(e.Slot==2)) return false;
     }
     out={vm,hh,mh,house,master,token,marker,nullptr,location,*part,false,
-        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens,oppositeBenchToken,savedCabinAddition};
+        finish,start,structure,effects,canBuild,th,remodel,remodeled,layoutChoice,layoutToken,layoutRecipes,layoutTokens,oppositeBenchToken,savedCabinAddition,startRecorded,finishRecorded};
     if (!storage) return true;
     if (structure)
     {
@@ -1123,8 +1140,9 @@ std::optional<int64_t> BuildTokens(const BuildPieceBinding& b)
 }
 bool StructureStages(const BuildPieceBinding& b)
 {
-    return b.House&&b.House->IsStageReached(120)&&(!b.Start||b.House->IsStageReached(130))&&
-        (!b.Finish||b.House->IsStageReached(CityHouseBinding::FinishStage(b.Finish)));
+    return b.House&&b.House->IsStageReached(120)&&
+        (!b.Start||(b.StartRecorded&&b.House->IsStageReached(130)))&&
+        (!b.Finish||(b.FinishRecorded&&b.House->IsStageReached(CityHouseBinding::FinishStage(b.Finish))));
 }
 CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t tokens)
 {
@@ -1136,8 +1154,10 @@ CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t to
     if (b.Layout) return CityHouseBinding::ClassifyLayout(b.Effects&&StructureStages(b),tokens);
     if (b.Remodel) return CityHouseBinding::ClassifyRemodel(b.Remodeled,b.Effects,b.CanBuild,tokens);
     if (!b.Structure) return CityHouseBinding::ClassifyBuildPiece(b.Marker->IsDisabled(),tokens);
+    const bool transitionRecorded=b.StartRecorded||b.FinishRecorded||
+        (b.Finish&&b.House->IsStageReached(CityHouseBinding::FinishStage(b.Finish)));
     return CityHouseBinding::ClassifyStructure(b.Effects,StructureStages(b),b.CanBuild,
-        b.Finish&&b.House->IsStageReached(CityHouseBinding::FinishStage(b.Finish)),tokens);
+        transitionRecorded,tokens,b.Start||b.Finish);
 }
 // The original layout method disables the entire layout range and removes
 // both native lists from the holder AND player. It may fill an absent

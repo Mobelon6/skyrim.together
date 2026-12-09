@@ -1219,6 +1219,31 @@ TEST_CASE("STM native exterior and interior builds preserve exact native recipe 
     Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==notice);
 }
 
+TEST_CASE("STM native structural room transitions require the exact room flags","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    REQUIRE(StructureRoomFlagIndex(1)==0);
+    REQUIRE(StructureRoomFlagIndex(2)==2);
+    REQUIRE(StructureRoomFlagIndex(12)==12);
+    REQUIRE_FALSE(RoomStarted(0.f));
+    REQUIRE(RoomStarted(1.f));
+    REQUIRE_FALSE(RoomStarted(2.f));
+    REQUIRE_FALSE(RoomFinished(0.f));
+    REQUIRE(RoomFinished(1.f));
+    REQUIRE(RoomFinished(2.f)); // later steward order
+    REQUIRE(RoomFinished(3.f)); // later furnishing completion
+    REQUIRE_FALSE(RoomFinished(4.f));
+    // Geometry can precede the exact room flag. Wait for the original
+    // result, not a second craft or an early hidden-token grant.
+    REQUIRE(ClassifyStructure(true,false,false,false,0,true)==BuildState::Unknown);
+    REQUIRE(ClassifyStructure(true,false,false,true,1,true)==BuildState::Unknown);
+    REQUIRE(ClassifyStructure(false,false,true,true,0,true)==BuildState::Unknown);
+    REQUIRE(ClassifyStructure(false,false,true,false,0,true)==BuildState::Ready);
+    REQUIRE(ClassifyStructure(true,true,false,true,0,true)==BuildState::NeedsToken);
+    REQUIRE(ClassifyStructure(false,true,true,true,0,true)==BuildState::Conflict);
+    REQUIRE(ClassifyStructure(false,true,true,true,1,true)==BuildState::Complete);
+    REQUIRE(ClassifyStructure(true,false,false,true,2,true)==BuildState::Conflict);
+}
 TEST_CASE("STM native lumber pool complements saved balances and applies actual changes","[encoding.stm.home]")
 {
     using namespace LumberSync;
