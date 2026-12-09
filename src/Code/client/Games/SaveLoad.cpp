@@ -298,9 +298,59 @@ uint32_t PoolLimit(SavePool::Kind kind)
     return limit>=(quick?0:1)&&limit<=20?static_cast<uint32_t>(limit):fallback;
 }
 
+// Load readiness is intentionally distinct from save readiness. Combat,
+// disabled movement and death must not turn a named F9 into a save gate.
+bool QuickLoadReady() noexcept
+{
+    if(!realLoadRequest||!World::Exists()||!SaveManager()||
+        nativeSaveDepth.load(std::memory_order_acquire))return false;
+    auto& world=World::Get();
+    auto* ui=UI::Get();
+    return world.IsGameThread()&&!world.IsLoadingSave()&&!world.GetTransport().AtTitle()&&
+        PlayerCharacter::Get()&&ui&&!world.GetOverlayService().GetActive()&&
+        !ui->GetMenuOpen(BSFixedString("Main Menu"))&&!ui->GetMenuOpen(BSFixedString("Loading Menu"));
+}
+bool RequestLatestQuickLoad()
+{
+    if(!QuickLoadReady()||!PoolLimit(SavePool::Kind::Quick))return false;
+    const auto owner=SaveOwner(SaveManager(),PlayerCharacter::Get());
+    const auto probe=NativeSavePath("STMPathProbe.ess");
+    if(owner.empty()||probe.empty())return false;
+    SavePool::LatestQuick latest;
+    std::filesystem::path selected;
+    for(const auto& item:std::filesystem::directory_iterator(probe.parent_path()))
+    {
+        const auto& path=item.path();
+        if(_stricmp(path.extension().string().c_str(),".ess"))continue;
+        const auto entry=SavePool::Parse(path.stem().string(),owner,SavePool::Kind::Quick);
+        if(!entry||NativeSavePath(path.filename().string())!=path||!ConfirmedFiles(path))continue;
+        if(latest.Consider(*entry))selected=path;
+    }
+    if(!latest.Ready()||selected.empty())return false;
+    // Do not load synchronously from inside the input handler. The existing
+    // world runner invalidates stale requests at world/session boundaries.
+    World::Get().GetRunner().Queue([owner,selected]{
+        try
+        {
+            if(QuickLoadReady()&&PoolLimit(SavePool::Kind::Quick)&&
+                SaveOwner(SaveManager(),PlayerCharacter::Get())==owner&&
+                NativeSavePath(selected.filename().string())==selected&&ConfirmedFiles(selected))
+            {
+                const auto name=selected.stem().string();
+                // Exact native SKSE 2.2.8 Load_Internal arguments; retain
+                // our existing load boundary and SKSE's pre/post call sites.
+                // A failed native attempt is not permission to load another ESS.
+                if(HookLoadRequest(SaveManager(),name.c_str(),-1,0,1))return;
+            }
+        }
+        catch(...) {}
+        Utils::ShowHudMessage("Не удалось загрузить быстрое сохранение. Выберите сохранение в меню или повторите F9.");
+    });
+    return true;
+}
+
 // Skyrim AE QuickSaveLoadHandler::ProcessButton, vtable slot 5 (215789).
-// Read only the documented ButtonEvent prefix. The engine's mapped action
-// is used rather than a hard-coded keyboard key; Quickload is untouched.
+// Read only the documented ButtonEvent prefix and the mapped action.
 struct SaveButton
 {
     uint8_t pad[0x18];
@@ -313,6 +363,12 @@ using QuickButtonHandler=bool(void*,const SaveButton*);
 QuickButtonHandler* originalQuickButton{};
 bool HookQuickButton(void* handler,const SaveButton* event)
 {
+    if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
+        !_stricmp(event->UserEvent,"Quickload"))
+    {
+        try{if(RequestLatestQuickLoad())return true;}
+        catch(...) {} // no usable exact pool entry: native F9 remains available
+    }
     if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
         !_stricmp(event->UserEvent,"Quicksave")&&NativeSave::Ready())
     {

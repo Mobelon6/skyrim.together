@@ -11,6 +11,7 @@ using TiltedPhoques::String;
 struct AuthenticationRequest;
 struct Player;
 struct PartyComponent;
+struct ServerSettings;
 
 namespace Resources
 {

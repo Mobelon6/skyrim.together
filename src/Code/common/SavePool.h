@@ -46,6 +46,22 @@ inline std::optional<Entry> Parse(std::string_view stem,std::string_view owner,K
     if(stem.substr(sep)!="_1")return {};
     return entry;
 }
+// Named saves use the next available local Save number. This is the
+// local write order, independent of the remote initiator's clock/token.
+// Only pass usable, exact-owner quick entries to this selector.
+struct LatestQuick
+{
+    uint32_t Number{};
+    bool Ambiguous{};
+    constexpr bool Consider(Entry entry) noexcept
+    {
+        if(!entry.Number)return false;
+        if(entry.Number>Number){Number=entry.Number;Ambiguous=false;return true;}
+        if(entry.Number==Number)Ambiguous=true;
+        return false;
+    }
+    constexpr bool Ready() const noexcept {return Number&&!Ambiguous;}
+};
 // A reduction in capacity converges over successful saves, not a bulk purge.
 constexpr std::size_t RemovalBudget(std::size_t count,std::size_t limit) noexcept
 {return count<=limit?0:(count-limit>2?2:count-limit);}

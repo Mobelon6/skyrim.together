@@ -2012,6 +2012,20 @@ TEST_CASE("STM save retention matches only its own character and pool names","[s
     REQUIRE(RemovalBudget(3,3)==0);REQUIRE(RemovalBudget(4,3)==1);REQUIRE(RemovalBudget(20,3)==2);
 }
 
+TEST_CASE("STM F9 selects latest usable local quicksave by native save number","[stm.saves]")
+{
+    using namespace SavePool;
+    LatestQuick latest;
+    REQUIRE_FALSE(latest.Ready());
+    REQUIRE(latest.Consider({9,10000}));
+    REQUIRE(latest.Consider({10,9000})); // remote clock or clock correction
+    REQUIRE_FALSE(latest.Consider({8,20000}));
+    REQUIRE(latest.Ready());REQUIRE(latest.Number==10);
+    REQUIRE_FALSE(latest.Consider({10,11000}));
+    REQUIRE_FALSE(latest.Ready()); // ambiguous latest local number
+    REQUIRE(latest.Consider({11,8000}));
+    REQUIRE(latest.Ready());REQUIRE(latest.Number==11);
+}
 TEST_CASE("STM quick pair shares the current round without requiring a second host write","[stm.saves]")
 {
     using namespace PairedSave;
