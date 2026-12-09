@@ -116,6 +116,7 @@ struct Dispatcher {
 struct Runner {bool suspended{};void SuspendWorld(){suspended=true;}void ResumeWorld(){suspended=false;}};
 struct World {Runner runner;bool loading{};Runner& GetRunner(){return runner;}bool IsLoadingSave(){return loading;}};
 namespace Utils {void ShowHudMessage(const char*){}}
+namespace McmGameplaySettings {int resets{};void Reset() noexcept{++resets;}}
 namespace spdlog {template<class...T>void info(const char*,T...){}}
 bool titleOpen{},ready=true;
 bool TitleOpen(){return titleOpen;}
@@ -143,6 +144,7 @@ code+=r"""
 int main(){
  TransportService t;
  t.SuspendForSaveLoad();t.ResetForSaveLoad(false);
+ assert(McmGameplaySettings::resets==1);
  assert(t.AtTitle()&&t.socket&&t.m_connected&&t.m_world.runner.suspended&&t.m_dispatcher.resets==1&&!t.closes);
  ready=false;assert(!t.PrepareWorldFrame()&&!t.sent);
  ready=true;assert(!t.PrepareWorldFrame()&&t.sent==1);
@@ -174,7 +176,9 @@ int main(){
  TransportService failedSend;failedSend.SuspendForSaveLoad();failedSend.ResetForSaveLoad(false);failedSend.socket=false;
  assert(!failedSend.PrepareWorldFrame()&&failedSend.closes==1&&failedSend.closedReplaced);
  TransportService solo;solo.m_connected=false;solo.socket=false;solo.m_connectionRequested=false;
+ const auto priorMcmResets=McmGameplaySettings::resets;
  solo.SuspendForSaveLoad();solo.ResetForSaveLoad(false);
+ assert(McmGameplaySettings::resets==priorMcmResets);
  assert(solo.PrepareWorldFrame()&&!solo.AtTitle()&&!solo.closes&&!solo.sent);
 }
 """

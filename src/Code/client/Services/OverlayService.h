@@ -130,6 +130,7 @@ private:
         NiPoint3 Head{};
         float DialogueAlpha{};
         String Reply{};
+        String Location{}; // name-only fallback; not a projected marker
     };
     std::mutex m_peerHudMutex;
     PeerHudFrame m_peerHud{};
@@ -139,6 +140,7 @@ private:
     {
         uint32_t Player{},LocalCell{},LocalWorld{},TargetCell{},TargetWorld{},Door{};
         std::chrono::steady_clock::time_point Refresh{};
+        String Location{};
     };
     PeerRoute m_peerRoute{}; // only the current resolved first doorway, no world graph
     entt::scoped_connection m_peerHudDrawConnection;

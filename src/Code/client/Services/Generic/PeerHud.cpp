@@ -104,7 +104,27 @@ uint32_t SearchPortals(TESObjectCELL* start,uint32_t targetCell,uint32_t targetW
     {
         const auto node=queue[cursor];
         if (node.Depth>=6||node.Depth+1>bestDepth) continue;
-        for (const auto id:ReadDoors(node.Cell))
+        auto doors=ReadDoors(node.Cell);
+        if (!reverse&&!node.First)
+        {
+            // BFS chooses the first discovered equal-depth route to a cell.
+            // Order the usable initial doors by player distance so converging
+            // routes do not discard a nearer first doorway.
+            Vector<std::pair<float,uint32_t>> ranked;
+            for (const auto id:doors)
+            {
+                auto* door=Cast<TESObjectREFR>(TESForm::GetById(id));
+                if (!IsDoor(door)||door->GetParentCellEx()!=node.Cell||
+                    !door->GetNiNode()||door->IsStillLoading()) continue;
+                const auto distance=glm::distance(static_cast<const glm::vec3&>(player->position),
+                    static_cast<const glm::vec3&>(door->position));
+                if (std::isfinite(distance)) ranked.emplace_back(distance,id);
+            }
+            std::sort(ranked.begin(),ranked.end());
+            doors.clear();
+            for (const auto& entry:ranked) doors.push_back(entry.second);
+        }
+        for (const auto id:doors)
         {
             if (++examined>512) break;
             auto* door=Cast<TESObjectREFR>(TESForm::GetById(id));
@@ -167,6 +187,17 @@ bool TransitionAnchor(uint32_t form,TESObjectCELL* current,uint32_t localWorld,
     if (localWorld?SpaceId(door)!=localWorld:door->GetParentCellEx()!=current) return false;
     anchor=NiPoint3(static_cast<const glm::vec3&>(door->position)+glm::vec3(0,0,door->GetHeight()*.7f));
     return std::isfinite(anchor.x)&&std::isfinite(anchor.y)&&std::isfinite(anchor.z);
+}
+
+// Same native form/name access as STR's overlay cell label. An absent
+// form or unnamed cell is unknown, never a coordinate-based guess.
+String KnownLocationName(uint32_t cell,uint32_t world) noexcept
+{
+    if (auto* form=cell?Cast<TESObjectCELL>(TESForm::GetById(cell)):nullptr)
+        if (const auto* name=form->GetName();name&&*name) return name;
+    if (auto* form=world?Cast<TESWorldSpace>(TESForm::GetById(world)):nullptr)
+        if (const auto* name=form->GetName();name&&*name) return name;
+    return {};
 }
 
 // MCM Helper persists this existing user's settings under the virtual Data
@@ -258,10 +289,11 @@ void OverlayService::UpdatePeerHud() noexcept
         const auto targetCell=mods.GetGameId(m_peerLocation.Cell);
         const auto targetWorld=m_peerLocation.World?mods.GetGameId(m_peerLocation.World):0;
         const auto localWorld=world?world->formID:0;
-        if (targetCell&&(!m_peerLocation.World||targetWorld)&&cell)
+        if (cell)
         {
-            if ((localWorld&&localWorld==targetWorld)||
-                (!localWorld&&!targetWorld&&cell->formID==targetCell))
+            const bool mapped=targetCell&&(!m_peerLocation.World||targetWorld);
+            if (mapped&&((localWorld&&localWorld==targetWorld)||
+                (!localWorld&&!targetWorld&&cell->formID==targetCell)))
             {
                 next.Head=m_peerLocation.Position;
                 next.Head.z+=100.f;
@@ -275,9 +307,11 @@ void OverlayService::UpdatePeerHud() noexcept
                     m_peerRoute.Player!=peer||now>=m_peerRoute.Refresh)
                 {
                     m_peerRoute={peer,cell->formID,localWorld,targetCell,targetWorld,
-                        FindTransition(player,cell,localWorld,targetCell,targetWorld),now+std::chrono::milliseconds(750)};
+                        mapped?FindTransition(player,cell,localWorld,targetCell,targetWorld):0,
+                        now+std::chrono::milliseconds(750),KnownLocationName(targetCell,targetWorld)};
                 }
-                next.Visible=TransitionAnchor(m_peerRoute.Door,cell,localWorld,next.Head);
+                next.Visible=mapped&&TransitionAnchor(m_peerRoute.Door,cell,localWorld,next.Head);
+                if (!next.Visible) next.Location=m_peerRoute.Location;
             }
         }
     }
@@ -333,9 +367,30 @@ void OverlayService::DrawPeerHud() noexcept
     }
     PeerHudFrame frame;
     {std::lock_guard lock(m_peerHudMutex);frame=m_peerHud;}
-    if (!frame.Visible) return;
+    if (!frame.Visible&&(!frame.MarkerEnabled||frame.Location.empty())) return;
     const auto screen=ImGui::GetIO().DisplaySize;
     if (screen.x<80.f||screen.y<80.f) return;
+    if (!frame.Visible)
+    {
+        // A known location is useful without a route. Do not project any
+        // point or draw a directional arrow for this text-only fallback.
+        auto* font=ImGui::GetFont();
+        if (!font) return;
+        const float scale=std::clamp(screen.y/1080.f,.65f,3.f);
+        const float pixels=20.f*scale,pad=8.f*scale;
+        const float wrap=std::min(screen.x*.7f,480.f*scale);
+        String label="Напарник: ";label+=frame.Location;
+        const auto text=font->CalcTextSizeA(pixels,FLT_MAX,wrap,label.c_str());
+        const float width=std::min(text.x+2.f*pad,screen.x-2.f*pad);
+        const float height=std::min(text.y+2.f*pad,screen.y*.35f);
+        const ImVec2 lo{(screen.x-width)*.5f,screen.y*.20f};
+        const ImVec2 hi{lo.x+width,lo.y+height};
+        auto* draw=ImGui::GetBackgroundDrawList();
+        draw->AddRectFilled(lo,hi,IM_COL32(19,20,23,240),5.f*scale);
+        const ImVec4 clip{lo.x+pad,lo.y+pad,hi.x-pad,hi.y-pad};
+        draw->AddText(font,pixels,{lo.x+pad,lo.y+pad},IM_COL32(249,248,239,255),label.c_str(),nullptr,wrap,&clip);
+        return;
+    }
     NiPoint3 uv{};
     bool front{};
     if (!HUDMenuUtils::ProjectPeerHud(frame.Head,uv,front)) return;
