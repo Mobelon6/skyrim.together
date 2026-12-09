@@ -1210,6 +1210,9 @@ QuestOriginal DescribeQuestOriginal(TESObjectREFR* ref) noexcept
     if (!quest||quest->IsStopped()||!(quest->flags&TESQuest::RunOnce)||
         (quest->flags&(TESQuest::Completed|TESQuest::Failed|TESQuest::AllowRepeatStages))||
         QuestService::IsNonSyncableQuest(quest)||quest->GetAliasedRef(aliasId)!=ref) return {};
+    // The original local passage script needs this reference on each
+    // client. Keep its actual native pickup local, including on receive.
+    if (QuestService::IsLocalPassageActivation(ref)) return {};
     auto* player=PlayerCharacter::Get();
     bool objective=false;
     if (player)

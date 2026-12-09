@@ -48,8 +48,9 @@ public:
     ~QuestService() = default;
 
     static bool IsNonSyncableQuest(TESQuest* apQuest);
-    // Exact local-player trigger/vision of the original Saarthal quest.
-    // Read native aliases/properties; no general door or activator filter.
+    // Exact local-player trigger and required amulet of the original Saarthal quest.
+    // Read native aliases/properties; also exclude this amulet from original-pickup relay.
+    // No general door, item or activator filter.
     static bool IsLocalPassageActivation(TESObjectREFR* ref) noexcept;
     static bool SaarthalPassageOpen(TESQuest* quest) noexcept;
     static void DebugDumpQuests();

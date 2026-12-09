@@ -1372,7 +1372,8 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
         return;
 
     // Local script has already received the actual activation above.
-    // Do not invoke the amulet-taking/collision trigger on a replica.
+    // Do not invoke the amulet-taking/collision trigger or remove its
+    // required amulet through ordinary activation on a replica.
     if (QuestService::IsLocalPassageActivation(acEvent.pObject)) return;
 
     // An unavailable or transitioning door state does not establish a

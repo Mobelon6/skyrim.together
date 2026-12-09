@@ -156,15 +156,17 @@ bool QuestService::IsLocalPassageActivation(TESObjectREFR* ref) noexcept
     if (!quest||quest->IsStopped()||(quest->flags&(TESQuest::Completed|TESQuest::Failed))) return false;
     const auto& aliases=quest->aliases;
     if (!aliases.data||aliases.length>aliases.capacity||aliases.length>128) return false;
-    // The trigger is an original quest alias, not a guessed object
-    // form ID or the ordinary door/lever/SpikeTrigger classes.
+    // The trigger and its required amulet are original native aliases.
+    // The amulet must remain available for each player's local trigger,
+    // not be removed by the peer's confirmed quest-original pickup.
     for (auto* raw:aliases)
     {
         const auto* alias=static_cast<NativeQuestAlias*>(raw);
         if (!alias||alias->Owner!=quest) continue;
         const auto* name=alias->Name.AsAscii();
         const auto* type=alias->QType().AsAscii();
-        if (name&&type&&!_stricmp(type,"Ref")&&!_stricmp(name,"MG02AmuletTriggerAlias")&&
+        if (name&&type&&!_stricmp(type,"Ref")&&
+            (!_stricmp(name,"MG02AmuletTriggerAlias")||!_stricmp(name,"MG02AmuletAlias"))&&
             quest->GetAliasedRef(alias->Id)==ref) return true;
     }
     return false;
@@ -1639,7 +1641,7 @@ static bool Compare(TESConditionItem::OpCode aOpCode, float aLhs, float aRhs) no
 }
 
 // Whether setting the stage turns a GetStage/GetStageDone check on the quest from false to true. With aOrChecksLater,
-// also whether it changes the check's result at all, or the check is on the same or a later stage.
+// also whether it changes the check's result at all, checks this exact stage bit, or checks a later GetStage threshold.
 static bool IsCheckedByStage(const TESCondition& acConditions, TESQuest* apQuest, uint16_t aStage, bool aOrChecksLater) noexcept
 {
     for (const TESConditionItem* pItem = acConditions.pHead; pItem; pItem = pItem->pNext)
@@ -1661,12 +1663,13 @@ static bool IsCheckedByStage(const TESCondition& acConditions, TESQuest* apQuest
         else if (pItem->function == TESConditionItem::kGetStageDone)
         {
             const uint16_t cStage = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(pItem->params[1]));
+            // GetStageDone tests an independent stage bit, not the
+            // numeric order of stages. An unrelated later bit cannot
+            // hold this packet at the head of the scene queue.
+            if (cStage != aStage) continue;
             checkedStage = cStage;
-            if (cStage == aStage)
-            {
-                before = Compare(cOpCode, 0.f, pItem->comparisonValue);
-                after = Compare(cOpCode, 1.f, pItem->comparisonValue);
-            }
+            before = Compare(cOpCode, 0.f, pItem->comparisonValue);
+            after = Compare(cOpCode, 1.f, pItem->comparisonValue);
         }
         else
         {
@@ -1705,7 +1708,7 @@ static bool IsPhaseWaitingOnConditions(BGSScene* apScene, uint32_t aPhaseIndex) 
     return true;
 }
 
-// Whether a phase the playing scenes have yet to finish checks the stage or a later one, or checks differently with it
+// Whether a phase the playing scenes have yet to finish checks this stage bit or the relevant GetStage threshold
 // (a phase waiting on GetStage == N). Scenes that only end or repeat on it don't count (MQ105's sprint trial).
 static bool IsCheckedByPlayingScene(TESQuest* apQuest, uint16_t aStage) noexcept
 {
