@@ -124,7 +124,7 @@ private:
     void DiagnosticPlugins(const char* stage) noexcept;
     entt::scoped_connection m_diagnosticConnection,m_diagnosticTransferConnection;
     void OnDiagnosticTransfer(const NotifyDiagnosticTransfer&) noexcept;
-    uint64_t m_diagnosticRequest{},m_diagnosticServer{};
+    uint64_t m_diagnosticRequest{},m_diagnosticServer{},m_diagnosticAutoExport{};
     int m_diagnosticState{-1},m_diagnosticExportState{-1},m_diagnosticShareState{-1};
     RuntimeDiagnostics::GuidedPlan m_diagnosticPlan;
     void RunPlayerHealthUpdates() noexcept;

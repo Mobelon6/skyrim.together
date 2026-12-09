@@ -68,7 +68,7 @@ Event OnSettingChange(String settingID)
         EndIf
     EndIf
     ; A local edit is not acceptance; show the confirmed view until reply.
-    If settingID != "bPeerLocator:HUD"
+    If settingID != "bPeerLocator:HUD" && settingID != "iPeriodicSlots:Saves" && settingID != "iQuickSlots:Saves"
         RefreshSharedSettings()
     EndIf
 EndEvent

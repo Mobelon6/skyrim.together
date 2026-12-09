@@ -125,3 +125,11 @@ int main(){
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS Papyrus bindings survive world suspension, missing door callback remains unknown, registration replaces failed lookup")
+
+# No idle Steam poll on an invalid handle; keep pending DNS processing.
+connect=(Path(sys.argv[1])/"Libraries/TiltedConnect/Code/connect/src/Client.cpp").read_text(encoding="utf-8")
+start=connect.index("void Client::Update() noexcept")
+end=connect.index("void Client::Send(",start)
+update=connect[start:end]
+assert update.index("m_connection == k_HSteamNetConnection_Invalid && !m_pHandle")<update.index("m_pInterface->RunCallbacks()")
+assert "while (m_connection != k_HSteamNetConnection_Invalid)" in update

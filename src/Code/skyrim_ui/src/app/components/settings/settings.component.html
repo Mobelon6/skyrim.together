@@ -168,13 +168,14 @@
       <h2>Диагностика STM</h2>
       @if (diagnosticsStatus | async; as diag) {
         <p>{{ diag.message }}</p>
-        <p>Запись на этом ПК и запрос записи сервера. Напарник запускает свою запись отдельно.</p>
-        <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3" (click)="diagnosticsAction(1)">Начать диагностику</button>
-        <button data-style-ornament="simple" [disabled]="diag.state !== 1 && diag.state !== 2" (click)="diagnosticsAction(2)">Завершить и сохранить отчёт</button>
+        <p>Начните запись, воспроизведите проблему, завершите запись. Готовый ZIP появится рядом со штатными логами (в MO2 обычно Overwrite).</p>
+        <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(1)">Начать диагностику</button>
+        <button data-style-ornament="simple" [disabled]="diag.state !== 1 && diag.state !== 2" (click)="diagnosticsAction(2)">Завершить и сохранить ZIP</button>
         @if (diag.state === 1 || diag.state === 2) {
           <input type="text" maxlength="240" [(ngModel)]="diagnosticNote" placeholder="Описание проблемы (без личных данных)" />
           <button data-style-ornament="simple" (click)="diagnosticsAction(3)">Отметить проблему</button>
-          <h3>Сценарии проверки (необязательно)</h3>
+          <details>
+          <summary>Сценарии проверки (необязательно)</summary>
           <p>Проверяйте только нужные функции. Для рискованных действий используйте отдельные сохранения. Повторите проверку с другой ролью, если это важно. Ничего в игре не выполняется автоматически.</p>
           @if (diag.scenario) {
             <p><strong>Текущий сценарий: {{ diag.scenario }}</strong></p>
@@ -193,12 +194,18 @@
             <button data-style-ornament="simple" (click)="diagnosticsAction(4)">Начать выбранную проверку</button>
           }
           <p>Отметки игрока не заменяют подтверждение игровыми данными.</p>
+          </details>
         }
-        @if (diag.path) { <p style="overflow-wrap:anywhere">{{ diag.path }}</p> }
+        @if (diag.exportState === 1) { <p>Создаётся архив.</p> }
+        @if (diag.exportState === 2) { <p>Отправьте этот ZIP: <span style="overflow-wrap:anywhere">{{ diag.exportPath }}</span></p> }
+        @if (diag.exportState === 3) { <p>Не удалось создать ZIP. Исходная запись сохранена; повторите экспорт ниже.</p> }
+        <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(10)">Восстановить отчёт после вылета</button>
+        <details>
+        <summary>Дополнительные варианты экспорта и передачи напарнику</summary>
+        @if (diag.path) { <p style="overflow-wrap:anywhere">Исходная запись: {{ diag.path }}</p> }
         <h3>Локальный ZIP</h3>
-        <p>Обычный ZIP включает запись этого клиента, список модов, ваши отметки и результаты отдельных наблюдений. При отдельном выборе можно включить совпадающий завершённый отчёт локального сервера, если он находится на этом ПК. Запись напарника не включается, данные никуда не отправляются. Проверьте заметки и список модов перед передачей архива.</p>
+        <p>При завершении записи ZIP автоматически включает запись клиента и доступный завершённый связанный отчёт локального сервера. Если сервер ещё записывает или хранит отчёт отдельно, ZIP содержит только клиента. Дополнительные кнопки позволяют повторить экспорт. Запись напарника не включается, данные никуда не отправляются. Проверьте заметки и список модов перед передачей архива.</p>
         <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(9)">Создать ZIP текущей записи</button>
-        <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(10)">Создать ZIP последней предыдущей записи</button>
         <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(11)">ZIP текущей записи с локальным сервером</button>
         <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(12)">ZIP предыдущей записи с локальным сервером</button>
         <p>Добавляйте серверный отчёт только если вы вправе им поделиться. Нужен завершённый серверный capture именно этой записи (обе стороны закончили диагностику). Если он недоступен, создайте обычный локальный ZIP.</p>
@@ -217,9 +224,7 @@
         @if (diag.shareState === 6) { <p>Общий ZIP создан у получателя. {{ diag.sharePath }}</p> }
         @if (diag.shareState === 7) { <p>Объединение не завершено: нет согласованного сеанса, напарника, серверной записи либо произошёл обрыв. Исходные данные сохранены; можно создать локальный ZIP.</p> }
         <p>После вылета загрузите игру, откройте эти настройки и выберите предыдущую запись до начала новой диагностики. Неполные данные сохраняются. Сервер при следующем запуске пытается упаковать последнюю сохранившуюся запись. CrashEvidence.json содержит только успевшие записаться признаки штатного обработчика исключений, не полный crash log или dump.</p>
-        @if (diag.exportState === 1) { <p>Создаётся локальный архив.</p> }
-        @if (diag.exportState === 2) { <p>ZIP создан: <span style="overflow-wrap:anywhere">{{ diag.exportPath }}</span></p> }
-        @if (diag.exportState === 3) { <p>Не удалось создать ZIP: запись отсутствует, неоднозначна, превышает 64 МиБ, недоступна для чтения/записи либо выбранный серверный отчёт не завершён или не соответствует записи. Исходные данные не удалены.</p> }
+        </details>
       }
     </section>
     <section>

@@ -6,6 +6,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src=Path(tmp)/"test.cpp"
     src.write_text(r'''
 #include <DiagnosticSession.h>
+#include <DiagnosticPaths.h>
 #include <DiagnosticPlan.h>
 #include <cassert>
 #include <iterator>
@@ -24,6 +25,8 @@ int main(int argc,char** argv){
  assert(CrashEvidence("VectoredExceptionHandler: exception code is c0000005, at address 123, flags secret").empty());
  assert(!Relevant("VectoredExceptionHandler: exception code is private"));
  assert(!s.Start("relative","client","build"));
+ assert(ReportRoot(root/"logs")==root/"logs"/"Diagnostics");
+ assert(ReportRoot("relative").empty());
  const auto marker=root/"BUILD-REVISION.txt";
  {std::ofstream f(marker);f<<"0123456789abcdef0123456789abcdef01234567\n";}
  const auto id=s.Start(root/"Diagnostics","client","build",marker);

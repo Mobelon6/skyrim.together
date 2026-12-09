@@ -80,6 +80,11 @@ int main(int argc,char** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     assert(job.GetState()==ExportState::Failed&&job.Path().empty());
     assert(fs::is_regular_file(complete)&&fs::is_regular_file(partial));
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    assert(job.Start(root,"client",202,0,true,false,true));
+    for(unsigned i=0;i<1000&&job.GetState()==ExportState::Working;++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    assert(job.GetState()==ExportState::Complete&&fs::is_regular_file(job.Path()));
 
     // Independently selected source buffers; use actual identity fields
     // and overlap, not wall-clock equality or directory ordering.

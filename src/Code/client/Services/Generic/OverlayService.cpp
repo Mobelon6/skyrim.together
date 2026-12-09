@@ -405,11 +405,12 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
     auto& recorder=RuntimeDiagnostics::Recorder();
     try
     {
-        if(action==1&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
+        if(action==1&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping&&
+            !m_diagnosticAutoExport&&RuntimeDiagnostics::LocalExporter().GetState()!=RuntimeDiagnostics::ExportState::Working)
         {
             DiagnosticShareClient::Cancel(m_world);
             LeaveDiagnosticCapture();
-            const auto id=recorder.Start(RuntimeDiagnostics::ReportRoot(),"client",BUILD_COMMIT,
+            const auto id=recorder.Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",BUILD_COMMIT,
                 TiltedPhoques::GetPath()/"BUILD-REVISION.txt");
             if(id)
             {
@@ -425,6 +426,7 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
             m_diagnosticPlan.Finish(recorder,"INCOMPLETE");
             DiagnosticPlugins("plugin_after");
             LeaveDiagnosticCapture();
+            m_diagnosticAutoExport=recorder.Id();
             recorder.Stop();
         }
         else if(action==3)
@@ -440,13 +442,13 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
         else if(action==8)
             m_diagnosticPlan.Finish(recorder,"INCOMPLETE");
         else if(action==9&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping&&recorder.Id())
-            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id());
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",recorder.Id());
         else if(action==10&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
-            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id());
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",0,recorder.Id());
         else if(action==11&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping&&recorder.Id())
-            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id(),0,true);
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",recorder.Id(),0,true);
         else if(action==12&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
-            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id(),true);
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",0,recorder.Id(),true);
         else if(action==13)DiagnosticShareClient::Start(m_world,true);
         else if(action==14)DiagnosticShareClient::Start(m_world,false);
         else if(action==15)DiagnosticShareClient::Cancel(m_world);
@@ -500,7 +502,17 @@ void OverlayService::PublishDiagnosticsStatus() noexcept
 void OverlayService::UpdateDiagnostics() noexcept
 {
     DiagnosticShareClient::Update(m_world);
-    const auto state=RuntimeDiagnostics::Recorder().GetState();
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    const auto state=recorder.GetState();
+    if(m_diagnosticAutoExport&&!RuntimeDiagnostics::Accepts(state)&&state!=RuntimeDiagnostics::State::Stopping&&
+        RuntimeDiagnostics::LocalExporter().GetState()!=RuntimeDiagnostics::ExportState::Working)
+    {
+        const auto capture=m_diagnosticAutoExport;
+        m_diagnosticAutoExport=0;
+        if(capture==recorder.Id())
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),
+                "client",capture,0,true,false,true);
+    }
     if(static_cast<int>(state)==m_diagnosticState&&
         static_cast<int>(RuntimeDiagnostics::LocalExporter().GetState())==m_diagnosticExportState&&
         static_cast<int>(DiagnosticShareClient::GetState())==m_diagnosticShareState)return;

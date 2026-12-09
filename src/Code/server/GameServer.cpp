@@ -235,14 +235,14 @@ GameServer::~GameServer()
         // original reports intact; do not read an unrelated capture.
         if(id&&m_diagnosticArchived!=id)
         {
-            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ReportRoot(),"server",id,0);
+            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ServerReportRoot(),"server",id,0);
             const auto utf8=path.u8string();
             spdlog::info("STM local diagnostic ZIP: {}",std::string(utf8.begin(),utf8.end()));
         }
         else if(id&&exporter.GetState()==RuntimeDiagnostics::ExportState::Failed)
         {
             // Retry an unsuccessful current-capture export once at shutdown.
-            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ReportRoot(),"server",id,0);
+            const auto path=RuntimeDiagnostics::ExportLocalReport(RuntimeDiagnostics::ServerReportRoot(),"server",id,0);
             const auto utf8=path.u8string();
             spdlog::info("STM local diagnostic ZIP: {}",std::string(utf8.begin(),utf8.end()));
         }
@@ -276,7 +276,7 @@ void GameServer::Initialize()
     m_pWorld->GetScriptService().Initialize(*m_pResources);
     // Previous local opt-in capture, if any. No network transfer or
     // startup requirement; the worker handles missing/partial files.
-    try{RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"server",0,0,false,true);}
+    try{RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ServerReportRoot(),"server",0,0,false,true);}
     catch(...){}
 }
 
@@ -682,7 +682,7 @@ void GameServer::HandleDiagnosticCapture(const RequestDiagnosticCapture& request
         {
             if(recorder.GetState()==RuntimeDiagnostics::State::Failed)m_diagnosticClients.clear();
             if(!recorder.Accepting()&&m_diagnosticClients.empty())
-                recorder.Start(RuntimeDiagnostics::ReportRoot(),"server",BUILD_COMMIT,RuntimeDiagnostics::ServerRevision());
+                recorder.Start(RuntimeDiagnostics::ServerReportRoot(),"server",BUILD_COMMIT,RuntimeDiagnostics::ServerRevision());
             if(recorder.Accepting())
             {
                 const auto existing=m_diagnosticClients.find(connection);
@@ -820,7 +820,7 @@ void GameServer::UpdateDiagnosticTransfer() noexcept
         if(!m_diagnosticRead)
         {
             m_diagnosticRead=RuntimeDiagnostics::TransferReadJob::Start(
-                RuntimeDiagnostics::ReportRoot(),"server",m_diagnosticCohort.Server);
+                RuntimeDiagnostics::ServerReportRoot(),"server",m_diagnosticCohort.Server);
             return;
         }
         if(m_diagnosticRead->State==0)return;
@@ -856,7 +856,7 @@ void GameServer::OnUpdate()
             diagnostic.Id()!=m_diagnosticArchived&&exporter.GetState()!=RuntimeDiagnostics::ExportState::Working)
         {
             m_diagnosticArchived=diagnostic.Id();
-            exporter.Start(RuntimeDiagnostics::ReportRoot(),"server",m_diagnosticArchived);
+            exporter.Start(RuntimeDiagnostics::ServerReportRoot(),"server",m_diagnosticArchived);
             priorExport=RuntimeDiagnostics::ExportState::Working;
         }
         const auto exportState=exporter.GetState();
@@ -1208,7 +1208,11 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
     // check if the proper server password was supplied.
     if (acRequest->Token == sPassword.value() || adminPasswordUsed)
     {
-        if (adminPasswordUsed)
+        // Private local host: no manual password setup when no admin password
+        // was configured. Preserve explicit credentials and remote authorization.
+        const bool localAdmin=sAdminPassword.empty()&&!bAnnounceServer.value_as<bool>()&&
+            IsLocalSaveHost(aConnectionId);
+        if (adminPasswordUsed || localAdmin)
         {
             m_adminSessions.insert(aConnectionId);
             spdlog::warn("New admin session for {:x} '{}'", aConnectionId, remoteAddress);

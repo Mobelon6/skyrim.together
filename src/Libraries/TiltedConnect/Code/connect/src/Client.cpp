@@ -189,6 +189,13 @@ namespace TiltedPhoques
 
     void Client::Update() noexcept
     {
+        // No socket and no DNS callback to drain. Do not poll Steam on an
+        // invalid handle at the main menu or during ordinary offline play.
+        if (m_connection == k_HSteamNetConnection_Invalid && !m_pHandle)
+        {
+            OnUpdate();
+            return;
+        }
         m_clock.Update();
 
         if (m_clock.GetCurrentTick() - m_lastStatisticsPoint >= 1000)
@@ -203,7 +210,7 @@ namespace TiltedPhoques
         uv_run(static_cast<uv_loop_t*>(m_pLoop), UV_RUN_NOWAIT);
         s_pClient = nullptr;
 
-        while (true)
+        while (m_connection != k_HSteamNetConnection_Invalid)
         {
             ISteamNetworkingMessage* pIncomingMsg = nullptr;
             const auto cMessageCount = m_pInterface->ReceiveMessagesOnConnection(m_connection, &pIncomingMsg, 1);

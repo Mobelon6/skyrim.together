@@ -1,5 +1,6 @@
 #include <DiagnosticSession.h>
 #include <cmath>
+#include <array>
 #include <TiltedOnlinePCH.h>
 
 #include "World.h"
@@ -35,6 +36,56 @@
 #include <Events/UpdateEvent.h>
 
 #include <ModCompat/BehaviorVar.h>  
+
+namespace
+{
+struct DiagnosticFrameWork
+{
+    using Clock=std::chrono::steady_clock;
+    uint64_t Capture{};
+    Clock::time_point Start{},Last{};
+    std::array<double,6> Phase{};
+    bool Suspended{};
+    DiagnosticFrameWork() noexcept
+    {
+        auto& recorder=RuntimeDiagnostics::Recorder();
+        if(recorder.Accepting()){Capture=recorder.Id();Start=Last=Clock::now();}
+    }
+    void Mark(size_t index) noexcept
+    {
+        if(!Capture)return;
+        const auto now=Clock::now();
+        Phase[index]=std::chrono::duration<double,std::milli>(now-Last).count();
+        Last=now;
+    }
+    ~DiagnosticFrameWork()
+    {
+        if(!Capture)return;
+        auto& recorder=RuntimeDiagnostics::Recorder();
+        if(!recorder.Accepting()||recorder.Id()!=Capture)return;
+        const auto now=Clock::now();
+        static uint64_t capture{};
+        static Clock::time_point since{};
+        static unsigned samples{},suspended{};
+        static double totalMax{};
+        static std::array<double,6> maxima{};
+        if(capture!=Capture){capture=Capture;since=Start;samples=suspended=0;totalMax=0;maxima={};}
+        ++samples;if(Suspended)++suspended;
+        totalMax=(std::max)(totalMax,std::chrono::duration<double,std::milli>(now-Start).count());
+        for(size_t i=0;i<Phase.size();++i)maxima[i]=(std::max)(maxima[i],Phase[i]);
+        if(now-since>=std::chrono::seconds(2))
+        {
+            RuntimeDiagnostics::RecordLazy("world_update_work",[&]{return
+                "samples="+std::to_string(samples)+" suspended="+std::to_string(suspended)+
+                " max_total_ms="+std::to_string(totalMax)+" prepare_ms="+std::to_string(maxima[0])+
+                " trade_ms="+std::to_string(maxima[1])+" pre_update_ms="+std::to_string(maxima[2])+
+                " runner_ms="+std::to_string(maxima[3])+" dispatch_ms="+std::to_string(maxima[4])+
+                " suspended_transport_ms="+std::to_string(maxima[5]);});
+            since=now;samples=suspended=0;totalMax=0;maxima={};
+        }
+    }
+};
+}
 
 World::World()
     : m_runner(m_dispatcher)
@@ -138,6 +189,7 @@ void World::Update() noexcept
     m_inWorldFrame=true;
     struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
 
+    DiagnosticFrameWork work;
     if (m_lateReset.exchange(false,std::memory_order_acq_rel))
     {
         m_transport.SuspendForSaveLoad();
@@ -153,6 +205,8 @@ void World::Update() noexcept
     }
     if (m_trackingReset.load(std::memory_order_acquire) || (!wasSuspended && m_transport.AtTitle()))
         ResetWorldTracking();
+    work.Suspended=!ready;
+    work.Mark(0);
     const auto cNow = std::chrono::high_resolution_clock::now();
     const auto cDelta = cNow - m_lastFrameTime;
     m_lastFrameTime = cNow;
@@ -161,7 +215,7 @@ void World::Update() noexcept
 
     // Aggregate the existing World::Update interval, not GPU frame rate.
     // No extra clock reads or per-frame events while diagnostics are off.
-    if(auto& recorder=RuntimeDiagnostics::Recorder();recorder.Accepting()&&ready)
+    if(auto& recorder=RuntimeDiagnostics::Recorder();recorder.Accepting())
     {
         static uint64_t capture{};
         static unsigned samples{};
@@ -184,16 +238,22 @@ void World::Update() noexcept
     if (!ready)
     {
         m_runner.OnUpdate(UpdateEvent(cDeltaSeconds)); // invalidated tasks are discarded
+        work.Mark(3);
         m_transport.Update(); // drain cancelled DNS without dispatching gameplay packets
+        work.Mark(5);
         return;
     }
     NativeTrade::Update(*this);
+    work.Mark(1);
     m_dispatcher.trigger(PreUpdateEvent(cDeltaSeconds));
+    work.Mark(2);
 
     // Force run this before so we get the tasks scheduled to run
     m_runner.OnUpdate(UpdateEvent(cDeltaSeconds));
+    work.Mark(3);
     if (!m_transport.AtTitle() && !IsLoadingSave())
         m_dispatcher.trigger(UpdateEvent(cDeltaSeconds));
+    work.Mark(4);
 }
 
 RunnerService& World::GetRunner() noexcept

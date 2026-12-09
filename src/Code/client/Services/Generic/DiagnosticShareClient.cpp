@@ -85,7 +85,7 @@ void Start(World& world,bool receive) noexcept
         job.Player=world.GetTransport().GetLocalPlayerId();
         for(const auto id:world.GetPartyService().GetPartyMembers())if(id!=job.Player)job.Peer=id;
         if(!job.Player||!job.Peer||!CurrentPair(world,job)){Fail(world,false);return;}
-        job.Read=RuntimeDiagnostics::TransferReadJob::Start(RuntimeDiagnostics::ReportRoot(),"client",job.Local);
+        job.Read=RuntimeDiagnostics::TransferReadJob::Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),"client",job.Local);
         job.Status=State::Preparing;job.Deadline=Clock::now()+std::chrono::seconds(30);
     }
     catch(...){Fail(world,false);}
@@ -188,7 +188,7 @@ void OnMessage(World& world,const NotifyDiagnosticTransfer& message) noexcept
             job.Deadline=Clock::now()+std::chrono::seconds(30);
             if(job.Incoming.Complete)
             {
-                job.Write=RuntimeDiagnostics::TransferWriteJob::Start(RuntimeDiagnostics::ReportRoot(),
+                job.Write=RuntimeDiagnostics::TransferWriteJob::Start(RuntimeDiagnostics::ReportRoot(TiltedPhoques::GetPath()/"logs"),
                     std::move(job.Read->Report),job.Other,std::move(job.PeerBytes),job.Server,std::move(job.ServerBytes));
                 job.Read.reset();job.Status=State::Building;
             }

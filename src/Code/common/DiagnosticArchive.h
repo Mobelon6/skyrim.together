@@ -536,7 +536,7 @@ public:
     fs::path Path()
     {std::lock_guard lock(Mutex);return Result;}
     // Called only by the local control thread. Worker owns filesystem work.
-    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0,bool includeLocalServer=false,bool recoverServer=false) noexcept
+    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0,bool includeLocalServer=false,bool recoverServer=false,bool fallbackLocal=false) noexcept
     {
         if(GetState()==ExportState::Working)return false;
         try
@@ -545,11 +545,17 @@ public:
             {std::lock_guard lock(Mutex);Result.clear();}
             Status=ExportState::Working;
             const auto before=fs::file_time_type::clock::now();
-            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded,includeLocalServer,recoverServer,before]{
+            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded,includeLocalServer,recoverServer,fallbackLocal,before]{
                 try
                 {
-                    auto path=recoverServer&&role=="server"?RecoverPreviousServer(root,before):
-                        includeLocalServer&&role=="client"?ExportWithLocalServer(root,exact,excluded):ExportLocalReport(root,role,exact,excluded);
+                    fs::path path;
+                    if(recoverServer&&role=="server")path=RecoverPreviousServer(root,before);
+                    else if(includeLocalServer&&role=="client")
+                    {
+                        try{path=ExportWithLocalServer(root,exact,excluded);}
+                        catch(...){if(!fallbackLocal)throw;path=ExportLocalReport(root,role,exact,excluded);}
+                    }
+                    else path=ExportLocalReport(root,role,exact,excluded);
                     if(path.empty()){Status=ExportState::Idle;return;}
                     {std::lock_guard lock(Mutex);Result=std::move(path);}
                     Status=ExportState::Complete;
