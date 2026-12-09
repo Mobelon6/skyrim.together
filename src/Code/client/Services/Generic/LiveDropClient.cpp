@@ -80,8 +80,12 @@ uint64_t NewToken()
     std::random_device random;
     return (uint64_t(random())<<32)|uint64_t(random());
 }
-uint32_t restoredCell{},soloCell{};
+uint32_t restoredCell{};
 bool wasOnline{};
+// Exact unresolved co-save bindings from the current cell only. No global
+// reference scan; revisit a bounded batch on the existing pending cadence.
+std::vector<std::pair<uint32_t,uint64_t>> restoreCandidates;
+size_t restoreCursor{};
 std::map<uint64_t,bool> restoredReports; // one report per ready connection, no saved history
 // Latest desired state only, and only for already identified native stacks.
 std::map<uint64_t,uint32_t> pendingCounts;
@@ -467,72 +471,95 @@ void ReceiveMotion(const LiveDropWire& wire) noexcept
     else pendingPoses.erase(wire.Token);
 }
 
+namespace
+{
+// true = no further readiness retry in this visit. A conflict is not proof
+// of absence: keep the original co-save record and native property intact.
+bool RestoreCandidate(World& world,uint32_t cell,uint32_t form,uint64_t token,bool online) noexcept
+{
+    DropBinding d{};
+    if(!ReadBinding(form,d)||d.Token!=token||d.Cell!=cell)return true;
+    if(!online&&d.Target==STMCoSave::NoDropTarget)return true;
+    auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
+    auto* parent=ref?ref->GetParentCellEx():nullptr;
+    if(!ref||ref->IsStillLoading()||!parent||!parent->IsAttached())return false;
+    if(!MatchesBinding(ref,d))return true;
+    const auto handle=ref->GetHandle().handle.iBits;
+    if(!handle)return false;
+    if(online)
+    {
+        BindSaved(world,ref,d);
+        return true;
+    }
+    {
+        std::scoped_lock lock(guard);
+        LiveDropWire wire{};wire.Token=d.Token;wire.Remaining=d.Count;
+        if(!stacks.emplace(d.Token,Stack{wire,handle,d.Form,d.Base,d.Count}).second)return true;
+    }
+    const auto applied=Retire(d.Token,d.Target);
+    {std::scoped_lock lock(guard);stacks.erase(d.Token);}
+    return applied!=Applied::Unavailable;
+}
+
+void RestoreSavedCell(World& world,PlayerCharacter& player,bool online,bool pendingTick) noexcept
+{
+    auto* cell=player.GetParentCellEx();
+    const auto id=cell&&cell->IsAttached()?cell->formID:0u;
+    const bool changed=id!=restoredCell;
+    if(changed)
+    {
+        restoredCell=id;restoreCandidates.clear();restoreCursor=0;
+        if(id)
+        {
+            try
+            {
+                const auto list=API<uint32_t(*)(uint32_t,DropBinding*,uint32_t)>("STMCoSaveDropList");
+                const auto n=list?list(id,nullptr,0):0u;
+                if(n&&n<=65536)
+                {
+                    std::vector<DropBinding> records(n);
+                    const auto actual=list(id,records.data(),n);
+                    if(actual<=n)
+                        for(uint32_t i=0;i<actual;++i)
+                            if(online||records[i].Target!=STMCoSave::NoDropTarget)
+                                restoreCandidates.emplace_back(records[i].Form,records[i].Token);
+                }
+            }
+            catch(...) {}
+        }
+    }
+    if(!id||(!changed&&!pendingTick)||restoreCandidates.empty())return;
+    // Do not re-enumerate the DLL or process the same unresolved candidate
+    // twice in one frame. Completed/conflicting entries leave the list.
+    const auto budget=std::min<size_t>(32,restoreCandidates.size());
+    for(size_t i=0;i<budget&&!restoreCandidates.empty();++i)
+    {
+        if(restoreCursor>=restoreCandidates.size())restoreCursor=0;
+        const auto [form,token]=restoreCandidates[restoreCursor];
+        if(RestoreCandidate(world,id,form,token,online))
+        {
+            restoreCandidates[restoreCursor]=restoreCandidates.back();
+            restoreCandidates.pop_back();
+        }
+        else ++restoreCursor;
+    }
+}
+}
+
 void Update(World& world) noexcept
 {
     if(world.IsLoadingSave())return;
     const bool online=world.GetTransport().IsOnline();
     if(!online&&wasOnline){Clear();wasOnline=false;}
-    if(online&&!wasOnline){restoredCell=0;wasOnline=true;}
+    if(online&&!wasOnline){restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=true;}
     auto* player=PlayerCharacter::Get();
     if(!player)return;
-    if(!online)
-    {
-        if(world.GetTransport().HasWorldSession())return;
-        auto* cell=player->GetParentCellEx();
-        if(!cell||!cell->IsAttached()||soloCell==cell->formID)return;
-        soloCell=cell->formID;
-        try
-        {
-            const auto list=API<uint32_t(*)(uint32_t,DropBinding*,uint32_t)>("STMCoSaveDropList");
-            if(!list)return;
-            const auto n=list(soloCell,nullptr,0);
-            if(!n||n>65536)return;
-            std::vector<DropBinding> records(n);
-            const auto actual=list(soloCell,records.data(),n);
-            if(actual>n)return;
-            for(uint32_t i=0;i<actual;++i)
-            {
-                const auto& d=records[i];
-                if(d.Target==STMCoSave::NoDropTarget)continue;
-                auto* ref=Cast<TESObjectREFR>(TESForm::GetById(d.Form));
-                if(!MatchesBinding(ref,d))continue;
-                const auto handle=ref->GetHandle().handle.iBits;
-                if(!handle)continue;
-                {
-                    std::scoped_lock lock(guard);
-                    LiveDropWire wire{};wire.Token=d.Token;wire.Remaining=d.Count;
-                    if(!stacks.emplace(d.Token,Stack{wire,handle,d.Form,d.Base,d.Count}).second)continue;
-                }
-                Retire(d.Token,d.Target);
-                std::scoped_lock lock(guard);stacks.erase(d.Token);
-            }
-        }
-        catch(...) {}
-        return;
-    }
-    // Only visit saved bindings for the actual ready cell. No global
-    // reference scan and no creation from an unavailable saved reference.
-    if(auto* cell=player->GetParentCellEx();cell&&cell->IsAttached()&&restoredCell!=cell->formID)
-    {
-        restoredCell=cell->formID;
-        try
-        {
-            const auto list=API<uint32_t(*)(uint32_t,DropBinding*,uint32_t)>("STMCoSaveDropList");
-            if(list)
-            {
-                const auto n=list(restoredCell,nullptr,0);
-                if(n&&n<=65536)
-                {
-                    std::vector<DropBinding> records(n);
-                    const auto actual=list(restoredCell,records.data(),n);
-                    if(actual<=n)
-                        for(uint32_t i=0;i<actual;++i)
-                            BindSaved(world,Cast<TESObjectREFR>(TESForm::GetById(records[i].Form)),records[i]);
-                }
-            }
-        }
-        catch(...) {}
-    }
+    if(!online&&world.GetTransport().HasWorldSession())return;
+    const auto now=Clock::now();
+    const bool pendingTick=now>=nextPending;
+    if(pendingTick)nextPending=now+std::chrono::milliseconds(250);
+    RestoreSavedCell(world,*player,online,pendingTick);
+    if(!online)return;
     // Register a recovered reference only after native actor assignment.
     // The report itself never changes either player's inventory.
     for(auto entity:world.view<FormIdComponent,LocalComponent>())
@@ -559,10 +586,8 @@ void Update(World& world) noexcept
         }
         break;
     }
-    const auto now=Clock::now();
-    if (now>=nextPending)
+    if (pendingTick)
     {
-        nextPending=now+std::chrono::milliseconds(250);
         // Retry only confirmed updates for already known references, not
         // a scan of all objects and not a delay in live drop/pickup handling.
         std::vector<std::pair<uint64_t,uint32_t>> counts;
@@ -614,7 +639,7 @@ void ForgetNative(uint32_t form) noexcept
 void Clear() noexcept
 {
     std::scoped_lock lock(guard);
-    stacks.clear();pendingCounts.clear();pendingPoses.clear();restoredReports.clear();restoredCell=soloCell=0;wasOnline=false;
+    stacks.clear();pendingCounts.clear();pendingPoses.clear();restoredReports.clear();restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=false;
     moving=0;nextMotion={};settleUntil={};nextPending={}; // never delete native references on disconnect/load
 }
 }
