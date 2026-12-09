@@ -133,3 +133,19 @@ end=connect.index("void Client::Send(",start)
 update=connect[start:end]
 assert update.index("m_connection == k_HSteamNetConnection_Invalid && !m_pHandle")<update.index("m_pInterface->RunCallbacks()")
 assert "while (m_connection != k_HSteamNetConnection_Invalid)" in update
+
+# Acceptance checks: no forced software CEF or hidden pre-world drawing;
+# mouse position is checked when clicking, not a prerequisite for HUD visibility.
+overlay=(client/"Services/Generic/OverlayService.cpp").read_text(encoding="utf-8")
+assert 'new OverlayApp(m_pProvider.get(),m_gameOverlayClient)' in overlay
+assert 'AppendSwitch("disable-gpu")' not in overlay
+assert 'if (inGame) m_pOverlay->GetClient()->Render();' in overlay
+renderer=(client/"Systems/RenderSystemD3D11.cpp").read_text(encoding="utf-8")
+assert 'startupFinished&&!active' in renderer
+assert 'startup.Publish("startup_render_work")' in renderer
+assert 'window.Publish("overlay_render_work")' in renderer
+personal=(client/"Services/Generic/NativeTrade.cpp").read_text(encoding="utf-8")
+update=personal[personal.index("void UpdateHud() noexcept"):personal.index("uint32_t HudMode() noexcept")]
+assert '!Cursor()' not in update and 'GuardHud()' in update
+assert 'ReportPersonalHud(point,Cursor()?"visible":"visible_cursor_unavailable")' in update
+assert 'Cursor().value_or(Point{-1,-1})' in personal

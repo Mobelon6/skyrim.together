@@ -48,7 +48,7 @@ public:
     void PreparePendingActivation(TESObjectREFR*) noexcept;
     void OnSharedCorpseSnapshot(const NotifyInventorySnapshot&) noexcept;
     bool TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool processing) noexcept;
-    bool CanAssignPersonalStorage(TESObjectREFR* ref) noexcept;
+    bool CanAssignPersonalStorage(TESObjectREFR* ref,const char** reason=nullptr) noexcept;
     bool IsRentedStorage(TESObjectREFR* ref) noexcept;
     TESObjectREFR* FindRentalBed(TESObjectREFR* ref) noexcept;
     bool HasRentalBedAccess(TESObjectREFR* bed) noexcept;

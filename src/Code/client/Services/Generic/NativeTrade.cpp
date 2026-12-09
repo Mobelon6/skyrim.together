@@ -1374,6 +1374,34 @@ bool GuardHud() noexcept
     return true;
 }
 }
+namespace
+{
+void ReportPersonalHud(TESObjectREFR* point,const char* reason) noexcept
+{
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    if(!recorder.Accepting())return;
+    static uint64_t capture{};
+    static uint32_t lastForm{};
+    static const char* lastReason{};
+    if(capture!=recorder.Id()){capture=recorder.Id();lastForm=0;lastReason=nullptr;}
+    auto* ui=UI::Get();
+    if(!ui||!ui->GetMenuOpen(BSFixedString("ContainerMenu")))
+    {lastForm=0;lastReason=nullptr;return;}
+    // If CurrentPoint refused, retain the actual visible native target,
+    // where available, to distinguish a protected/rental/menu target.
+    if(!point)
+    {
+        auto* handle=NativeTrade::Address<uint32_t>(405962);
+        if(handle&&*handle)point=TESObjectREFR::GetByHandle(*handle);
+    }
+    const auto form=point?point->formID:0;
+    if(lastForm==form&&lastReason&&std::strcmp(lastReason,reason)==0)return;
+    lastForm=form;lastReason=reason;
+    RuntimeDiagnostics::RecordLazy("personal_hud_state",[&]{return fmt::format(
+        "form={} reason={}",form,reason);});
+}
+}
+
 void UpdateHud() noexcept
 {
     if (!Ready())
@@ -1391,11 +1419,28 @@ void UpdateHud() noexcept
     // Observe personal menu closure even when no ContainerMenu is open.
     if (personalMenuSeen) (void)MenuPoint();
     auto* point=CurrentPoint();
-    if (!point||Occupied(point->formID)||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point)||
-        !Storage()||!Cursor()||!GuardHud())
-    {hudPoint=0;hudFrame.store(0);return;}
+    const char* reason="menu_target_unavailable_or_excluded";
+    bool available=false;
+    if(point)
+    {
+        if(Occupied(point->formID))reason="claimed_by_peer";
+        else if(World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point,&reason))
+        {
+            if(!Storage())reason="personal_storage_unavailable";
+            else if(!GuardHud())reason="container_input_hook_unavailable";
+            else available=true;
+        }
+    }
+    if(!available)
+    {ReportPersonalHud(point,reason);hudPoint=0;hudFrame.store(0);return;}
     const auto assigned=Assigned(point);
-    if (!assigned) {hudPoint=0;hudFrame.store(0);return;}
+    if(!assigned)
+    {ReportPersonalHud(point,"personal_binding_unavailable");hudPoint=0;hudFrame.store(0);return;}
+    // Cursor coordinates are needed only to accept an actual mouse click.
+    // Do not hide the control just because the cursor has not yet been
+    // positioned/initialized. ChestMessage still validates each click.
+    if(RuntimeDiagnostics::Recorder().Accepting())
+        ReportPersonalHud(point,Cursor()?"visible":"visible_cursor_unavailable");
     const auto mode=*assigned?Personal:Common;
     const auto last=hudFrame.load();
     if (hudPoint==point->formID&&last&&static_cast<uint32_t>(last)==mode) return;

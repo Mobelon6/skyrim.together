@@ -125,32 +125,38 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
 // of houses. For a faction-owned interior require an actual permitted
 // sleeping place as well as native membership. Inn rentals have separate
 // individual semantics and must not grant ownership of the entire inn.
-bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
+bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref,const char** reason) noexcept
 {
+    const auto refuse=[&](const char* why){if(reason)*reason=why;return false;};
+    if(reason)*reason="eligible";
     auto* player=PlayerCharacter::Get();
     auto* cell=ref?ref->GetParentCellEx():nullptr;
     if (m_world.IsLoadingSave()||!player||!cell||!cell->IsAttached()||
-        cell!=player->GetParentCellEx()||!(cell->cellFlags&1)||
-        !ref->baseForm||ref->baseForm->formType!=FormType::Container||
+        cell!=player->GetParentCellEx()) return refuse("cell_not_ready");
+    if (!(cell->cellFlags&1)) return refuse("not_interior");
+    if (!ref->baseForm||ref->baseForm->formType!=FormType::Container||
         ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()||ref->IsStillLoading()||
-        !ref->GetNiNode()||!ShouldSyncObject(ref,GetPlayerStashContainers())||
-        (ref->GetExtraDataList()&&ref->GetExtraDataList()->HasQuestObjectAlias())) return false;
-    if (auto* lock=ref->GetLock();lock&&lock->IsLocked()) return false;
+        !ref->GetNiNode()) return refuse("reference_not_ready_or_not_container");
+    if (!ShouldSyncObject(ref,GetPlayerStashContainers())||
+        (ref->GetExtraDataList()&&ref->GetExtraDataList()->HasQuestObjectAlias()))
+        return refuse("protected_or_service_container");
+    if (auto* lock=ref->GetLock();lock&&lock->IsLocked()) return refuse("locked");
     auto* manager=ModManager::Get();
-    if (!manager) return false;
+    if (!manager) return refuse("mod_manager_missing");
     for (const auto* faction:manager->factions)
-        if (faction&&faction->merchantContainer==ref) return false;
+        if (faction&&faction->merchantContainer==ref) return refuse("merchant_container");
     auto* vm=GameVM::Get();
-    if (!vm||vm->inactive||!vm->virtualMachine) return false;
+    if (!vm||vm->inactive||!vm->virtualMachine) return refuse("vm_not_ready");
     auto& papyrus=m_world.ctx().at<PapyrusService>();
     const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
     const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
     const auto* cellActorOwner=papyrus.Get("Cell","GetActorOwner");
     const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
-    if (!actorOwner||!factionOwner||!cellActorOwner||!cellFactionOwner) return false;
+    if (!actorOwner||!factionOwner||!cellActorOwner||!cellFactionOwner) return refuse("ownership_bindings_missing");
     const auto* rank=papyrus.Get("Actor","GetFactionRank");
     const auto* offLimits=papyrus.Get("ObjectReference","IsOffLimits");
-    if (!rank||!offLimits||PapyrusFunction<bool,TESObjectREFR>(offLimits)(ref)) return false;
+    if (!rank||!offLimits) return refuse("access_bindings_missing");
+    if (PapyrusFunction<bool,TESObjectREFR>(offLimits)(ref)) return refuse("off_limits");
     const auto owns=[&](const TESForm* owner)
     {return owner&&(owner->formID==7||owner==player->baseForm);};
     const auto member=[&](TESForm* faction)
@@ -163,9 +169,9 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
     auto* chestActor=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(ref);
     auto* chestFaction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(ref);
     if ((chestActor&&!owns(chestActor))||
-        (chestFaction&&(chestFaction!=residenceFaction||!member(chestFaction)))) return false;
+        (chestFaction&&(chestFaction!=residenceFaction||!member(chestFaction)))) return refuse("foreign_chest_owner");
     if (owns(residenceActor)&&!residenceFaction) return true;
-    if (residenceActor||!member(residenceFaction)) return false;
+    if (residenceActor||!member(residenceFaction)) return refuse("residence_not_confirmed");
     // Membership alone is not a residence grant. Look for an actual
     // native sleep furniture in the cell with the same faction or player
     // owner, and respect the engine's full ownership check.
@@ -184,7 +190,7 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref) noexcept
         if (owns(bedActor)||bedFaction==residenceFaction||(!bedActor&&!bedFaction))
             return true;
     }
-    return false;
+    return refuse("residence_bed_not_confirmed");
 }
 
 TESObjectREFR* ObjectService::FindRentalBed(TESObjectREFR* ref) noexcept
