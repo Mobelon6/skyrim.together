@@ -27,7 +27,11 @@ void RequestQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
         HomePart.Serialize(aWriter);
         aWriter.WriteBits(HomeIndex,16);
     }
-    if (Status==HomeResidentPurchased) aWriter.WriteBits(HomeIndex,16);
+    if (Status==HomeResidentPurchased)
+    {
+        aWriter.WriteBits(HomeIndex,16);
+        if(!HomeIndex)HomePart.Serialize(aWriter); // exact live dismissal actor
+    }
     if (Status==HomeLumberReport||Status==HomeLumberDelta)
     {
         TiltedPhoques::Serialization::WriteVarInt(aWriter,HomeTicket);
@@ -80,6 +84,7 @@ void RequestQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) 
     if (Status==HomeResidentPurchased)
     {
         aReader.ReadBits(tmp,16); HomeIndex=tmp&0xffff;
+        if(!HomeIndex)HomePart.Deserialize(aReader);
     }
     HomeTicket=HomeSequence=HomeBalance=0;
     if (Status==HomeLumberReport||Status==HomeLumberDelta)

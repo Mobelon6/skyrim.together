@@ -260,6 +260,13 @@ constexpr bool ValidResident(uint32_t plot,uint16_t kind,uint16_t value) noexcep
     const auto* binding=FindResident(kind);
     return FindPlot(plot)&&binding&&value&&(binding->Count||value==1);
 }
+// A live bard dismissal is the one confirmed zero-valued resident
+// result. It carries the actual bound actor; saved facts never use it.
+inline constexpr uint16_t BardResident=2;
+constexpr bool ValidLiveResident(uint32_t plot,uint16_t kind,uint16_t value,bool actor) noexcept
+{
+    return actor?FindPlot(plot)&&kind==BardResident&&value==0:ValidResident(plot,kind,value);
+}
 // The original garden/carriage purchases are positive permanent facts.
 // A saved hire/count is not evidence that a later dismissal/death failed.
 constexpr bool ValidSavedResident(uint32_t plot,uint16_t kind,uint16_t value) noexcept
@@ -274,6 +281,12 @@ constexpr ResidentState ClassifyResident(uint16_t current,uint16_t confirmed) no
     if (current==confirmed) return ResidentState::Complete;
     if (uint32_t(current)+1==confirmed) return ResidentState::Ready;
     return ResidentState::Conflict;
+}
+constexpr ResidentState ClassifyLiveResident(uint16_t kind,uint16_t current,uint16_t confirmed,bool actor) noexcept
+{
+    if(actor&&kind==BardResident&&!confirmed)
+        return current==0?ResidentState::Complete:current==1?ResidentState::Ready:ResidentState::Unknown;
+    return actor?ResidentState::Unknown:ClassifyResident(current,confirmed);
 }
 inline constexpr uint16_t StewardHire=1,StewardDismiss=2;
 constexpr bool ValidStewardChange(uint32_t plot,uint16_t action) noexcept

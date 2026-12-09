@@ -1114,6 +1114,29 @@ TEST_CASE("STM native resident purchases preserve exact plot and conditional sta
     Buffer::Reader nr(&nb); read.DeserializeRaw(nr); REQUIRE(read==sent);
 }
 
+TEST_CASE("STM live bard dismissal is an exact actor-bound zero, never a saved revocation","[encoding.stm.home]")
+{
+    using namespace CityHouseBinding;
+    const auto plot=Plots[0].Quest;
+    REQUIRE(ValidLiveResident(plot,BardResident,0,true));
+    REQUIRE_FALSE(ValidLiveResident(plot,BardResident,0,false));
+    REQUIRE_FALSE(ValidLiveResident(plot,4,0,true));
+    REQUIRE_FALSE(ValidLiveResident(plot,BardResident,1,true));
+    REQUIRE_FALSE(ValidSavedResident(plot,BardResident,0));
+    REQUIRE(ClassifyLiveResident(BardResident,1,0,true)==ResidentState::Ready);
+    REQUIRE(ClassifyLiveResident(BardResident,0,0,true)==ResidentState::Complete);
+    REQUIRE(ClassifyLiveResident(BardResident,1,0,false)==ResidentState::Unknown);
+    RequestQuestUpdate request{},received{};
+    request.Id=GameId(3,plot);request.Status=RequestQuestUpdate::HomeResidentPurchased;
+    request.Stage=BardResident;request.HomePart=GameId(3,0x1234);
+    Buffer rb(256);Buffer::Writer rw(&rb);request.SerializeRaw(rw);
+    Buffer::Reader rr(&rb);received.DeserializeRaw(rr);REQUIRE(received==request);
+    NotifyQuestUpdate sent{},read{};
+    sent.Id=request.Id;sent.Stage=request.Stage;sent.HomePart=request.HomePart;
+    sent.Status=NotifyQuestUpdate::HomeResidentPurchased;
+    Buffer nb(256);Buffer::Writer nw(&nb);sent.SerializeRaw(nw);
+    Buffer::Reader nr(&nb);read.DeserializeRaw(nr);REQUIRE(read==sent);
+}
 TEST_CASE("STM steward assignment preserves native alias identity","[encoding.stm.home]")
 {
     using namespace CityHouseBinding;

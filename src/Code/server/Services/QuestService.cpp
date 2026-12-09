@@ -120,12 +120,13 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     }
     if (message.Status==RequestQuestUpdate::HomeResidentPurchased)
     {
-        if (pParty->Members.size()!=2||message.Repeat||message.HomePart||
-            !CityHouseBinding::ValidResident(message.Id.BaseId,message.Stage,message.HomeIndex)) return;
+        if (pParty->Members.size()!=2||message.Repeat||
+            !CityHouseBinding::ValidLiveResident(message.Id.BaseId,message.Stage,message.HomeIndex,bool(message.HomePart))) return;
         NotifyQuestUpdate notice{};
         notice.Id=message.Id;
         notice.Stage=message.Stage;
         notice.HomeIndex=message.HomeIndex;
+        notice.HomePart=message.HomePart;
         notice.Status=NotifyQuestUpdate::HomeResidentPurchased;
         GameServer::Get()->SendToParty(notice,pPlayer->GetParty(),acMessage.GetSender());
         return;

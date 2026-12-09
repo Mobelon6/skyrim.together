@@ -68,11 +68,11 @@ void ObservedTrophy(const Trophy&) noexcept;
 // explicit peer state request. Never force-load distant interiors.
 uint32_t TrophyRecoveryCell() noexcept;
 std::vector<Trophy> ReadSavedTrophies(uint32_t cell) noexcept;
-struct ResidentPurchase {uint32_t Plot{};uint16_t Kind{},Value{};};
+struct ResidentPurchase {uint32_t Plot{};uint16_t Kind{},Value{};uint32_t Actor{};}; // Actor only for live bard dismissal
 ResidentPurchase ResidentChargeContext() noexcept;
 CityHouseBinding::ResidentState ReadResident(const ResidentPurchase&) noexcept;
 bool ApplyResident(const ResidentPurchase&) noexcept;
-void ObservedResidentDebit(const ResidentPurchase&) noexcept;
+void ObservedResidentResult(const ResidentPurchase&) noexcept;
 // Native plot-specific HouseStewards alias and bHaveSteward are the
 // authoritative pair. Dismissal identifies the actual former steward.
 struct StewardChange {uint32_t Plot{},Actor{};uint16_t Action{};};

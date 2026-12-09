@@ -61,6 +61,8 @@ std::atomic<const void*> s_trophyLinked{},s_trophyPlace{},s_trophyDestroy{};
 std::atomic_bool s_trophyLinkedLong{},s_trophyPlaceLong{},s_trophyDestroyLong{};
 std::atomic<const void*> s_aliasGet{},s_aliasForce{},s_aliasClear{},s_aliasForceNative{},s_aliasClearNative{};
 std::atomic_bool s_aliasGetLong{},s_aliasForceLong{},s_aliasClearLong{};
+std::atomic<const void*> s_bardEvaluateNative{},s_bardEvaluateAddress{};
+std::atomic_bool s_bardEvaluateLong{};
 std::atomic_bool s_cityFactionOwnerLong{};
 // Accepted QF dispatches keep their exact payment waiver in the loaded
 // world; network queue invalidation is not an ESS boundary.
@@ -1571,6 +1573,56 @@ std::optional<uint16_t> ResidentValue(BSScript::IVirtualMachine* vm,HomeBoundScr
     if (value.type!=BSScript::Variable::kInteger||value.data.i<0||value.data.i>65535) return {};
     return static_cast<uint16_t>(value.data.i);
 }
+TESQuest* BoundBardHouse(BSScript::IVirtualMachine* vm,Actor* actor)
+{
+    if(!vm||!ActualStewardActor(actor))return nullptr;
+    auto* policy=vm->GetObjectHandlePolicy();
+    const auto type=static_cast<uint32_t>(Actor::Type);
+    const auto h=policy?policy->GetHandleForObject(type,actor):0;
+    HomeBoundScript bard;
+    if(!ExactHandle(policy,type,h,actor)||!vm->FindBoundObject(h,"BYOHHouseBardScript",bard.Value)||
+        !bard.Value||bard.Value->GetHandle()!=h)return nullptr;
+    return static_cast<TESQuest*>(HomePropertyForm(vm,bard,"houseQuest",kQuestType));
+}
+// USSEP DismissBard sets the native plot flag, stops songs and finally
+// evaluates that actual bard. Observe only that original completed path.
+NativeHomePurchase::ResidentPurchase ObserveBardDismiss(const void* function,void* argument,BSScript::IVirtualMachine* vm)
+{
+    if(!function||function!=s_bardEvaluateNative.load(std::memory_order_acquire)||!argument||!vm||
+        !NativeHomePurchase::ShareEnabled()||!World::Exists()||World::Get().IsLoadingSave())return {};
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    if(!HomeFrameIs(caller,"BYOHHouseBuildingScript","DismissBard",1)||frame->Parent!=caller->Parent)return {};
+    auto* actor=static_cast<Actor*>(HomeForm(vm,frame->Self,static_cast<uint32_t>(Actor::Type)));
+    const auto* arg=HomeFrameArg(caller,0);
+    if(!actor||!arg||HomeForm(vm,*arg,static_cast<uint32_t>(Actor::Type))!=actor)return {};
+    auto* house=BoundBardHouse(vm,actor);
+    const auto* plot=house?RuntimePlot(house->formID):nullptr;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* master=dlc&&dlc->IsLoaded()?Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster))):nullptr;
+    if(!plot||!master||HomeForm(vm,caller->Self,kQuestType)!=master)return {};
+    const auto handle=HouseHandle(vm,master);
+    HomeBoundScript building;
+    if(!handle||!vm->FindBoundObject(handle,"BYOHHouseBuildingScript",building.Value)||
+        !building.Value||building.Value->GetHandle()!=handle)return {};
+    auto* player=PlayerCharacter::Get();
+    auto* location=player?player->GetCurrentLocation():nullptr;
+    constexpr const char* interiors[]={"BYOHHouse1LocationInterior","BYOHHouse2LocationInterior","BYOHHouse3LocationInterior"};
+    bool matching=false;
+    for(uint32_t i=0;i<CityHouseBinding::Plots.size();++i)
+        if(HomeArrayEntry(vm,building,"HouseQuests",i,kQuestType)==house)
+        {
+            if(matching||!location||HomePropertyForm(vm,building,interiors[i],static_cast<uint32_t>(location->formType))!=location)return {};
+            matching=true;
+        }
+    if(!matching)return {};
+    NativeHomePurchase::ResidentPurchase e{house->formID,CityHouseBinding::BardResident,0,actor->formID};
+    HomeBoundScript bound;BSScript::IVirtualMachine* resolved{};
+    if(!ResolveResident(e,resolved,bound)||ResidentValue(resolved,bound,e.Kind)!=std::optional<uint16_t>{0})return {};
+    return e;
+}
 NativeHomePurchase::ResidentPurchase ObserveResidentCharge(void* argument)
 {
     if (!argument||!NativeHomePurchase::ShareEnabled()||!World::Exists()||World::Get().IsLoadingSave()) return {};
@@ -1706,6 +1758,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     const auto piece=ObserveStewardPiece(apThis,stackArgument);
     const auto trophy=ObserveTrophy(apThis,stackArgument);
     const auto alias=ObserveStewardAlias(apThis,stackArgument);
+    const auto bardDismiss=ObserveBardDismiss(apThis,stackArgument,vm);
     auto build=ObserveBuildPiece(apThis,stackArgument);
     if (!build.Plot) build=ObserveStructure(apThis,stackArgument);
     if (!build.Plot) build=ObserveRemodel(apThis,stackArgument);
@@ -1750,6 +1803,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         NativeHomePurchase::ObservedBuildPiece(build);
     if (alias.Plot&&result==BSScript::CallResult::kCompleted)
         NativeHomePurchase::ObservedStewardChange(alias);
+    if (bardDismiss.Plot&&result==BSScript::CallResult::kCompleted)
+        NativeHomePurchase::ObservedResidentResult(bardDismiss);
     if (trophy.Base&&result==BSScript::CallResult::kCompleted)
         NativeHomePurchase::ObservedTrophy(trophy);
     if (steward&&result==BSScript::CallResult::kCompleted)
@@ -2302,7 +2357,10 @@ CityHouseBinding::ResidentState NativeHomePurchase::ReadResident(const ResidentP
     HomeBoundScript bound;
     if (ResolveResident(e,vm,bound))
         if (const auto current=ResidentValue(vm,bound,e.Kind))
-            return CityHouseBinding::ClassifyResident(*current,e.Value);
+        {
+            if(e.Actor&&BoundBardHouse(vm,Cast<Actor>(TESForm::GetById(e.Actor)))!=TESForm::GetById(e.Plot))return R::Unknown;
+            return CityHouseBinding::ClassifyLiveResident(e.Kind,*current,e.Value,e.Actor!=0);
+        }
 #endif
     return R::Unknown;
 }
@@ -2310,19 +2368,32 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     const auto* plot=RuntimePlot(e.Plot);
-    if (!plot||!CityHouseBinding::ValidResident(plot->Quest,e.Kind,e.Value)) return false;
+    if (!plot||!CityHouseBinding::ValidLiveResident(plot->Quest,e.Kind,e.Value,e.Actor!=0)) return false;
     BSScript::IVirtualMachine* vm{};
     HomeBoundScript bound;
     if (!ResolveResident(e,vm,bound)) return false;
     const auto current=ResidentValue(vm,bound,e.Kind);
-    if (!current||CityHouseBinding::ClassifyResident(*current,e.Value)!=CityHouseBinding::ResidentState::Ready) return false;
+    if (!current||CityHouseBinding::ClassifyLiveResident(e.Kind,*current,e.Value,e.Actor!=0)!=CityHouseBinding::ResidentState::Ready) return false;
+    auto* actor=e.Actor?Cast<Actor>(TESForm::GetById(e.Actor)):nullptr;
+    if(e.Actor&&BoundBardHouse(vm,actor)!=TESForm::GetById(e.Plot))return false;
     const auto* binding=CityHouseBinding::FindResident(e.Kind);
     BSScript::Variable value;
     if (binding->Count) value.Set(static_cast<int32_t>(e.Value));
-    else value.Set(true);
+    else value.Set(e.Value!=0);
     // Native auto-property is the original saved conditional used by
     // resident actor scripts/packages. Their actual behavior stays native.
-    return vm->SetPropertyValue(bound.Value,binding->Property,value)&&ResidentValue(vm,bound,e.Kind)==e.Value;
+    if(!vm->SetPropertyValue(bound.Value,binding->Property,value)||ResidentValue(vm,bound,e.Kind)!=e.Value)return false;
+    // Do not call location-based DismissBard or global StopAllSongs on a
+    // peer who may be in an unrelated tavern. Native unload handles
+    // dismissal; re-evaluate only this loaded local simulator's bard.
+    if(actor&&actor->GetExtension()&&actor->GetExtension()->IsLocal()&&actor->GetNiNode())
+        if(const auto* address=s_bardEvaluateAddress.load(std::memory_order_acquire))
+        {
+            if(s_bardEvaluateLong.load(std::memory_order_acquire))
+                reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address))(vm,0,actor);
+            else reinterpret_cast<void(__fastcall*)(Actor*)>(const_cast<void*>(address))(actor);
+        }
+    return true;
 #else
     return false;
 #endif
@@ -2799,6 +2870,15 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
         }
         if (!_stricmp(apFunction->functionName.AsAscii(),"DisableNoWait"))
             s_buildDisableNative.store(apFunction,std::memory_order_release);
+    }
+    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
+        !_stricmp(apFunction->typeName.AsAscii(),"Actor")&&
+        !_stricmp(apFunction->functionName.AsAscii(),"EvaluatePackage")&&
+        apFunction->functionAddress&&apFunction->usesLongSignature<=1)
+    {
+        s_bardEvaluateLong.store(apFunction->usesLongSignature==1,std::memory_order_release);
+        s_bardEvaluateAddress.store(apFunction->functionAddress,std::memory_order_release);
+        s_bardEvaluateNative.store(apFunction,std::memory_order_release);
     }
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
         !_stricmp(apFunction->typeName.AsAscii(),"ReferenceAlias")&&

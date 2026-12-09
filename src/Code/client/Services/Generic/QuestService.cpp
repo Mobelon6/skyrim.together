@@ -1145,9 +1145,9 @@ void NativeHomePurchase::ObservedStewardChange(const StewardChange& e) noexcept
         s_observedAliases[e.Plot]={e,StageClock::now()+std::chrono::seconds(30)};
     });
 }
-void NativeHomePurchase::ObservedResidentDebit(const ResidentPurchase& e) noexcept
+void NativeHomePurchase::ObservedResidentResult(const ResidentPurchase& e) noexcept
 {
-    if (!e.Plot||!e.Kind||!e.Value||!ShareEnabled()||!World::Exists()) return;
+    if (!e.Plot||!e.Kind||(!e.Value&&!e.Actor)||!ShareEnabled()||!World::Exists()) return;
     auto& runner=World::Get().GetRunner();
     const auto ticket=runner.WorldTicket();
     const auto generation=s_homeGeneration.load(std::memory_order_acquire);
@@ -1157,7 +1157,12 @@ void NativeHomePurchase::ObservedResidentDebit(const ResidentPurchase& e) noexce
             generation!=s_homeGeneration.load(std::memory_order_acquire)||
             NativeHomePurchase::ReadResident(e)!=CityHouseBinding::ResidentState::Complete) return;
         RequestQuestUpdate packet{};
-        if (!world.GetModSystem().GetServerModId(e.Plot,packet.Id)) return;
+        if (!world.GetModSystem().GetServerModId(e.Plot,packet.Id)||
+            (e.Actor&&!world.GetModSystem().GetServerModId(e.Actor,packet.HomePart))) return;
+        if(!CityHouseBinding::ValidLiveResident(packet.Id.BaseId,e.Kind,e.Value,bool(packet.HomePart)))return;
+        // A newly observed local bard change supersedes any deferred
+        // earlier remote result for this exact reversible property.
+        if(e.Kind==CityHouseBinding::BardResident)s_incomingResidents.erase({e.Plot,e.Kind});
         packet.Status=RequestQuestUpdate::HomeResidentPurchased;
         packet.Stage=e.Kind;packet.HomeIndex=e.Value;
         world.GetTransport().Send(packet);
@@ -1977,20 +1982,23 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     }
     if (aUpdate.Status==NotifyQuestUpdate::HomeResidentPurchased)
     {
-        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.HomePart&&!aUpdate.Repeat&&
-            CityHouseBinding::ValidResident(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
+        if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
+            CityHouseBinding::ValidLiveResident(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex,bool(aUpdate.HomePart)))
         {
             const auto plot=m_world.GetModSystem().GetGameId(aUpdate.Id);
             if (NativeHomePurchase::IsPlotQuest(plot))
             {
                 const auto key=std::pair{plot,aUpdate.Stage};
-                const NativeHomePurchase::ResidentPurchase e{plot,aUpdate.Stage,aUpdate.HomeIndex};
+                const auto actor=aUpdate.HomePart?m_world.GetModSystem().GetGameId(aUpdate.HomePart):0;
+                if(aUpdate.HomePart&&!actor)return;
+                const NativeHomePurchase::ResidentPurchase e{plot,aUpdate.Stage,aUpdate.HomeIndex,actor};
                 // Apply already-ready previous purchase before accepting
                 // another count for that same property.
                 if (auto old=s_incomingResidents.find(key);old!=s_incomingResidents.end())
                 {
                     if (old->second.Purchase.Value==e.Value) return;
-                    if (NativeHomePurchase::ReadResident(old->second.Purchase)==CityHouseBinding::ResidentState::Ready)
+                    if (e.Kind!=CityHouseBinding::BardResident&&
+                        NativeHomePurchase::ReadResident(old->second.Purchase)==CityHouseBinding::ResidentState::Ready)
                         NativeHomePurchase::ApplyResident(old->second.Purchase);
                     s_incomingResidents.erase(old);
                 }

@@ -1267,7 +1267,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
             if (actual==aCount)
             {
                 if (city) NativeHomePurchase::ObservedDebit(city);
-                else if (resident.Plot) NativeHomePurchase::ObservedResidentDebit(resident);
+                else if (resident.Plot) NativeHomePurchase::ObservedResidentResult(resident);
             }
         }
         return result;
