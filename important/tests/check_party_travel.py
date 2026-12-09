@@ -15,6 +15,7 @@ shared = r"""
 #include <optional>
 #include <string>
 #include <vector>
+#include <DiagnosticSession.h>
 namespace glm {
 struct vec3 { float x{}, y{}, z{}; };
 vec3 operator-(vec3 a, vec3 b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
@@ -184,6 +185,6 @@ with tempfile.TemporaryDirectory() as td:
             source=source[:begin]+source[end:]
         cpp.write_text(shared+mocks+source[source.index('namespace\n{'):]+tests)
         exe=Path(td,side)
-        subprocess.run(['g++','-std=c++20','-Wall','-Werror',str(cpp),'-o',str(exe)],check=True)
+        subprocess.run(['g++','-std=c++20','-pthread','-Wall','-Werror','-I',str((root/'common').resolve()),str(cpp),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
         print('PASS',side,'carriage production handlers')

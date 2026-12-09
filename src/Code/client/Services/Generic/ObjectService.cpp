@@ -433,6 +433,11 @@ void ApplyNativeLockState(TESObjectREFR* ref,const LockData& state) noexcept
     lock->lockLevel=state.LockLevel;
     lock->SetLock(state.IsLocked);
     ref->LockChange(); // existing native real-function wrapper, not the outgoing hook
+    RuntimeDiagnostics::RecordLazy("lock_native_readback",[&]{
+        auto* actual=ref->GetLock();
+        return fmt::format("form={} expected_locked={} expected_level={} known={} actual_locked={} actual_level={}",
+            ref->formID,state.IsLocked,static_cast<unsigned>(state.LockLevel),actual!=nullptr,
+            actual&&actual->IsLocked(),actual?static_cast<unsigned>(actual->lockLevel):0u);});
 }
 
 bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeVendor=false) noexcept

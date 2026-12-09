@@ -1,3 +1,5 @@
+#include <DiagnosticSession.h>
+#include <cmath>
 #include <TiltedOnlinePCH.h>
 
 #include "World.h"
@@ -156,6 +158,28 @@ void World::Update() noexcept
     m_lastFrameTime = cNow;
 
     const auto cDeltaSeconds = std::chrono::duration_cast<std::chrono::duration<double>>(cDelta).count();
+
+    // Aggregate the existing World::Update interval, not GPU frame rate.
+    // No extra clock reads or per-frame events while diagnostics are off.
+    if(auto& recorder=RuntimeDiagnostics::Recorder();recorder.Accepting()&&ready)
+    {
+        static uint64_t capture{};
+        static unsigned samples{};
+        static double total{},maximum{};
+        if(capture!=recorder.Id()){capture=recorder.Id();samples=0;total=maximum=0;}
+        if(std::isfinite(cDeltaSeconds)&&cDeltaSeconds>=0)
+        {
+            ++samples;total+=cDeltaSeconds;
+            maximum=(std::max)(maximum,cDeltaSeconds);
+            if(total>=2.0||samples>=240)
+            {
+                RuntimeDiagnostics::RecordLazy("world_update_interval",[&]{return
+                    "samples="+std::to_string(samples)+" mean_ms="+std::to_string(total*1000/samples)+
+                    " max_ms="+std::to_string(maximum*1000);});
+                samples=0;total=maximum=0;
+            }
+        }
+    }
 
     if (!ready)
     {

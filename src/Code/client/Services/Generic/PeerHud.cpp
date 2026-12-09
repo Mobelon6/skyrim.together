@@ -1,3 +1,5 @@
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <TiltedOnlinePCH.h>
 #include <Services/OverlayService.h>
 #include <Services/NativePersonalStorage.h>
@@ -316,8 +318,16 @@ void OverlayService::UpdatePeerHud() noexcept
         }
     }
     // Snapshot values only: renderer never holds a game object/registry pointer.
-    std::lock_guard lock(m_peerHudMutex);
-    m_peerHud=std::move(next);
+    const bool visible=next.Visible,marker=next.MarkerEnabled,location=!next.Location.empty(),reply=!next.Reply.empty();
+    bool changed=false;
+    {
+        std::lock_guard lock(m_peerHudMutex);
+        changed=m_peerHud.Visible!=visible||m_peerHud.MarkerEnabled!=marker||
+            m_peerHud.Location.empty()==location||m_peerHud.Reply.empty()==reply;
+        m_peerHud=std::move(next);
+    }
+    if(changed)RuntimeDiagnostics::RecordLazy("peer_hud_projection",[&]{return fmt::format(
+        "peer={} visible={} marker={} location={} reply={}",peer,visible,marker,location,reply);});
 }
 
 void OverlayService::DrawPeerHud() noexcept

@@ -1,3 +1,4 @@
+#include <DiagnosticSession.h>
 #include <GameServer.h>
 #include <Services/OverlayService.h>
 #include <Messages/PartyTravelRequest.h>
@@ -71,6 +72,7 @@ void OverlayService::OnPartyTravel(const PacketEvent<PartyTravelRequest>& event)
         }
         if (!ride.passengers.empty())
             m_rides.emplace(sender.GetId(), std::move(ride));
+        RuntimeDiagnostics::RecordLazy("travel_server_open",[&]{return "rider="+std::to_string(sender.GetId())+" trip="+std::to_string(packet.Trip)+" marker="+std::to_string(packet.Action==OpenTravelMap)+" created="+std::to_string(m_rides.count(sender.GetId())!=0);});
         return;
     }
     auto i = m_rides.find(packet.Rider);
@@ -91,6 +93,7 @@ void OverlayService::OnPartyTravel(const PacketEvent<PartyTravelRequest>& event)
             ride.destination.Cell = packet.Cell;
             ride.destination.World = packet.World;
             ride.destination.Position = packet.Position;
+            RuntimeDiagnostics::RecordLazy("travel_server_destination",[&]{return "rider="+std::to_string(packet.Rider)+" trip="+std::to_string(packet.Trip)+" marker="+std::to_string(ride.marker);});
             if (ride.marker)
             {
                 NotifyPartyTravel invite;
@@ -113,7 +116,10 @@ void OverlayService::OnPartyTravel(const PacketEvent<PartyTravelRequest>& event)
     else if (auto member = ride.passengers.find(sender.GetId()); member != ride.passengers.end())
     {
         if (packet.Action == AcceptCarriage && (!ride.marker || ride.destination.Cell))
+        {
             member->second = true;
+            RuntimeDiagnostics::RecordLazy("travel_server_accept",[&]{return "player="+std::to_string(sender.GetId())+" rider="+std::to_string(packet.Rider)+" trip="+std::to_string(packet.Trip);});
+        }
         else if (packet.Action == DeclineCarriage)
             ride.passengers.erase(member);
     }
@@ -146,7 +152,10 @@ void OverlayService::UpdateRides(const UpdateEvent&) noexcept
                 }
             }
             else if (member->second && ride.destination.Cell)
+            {
                 guest->Send(ride.destination);
+                RuntimeDiagnostics::RecordLazy("travel_server_dispatch",[&]{return "player="+std::to_string(guest->GetId())+" rider="+std::to_string(i->first)+" trip="+std::to_string(ride.number);});
+            }
             else
             {
                 ++member;

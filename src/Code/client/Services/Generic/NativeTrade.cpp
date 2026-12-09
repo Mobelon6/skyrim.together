@@ -1108,6 +1108,8 @@ TESObjectREFR* MenuPoint() noexcept
         if (personalMenuSeen) {menuPoint=0;personalMenuSeen=false;rentalBed=0;}
         return nullptr;
     }
+    if(!personalMenuSeen)RuntimeDiagnostics::RecordLazy("personal_menu_observed",[&]{return fmt::format(
+        "point={} bed={} target={}",menuPoint,rentalBed,storage->formID);});
     personalMenuSeen=true;
     auto* point=menuPoint?Cast<TESObjectREFR>(TESForm::GetById(menuPoint)):nullptr;
     return !rentalBed&&Assigned(point)==std::optional<bool>{true}?point:nullptr;

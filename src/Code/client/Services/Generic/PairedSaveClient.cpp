@@ -1,3 +1,5 @@
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <TiltedOnlinePCH.h>
 #include <Services/PairedSaveClient.h>
 #include <Games/NativeSave.h>
@@ -24,7 +26,10 @@ bool Reply(uint64_t token,PairedSave::Phase phase,bool success)
 {
     if(!InDuo())return false;
     RequestPairedSave message;message.Token=token;message.Phase=phase;message.Success=success;
-    return World::Get().GetTransport().Send(message);
+    const bool sent=World::Get().GetTransport().Send(message);
+    RuntimeDiagnostics::RecordLazy("paired_save_reply",[&]{return fmt::format(
+        "token={} phase={} native_success={} sent={}",token,static_cast<unsigned>(phase),success,sent);});
+    return sent;
 }
 }
 
@@ -53,6 +58,8 @@ bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
 void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
 {
     if(!InDuo()||!msg.Token)return;
+    RuntimeDiagnostics::RecordLazy("paired_save_notice",[&]{return fmt::format(
+        "token={} phase={} quick={} initiator={}",msg.Token,static_cast<unsigned>(msg.Phase),msg.Quick,msg.Initiator);});
     const bool initiator=msg.Quick&&msg.Initiator==World::Get().GetTransport().GetLocalPlayerId();
     if(msg.Phase==PairedSave::Prepare)
     {

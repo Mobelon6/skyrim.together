@@ -179,6 +179,7 @@ code=r"""
 #include <chrono>
 #include <cassert>
 #include <cstdint>
+#include <DiagnosticSession.h>
 struct Client {bool socket=true;bool IsConnected()const{return socket;}};
 struct RequestWorldReload {uint64_t Token{};};
 struct NotifyWorldReload {uint64_t Token{};};
@@ -261,6 +262,6 @@ int main(){
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)/"test.cpp";path.write_text(code)
     exe=Path(tmp)/"test"
-    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(path),"-o",str(exe)],check=True)
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS authenticated world reload barrier, stale reply, repeated load, readiness change, failed send, title, timeout and solo")

@@ -1,3 +1,4 @@
+#include <DiagnosticSession.h>
 #include <TiltedOnlinePCH.h>
 #include <World.h>
 #include <OverlayApp.hpp>
@@ -82,6 +83,7 @@ void OverlayService::OnBoardCarriage(const ActivateEvent& event) noexcept
     board.Action = BoardCarriage;
     board.Trip = m_boardedTrip;
     m_transport.Send(board);
+    RuntimeDiagnostics::RecordLazy("travel_board_requested",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(board.Trip);});
 }
 
 void OverlayService::CloseTravelPrompt() noexcept
@@ -111,6 +113,7 @@ void OverlayService::AnswerCarriage(uint32_t rider, uint32_t trip, bool yes) noe
     response.Rider = rider;
     response.Trip = trip;
     m_transport.Send(response);
+    RuntimeDiagnostics::RecordLazy("travel_answer_requested",[&]{return "player="+std::to_string(m_transport.GetLocalPlayerId())+" rider="+std::to_string(rider)+" trip="+std::to_string(trip)+" accepted="+std::to_string(yes);});
     CloseTravelPrompt();
     m_acceptedRide = yes;
     if (!yes)
@@ -137,6 +140,7 @@ void OverlayService::OnTravelNotice(const NotifyPartyTravel& notice) noexcept
         }
         m_offer = notice;
         m_acceptedRide = false;
+        RuntimeDiagnostics::RecordLazy("travel_invite_received",[&]{return "rider="+std::to_string(notice.Rider)+" trip="+std::to_string(notice.Trip)+" kind="+std::to_string(notice.Kind);});
         m_offerDeadline = Clock::now() + std::chrono::minutes(3);
     }
     else if (matches && notice.Kind == CancelPassenger)
@@ -181,6 +185,7 @@ void OverlayService::UpdateCarriage() noexcept
         {
             m_transport.Send(result);
             m_boardedTrip = 0;
+            RuntimeDiagnostics::RecordLazy("travel_carriage_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action);});
         }
     }
     if (!m_offer)
@@ -206,6 +211,7 @@ void OverlayService::UpdateCarriage() noexcept
         destination.CellId = m_offer->Cell;
         destination.WorldSpaceId = m_offer->World;
         destination.Position = m_offer->Position;
+        RuntimeDiagnostics::RecordLazy("travel_passenger_move_requested",[&]{return "player="+std::to_string(m_transport.GetLocalPlayerId())+" rider="+std::to_string(m_offer->Rider)+" trip="+std::to_string(m_offer->Trip);});
         m_offer.reset();
         m_acceptedRide = false;
         OnNotifyTeleport(destination);
@@ -237,7 +243,10 @@ void OverlayService::ConfirmMarkerTravel() noexcept
 {
     // Fired by Skyrim after genuine fast travel. Closing the map or loading a save is insufficient.
     if (!m_world.IsLoadingSave()&&m_mapTrip&&m_shareMap&&m_world.GetPartyService().IsLeader()&&!m_boardedTrip&&!m_acceptedRide)
+    {
         m_mapConfirmed = true;
+        RuntimeDiagnostics::RecordLazy("travel_fast_native_end",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(m_mapTrip);});
+    }
 }
 
 void OverlayService::UpdateMapTravel() noexcept
@@ -290,6 +299,7 @@ void OverlayService::UpdateMapTravel() noexcept
     {
         m_transport.Send(result);
         m_mapTrip = 0;
+        RuntimeDiagnostics::RecordLazy("travel_map_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action);});
         m_mapConfirmed = false;
     }
 }

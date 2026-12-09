@@ -1,3 +1,4 @@
+#include <DiagnosticSession.h>
 
 #include <Services/TransportService.h>
 
@@ -166,6 +167,7 @@ bool TransportService::PrepareWorldFrame() noexcept
             {
                 RequestWorldReload request;request.Token=m_reloadToken;
                 m_reloadSent=Send(request);
+                RuntimeDiagnostics::RecordLazy("world_reload_request",[&]{return "player="+std::to_string(m_localPlayerId)+" token="+std::to_string(request.Token)+" sent="+std::to_string(m_reloadSent);});
                 m_reloadDeadline=now+std::chrono::seconds(10);
                 if(!m_reloadSent)
                 {
@@ -175,6 +177,7 @@ bool TransportService::PrepareWorldFrame() noexcept
             }
             else if(now>=m_reloadDeadline)
             {
+                RuntimeDiagnostics::RecordLazy("world_reload_timeout",[&]{return "player="+std::to_string(m_localPlayerId)+" token="+std::to_string(m_reloadToken);});
                 Utils::ShowHudMessage("Сервер не подтвердил загрузку мира. Соединение завершено.");
                 CloseWorld(true); // discard old bindings, not new-world actors
             }
@@ -468,6 +471,7 @@ void TransportService::HandleWorldReload(const NotifyWorldReload& message) noexc
 {
     if(!m_connected||!m_reloadPending.load(std::memory_order_acquire)||!m_reloadSent||
         !message.Token||message.Token!=m_reloadToken||m_world.IsLoadingSave())return;
+    RuntimeDiagnostics::RecordLazy("world_reload_ack",[&]{return "player="+std::to_string(m_localPlayerId)+" token="+std::to_string(message.Token);});
     if(!ReadyToConnect())
     {
         // A cell transition can begin between request and reply. The
@@ -484,5 +488,6 @@ void TransportService::HandleWorldReload(const NotifyWorldReload& message) noexc
     m_title.store(false,std::memory_order_release);
     // Reuse the native discovery/registration path, not authentication.
     m_dispatcher.trigger(ConnectedEvent(m_localPlayerId,true));
+    RuntimeDiagnostics::RecordLazy("world_reload_ready",[&]{return "player="+std::to_string(m_localPlayerId)+" token="+std::to_string(message.Token);});
     spdlog::info("STM world reloaded on existing server session {}",m_localPlayerId);
 }
