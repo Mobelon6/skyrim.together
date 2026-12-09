@@ -205,30 +205,203 @@ public:
     }
 };
 
-inline fs::path ExportLocalReport(const fs::path& root,std::string_view role,uint64_t exact,uint64_t excluded)
+// Read only explicitly selected recorder files. All calls run on the export worker.
+struct ArchiveReport
+{
+    ReportInfo Info;
+    std::string Bytes;
+};
+inline ArchiveReport LoadLocalReport(const fs::path& root,std::string_view role,uint64_t exact,uint64_t excluded=0)
 {
     const auto report=SelectLocalReport(root,role,exact,excluded);
     if(report.empty())throw std::runtime_error("report missing or ambiguous");
     const auto size=fs::file_size(report);
     if(!size||size>MaxLocalReport)throw std::runtime_error("report size limit");
     std::string bytes(static_cast<size_t>(size),'\0');
+    std::ifstream in(report,std::ios::binary);
+    in.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+    if(!in||static_cast<size_t>(in.gcount())!=bytes.size())throw std::runtime_error("report read failed");
+    auto info=InspectReport(bytes,role,DirectoryCapture(report.parent_path(),role));
+    return {std::move(info),std::move(bytes)};
+}
+template<class F> void EachReportRow(std::string_view bytes,F&& f)
+{
+    const auto header=bytes.find('\n');
+    if(header==bytes.npos)return;
+    bytes.remove_prefix(header+1);
+    uint64_t line=1;
+    while(!bytes.empty())
     {
-        std::ifstream in(report,std::ios::binary);
-        in.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
-        if(!in||static_cast<size_t>(in.gcount())!=bytes.size())throw std::runtime_error("report read failed");
+        const auto end=bytes.find('\n');
+        if(end==bytes.npos)break;
+        std::array<std::string_view,5> parts{};
+        ++line;
+        if(ReadRow(bytes.substr(0,end),parts))f(parts,line);
+        bytes.remove_prefix(end+1);
     }
-    const auto capture=DirectoryCapture(report.parent_path(),role);
-    const auto info=InspectReport(bytes,role,capture);
-    const std::string entry=role=="server"?"Server/Report.tsv":"Client-A/Report.tsv";
-    const std::string source="{\"role\":\""+info.Role+"\",\"capture\":\""+info.Capture+
-        "\",\"build\":\""+info.Build+"\",\"source_revision\":\""+info.Revision+"\",\"file\":\""+entry+
+}
+inline std::string_view SpaceField(std::string_view text,std::string_view key)
+{
+    std::string_view result;
+    bool seen=false;
+    while(!text.empty())
+    {
+        const auto end=text.find(' ');
+        const auto part=text.substr(0,end);
+        if(part.starts_with(key)&&part.size()>key.size()&&part[key.size()]=='=')
+        {
+            if(seen)return {};
+            result=part.substr(key.size()+1);seen=true;
+        }
+        if(end==text.npos)break;
+        text.remove_prefix(end+1);
+    }
+    return result;
+}
+struct CaptureLink {uint64_t Client{},Server{},Player{};};
+inline CaptureLink ClientLink(const ArchiveReport& client)
+{
+    CaptureLink link;
+    unsigned count=0;
+    EachReportRow(client.Bytes,[&](const auto& p,uint64_t){
+        if(p[3]!="server_link")return;
+        ++count;
+        link={ParseCapture(SpaceField(p[4],"client_capture")),
+              ParseCapture(SpaceField(p[4],"server_capture")),
+              ParseCapture(SpaceField(p[4],"player"))};
+    });
+    if(count!=1||link.Client!=ParseCapture(client.Info.Capture)||!link.Server||!link.Player)return {};
+    return link;
+}
+inline uint64_t JoinedParty(const ArchiveReport& server,const CaptureLink& link)
+{
+    if(!link.Client||!link.Server||!link.Player||link.Server!=ParseCapture(server.Info.Capture))return 0;
+    uint64_t party=0;
+    unsigned count=0;
+    EachReportRow(server.Bytes,[&](const auto& p,uint64_t){
+        if(p[3]!="participant_join"||ParseCapture(SpaceField(p[4],"client_capture"))!=link.Client)return;
+        ++count;
+        if(ParseCapture(SpaceField(p[4],"server_capture"))==link.Server&&
+           ParseCapture(SpaceField(p[4],"player"))==link.Player)
+            party=ParseCapture(SpaceField(p[4],"party"));
+    });
+    return count==1?party:0;
+}
+inline bool Compatible(const ArchiveReport& a,const ArchiveReport& b)
+{
+    return a.Info.Build!="UNKNOWN"&&a.Info.Revision!="UNKNOWN"&&
+        a.Info.Build==b.Info.Build&&a.Info.Revision==b.Info.Revision&&a.Info.Capture!=b.Info.Capture;
+}
+inline bool LinkedServer(const ArchiveReport& client,const ArchiveReport& server)
+{
+    return client.Info.Role=="client"&&server.Info.Role=="server"&&
+        Compatible(client,server)&&JoinedParty(server,ClientLink(client))!=0;
+}
+// Assembly accepts only sources independently authorized by the caller.
+// Membership and revision validation are NOT permission to transmit reports.
+// Refuse ambiguous identities; do not infer overlap from wall clocks.
+inline bool LinkedDuo(const ArchiveReport& a,const ArchiveReport& b,const ArchiveReport& server)
+{
+    if(!LinkedServer(a,server)||!LinkedServer(b,server)||!Compatible(a,b))return false;
+    const auto first=ClientLink(a),second=ClientLink(b);
+    if(first.Player==second.Player||JoinedParty(server,first)!=JoinedParty(server,second))return false;
+    unsigned count=0;
+    bool scopeEnded=false,overlap=false;
+    bool firstActive=false,secondActive=false;
+    EachReportRow(server.Bytes,[&](const auto& p,uint64_t){
+        if(p[3]=="capture_scope_end"){scopeEnded=true;firstActive=secondActive=false;}
+        if(p[3]!="participant_join"&&p[3]!="participant_left")return;
+        const auto id=ParseCapture(SpaceField(p[4],"client_capture"));
+        const bool joining=p[3]=="participant_join";
+        if(joining)++count;
+        if(id==first.Client)firstActive=joining;
+        if(id==second.Client)secondActive=joining;
+        overlap=overlap||(firstActive&&secondActive);
+    });
+    return count==2&&overlap&&!scopeEnded;
+}
+inline std::string SourceJson(const ReportInfo& info,std::string_view entry)
+{
+    return "{\"role\":\""+info.Role+"\",\"capture\":\""+info.Capture+
+        "\",\"build\":\""+info.Build+"\",\"source_revision\":\""+info.Revision+"\",\"file\":\""+std::string(entry)+
         "\",\"complete\":"+(info.Complete?"true":"false")+",\"lost\":"+info.Loss+",\"io_error\":"+info.IoError+"}";
-    const std::string manifest="{\"schema_version\":3,\"scope\":\"local_only\",\"sources\":["+source+
-        "],\"missing_sources\":"+(role=="server"?"[\"Client-A\",\"Client-B\"]":"[\"Client-B\",\"Server\"]")+
-        ",\"crash_stack\":\"not_included\",\"raw_logs\":false,\"memory_dump\":false}";
-    const std::string results="{\"schema_version\":3,\"status\":\""+std::string(info.Complete?"NOT_VERIFIED":"INCOMPLETE")+
-        "\",\"analysis_pending\":true,\"scope\":\"local_only\",\"sources\":["+source+
-        "],\"findings\":[],\"note\":\"Analyze the Report.tsv; empty findings do not establish success.\"}";
+}
+// Compact native summary; the full developer analyzer remains the detailed
+// rule engine. Only exact outcomes and references, never whole-scenario PASS.
+inline std::string NativeSummary(const ArchiveReport& report,std::string_view entry)
+{
+    std::string out;
+    unsigned count=0,omitted=0;
+    EachReportRow(report.Bytes,[&](const auto& p,uint64_t line){
+        const auto stage=p[3],fields=p[4];
+        std::string_view status;
+        const auto value=[&](std::string_view key){return SpaceField(fields,key);};
+        const auto boolean=[&](std::string_view key){
+            const auto v=value(key);
+            return v=="true"?std::string_view("PASS_OBSERVED"):v=="false"?std::string_view("FAIL_OBSERVED"):std::string_view("INCOMPLETE");
+        };
+        if(stage=="user_problem"||stage=="scenario_problem")status="USER_REPORTED_FAIL";
+        else if(stage=="scenario_result")
+        {
+            const auto v=value("status");
+            if(v=="USER_OBSERVED"||v=="USER_REPORTED_FAIL"||v=="NOT_RUN"||v=="INCOMPLETE")status=v;
+        }
+        else if(report.Info.Role=="client"&&stage=="named_save_result")
+        {
+            if(value("accepted")=="false"||value("files_confirmed")=="false")status="FAIL_OBSERVED";
+            else if(value("accepted")=="true"&&value("files_confirmed")=="true")status="PASS_OBSERVED";
+            else status="INCOMPLETE";
+        }
+        else if(report.Info.Role=="client"&&stage=="container_native_snapshot")status=boolean("applied");
+        else if(report.Info.Role=="client"&&stage=="personal_assignment")status=boolean("confirmed");
+        else if(report.Info.Role=="client"&&stage=="trade_grant_result")
+        {
+            const auto a=value("actual"),e=value("expected");
+            status=Digits(a)&&Digits(e)?(a==e?"PASS_OBSERVED":"FAIL_OBSERVED"):"INCOMPLETE";
+        }
+        else if(stage=="world_reload_timeout")status="BLOCKED";
+        else if(stage=="npc_spawn_unavailable"||stage=="home_build_remote_unresolved")status="BLOCKED";
+        else if((stage=="quest_stage_native"||stage=="native_load_return"||stage=="native_save_return")&&
+                value("accepted")=="false")status="BLOCKED";
+        if(status.empty())return;
+        if(count>=512){++omitted;return;}
+        if(count++)out+=",";
+        // Never place user-provided text directly into JSON. Exact evidence
+        // is preserved in the TSV at the cited sequence and physical line.
+        out+="{\"code\":\""+SafeLabel(stage)+"\",\"status\":\""+std::string(status)+
+             "\",\"seq\":"+JsonNumber(p[0])+",\"line\":"+std::to_string(line)+"}";
+    });
+    return "{\"file\":\""+std::string(entry)+"\",\"observations\":["+out+
+           "],\"omitted_observations\":"+std::to_string(omitted)+"}";
+}
+struct ArchiveSource {std::string_view Entry;const ArchiveReport* Report;};
+inline fs::path WriteArchive(const fs::path& root,const std::array<ArchiveSource,3>& sources,std::string_view scope)
+{
+    std::string metadata,missing,summaries;
+    bool complete=true;
+    const ArchiveReport* primary=nullptr;
+    for(const auto& item:sources)
+    {
+        if(!item.Report)
+        {
+            if(!missing.empty())missing+=",";
+            missing+="\""+std::string(item.Entry.substr(0,item.Entry.find('/')))+"\"";
+            continue;
+        }
+        if(!primary)primary=item.Report;
+        if(!metadata.empty()){metadata+=",";summaries+=",";}
+        metadata+=SourceJson(item.Report->Info,item.Entry);
+        summaries+=NativeSummary(*item.Report,item.Entry);
+        complete=complete&&item.Report->Info.Complete;
+    }
+    if(!primary)throw std::runtime_error("empty archive");
+    const auto& info=primary->Info;
+    const std::string manifest="{\"schema_version\":3,\"scope\":\""+std::string(scope)+"\",\"sources\":["+metadata+
+        "],\"missing_sources\":["+missing+"],\"crash_stack\":\"not_included\",\"raw_logs\":false,\"memory_dump\":false}";
+    const std::string results="{\"schema_version\":3,\"status\":\""+std::string(complete?"NOT_VERIFIED":"INCOMPLETE")+
+        "\",\"analysis_pending\":true,\"scope\":\""+std::string(scope)+"\",\"sources\":["+metadata+
+        "],\"findings\":[],\"native_summaries\":["+summaries+
+        "],\"note\":\"Native observations apply to individual events only; full analysis pending. Missing sources do not establish failure or success.\"}";
     const auto exports=root/"Exports";
     fs::create_directory(exports);
     if(!SafeChild(root,exports,true))throw std::runtime_error("unsafe export directory");
@@ -241,12 +414,12 @@ inline fs::path ExportLocalReport(const fs::path& root,std::string_view role,uin
         zip.Add("Manifest.json",manifest);
         zip.Add("Results.json",results);
         zip.Add("MODEL-README.md",
-            "# STM diagnostics (schema 3)\nLocal opt-in capture only. Use Report.tsv and Manifest.json; "
-            "no peer or remote server transfer occurred. Missing END, loss or malformed rows are incomplete. "
-            "Read per-source sequence and recorded revision. Manual observations, requests and ACKs are not gameplay PASS. "
-            "Analyze the structured events with the schema-3 developer analyzer or directly; no crash stack/dump is included. "
+            "# STM diagnostics (schema 3)\nSee Manifest.json for the actual source composition. "
+            "Missing END, loss or malformed rows are incomplete. Read per-source sequence and recorded revision. "
+            "Native summary is a bounded list of individual results and manual markers, not full game verification. "
+            "Use the detailed schema-3 analyzer or inspect structured events. No crash stack/dump is included. "
             "Review report content (including notes and plugin names) before sharing.\n");
-        zip.Add(entry,bytes);
+        for(const auto& item:sources)if(item.Report)zip.Add(std::string(item.Entry),item.Report->Bytes);
         zip.Finish();
         fs::rename(temp,final);
         return final;
@@ -257,6 +430,33 @@ inline fs::path ExportLocalReport(const fs::path& root,std::string_view role,uin
         fs::remove(temp,ec);fs::remove(dir,ec);
         throw;
     }
+}
+inline fs::path ExportLocalReport(const fs::path& root,std::string_view role,uint64_t exact,uint64_t excluded)
+{
+    const auto report=LoadLocalReport(root,role,exact,excluded);
+    return WriteArchive(root,{{{"Client-A/Report.tsv",role=="client"?&report:nullptr},
+                               {"Client-B/Report.tsv",nullptr},
+                               {"Server/Report.tsv",role=="server"?&report:nullptr}}},"local_only");
+}
+// Explicit local server export: no peer file scan, no network transfer.
+// Require a closed, matching server capture rather than copying a live file.
+inline fs::path ExportWithLocalServer(const fs::path& root,uint64_t exact,uint64_t excluded)
+{
+    const auto client=LoadLocalReport(root,"client",exact,excluded);
+    const auto link=ClientLink(client);
+    if(!link.Server)throw std::runtime_error("server capture not identified");
+    const auto server=LoadLocalReport(root,"server",link.Server);
+    if(!server.Info.Complete||!LinkedServer(client,server))throw std::runtime_error("server not complete or not linked");
+    return WriteArchive(root,{{{"Client-A/Report.tsv",&client},{"Client-B/Report.tsv",nullptr},
+                               {"Server/Report.tsv",&server}}},"local_client_server");
+}
+// A future transport may supply the three independently authorized,
+// validated buffers. Never invoke this from a packet receive/game thread.
+inline fs::path ExportLinkedDuo(const fs::path& root,const ArchiveReport& a,const ArchiveReport& b,const ArchiveReport& server)
+{
+    if(!LinkedDuo(a,b,server))throw std::runtime_error("capture membership mismatch");
+    return WriteArchive(root,{{{"Client-A/Report.tsv",&a},{"Client-B/Report.tsv",&b},
+                               {"Server/Report.tsv",&server}}},"linked_duo");
 }
 enum class ExportState { Idle, Working, Complete, Failed };
 class ExportJob
@@ -271,7 +471,7 @@ public:
     fs::path Path()
     {std::lock_guard lock(Mutex);return Result;}
     // Called only by the local control thread. Worker owns filesystem work.
-    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0) noexcept
+    bool Start(fs::path root,std::string role,uint64_t exact=0,uint64_t excluded=0,bool includeLocalServer=false) noexcept
     {
         if(GetState()==ExportState::Working)return false;
         try
@@ -279,10 +479,10 @@ public:
             if(Worker.joinable())Worker.join();
             {std::lock_guard lock(Mutex);Result.clear();}
             Status=ExportState::Working;
-            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded]{
+            Worker=std::thread([this,root=std::move(root),role=std::move(role),exact,excluded,includeLocalServer]{
                 try
                 {
-                    auto path=ExportLocalReport(root,role,exact,excluded);
+                    auto path=includeLocalServer&&role=="client"?ExportWithLocalServer(root,exact,excluded):ExportLocalReport(root,role,exact,excluded);
                     {std::lock_guard lock(Mutex);Result=std::move(path);}
                     Status=ExportState::Complete;
                 }

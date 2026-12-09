@@ -433,6 +433,10 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
             RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id());
         else if(action==10&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
             RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id());
+        else if(action==11&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping&&recorder.Id())
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id(),0,true);
+        else if(action==12&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id(),true);
     }
     catch(...){recorder.Record("diagnostic_error","control action failed");}
     PublishDiagnosticsStatus();

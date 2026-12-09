@@ -80,13 +80,53 @@ int main(int argc,char** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     assert(job.GetState()==ExportState::Failed&&job.Path().empty());
     assert(fs::is_regular_file(complete)&&fs::is_regular_file(partial));
+
+    // Independently selected source buffers; use actual identity fields
+    // and overlap, not wall-clock equality or directory ordering.
+    const auto joined=root/"joined";
+    const auto clientA=joined/"client-101"/"Report.tsv";
+    const auto clientB=joined/"client-202"/"Report.tsv";
+    const auto server=joined/"server-303"/"Report.tsv";
+    const std::string joinA="player=10 client_capture=101 server_capture=303 party=8";
+    const std::string joinB="player=20 client_capture=202 server_capture=303 party=8";
+    const auto endRow=[](unsigned seq){return std::to_string(seq)+"\t200\t"+std::to_string(seq+1)+"\tEND\tlost=0;io_error=0\n";};
+    Write(clientA,begin("client",101)+"1\t101\t2\tserver_link\tplayer=10 client_capture=101 server_capture=303\n"
+        "2\t102\t3\tnamed_save_result\ttoken=11 accepted=true files_confirmed=true\n"
+        "3\t103\t4\tuser_problem\tmanual observation\n"+endRow(4));
+    Write(clientB,begin("client",202)+"1\t101\t2\tserver_link\tplayer=20 client_capture=202 server_capture=303\n"
+        "2\t102\t3\tcontainer_native_snapshot\tapplied=false\n"+endRow(3));
+    const auto serverText=begin("server",303)+"1\t101\t2\tparticipant_join\t"+joinA+
+        "\n2\t102\t3\tparticipant_join\t"+joinB+"\n3\t103\t4\tparticipant_left\tplayer=10 client_capture=101\n"+endRow(4);
+    Write(server,serverText);
+    const auto a=LoadLocalReport(joined,"client",101),b=LoadLocalReport(joined,"client",202);
+    const auto s=LoadLocalReport(joined,"server",303);
+    assert(LinkedDuo(a,b,s));
+    assert(!LinkedDuo(a,a,s));
+    const auto local=ExportWithLocalServer(joined,101,0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    const auto all=ExportLinkedDuo(joined,a,b,s);
+    std::cout<<local.string()<<"\n"<<all.string()<<"\n";
+    Write(server,begin("server",303)+"1\t101\t2\tparticipant_join\t"+joinA+
+        "\n2\t102\t3\tparticipant_left\tplayer=10 client_capture=101\n3\t103\t4\tparticipant_join\t"+joinB+"\n"+endRow(4));
+    assert(!LinkedDuo(a,b,LoadLocalReport(joined,"server",303)));
+    Write(server,begin("server",303)+"1\t101\t2\tparticipant_join\t"+joinA+"\n"+endRow(2));
+    assert(!LinkedDuo(a,b,LoadLocalReport(joined,"server",303)));
+    assert(!LinkedServer(b,LoadLocalReport(joined,"server",303)));
+    Write(server,serverText);
+    auto changed=b;changed.Info.Revision="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert(!LinkedDuo(a,changed,s));
+    Write(server,begin("server",303)+"1\t101\t2\tparticipant_join\t"+joinA+"\n");
+    bool refused=false;
+    try{(void)ExportWithLocalServer(joined,101,0);}catch(...){refused=true;}
+    assert(refused);
+    assert(fs::is_regular_file(clientA)&&fs::is_regular_file(clientB));
 }
 ''',encoding="utf-8")
     exe=tmp/"archive"
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
                     "-I",str(root/"common"),str(source),"-lz","-o",str(exe)],check=True)
     outputs=subprocess.check_output([str(exe),temp],text=True).splitlines()
-    assert len(outputs)==3
+    assert len(outputs)==5
     for output,role,capture,complete,lost in zip(outputs,("client","client","server"),(101,202,303),(True,False,False),(0,None,2)):
         path=Path(output)
         assert path.name=="STM-Diagnostics.zip"
@@ -105,5 +145,21 @@ int main(int argc,char** argv)
             assert result["analysis_pending"] and not result["findings"]
             assert result["status"]==("NOT_VERIFIED" if complete else "INCOMPLETE")
             assert str(tmp).encode() not in archive.read("Manifest.json")
+    for output,scope,missing in zip(outputs[3:],("local_client_server","linked_duo"),(["Client-B"],[])):
+        with zipfile.ZipFile(output) as archive:
+            assert archive.testzip() is None
+            manifest=json.loads(archive.read("Manifest.json"))
+            assert manifest["scope"]==scope and manifest["missing_sources"]==missing
+            assert "Client-A/Report.tsv" in archive.namelist() and "Server/Report.tsv" in archive.namelist()
+            assert ("Client-B/Report.tsv" in archive.namelist())==(scope=="linked_duo")
+            result=json.loads(archive.read("Results.json"))
+            summaries=result["native_summaries"]
+            obs=summaries[0]["observations"]
+            assert [(item["code"],item["status"]) for item in obs]==[
+                ("named_save_result","PASS_OBSERVED"),("user_problem","USER_REPORTED_FAIL")]
+            assert obs[0]["seq"]==2 and obs[0]["line"]==4
+            if scope=="linked_duo":
+                assert summaries[1]["observations"][0]["status"]=="FAIL_OBSERVED"
+            assert result["analysis_pending"]
     assert not list((tmp/"Diagnostics"/"Exports").rglob("Report.partial"))
 print("PASS native ZIP CRC, manifest, exact/recovery selection, aborted/lost streams, limits, async export and refusal")
