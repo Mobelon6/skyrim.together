@@ -126,10 +126,10 @@ struct TransportService:Client {
  bool m_connectionRequested{true},m_reloadSent{};
  uint64_t m_reloadToken{},sent{};uint32_t m_localPlayerId{42};
  std::chrono::steady_clock::time_point m_reloadDeadline{};
- int closes{};
+ int closes{};bool closedReplaced{};
  bool AtTitle()const{return m_title;}
  bool HasWorldSession()const{return m_connected||m_connectionRequested;}
- void CloseWorld(bool=false){++closes;socket=false;m_connected=false;m_connectionRequested=false;m_reloadPending=false;m_reloadSent=false;}
+ void CloseWorld(bool replaced=false){++closes;closedReplaced=replaced;socket=false;m_connected=false;m_connectionRequested=false;m_reloadPending=false;m_reloadSent=false;}
  bool Send(const RequestWorldReload& request){assert(m_connected&&AtTitle()&&m_reloadPending);sent=request.Token;return socket;}
  void SuspendForSaveLoad() noexcept;
  void ResetForSaveLoad(bool) noexcept;
@@ -159,7 +159,20 @@ int main(){
  TransportService timeout;timeout.SuspendForSaveLoad();timeout.ResetForSaveLoad(false);
  assert(!timeout.PrepareWorldFrame());
  timeout.m_reloadDeadline=std::chrono::steady_clock::now()-std::chrono::seconds(1);
- assert(!timeout.PrepareWorldFrame()&&timeout.closes==1&&!timeout.m_reloadPending);
+ assert(!timeout.PrepareWorldFrame()&&timeout.closes==1&&!timeout.m_reloadPending&&timeout.closedReplaced);
+ // A valid ack can arrive just as the player crosses another cell.
+ // Do not open the barrier on an unready world or lose the sole ack.
+ TransportService transition;transition.SuspendForSaveLoad();transition.ResetForSaveLoad(false);
+ assert(!transition.PrepareWorldFrame()&&transition.sent==1);
+ ready=false;transition.HandleWorldReload({1});
+ assert(transition.AtTitle()&&transition.socket&&transition.m_reloadPending&&!transition.m_reloadSent&&transition.m_reloadToken==2);
+ assert(!transition.PrepareWorldFrame()&&transition.sent==1&&!transition.closes);
+ transition.HandleWorldReload({1});assert(transition.m_reloadToken==2);
+ ready=true;assert(!transition.PrepareWorldFrame()&&transition.sent==2);
+ transition.HandleWorldReload({1});assert(transition.AtTitle()&&!transition.m_dispatcher.joins);
+ transition.HandleWorldReload({2});assert(!transition.AtTitle()&&transition.m_dispatcher.joins==1&&transition.socket&&!transition.closes);
+ TransportService failedSend;failedSend.SuspendForSaveLoad();failedSend.ResetForSaveLoad(false);failedSend.socket=false;
+ assert(!failedSend.PrepareWorldFrame()&&failedSend.closes==1&&failedSend.closedReplaced);
  TransportService solo;solo.m_connected=false;solo.socket=false;solo.m_connectionRequested=false;
  solo.SuspendForSaveLoad();solo.ResetForSaveLoad(false);
  assert(solo.PrepareWorldFrame()&&!solo.AtTitle()&&!solo.closes&&!solo.sent);
@@ -170,4 +183,4 @@ with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/"test"
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print("PASS authenticated world reload barrier, stale reply, repeated load, title, timeout and solo")
+print("PASS authenticated world reload barrier, stale reply, repeated load, readiness change, failed send, title, timeout and solo")

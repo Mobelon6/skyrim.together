@@ -169,15 +169,13 @@ bool TransportService::PrepareWorldFrame() noexcept
                 if(!m_reloadSent)
                 {
                     Utils::ShowHudMessage("Не удалось восстановить сетевую привязку после загрузки.");
-                    m_reloadPending.store(false,std::memory_order_release);
-                    CloseWorld(false);
+                    CloseWorld(true); // the old native world is no longer safe
                 }
             }
             else if(now>=m_reloadDeadline)
             {
                 Utils::ShowHudMessage("Сервер не подтвердил загрузку мира. Соединение завершено.");
-                m_reloadPending.store(false,std::memory_order_release);
-                CloseWorld(false);
+                CloseWorld(true); // discard old bindings, not new-world actors
             }
             return false;
         }
@@ -468,7 +466,17 @@ void TransportService::HandleNotifySettingsChange(const NotifySettingsChange& ac
 void TransportService::HandleWorldReload(const NotifyWorldReload& message) noexcept
 {
     if(!m_connected||!m_reloadPending.load(std::memory_order_acquire)||!m_reloadSent||
-        !message.Token||message.Token!=m_reloadToken||m_world.IsLoadingSave()||!ReadyToConnect())return;
+        !message.Token||message.Token!=m_reloadToken||m_world.IsLoadingSave())return;
+    if(!ReadyToConnect())
+    {
+        // A cell transition can begin between request and reply. The
+        // server has already consumed this token and will send refreshed
+        // world data immediately after the reply. Keep the barrier closed;
+        // request fresh state when the native world is ready again.
+        if(++m_reloadToken==0)++m_reloadToken;
+        m_reloadSent=false;
+        return;
+    }
     m_reloadSent=false;
     m_reloadPending.store(false,std::memory_order_release);
     m_world.GetRunner().ResumeWorld();
