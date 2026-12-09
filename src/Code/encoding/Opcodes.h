@@ -63,6 +63,7 @@ enum ClientOpcode : unsigned char
     kRequestPairedSave,
     kRequestWorldReload,
     kRequestDiagnosticCapture,
+    kRequestDiagnosticTransfer,
     kClientOpcodeMax
 };
 
@@ -130,5 +131,6 @@ enum ServerOpcode : unsigned char
     kNotifyPairedSave,
     kNotifyWorldReload,
     kNotifyDiagnosticCapture,
+    kNotifyDiagnosticTransfer,
     kServerOpcodeMax
 };

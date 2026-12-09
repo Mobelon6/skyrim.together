@@ -23,6 +23,9 @@
 #include <Messages/NotifyDiagnosticCapture.h>
 #include <DiagnosticSession.h>
 #include <DiagnosticArchive.h>
+#include <DiagnosticTransferIO.h>
+#include <Messages/RequestDiagnosticTransfer.h>
+#include <Messages/NotifyDiagnosticTransfer.h>
 #include <DiagnosticPaths.h>
 #include <Services/ObjectService.h>
 #include <Services/InventoryService.h>
@@ -320,6 +323,11 @@ void GameServer::BindMessageHandlers()
     {
         const auto request=CastUnique<RequestDiagnosticCapture>(std::move(message));
         HandleDiagnosticCapture(*request,connection);
+    };
+    m_messageHandlers[RequestDiagnosticTransfer::Opcode]=[this](UniquePtr<ClientMessage>& message,ConnectionId_t connection)
+    {
+        const auto request=CastUnique<RequestDiagnosticTransfer>(std::move(message));
+        HandleDiagnosticTransfer(*request,connection);
     };
 
     // The existing server admin session is the authority, never the party leader.
@@ -620,6 +628,7 @@ void GameServer::LeaveDiagnosticCapture(ConnectionId_t connection) noexcept
     const auto player=found->second.Player;
     RuntimeDiagnostics::RecordLazy("participant_left",[&]{
         return fmt::format("player={} client_capture={}",player,local);});
+    m_diagnosticCohort.Stop(connection);
     m_diagnosticClients.erase(found);
     if(m_diagnosticClients.empty())RuntimeDiagnostics::Recorder().Stop();
 }
@@ -654,6 +663,9 @@ void GameServer::HandleDiagnosticCapture(const RequestDiagnosticCapture& request
                         return fmt::format("player={} client_capture={} reason=replaced",existing->second.Player,existing->second.Local);});
                 m_diagnosticClients.insert_or_assign(connection,DiagnosticParticipant{request.Local,player->GetId()});
                 reply.Server=recorder.Id();
+                if(m_diagnosticCohort.Server!=reply.Server)EndDiagnosticTransfer(false);
+                m_diagnosticCohort.Join(reply.Server,connection,request.Local,player->GetId(),
+                    player->GetParty().JoinedPartyId.value_or(0));
                 RuntimeDiagnostics::RecordLazy("participant_join",[&]{
                     return fmt::format("player={} client_capture={} server_capture={} party={}",
                         player->GetId(),request.Local,reply.Server,player->GetParty().JoinedPartyId.value_or(0));});
@@ -665,8 +677,142 @@ void GameServer::HandleDiagnosticCapture(const RequestDiagnosticCapture& request
     player->Send(reply);
 }
 
+bool GameServer::DiagnosticPairConnected() const noexcept
+{
+    const auto& cohort=m_diagnosticCohort;
+    if(cohort.Invalid||cohort.Used||cohort.Count!=2||m_pWorld->GetPlayerManager().Count()!=2)return false;
+    for(const auto& member:cohort.Members)
+    {
+        const auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(member.Conn);
+        if(!player||player->GetId()!=member.Player||player->GetParty().JoinedPartyId.value_or(0)!=member.Party)
+            return false;
+    }
+    return true;
+}
+void GameServer::EndDiagnosticTransfer(bool success) noexcept
+{
+    using namespace DiagnosticTransfer;
+    const auto* to=m_diagnosticCohort.Receiver();
+    const auto* from=m_diagnosticCohort.Sender();
+    try
+    {
+        for(const auto& member:m_diagnosticCohort.Members)
+        {
+            if(member.Consent==Action{}||!m_pWorld->GetPlayerManager().GetByConnectionId(member.Conn))continue;
+            NotifyDiagnosticTransfer notice;
+            auto& p=notice.Transfer;
+            p.Op=success?Action::Done:Action::Failed;p.Server=m_diagnosticCohort.Server;
+            p.Local=to?to->Local:0;p.Other=from?from->Local:0;
+            Send(member.Conn,notice);
+        }
+    }catch(...){}
+    if(success||m_diagnosticReady)m_diagnosticCohort.Used=true;
+    m_diagnosticCohort.ClearConsent();
+    m_diagnosticFlow={};m_diagnosticReady=false;
+    m_diagnosticRead.reset();m_diagnosticDeadline={};
+}
+void GameServer::HandleDiagnosticTransfer(const RequestDiagnosticTransfer& request,ConnectionId_t conn)
+{
+    using namespace DiagnosticTransfer;
+    using Clock=std::chrono::steady_clock;
+    const auto& p=request.Transfer;
+    auto& cohort=m_diagnosticCohort;
+    auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(conn);
+    if(!player)return;
+    const auto reject=[&]{
+        NotifyDiagnosticTransfer n;n.Transfer.Op=Action::Failed;
+        n.Transfer.Server=p.Server;n.Transfer.Local=p.Local;
+        Send(conn,n);
+    };
+    try
+    {
+        if(p.Op==Action::Receive||p.Op==Action::Share)
+        {
+            if(!DiagnosticPairConnected()||RuntimeDiagnostics::Recorder().Id()!=cohort.Server||
+               RuntimeDiagnostics::Recorder().Accepting()||!cohort.Authorize(conn,p))
+            {reject();return;}
+            if(m_diagnosticDeadline==Clock::time_point{})m_diagnosticDeadline=Clock::now()+std::chrono::minutes(2);
+            if(cohort.Ready())m_diagnosticDeadline=Clock::now()+std::chrono::seconds(30);
+            return;
+        }
+        const auto* member=cohort.Find(conn);
+        if(!member||member->Consent==Action{}||p.Server!=cohort.Server)return;
+        if(p.Op==Action::Cancel)
+        {
+            if(p.Local==member->Local||cohort.Matches(p))EndDiagnosticTransfer(false);
+            return;
+        }
+        if(!m_diagnosticReady||!DiagnosticPairConnected()||!cohort.Matches(p))return;
+        const auto* to=cohort.Receiver();
+        const auto* from=cohort.Sender();
+        if(p.Op==Action::Done&&conn==to->Conn&&m_diagnosticFlow.Complete)
+        {EndDiagnosticTransfer(true);return;}
+        if(p.Op==Action::Pull&&conn==to->Conn)
+        {
+            if(!m_diagnosticFlow.Pull(p))
+            {EndDiagnosticTransfer(false);return;}
+            m_diagnosticDeadline=Clock::now()+std::chrono::seconds(30);
+            // Receiver paces pulls; one outstanding request bounds the queue.
+            NotifyDiagnosticTransfer notice;notice.Transfer=p;
+            if(p.From==Source::Peer){Send(from->Conn,notice);return;}
+            if(p.From!=Source::Server||!m_diagnosticRead||m_diagnosticRead->State!=1)
+            {EndDiagnosticTransfer(false);return;}
+            const auto& bytes=m_diagnosticRead->Report.Bytes;
+            if(p.Offset>=bytes.size()||bytes.size()>MaxReport){EndDiagnosticTransfer(false);return;}
+            auto& chunk=notice.Transfer;
+            chunk.Op=Action::Chunk;chunk.Total=static_cast<uint32_t>(bytes.size());
+            chunk.Size=std::min(ChunkSize,chunk.Total-chunk.Offset);
+            std::copy_n(reinterpret_cast<const uint8_t*>(bytes.data()+chunk.Offset),chunk.Size,chunk.Data.begin());
+            if(!m_diagnosticFlow.Chunk(chunk)){EndDiagnosticTransfer(false);return;}
+            Send(to->Conn,notice);
+            return;
+        }
+        if(p.Op==Action::Chunk&&conn==from->Conn&&p.From==Source::Peer)
+        {
+            if(!m_diagnosticFlow.Chunk(p)){EndDiagnosticTransfer(false);return;}
+            NotifyDiagnosticTransfer notice;notice.Transfer=p;Send(to->Conn,notice);
+            m_diagnosticDeadline=Clock::now()+std::chrono::seconds(30);
+        }
+    }
+    catch(...){EndDiagnosticTransfer(false);}
+}
+void GameServer::UpdateDiagnosticTransfer() noexcept
+{
+    using namespace DiagnosticTransfer;
+    using Clock=std::chrono::steady_clock;
+    if(m_diagnosticDeadline==Clock::time_point{})return;
+    try
+    {
+        if(!DiagnosticPairConnected()||Clock::now()>=m_diagnosticDeadline||
+           RuntimeDiagnostics::Recorder().Id()!=m_diagnosticCohort.Server)
+        {EndDiagnosticTransfer(false);return;}
+        if(!m_diagnosticCohort.Ready()||m_diagnosticReady)return;
+        const auto state=RuntimeDiagnostics::Recorder().GetState();
+        if(RuntimeDiagnostics::Accepts(state)||state==RuntimeDiagnostics::State::Stopping)return;
+        if(!m_diagnosticRead)
+        {
+            m_diagnosticRead=RuntimeDiagnostics::TransferReadJob::Start(
+                RuntimeDiagnostics::ReportRoot(),"server",m_diagnosticCohort.Server);
+            return;
+        }
+        if(m_diagnosticRead->State==0)return;
+        if(m_diagnosticRead->State!=1){EndDiagnosticTransfer(false);return;}
+        // The worker has read the exact last closed capture. The receiving
+        // worker independently validates source revision and full membership
+        // before writing a ZIP; no world state or raw logs are read.
+        const auto* to=m_diagnosticCohort.Receiver();
+        const auto* from=m_diagnosticCohort.Sender();
+        NotifyDiagnosticTransfer notice;auto& p=notice.Transfer;
+        p.Op=Action::Ready;p.Server=m_diagnosticCohort.Server;p.Local=to->Local;p.Other=from->Local;
+        m_diagnosticReady=true;
+        m_diagnosticDeadline=Clock::now()+std::chrono::seconds(30);
+        Send(to->Conn,notice);Send(from->Conn,notice);
+    }catch(...){EndDiagnosticTransfer(false);}
+}
+
 void GameServer::OnUpdate()
 {
+    UpdateDiagnosticTransfer();
     try
     {
         // A server-side capture was explicitly started by a participant.
@@ -712,6 +858,8 @@ void GameServer::OnUpdate()
             Send(connection,unavailable);
         }
         m_diagnosticClients.clear();
+        m_diagnosticCohort.Invalid=true;
+        EndDiagnosticTransfer(false);
     }
     const auto cNow = std::chrono::high_resolution_clock::now();
     const auto cDelta = cNow - m_lastFrameTime;
@@ -752,6 +900,8 @@ void GameServer::OnConnection(const ConnectionId_t aHandle)
 void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnectReason aReason)
 {
     LeaveDiagnosticCapture(aConnectionId);
+    m_diagnosticCohort.Disconnect(aConnectionId);
+    if(m_diagnosticCohort.Invalid)EndDiagnosticTransfer(false);
     m_adminSessions.erase(aConnectionId);
 
     auto* pPlayer = m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId);
@@ -804,6 +954,10 @@ void GameServer::ReleasePlayerActors(Player& player)
 
 void GameServer::ResetPlayerWorld(Player& player,uint64_t token)
 {
+    // A native ESS reload retains the authenticated membership. Cancel an
+    // export in progress, not the capture used to diagnose that reload.
+    if(m_diagnosticDeadline!=std::chrono::steady_clock::time_point{})
+        EndDiagnosticTransfer(false);
     // Do not run PlayerLeaveEvent or authentication again: membership, admin
     // rights, player ID, mod mapping and the peer's game stay intact.
     m_pWorld->ctx().at<TradeService>().ResetPlayerWorld(player.GetId());

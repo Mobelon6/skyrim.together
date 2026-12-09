@@ -32,7 +32,7 @@ export class SkyrimtogetherMock extends EventEmitter implements SkyrimTogether {
 
   diagnosticsAction(_action: number, _note: string): void {
     // Browser preview cannot create real native reports.
-    this.emit('diagnosticsStatus', 0, 'Диагностика доступна только в игре.', '', '', 0, '', false);
+    this.emit('diagnosticsStatus', 0, 'Диагностика доступна только в игре.', '', '', 0, '', false, 0, '');
   }
 
   connect(host: string, port: number, password: string): void {

@@ -65,6 +65,7 @@
 #include <Messages/RequestPairedSave.h>
 #include <Messages/RequestWorldReload.h>
 #include <Messages/RequestDiagnosticCapture.h>
+#include <Messages/RequestDiagnosticTransfer.h>
 
 using TiltedPhoques::UniquePtr;
 
@@ -79,7 +80,7 @@ struct ClientMessageFactory
             PartyChangeLeaderRequest, PartyKickRequest, RequestActorValueChanges, RequestActorMaxValueChanges, EnterExteriorCellRequest, RequestHealthChangeBroadcast, ActivateRequest, LockChangeRequest, AssignObjectsRequest, RequestDeathStateChange, ShiftGridCellRequest,
             RequestOwnershipTransfer, RequestOwnershipClaim, RequestObjectInventoryChanges, SpellCastRequest, ProjectileLaunchRequest, InterruptCastRequest, AddTargetRequest, ScriptAnimationRequest, DrawWeaponRequest, MountRequest, NewPackageRequest, RequestRespawn, SyncExperienceRequest,
             RequestEquipmentChanges, SendChatMessageRequest, TeleportCommandRequest, PlayerRespawnRequest, DialogueRequest, SubtitleRequest, PlayerDialogueRequest, PlayerLevelRequest, TeleportRequest, RequestPlayerHealthUpdate, RequestWeatherChange, RequestCurrentWeather, RequestSetWaypoint,
-            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestFollowerState, RequestTrade, PartyTravelRequest, RequestRestTime, RequestGameplaySetting, RequestPairedSave, RequestWorldReload, RequestDiagnosticCapture>;
+            RequestRemoveWaypoint, RemoveSpellRequest, SetTimeCommandRequest, RequestActionEvents, RequestFollowerState, RequestTrade, PartyTravelRequest, RequestRestTime, RequestGameplaySetting, RequestPairedSave, RequestWorldReload, RequestDiagnosticCapture, RequestDiagnosticTransfer>;
 
         return s_visitor(std::forward<T>(func));
     }

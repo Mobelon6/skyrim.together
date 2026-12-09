@@ -26,6 +26,8 @@
 #include <Messages/RequestTrade.h>
 #include <Messages/RequestDiagnosticCapture.h>
 #include <Messages/NotifyDiagnosticCapture.h>
+#include <Messages/RequestDiagnosticTransfer.h>
+#include <Messages/NotifyDiagnosticTransfer.h>
 #include "../common/RescuePotionPolicy.h"
 #include <Messages/NotifyTrade.h>
 #include <Messages/NotifyInventorySnapshot.h>
@@ -2677,4 +2679,73 @@ TEST_CASE("STM diagnostic correlation packets carry only explicit numeric captur
     Buffer b2(4096);Buffer::Writer w2(&b2);reply.SerializeRaw(w2);
     Buffer::Reader r2(&b2);received.DeserializeRaw(r2);
     REQUIRE(received.Local==reply.Local);REQUIRE(received.Server==reply.Server);REQUIRE(received.Player==reply.Player);
+}
+
+
+TEST_CASE("STM diagnostic transfer packets carry bounded chunks", "[encoding.stm]")
+{
+    using namespace DiagnosticTransfer;
+    RequestDiagnosticTransfer request{},received{};
+    auto& p=request.Transfer;
+    p.Op=Action::Chunk;p.From=Source::Peer;p.Server=111;p.Local=222;p.Other=333;
+    p.Offset=ChunkSize;p.Total=ChunkSize+3;p.Size=3;
+    p.Data[0]=0;p.Data[1]=0xFF;p.Data[2]=0x41;
+    Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
+    Buffer::Reader reader(&b);received.DeserializeRaw(reader);
+    const auto& q=received.Transfer;
+    REQUIRE(q.ValidChunk());REQUIRE(q.Server==111);REQUIRE(q.Local==222);REQUIRE(q.Other==333);
+    REQUIRE(q.Offset==ChunkSize);REQUIRE(q.Total==ChunkSize+3);REQUIRE(q.Size==3);
+    REQUIRE(q.Data[0]==0);REQUIRE(q.Data[1]==0xFF);REQUIRE(q.Data[2]==0x41);
+    NotifyDiagnosticTransfer notice{},reply{};notice.Transfer=p;
+    Buffer b2(4096);Buffer::Writer w2(&b2);notice.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);reply.DeserializeRaw(r2);
+    REQUIRE(reply.Transfer.ValidChunk());REQUIRE(reply.Transfer.Data[1]==0xFF);
+    // Truncated bytes must not be interpreted as a complete chunk.
+    Buffer shortBuffer(b.GetData(),w.Size()-1);
+    Buffer::Reader truncated(&shortBuffer);RequestDiagnosticTransfer malformed;
+    malformed.DeserializeRaw(truncated);REQUIRE_FALSE(malformed.Transfer.ValidChunk());
+    p.Total=MaxReport+1;
+    Buffer b3(4096);Buffer::Writer w3(&b3);request.SerializeRaw(w3);
+    Buffer::Reader r3(&b3);received.DeserializeRaw(r3);
+    REQUIRE_FALSE(received.Transfer.ValidChunk());
+}
+
+TEST_CASE("STM diagnostic transfer requires complementary explicit consent", "[encoding.stm]")
+{
+    using namespace DiagnosticTransfer;
+    Cohort<uint64_t> c;
+    c.Join(77,1,100,10,9);c.Join(77,2,200,20,9);
+    Packet a;a.Op=Action::Receive;a.Server=77;a.Local=100;a.Peer=20;
+    Packet b;b.Op=Action::Share;b.Server=77;b.Local=200;b.Peer=10;
+    REQUIRE_FALSE(c.Authorize(1,a));c.Stop(1);c.Stop(2);
+    REQUIRE_FALSE(c.Authorize(3,a));
+    auto wrong=a;wrong.Peer=21;REQUIRE_FALSE(c.Authorize(1,wrong));
+    wrong=a;wrong.Local=200;REQUIRE_FALSE(c.Authorize(1,wrong));
+    REQUIRE(c.Authorize(1,a));REQUIRE_FALSE(c.Ready());
+    wrong=b;wrong.Op=Action::Receive;REQUIRE_FALSE(c.Authorize(2,wrong));
+    REQUIRE(c.Authorize(2,b));REQUIRE(c.Ready());
+    REQUIRE(c.Receiver()->Conn==1);REQUIRE(c.Sender()->Conn==2);
+    Packet p;p.Server=77;p.Local=100;p.Other=200;REQUIRE(c.Matches(p));
+    p.Other=201;REQUIRE_FALSE(c.Matches(p));
+    c.Disconnect(2);REQUIRE_FALSE(c.Ready());
+    c.Reset(78);c.Join(78,1,100,10,9);c.Join(78,1,100,10,9);REQUIRE(c.Invalid);
+    c.Reset(79);c.Join(79,1,100,10,9);c.Stop(1);c.Join(79,2,200,20,9);REQUIRE(c.Invalid);
+}
+
+TEST_CASE("STM diagnostic transfer flow has one pending ordered block", "[encoding.stm]")
+{
+    using namespace DiagnosticTransfer;
+    Flow f;
+    Packet pull;pull.Op=Action::Pull;pull.From=Source::Peer;
+    Packet chunk;chunk.Op=Action::Chunk;chunk.From=Source::Peer;
+    chunk.Total=ChunkSize+1;chunk.Size=ChunkSize;
+    REQUIRE_FALSE(f.Chunk(chunk));REQUIRE(f.Pull(pull));REQUIRE_FALSE(f.Pull(pull));
+    auto wrong=chunk;wrong.Offset=1;REQUIRE_FALSE(f.Chunk(wrong));
+    REQUIRE(f.Chunk(chunk));REQUIRE_FALSE(f.Chunk(chunk));
+    REQUIRE_FALSE(f.Pull(pull));pull.Offset=ChunkSize;REQUIRE(f.Pull(pull));
+    chunk.Offset=ChunkSize;chunk.Size=1;wrong=chunk;wrong.Total=ChunkSize+2;wrong.Size=2;
+    REQUIRE_FALSE(f.Chunk(wrong));REQUIRE(f.Chunk(chunk));REQUIRE(f.Current==Source::Server);
+    pull.From=Source::Server;pull.Offset=0;REQUIRE(f.Pull(pull));
+    chunk.From=Source::Server;chunk.Offset=0;chunk.Total=1;chunk.Size=1;
+    REQUIRE(f.Chunk(chunk));REQUIRE(f.Complete);REQUIRE_FALSE(f.Pull(pull));
 }

@@ -202,6 +202,20 @@
         <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(11)">ZIP текущей записи с локальным сервером</button>
         <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(12)">ZIP предыдущей записи с локальным сервером</button>
         <p>Добавляйте серверный отчёт только если вы вправе им поделиться. Нужен завершённый серверный capture именно этой записи (обе стороны закончили диагностику). Если он недоступен, создайте обычный локальный ZIP.</p>
+        <h3>Общий ZIP для двух ПК</h3>
+        <p>Оба игрока должны завершить запись одного сеанса, оставаться подключёнными в той же группе и выбрать разные кнопки ниже: получатель и отправитель. Согласие относится к текущему отчёту, включая заметки и список модов; сервер передаст также свою запись. Данные не отправляются за пределы этого игрового сервера. Для предыдущих, несвязанных или оборванных сеансов используйте локальные архивы.</p>
+        <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || (diag.shareState >= 1 && diag.shareState <= 5)" (click)="diagnosticsAction(13)">Получить общий ZIP от напарника</button>
+        <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || (diag.shareState >= 1 && diag.shareState <= 5)" (click)="diagnosticsAction(14)">Разрешить передачу текущего отчёта напарнику</button>
+        @if (diag.shareState >= 1 && diag.shareState <= 4) {
+          <button data-style-ornament="simple" (click)="diagnosticsAction(15)">Отменить передачу</button>
+        }
+        @if (diag.shareState === 1) { <p>Чтение завершённого отчёта.</p> }
+        @if (diag.shareState === 2) { <p>Ожидание согласия напарника (до двух минут).</p> }
+        @if (diag.shareState === 3) { <p>Передача отчёта; игра остаётся доступной.</p> }
+        @if (diag.shareState === 4) { <p>Получение записей напарника и сервера.</p> }
+        @if (diag.shareState === 5) { <p>Проверка состава и создание общего ZIP.</p> }
+        @if (diag.shareState === 6) { <p>Общий ZIP создан у получателя. {{ diag.sharePath }}</p> }
+        @if (diag.shareState === 7) { <p>Объединение не завершено: нет согласованного сеанса, напарника, серверной записи либо произошёл обрыв. Исходные данные сохранены; можно создать локальный ZIP.</p> }
         <p>После вылета загрузите игру, откройте эти настройки и выберите предыдущую запись до начала новой диагностики. Неполные данные сохраняются.</p>
         @if (diag.exportState === 1) { <p>Создаётся локальный архив.</p> }
         @if (diag.exportState === 2) { <p>ZIP создан: <span style="overflow-wrap:anywhere">{{ diag.exportPath }}</span></p> }

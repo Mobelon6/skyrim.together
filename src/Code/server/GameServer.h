@@ -4,7 +4,11 @@
 #include <Messages/Message.h>
 #include <World.h>
 #include <map>
+#include <DiagnosticTransfer.h>
+#include <memory>
 struct RequestDiagnosticCapture;
+struct RequestDiagnosticTransfer;
+namespace RuntimeDiagnostics {struct TransferReadJob;}
 
 using TiltedPhoques::ConnectionId_t;
 using TiltedPhoques::Server;
@@ -113,6 +117,15 @@ private:
     void LeaveDiagnosticCapture(ConnectionId_t) noexcept;
     struct DiagnosticParticipant {uint64_t Local{};uint32_t Player{};};
     std::map<ConnectionId_t,DiagnosticParticipant> m_diagnosticClients;
+    DiagnosticTransfer::Cohort<ConnectionId_t> m_diagnosticCohort;
+    DiagnosticTransfer::Flow m_diagnosticFlow;
+    std::shared_ptr<RuntimeDiagnostics::TransferReadJob> m_diagnosticRead;
+    std::chrono::steady_clock::time_point m_diagnosticDeadline{};
+    bool m_diagnosticReady{};
+    void HandleDiagnosticTransfer(const RequestDiagnosticTransfer&,ConnectionId_t);
+    void UpdateDiagnosticTransfer() noexcept;
+    void EndDiagnosticTransfer(bool success) noexcept;
+    bool DiagnosticPairConnected() const noexcept;
     String SanitizeUsername(const String& acUsername) const noexcept;
 
 private:

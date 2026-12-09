@@ -3,6 +3,8 @@
 #include <Services/OverlayService.h>
 #include <DiagnosticSession.h>
 #include <DiagnosticArchive.h>
+#include <Services/DiagnosticShareClient.h>
+#include <Messages/NotifyDiagnosticTransfer.h>
 #include <DiagnosticPaths.h>
 #include <Games/TES.h>
 #include <VersionDb.h>
@@ -147,6 +149,7 @@ OverlayService::OverlayService(World& aWorld, TransportService& transport, entt:
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::OnUpdate>(this);
     m_diagnosticConnection=aDispatcher.sink<NotifyDiagnosticCapture>().connect<&OverlayService::OnDiagnosticCapture>(this);
+    m_diagnosticTransferConnection=aDispatcher.sink<NotifyDiagnosticTransfer>().connect<&OverlayService::OnDiagnosticTransfer>(this);
     m_boardConnection=aDispatcher.sink<ActivateEvent>().connect<&OverlayService::OnBoardCarriage>(this);
     m_noticeConnection=aDispatcher.sink<NotifyPartyTravel>().connect<&OverlayService::OnTravelNotice>(this);
     EventDispatcherManager::Get()->fastTravelEndEvent.RegisterSink(this);
@@ -362,6 +365,8 @@ void OverlayService::JoinDiagnosticCapture(uint32_t player) noexcept
     auto& recorder=RuntimeDiagnostics::Recorder();
     if(!m_transport.IsOnline())return;
     if(!recorder.Accepting()){LeaveDiagnosticCapture();return;}
+    // An acknowledged capture survives the reliable same-session F9 barrier.
+    if(m_diagnosticRequest==recorder.Id()&&m_diagnosticServer)return;
     RequestDiagnosticCapture request{};
     request.Local=recorder.Id();request.Enabled=true;
     const bool sent=m_transport.Send(request);
@@ -391,6 +396,10 @@ void OverlayService::OnDiagnosticCapture(const NotifyDiagnosticCapture& reply) n
         return fmt::format("player={} client_capture={} server_capture={}",reply.Player,reply.Local,reply.Server);});
     PublishDiagnosticsStatus();
 }
+void OverlayService::OnDiagnosticTransfer(const NotifyDiagnosticTransfer& msg) noexcept
+{
+    DiagnosticShareClient::OnMessage(m_world,msg);
+}
 void OverlayService::DiagnosticsAction(int action,const std::string& note) noexcept
 {
     auto& recorder=RuntimeDiagnostics::Recorder();
@@ -398,6 +407,7 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
     {
         if(action==1&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
         {
+            DiagnosticShareClient::Cancel(m_world);
             LeaveDiagnosticCapture();
             const auto id=recorder.Start(RuntimeDiagnostics::ReportRoot(),"client",BUILD_COMMIT,
                 TiltedPhoques::GetPath()/"BUILD-REVISION.txt");
@@ -437,6 +447,9 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
             RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id(),0,true);
         else if(action==12&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
             RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id(),true);
+        else if(action==13)DiagnosticShareClient::Start(m_world,true);
+        else if(action==14)DiagnosticShareClient::Start(m_world,false);
+        else if(action==15)DiagnosticShareClient::Cancel(m_world);
     }
     catch(...){recorder.Record("diagnostic_error","control action failed");}
     PublishDiagnosticsStatus();
@@ -477,14 +490,20 @@ void OverlayService::PublishDiagnosticsStatus() noexcept
         args->SetInt(4,m_diagnosticExportState);
         args->SetString(5,std::string(exported.begin(),exported.end()));
         args->SetBool(6,recorder.Id()!=0);
+        m_diagnosticShareState=static_cast<int>(DiagnosticShareClient::GetState());
+        args->SetInt(7,m_diagnosticShareState);
+        const auto shared=DiagnosticShareClient::Path().u8string();
+        args->SetString(8,std::string(shared.begin(),shared.end()));
         m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
     }catch(...){}
 }
 void OverlayService::UpdateDiagnostics() noexcept
 {
+    DiagnosticShareClient::Update(m_world);
     const auto state=RuntimeDiagnostics::Recorder().GetState();
     if(static_cast<int>(state)==m_diagnosticState&&
-        static_cast<int>(RuntimeDiagnostics::LocalExporter().GetState())==m_diagnosticExportState)return;
+        static_cast<int>(RuntimeDiagnostics::LocalExporter().GetState())==m_diagnosticExportState&&
+        static_cast<int>(DiagnosticShareClient::GetState())==m_diagnosticShareState)return;
     if(!RuntimeDiagnostics::Accepts(state))LeaveDiagnosticCapture();
     PublishDiagnosticsStatus();
 }
@@ -514,6 +533,7 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent& event) noexcept
 {
+    DiagnosticShareClient::Cancel(m_world);
     RuntimeDiagnostics::RecordLazy("disconnected",[&]{return fmt::format("keep_session={} world_replaced={}",event.KeepSession,event.WorldReplaced);});
     if(!event.KeepSession){m_diagnosticRequest=m_diagnosticServer=0;if(RuntimeDiagnostics::Recorder().Accepting())PublishDiagnosticsStatus();}
     ClearCarriage();

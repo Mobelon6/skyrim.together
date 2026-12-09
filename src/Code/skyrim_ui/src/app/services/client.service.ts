@@ -104,7 +104,7 @@ export class ClientService implements OnDestroy {
   /** Used for when a party leader changed. */
   public partyLeaderChange = new Subject<number>();
 
-  public readonly diagnosticsStatus = new BehaviorSubject({state: 0, message: 'Диагностика выключена.', path: '', scenario: '', exportState: 0, exportPath: '', hasCapture: false});
+  public readonly diagnosticsStatus = new BehaviorSubject({state: 0, message: 'Диагностика выключена.', path: '', scenario: '', exportState: 0, exportPath: '', hasCapture: false, shareState: 0, sharePath: ''});
   public localPlayerId = undefined;
 
   private _host: string;
@@ -129,7 +129,7 @@ export class ClientService implements OnDestroy {
     skyrimtogether.on('offerCarriage',(rider,trip,name,marker)=>this.zone.run(()=>this.carriageOffer.next({rider,trip,name,marker:!!marker})));
     skyrimtogether.on('hideCarriage',()=>this.zone.run(()=>this.carriageOffer.next(null)));
     skyrimtogether.on('rewardOffer',(token,item,self,peer,ownId,peerId)=>this.zone.run(()=>this.rewardOffer.next(token?{token,item,self,peer,ownId,peerId}:null)));
-    skyrimtogether.on('diagnosticsStatus', (state, message, path, scenario, exportState, exportPath, hasCapture) => this.zone.run(() => this.diagnosticsStatus.next({state, message, path, scenario: scenario || '', exportState: exportState || 0, exportPath: exportPath || '', hasCapture: !!hasCapture})));
+    skyrimtogether.on('diagnosticsStatus', (state, message, path, scenario, exportState, exportPath, hasCapture, shareState, sharePath) => this.zone.run(() => this.diagnosticsStatus.next({state, message, path, scenario: scenario || '', exportState: exportState || 0, exportPath: exportPath || '', hasCapture: !!hasCapture, shareState: shareState || 0, sharePath: sharePath || ''})));
     skyrimtogether.on('init', this.onInit.bind(this));
     skyrimtogether.on('activate', this.onActivate.bind(this));
     skyrimtogether.on('deactivate', this.onDeactivate.bind(this));
