@@ -1397,8 +1397,9 @@ void ReportPersonalHud(TESObjectREFR* point,const char* reason) noexcept
     const auto form=point?point->formID:0;
     if(lastForm==form&&lastReason&&std::strcmp(lastReason,reason)==0)return;
     lastForm=form;lastReason=reason;
+    auto* cell=point?point->GetParentCellEx():nullptr;
     RuntimeDiagnostics::RecordLazy("personal_hud_state",[&]{return fmt::format(
-        "form={} reason={}",form,reason);});
+        "form={} cell={} reason={}",form,cell?cell->formID:0,reason);});
 }
 }
 

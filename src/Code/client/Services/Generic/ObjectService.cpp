@@ -3,7 +3,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <Services/NativeTrade.h>
 #include <Services/NativePersonalStorage.h>
-#include <Services/PapyrusService.h>
+#include <Misc/GameVM.h>
 #include <Services/NativeHomePurchase.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <Services/PendingInventorySave.h>
@@ -121,6 +121,62 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     }
 }
 
+namespace
+{
+// AE 1.6.1170: ExtraOwnership (0x21) holds the explicit TESForm*
+// at +0x10; Cell may inherit ownership from its encounter zone.
+// See CommonLibSSE-NG ExtraOwnership, ExtraEncounterZone, TESObjectCELL
+// and TESObjectREFR ownership accessors. Use STR's existing extra list
+// reader; no Papyrus callback registration or guessed owner default.
+static_assert(sizeof(BSExtraData)==0x10);
+static_assert(sizeof(TESForm)==0x20);
+static_assert(offsetof(TESObjectCELL,extraData)==0x48);
+template<class T>
+T* ResidenceExtraPointer(const ExtraDataList& list,uint32_t type) noexcept
+{
+    const auto* extra=list.GetByType(static_cast<ExtraDataType>(type));
+    T* value=nullptr;
+    if(extra)std::memcpy(&value,reinterpret_cast<const char*>(extra)+sizeof(BSExtraData),sizeof(value));
+    return value;
+}
+TESForm* ExplicitResidenceOwner(TESObjectREFR* ref) noexcept
+{
+    auto* list=ref?ref->GetExtraDataList():nullptr;
+    return list?ResidenceExtraPointer<TESForm>(*list,0x21):nullptr;
+}
+TESForm* InteriorResidenceOwner(TESObjectCELL* cell) noexcept
+{
+    if(!cell)return nullptr;
+    if(auto* owner=ResidenceExtraPointer<TESForm>(cell->extraData,0x21))return owner;
+    auto* zone=cell->loadedCellData?cell->loadedCellData->encounterZone:
+        ResidenceExtraPointer<BGSEncounterZone>(cell->extraData,0x70);
+    // BGSEncounterZone::data.zoneOwner follows TESForm (offset 0x20).
+    TESForm* owner=nullptr;
+    if(zone)std::memcpy(&owner,reinterpret_cast<const char*>(zone)+sizeof(TESForm),sizeof(owner));
+    return owner;
+}
+bool ResidenceFaction(const TESForm* owner) noexcept
+{return owner&&static_cast<uint32_t>(owner->formType)==0x0B;}
+bool ResidencePlayer(const TESForm* owner,const PlayerCharacter* player) noexcept
+{return owner&&player&&owner->formType==FormType::Npc&&(owner->formID==7||owner==player->baseForm);}
+struct ResidenceNativeAccess
+{
+    using CrimeFn=bool(__fastcall*)(TESObjectREFR*);
+    using RankFn=int32_t(__fastcall*)(Actor*,TESFaction*,bool);
+    CrimeFn Crime{};
+    RankFn Rank{};
+};
+ResidenceNativeAccess ResidenceAccess() noexcept
+{
+    // CommonLibSSE-NG AE relocation IDs for IsCrimeToActivate and
+    // Actor::GetFactionRank(faction, isPlayer). The former is IsOffLimits.
+    auto& db=VersionDb::Get();
+    if(db.GetLoadedVersionString()!="1.6.1170.0")return {};
+    return {reinterpret_cast<ResidenceNativeAccess::CrimeFn>(db.FindAddressById(19827)),
+            reinterpret_cast<ResidenceNativeAccess::RankFn>(db.FindAddressById(37676))};
+}
+}
+
 // Residence is granted by native ownership and access, not by a list
 // of houses. For a faction-owned interior require an actual permitted
 // sleeping place as well as native membership. Inn rentals have separate
@@ -147,31 +203,23 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref,const char** rea
         if (faction&&faction->merchantContainer==ref) return refuse("merchant_container");
     auto* vm=GameVM::Get();
     if (!vm||vm->inactive||!vm->virtualMachine) return refuse("vm_not_ready");
-    auto& papyrus=m_world.ctx().at<PapyrusService>();
-    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
-    const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
-    const auto* cellActorOwner=papyrus.Get("Cell","GetActorOwner");
-    const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
-    if (!actorOwner||!factionOwner||!cellActorOwner||!cellFactionOwner) return refuse("ownership_bindings_missing");
-    const auto* rank=papyrus.Get("Actor","GetFactionRank");
-    const auto* offLimits=papyrus.Get("ObjectReference","IsOffLimits");
-    if (!rank||!offLimits) return refuse("access_bindings_missing");
-    if (PapyrusFunction<bool,TESObjectREFR>(offLimits)(ref)) return refuse("off_limits");
-    const auto owns=[&](const TESForm* owner)
-    {return owner&&(owner->formID==7||owner==player->baseForm);};
+    const auto access=ResidenceAccess();
+    if(!access.Crime)return refuse("native_access_unavailable");
+    if(access.Crime(ref))return refuse("off_limits");
+    const auto owns=[&](const TESForm* owner){return ResidencePlayer(owner,player);};
     const auto member=[&](TESForm* faction)
     {
-        return faction&&static_cast<uint32_t>(faction->formType)==0x0B&&
-            PapyrusFunction<int32_t,Actor,TESFaction*>(rank)(player,static_cast<TESFaction*>(faction))>=0;
+        return access.Rank&&ResidenceFaction(faction)&&
+            access.Rank(player,static_cast<TESFaction*>(faction),true)>=0;
     };
-    auto* residenceActor=PapyrusFunction<TESForm*,TESObjectCELL>(cellActorOwner)(cell);
-    auto* residenceFaction=PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell);
-    auto* chestActor=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(ref);
-    auto* chestFaction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(ref);
-    if ((chestActor&&!owns(chestActor))||
-        (chestFaction&&(chestFaction!=residenceFaction||!member(chestFaction)))) return refuse("foreign_chest_owner");
-    if (owns(residenceActor)&&!residenceFaction) return true;
-    if (residenceActor||!member(residenceFaction)) return refuse("residence_not_confirmed");
+    auto* residence=InteriorResidenceOwner(cell);
+    auto* chest=ExplicitResidenceOwner(ref);
+    if(chest&&!owns(chest)&&
+        (!ResidenceFaction(chest)||chest!=residence||!member(chest)))
+        return refuse("foreign_chest_owner");
+    if(owns(residence))return true;
+    if(ResidenceFaction(residence)&&!access.Rank)return refuse("native_rank_unavailable");
+    if(!member(residence))return refuse("residence_not_confirmed");
     // Membership alone is not a residence grant. Look for an actual
     // native sleep furniture in the cell with the same faction or player
     // owner, and respect the engine's full ownership check.
@@ -182,13 +230,9 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref,const char** rea
         uint32_t flags{};
         // AE TESFurniture::furnFlags, same inspected donor ABI.
         std::memcpy(&flags,reinterpret_cast<const char*>(bed->baseForm)+0xE4,sizeof(flags));
-        if (!(flags&0x80000000u)||PapyrusFunction<bool,TESObjectREFR>(offLimits)(bed)) continue;
-        auto* bedActor=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed);
-        auto* bedFaction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(bed);
-        if (bedActor&&!owns(bedActor)) continue;
-        if (bedFaction&&bedFaction!=residenceFaction) continue;
-        if (owns(bedActor)||bedFaction==residenceFaction||(!bedActor&&!bedFaction))
-            return true;
+        if(!(flags&0x80000000u)||access.Crime(bed))continue;
+        auto* owner=ExplicitResidenceOwner(bed);
+        if(!owner||owns(owner)||owner==residence)return true;
     }
     return refuse("residence_bed_not_confirmed");
 }
@@ -208,17 +252,12 @@ TESObjectREFR* ObjectService::FindRentalBed(TESObjectREFR* ref) noexcept
     auto* manager=ModManager::Get();
     auto* game=GameVM::Get();
     if (!manager||!game||game->inactive||!game->virtualMachine) return nullptr;
-    auto& papyrus=m_world.ctx().at<PapyrusService>();
-    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
-    const auto* factionOwner=papyrus.Get("ObjectReference","GetFactionOwner");
-    const auto* cellFactionOwner=papyrus.Get("Cell","GetFactionOwner");
-    const auto* link=papyrus.Get("ObjectReference","GetLinkedRef");
-    const auto* allowed=papyrus.Get("ObjectReference","IsOffLimits");
-    if (!actorOwner||!factionOwner||!cellFactionOwner||!allowed) return nullptr;
+    const auto access=ResidenceAccess();
+    if(!access.Crime)return nullptr;
     const auto stashes=GetPlayerStashContainers();
-    const auto* cellFaction=PapyrusFunction<TESForm*,TESObjectCELL>(cellFactionOwner)(cell);
-    const auto owns=[&](const TESForm* owner)
-    {return owner&&(owner->formID==7||owner==player->baseForm);};
+    const auto* cellOwner=InteriorResidenceOwner(cell);
+    const auto* cellFaction=ResidenceFaction(cellOwner)?cellOwner:nullptr;
+    const auto owns=[&](const TESForm* owner){return ResidencePlayer(owner,player);};
     const auto sleep=[](const TESObjectREFR* bed)
     {
         if (!bed||!bed->baseForm||static_cast<uint32_t>(bed->baseForm->formType)!=40||
@@ -243,11 +282,11 @@ TESObjectREFR* ObjectService::FindRentalBed(TESObjectREFR* ref) noexcept
         if (auto* lock=chest->GetLock();lock&&lock->IsLocked()) return false;
         for (const auto* faction:manager->factions)
             if (faction&&faction->merchantContainer==chest) return false;
-        const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(chest);
-        const auto* faction=PapyrusFunction<TESForm*,TESObjectREFR>(factionOwner)(chest);
+        const auto* owner=ExplicitResidenceOwner(chest);
         // No change to ownership or original inventory: the rented point
         // only opens the local personal stock. Reject third-party owners.
-        return (!owner||owns(owner)||owner==keeper->baseForm)&&(!faction||faction==cellFaction);
+        return !owner||owns(owner)||owner==keeper->baseForm||
+            (ResidenceFaction(owner)&&owner==cellFaction);
     };
     TESObjectREFR* selected=nullptr;
     TESObjectREFR* selectedBed=nullptr;
@@ -257,10 +296,10 @@ TESObjectREFR* ObjectService::FindRentalBed(TESObjectREFR* ref) noexcept
         if (!keeper||keeper==player||keeper->GetParentCellEx()!=cell) continue;
         auto* bed=NativeHomePurchase::RentalBed(keeper);
         if (!sleep(bed)||bed->GetParentCellEx()!=cell||
-            !owns(PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed))||
-            PapyrusFunction<bool,TESObjectREFR>(allowed)(bed)) continue;
-        // Prefer an actual authored default link, when one exists.
-        TESObjectREFR* candidate=link?PapyrusFunction<TESObjectREFR*,TESObjectREFR,TESForm*>(link)(bed,nullptr):nullptr;
+            !owns(ExplicitResidenceOwner(bed))||access.Crime(bed)) continue;
+        // Prefer an actual authored default link, using the existing
+        // signature-aware callback; if absent keep the native proximity path.
+        TESObjectREFR* candidate=NativeHomePurchase::RentalLinkedStorage(bed);
         if (!eligible(candidate,keeper))
         {
             candidate=nullptr;
@@ -308,13 +347,8 @@ bool ObjectService::HasRentalBedAccess(TESObjectREFR* bed) noexcept
     if(m_world.IsLoadingSave()||!player||!cell||!cell->IsAttached()||
         cell!=player->GetParentCellEx()||bed->IsDeleted()||bed->IsDisabled()||
         !game||game->inactive||!game->virtualMachine)return false;
-    auto& papyrus=m_world.ctx().at<PapyrusService>();
-    const auto* actorOwner=papyrus.Get("ObjectReference","GetActorOwner");
-    const auto* allowed=papyrus.Get("ObjectReference","IsOffLimits");
-    if(!actorOwner||!allowed)return false;
-    const auto* owner=PapyrusFunction<TESForm*,TESObjectREFR>(actorOwner)(bed);
-    return owner&&(owner->formID==7||owner==player->baseForm)&&
-        !PapyrusFunction<bool,TESObjectREFR>(allowed)(bed);
+    const auto access=ResidenceAccess();
+    return access.Crime&&ResidencePlayer(ExplicitResidenceOwner(bed),player)&&!access.Crime(bed);
 #else
     return false;
 #endif

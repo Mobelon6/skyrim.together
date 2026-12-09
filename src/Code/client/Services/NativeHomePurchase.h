@@ -12,6 +12,7 @@ namespace NativeHomePurchase
 bool IsConstructionStation(const TESObjectREFR*) noexcept;
 // Native RentRoomScript's actual Bed property, not an inn/actor catalog.
 TESObjectREFR* RentalBed(Actor*) noexcept;
+TESObjectREFR* RentalLinkedStorage(TESObjectREFR*) noexcept;
 // Exact native hidden recipe holders only, not ordinary house storage.
 bool IsConstructionHoldingContainer(const TESObjectREFR*) noexcept;
 // The original BYOHMaterialLog inventory item is the persisted balance.

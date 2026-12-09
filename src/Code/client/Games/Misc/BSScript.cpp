@@ -2256,6 +2256,16 @@ TESObjectREFR* NativeHomePurchase::RentalBed(Actor* keeper) noexcept
     return nullptr;
 #endif
 }
+TESObjectREFR* NativeHomePurchase::RentalLinkedStorage(TESObjectREFR* bed) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    return vm&&bed?TrophyLink(vm,bed,nullptr):nullptr;
+#else
+    return nullptr;
+#endif
+}
 bool NativeHomePurchase::IsConstructionStation(const TESObjectREFR* ref) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170

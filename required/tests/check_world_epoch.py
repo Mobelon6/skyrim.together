@@ -149,3 +149,20 @@ update=personal[personal.index("void UpdateHud() noexcept"):personal.index("uint
 assert '!Cursor()' not in update and 'GuardHud()' in update
 assert 'ReportPersonalHud(point,Cursor()?"visible":"visible_cursor_unavailable")' in update
 assert 'Cursor().value_or(Point{-1,-1})' in personal
+
+# Report 61bcef6: all four ordinary estate chests failed before the HUD
+# because an ownership callback was missing. The native ownership route
+# must not depend on the Papyrus registry, including rental revalidation.
+obj=(client/"Services/Generic/ObjectService.cpp").read_text(encoding="utf-8")
+residence=obj[obj.index("T* ResidenceExtraPointer"):obj.index("void ObjectService::ResetWorldTracking")]
+assert 'ResidenceExtraPointer<TESForm>(*list,0x21)' in residence
+assert 'ResidenceExtraPointer<TESForm>(cell->extraData,0x21)' in residence
+assert 'ResidenceExtraPointer<BGSEncounterZone>(cell->extraData,0x70)' in residence
+assert 'db.FindAddressById(19827)' in residence and 'db.FindAddressById(37676)' in residence
+assert 'access.Rank(player,static_cast<TESFaction*>(faction),true)' in residence
+assert 'PapyrusFunction<' not in residence and 'GetActorOwner"' not in residence and 'GetFactionOwner"' not in residence
+assert 'refuse("foreign_chest_owner")' in residence and 'refuse("off_limits")' in residence
+assert 'refuse("protected_or_service_container")' in residence and 'refuse("merchant_container")' in residence
+assert 'refuse("residence_bed_not_confirmed")' in residence
+assert 'access.Crime&&ResidencePlayer(ExplicitResidenceOwner(bed),player)' in residence
+print("PASS personal storage native ownership route and retained restrictions (structural checks)")
