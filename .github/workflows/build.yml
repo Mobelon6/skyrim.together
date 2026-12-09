@@ -11,6 +11,8 @@ on:
       - .github/workflows/build.yml
       - GPL-3.0.txt
       - TiltedEvolution-LICENSE.txt
+      - LICENSING.md
+      - docs/INSTALL-COOP-RU.md
       - .github/workflows/dialogue-ui-test.yml
   workflow_dispatch:
 
@@ -150,7 +152,7 @@ jobs:
           (cd GameFiles/Skyrim/scripts/source && "$caprica" --game skyrim --import "$imports" --flags "$flags" --output "$output" STMConfigMenu.psc)
           test -s GameFiles/Skyrim/scripts/STMSettingsNative.pex
           test -s GameFiles/Skyrim/scripts/STMConfigMenu.pex
-      - name: Assemble clean foundation (development only; not for gameplay)
+      - name: Assemble standalone STM candidate (isolated paired acceptance only)
         run: |
           set -eu
           mkdir -p ../mo2/SkyrimTogetherReborn
@@ -160,10 +162,9 @@ jobs:
           test -s ../mo2/MCM/Config/SkyrimTogether/config.json
           test -s ../mo2/Seq/SkyrimTogether.seq
           python ../required/tools/build_trade_plugin.py ../mo2/SkyrimCoopTrade.esp
-          printf '%s\n' 'STM reconstruction intermediate. Not a release or a migration tool. Do not install over an existing playthrough.' > ../mo2/SkyrimTogetherReborn/DEVELOPMENT-ONLY.txt
           printf '%s\n' "$GITHUB_SHA" > ../mo2/SkyrimTogetherReborn/BUILD-REVISION.txt
           test -s ../mo2/SkyrimCoopTrade.esp
-          cp ../GPL-3.0.txt ../TiltedEvolution-LICENSE.txt ../mo2/
+          cp ../GPL-3.0.txt ../TiltedEvolution-LICENSE.txt ../LICENSING.md ../docs/INSTALL-COOP-RU.md ../mo2/
           cp -R build/windows/x64/release/. ../mo2/SkyrimTogetherReborn/
           # Optional SKSE serialization adapter, loaded by SKSE via the
           # same MO2 virtual Data tree; do not install a second copy.
@@ -177,6 +178,8 @@ jobs:
           cmp ../ci-STServer.ini ../mo2/SkyrimTogetherReborn/config/STServer.ini
           cd ../mo2/SkyrimTogetherReborn
           rm -f *.pdb *.lib *.exp *Tests.exe
+          # No generated logs or developer outputs in the staged runtime.
+          find . -type f -iname '*.log' -delete
           test -s SkyrimTogether.exe
           test -s STServer.dll
           test -s SkyrimTogetherServer.exe
@@ -190,12 +193,16 @@ jobs:
           test ! -e patch_steward.py
           cp SkyrimTogether.exe SkyrimSE.exe
           cd ..
-          7z a -tzip ../STM-SE-1170-foundation-dev-not-for-play.zip .
-          7z t ../STM-SE-1170-foundation-dev-not-for-play.zip
+          7z a -tzip ../STM-SE-1170-acceptance-candidate.zip .
+          7z t ../STM-SE-1170-acceptance-candidate.zip
+          python ../required/tests/check_stm_candidate.py ../STM-SE-1170-acceptance-candidate.zip "$GITHUB_SHA"
           echo "STM commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          sha256sum ../STM-SE-1170-foundation-dev-not-for-play.zip >> "$GITHUB_STEP_SUMMARY"
+          echo "Staged ZIP checksum (Actions recompresses the same checked mod tree):" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum ../STM-SE-1170-acceptance-candidate.zip >> "$GITHUB_STEP_SUMMARY"
+      # Upload the checked tree itself, not a ZIP inside a ZIP. The Actions
+      # artifact download is the MO2 archive with the actual mod at its root.
       - uses: actions/upload-artifact@v4
         with:
-          name: STM-SE-1170-foundation-dev-not-for-play
-          path: STM-SE-1170-foundation-dev-not-for-play.zip
+          name: STM-SE-1170-acceptance-candidate
+          path: mo2/
           if-no-files-found: error

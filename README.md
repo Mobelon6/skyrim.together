@@ -1,6 +1,6 @@
-# STM clean reconstruction — development only
+# STM — Skyrim SE 1.6.1170
 
-The active `stm` branch is being reconstructed against the pinned STR baseline. It is not a playable release and its intermediate artifacts must not be used to replace an installed mod or migrate existing saves. See [AGENTS.md](AGENTS.md), [architecture](docs/architecture/README.md), [status](docs/COOP-STATUS.md). The previous overlay and its installation instructions are preserved at [donor 34c8d4de](https://github.com/Mobelon6/skyrim.together/tree/34c8d4de5a261d7168897191f4c99e4c8e8edfed). Preserve existing saves and Campaigns files until D-02 is resolved.
+The active `stm` branch reconstructs the standalone replacement for STR against the pinned upstream baseline. The candidate packaging route is for isolated two-player acceptance only, not a final release or verified save migration. Check the actual revision and CI in [current status](docs/COOP-STATUS.md) before using any artifact. [Установка и диагностика](docs/INSTALL-COOP-RU.md) describes the current candidate; preserve existing profiles, ESS, SKSE co-saves and former Campaigns data. No old profile-specific PEX is bundled. See [AGENTS.md](AGENTS.md) and [architecture](docs/architecture/README.md). Historical donor: [34c8d4de](https://github.com/Mobelon6/skyrim.together/tree/34c8d4de5a261d7168897191f4c99e4c8e8edfed).
 
 ---
 
