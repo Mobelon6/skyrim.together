@@ -2049,6 +2049,7 @@ TEST_CASE("STM saved permanent purchases exclude reversible resident states","[e
 }
 
 #include "../common/QuestRecovery.h"
+#include "../common/QuestInventory.h"
 TEST_CASE("STM quest recovery is a distinct present native fact, not a start or reward", "[stm.quests]")
 {
     using namespace QuestRecovery;
@@ -2424,4 +2425,21 @@ TEST_CASE("STM quest target identity cannot omit an unresolved assigned alias","
     REQUIRE_FALSE(QuestRecovery::CanOmitAlias(false,false));
     REQUIRE_FALSE(QuestRecovery::CanOmitAlias(false,true));
     REQUIRE_FALSE(QuestRecovery::MatchingRepeatTargets("1:r:15;3:l:42;","1:r:16;3:l:42;"));
+}
+
+TEST_CASE("STM native quest inventory keeps ambiguous same-base siblings on either side","[stm.quest]")
+{
+    Inventory local{},peer{};
+    Inventory::Entry ordinary{};ordinary.BaseId=GameId(1,0x100);ordinary.Count=2;
+    auto original=ordinary;original.Count=1;original.IsQuestItem=true;
+    auto other=ordinary;other.BaseId=GameId(1,0x200);
+    auto remote=original;remote.BaseId=GameId(2,0x100);
+    local.Entries={ordinary,other,original}; // ordinary precedes protected entry
+    peer.Entries={remote,ordinary};
+    const auto bases=QuestInventory::ProtectedBases(local,&peer);
+    REQUIRE(bases.size()==2);
+    REQUIRE(QuestInventory::ProtectedBase(bases,ordinary.BaseId));
+    REQUIRE(QuestInventory::ProtectedBase(bases,remote.BaseId));
+    REQUIRE_FALSE(QuestInventory::ProtectedBase(bases,other.BaseId));
+    REQUIRE_FALSE(QuestInventory::ProtectedBase(QuestInventory::ProtectedBases(local),remote.BaseId));
 }

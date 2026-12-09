@@ -60,7 +60,7 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     if (message.ContainerId)
     {
         if (message.ContainerId.ModId==0xffffffffu || message.OwnershipEpoch || message.Drop ||
-            message.Ground.Token || message.Ground.Motion!=LiveDropWire::None) return;
+            message.Item.IsQuestItem || message.Ground.Token || message.Ground.Motion!=LiveDropWire::None) return;
         auto objects=m_world.view<FormIdComponent,ObjectComponent,InventoryComponent>();
         const auto found=std::find_if(objects.begin(),objects.end(),[&](auto candidate)
         {return objects.get<FormIdComponent>(candidate).Id==message.ContainerId;});

@@ -6,6 +6,7 @@
 #include <Events/DisconnectedEvent.h>
 #include <Events/PartyLeftEvent.h>
 #include <Events/UpdateEvent.h>
+#include <Events/InventoryChangeEvent.h>
 
 #include <Services/QuestService.h>
 #include <Services/ImguiService.h>
@@ -498,15 +499,30 @@ bool ReceiveReward(World& world,const NotifyQuestUpdate& msg)
     {
         // The selected player really holds their native copy; do not grant
         // another copy or infer it from the server state.
-        SendReward(world,copy,RequestQuestUpdate::RewardKept,msg.RewardToken,s_rewardOwn);
-        s_rewardCopies.erase(it);
+        if(SendReward(world,copy,RequestQuestUpdate::RewardKept,msg.RewardToken,s_rewardOwn))
+            s_rewardCopies.erase(it);
     }
     else if (msg.Status==NotifyQuestUpdate::RewardRemove&&msg.RewardPlayer==s_rewardPeer)
     {
         auto* player=PlayerCharacter::Get();
         auto* form=Cast<TESBoundObject>(TESForm::GetById(item));
         if (player&&form&&ValidCopy(world,copy))
-            player->RemoveItem(form,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+        {
+            // Publish only the actual native debit. An attempted removal
+            // rejected by Skyrim must not change the peer's inventory view.
+            {
+                ScopedInventoryOverride inventory;
+                player->RemoveItem(form,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
+            }
+            if(player->GetItemCountInInventory(form)==0)
+            {
+                Inventory::Entry debit{};
+                debit.BaseId=msg.RewardItem;
+                debit.Count=-1;
+                world.GetRunner().Trigger(InventoryChangeEvent(player->formID,std::move(debit)));
+            }
+            else spdlog::warn("STM unique reward {:X}: native removal not confirmed; retaining local result",item);
+        }
         s_rewardCopies.erase(it);
     }
     return true;
@@ -566,10 +582,15 @@ void AnswerQuestReward(uint32_t token,uint32_t player) noexcept
     if (!RefreshRewardPair(world)||!token||s_rewardPrompt.Token!=token) return;
     const auto key=s_rewardPrompt.Copy;
     const auto it=s_rewardCopies.find(key);
-    HideRewardPrompt(world);
     if ((player!=s_rewardOwn&&player!=s_rewardPeer)||it==s_rewardCopies.end()||
-        !ValidCopy(world,it->second)||it->second.ReportedToken!=token) return;
-    SendReward(world,it->second,RequestQuestUpdate::RewardChoose,token,player);
+        !ValidCopy(world,it->second)||it->second.ReportedToken!=token)
+    {
+        HideRewardPrompt(world);
+        return;
+    }
+    if(SendReward(world,it->second,RequestQuestUpdate::RewardChoose,token,player))
+        HideRewardPrompt(world);
+    else Utils::ShowHudMessage("Не удалось передать выбор получателя награды.");
 }
 
 namespace

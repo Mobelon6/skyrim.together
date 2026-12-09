@@ -692,7 +692,8 @@ void Actor::SetActorInventory(const Inventory& acInventory) noexcept
 
     Inventory currentInventory = GetActorInventory();
 
-    if (!this->GetExtension()->IsPlayer() && currentInventory.ContainsQuestItems())
+    if (!this->GetExtension()->IsPlayer() &&
+        (currentInventory.ContainsQuestItems()||acInventory.ContainsQuestItems()))
         SetInventoryRetainingQuestItems(currentInventory, acInventory);
     else
         SetInventory(acInventory);
@@ -1408,6 +1409,7 @@ uint32_t Actor::DropOrPickUpObject(const Inventory::Entry& arEntry, NiPoint3* ap
         spdlog::warn("Object to drop not found, {:X}:{:X}.", arEntry.BaseId.ModId, arEntry.BaseId.BaseId);
         return 0;
     }
+    if(!GetExtension()->IsPlayer()&&(arEntry.IsQuestItem||HasNativeQuestStack(this,pObject)))return 0;
     if (!arEntry.HasUsableNameData()) return 0;
     auto* extra=GetExtraDataFromItem(arEntry);
     if (!arEntry.ExtraName.empty()&&!extra) return 0;

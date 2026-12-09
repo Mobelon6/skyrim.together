@@ -1,6 +1,9 @@
 #pragma once
 #include <cstdint>
 struct TESObjectREFR;
+struct TESBoundObject;
+// Native protected inventory stack, not a base-form quest catalog.
+bool HasNativeQuestStack(const TESObjectREFR*,const TESBoundObject*) noexcept;
 // Native Skyrim inventory form types, not a list of quest objects. A
 // protected alias may also be a door, actor or container; those retain STR's
 // ordinary activation path. The Actor::PickUpObject hook proves actual pickup.

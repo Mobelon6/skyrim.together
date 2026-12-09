@@ -1,6 +1,7 @@
 #include <optional>
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestOriginal.h>
+#include <QuestInventory.h>
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
 #include <Services/PendingInventorySave.h>
@@ -886,54 +887,51 @@ void TESObjectREFR::SetInventory(const Inventory& aInventory) noexcept
     }
 }
 
+namespace
+{
+void RemoveUnprotectedInventory(TESObjectREFR& ref,Inventory& current,
+                                const Vector<GameId>& protectedBases) noexcept
+{
+    ScopedEquipOverride equip;
+    for(auto& entry:current.Entries)
+    {
+        if(entry.Count<=0||entry.IsQuestItem||QuestInventory::ProtectedBase(protectedBases,entry.BaseId))continue;
+        entry.Count=-entry.Count;
+        ref.AddOrRemoveItem(entry,true);
+    }
+}
+}
 Vector<uint32_t> TESObjectREFR::RemoveNonQuestItems(Inventory& aCurrentInventory) noexcept
 {
-    ScopedEquipOverride equipOverride_;
-
+    const auto bases=QuestInventory::ProtectedBases(aCurrentInventory);
+    RemoveUnprotectedInventory(*this,aCurrentInventory,bases);
     Vector<uint32_t> questEntries{};
-
-    auto& modSystem = World::Get().GetModSystem();
-
-    for (auto& entry : aCurrentInventory.Entries)
-    {
-        if (entry.IsQuestItem)
-        {
-            uint32_t gameId = modSystem.GetGameId(entry.BaseId);
-            questEntries.emplace_back(gameId);
-            continue;
-        }
-
-        if (entry.Count <= 0)
-            continue;
-
-        entry.Count = -entry.Count;
-        AddOrRemoveItem(entry, true);
-    }
-
+    auto& mods=World::Get().GetModSystem();
+    for(const auto& id:bases)questEntries.emplace_back(mods.GetGameId(id));
     return questEntries;
 }
 
 void TESObjectREFR::SetInventoryRetainingQuestItems(Inventory& aCurrentInventory, const Inventory& acSourceInventory) noexcept
 {
-    spdlog::debug("Setting inventory for {:X}", formID);
-
     ScopedInventoryOverride _;
+    // The old base-only native debit cannot distinguish an ordinary
+    // sibling of a protected alias. Retain the whole ambiguous base on
+    // either side; don't create a local quest original from a packet.
+    const auto bases=QuestInventory::ProtectedBases(aCurrentInventory,&acSourceInventory);
+    RemoveUnprotectedInventory(*this,aCurrentInventory,bases);
+    for(const auto& entry:acSourceInventory.Entries)
+        if(entry.Count&&!entry.IsQuestItem&&!QuestInventory::ProtectedBase(bases,entry.BaseId))
+            AddOrRemoveItem(entry,true);
+}
 
-    // Remove all non-quest items first
-    Vector<uint32_t> questItemIds = RemoveNonQuestItems(aCurrentInventory);
-    auto& modSystem = World::Get().GetModSystem();
-
-    for (const auto& entry : acSourceInventory.Entries)
-    {
-        uint32_t gameId = modSystem.GetGameId(entry.BaseId);
-
-        // If the item is not in the list of quest items, add it
-        if (std::find(questItemIds.begin(), questItemIds.end(), gameId) == questItemIds.end())
-        {
-            if (entry.Count != 0)
-                AddOrRemoveItem(entry, true);
-        }
-    }
+bool HasNativeQuestStack(const TESObjectREFR* ref,const TESBoundObject* base) noexcept
+{
+    if(!ref||!base)return false;
+    const auto* changes=ref->GetContainerChanges();
+    if(!changes||!changes->entries)return false;
+    for(auto* entry:*changes->entries)
+        if(entry&&entry->form==base&&entry->IsQuestObject())return true;
+    return false;
 }
 
 void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory) noexcept
@@ -948,6 +946,14 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
         return;
     }
 
+    // Native NPC/container quest originals have real local alias state.
+    // Generic network inventory changes carry no such identity. Keep
+    // player replicas' normal visual inventory route unchanged.
+    const auto* actor=Cast<Actor>(this);
+    const bool nativeInventory=(actor&&actor->GetExtension()&&!actor->GetExtension()->IsPlayer())||
+        (!IsTemporary()&&baseForm&&baseForm->formType==FormType::Container);
+    if(nativeInventory&&(arEntry.IsQuestItem||
+        (!aIsSettingInventory&&arEntry.Count<0&&HasNativeQuestStack(this,pObject))))return;
     if (!arEntry.HasUsableNameData()) return;
     ExtraDataList* pExtraDataList = GetExtraDataFromItem(arEntry);
     if (!arEntry.ExtraName.empty()&&!pExtraDataList) return; // never substitute the unnamed base
@@ -1137,7 +1143,7 @@ struct ContainerCountObservation
     ContainerCountObservation* Previous{};
     TESObjectREFR* Ref{};
     TESBoundObject* Base{};
-    bool Outer{},Network{},Pending{},Vendor{};
+    bool Outer{},Network{},Pending{},Vendor{},BaseOnly{},ProtectedBaseBefore{};
     std::optional<int64_t> Before;
     Inventory::Entry Item{};
     ContainerCountObservation(TESObjectREFR* ref,TESBoundObject* base,ExtraDataList* extra) noexcept
@@ -1156,6 +1162,8 @@ struct ContainerCountObservation
         if(!Network)return; // offline evidence must never use network identifiers
         Vendor=World::Get().IsGameThread()&&ObjectService::IsNativeVendorStock(ref);
         World::Get().GetModSystem().GetServerModId(base->formID,Item.BaseId);
+        BaseOnly=!extra;
+        if(BaseOnly)ProtectedBaseBefore=HasNativeQuestStack(ref,base);
         if (extra)
         {
             ScopedExtraDataOverride guard;
@@ -1175,6 +1183,9 @@ struct ContainerCountObservation
         const auto delta=*after-*Before;
         if ((added && delta<=0) || (!added && delta>=0) ||
             delta>requested || delta<-int64_t(requested)) return;
+        // A base-count change with no actual stack list is not proof
+        // that an ordinary, rather than a protected, item moved.
+        if(BaseOnly&&(ProtectedBaseBefore||HasNativeQuestStack(Ref,Base)))return;
         Item.Count=static_cast<int32_t>(delta);
         InventoryChangeEvent event(Ref->formID,std::move(Item));
         event.NativeVendorStock=Vendor;
