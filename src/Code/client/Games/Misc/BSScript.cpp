@@ -12,6 +12,7 @@
 #include <Forms/TESQuest.h>
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestService.h>
+#include <Services/CharacterService.h>
 #include <StoryTravel.h>
 #include <QuestRecovery.h>
 #include <Services/NativeHomePurchase.h>
@@ -2416,6 +2417,25 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
     return true;
 #else
     return false;
+#endif
+}
+
+void CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    // Same registered native, including its observed short/long signature,
+    // already used by the native resident package evaluation path.
+    auto* game=GameVM::Get();
+    auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
+    const auto* address=s_bardEvaluateAddress.load(std::memory_order_acquire);
+    if(!vm||!address||!actor||!actor->GetExtension()||
+       !actor->GetExtension()->IsLocal()||!actor->currentProcess||
+       !actor->GetNiNode()||actor->IsDead()||actor->IsDeleted()||
+       actor->IsDisabled()||actor->IsStillLoading()||
+       !World::Exists()||World::Get().IsLoadingSave()||!World::Get().IsGameThread())return;
+    if(s_bardEvaluateLong.load(std::memory_order_acquire))
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address))(vm,0,actor);
+    else reinterpret_cast<void(__fastcall*)(Actor*)>(const_cast<void*>(address))(actor);
 #endif
 }
 

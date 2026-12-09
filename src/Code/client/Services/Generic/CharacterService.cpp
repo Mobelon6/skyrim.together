@@ -1554,6 +1554,17 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     local.IsDead=grant.CurrentActorData.IsDead;
     local.IsWeaponDrawn=grant.CurrentActorData.IsWeaponDrawn;
     actor->GetExtension()->SetRemote(false);
+    // The local hire/command script may have evaluated its package while
+    // this actor was still a replica. Let native AI select its own current
+    // follow/wait/command package now that this client actually simulates it.
+    // Do not bind a foreign follower to PlayerRef or replay a hire.
+    if(m_followerReportKnown&&m_nativeFollower==actor->formID&&
+       !IsForeignFollower(actor->formID)&&!actor->IsDead()&&actor->currentProcess)
+    {
+        auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
+        if(quest&&quest->GetAliasedRef(0)==actor)
+            EvaluateNativeFollowerPackage(actor);
+    }
     return true;
 }
 
