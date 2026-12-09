@@ -30,6 +30,11 @@ export class SkyrimtogetherMock extends EventEmitter implements SkyrimTogether {
   private localPlayerId: number;
   public readonly players$ = playerStore.pipe(selectAllEntities());
 
+  diagnosticsAction(_action: number, _note: string): void {
+    // Browser preview cannot create real native reports.
+    this.emit('diagnosticsStatus', 0, 'Диагностика доступна только в игре.', '');
+  }
+
   connect(host: string, port: number, password: string): void {
     if (!this.connected) {
       let error: ErrorEvents | boolean;

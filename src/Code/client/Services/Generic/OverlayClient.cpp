@@ -35,6 +35,15 @@ bool OverlayClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
         auto eventName = pArguments->GetString(0).ToString();
         auto eventArgs = pArguments->GetList(1);
 
+        if(eventName=="diagnosticsAction")
+        {
+            const int action=eventArgs->GetInt(0);
+            auto note=eventArgs->GetString(1).ToString();
+            if(note.size()>960)note.resize(960);
+            World::Get().GetRunner().Queue([action,note=std::move(note)]{
+                World::Get().GetOverlayService().DiagnosticsAction(action,note);});
+            return true;
+        }
         spdlog::info(eventName);
         spdlog::info(eventArgs->GetString(0).ToString());
         spdlog::info(std::to_string(eventArgs->GetInt(1)));

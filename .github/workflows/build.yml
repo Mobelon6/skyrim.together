@@ -46,6 +46,8 @@ jobs:
           python3 required/tests/check_world_epoch.py upstream
           python3 important/tests/check_party_travel.py upstream
           python3 required/tests/check_save_load_lifecycle.py upstream
+      - name: Check asynchronous diagnostic recorder
+        run: python3 required/tests/check_runtime_diagnostics.py upstream
       - name: Verify the retained server configuration route
         run: python3 required/tests/check_server_settings_path.py upstream
       - name: Verify compatibility plugin generation

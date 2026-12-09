@@ -1,6 +1,13 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Services/OverlayService.h>
+#include <DiagnosticSession.h>
+#include <DiagnosticPaths.h>
+#include <Games/TES.h>
+#include <VersionDb.h>
+#include <algorithm>
+#include <Messages/RequestDiagnosticCapture.h>
+#include <Messages/NotifyDiagnosticCapture.h>
 #include <Services/NativePersonalStorage.h>
 #include <Services/ImguiService.h>
 
@@ -138,6 +145,7 @@ OverlayService::OverlayService(World& aWorld, TransportService& transport, entt:
     , m_transport(transport)
 {
     m_updateConnection = aDispatcher.sink<UpdateEvent>().connect<&OverlayService::OnUpdate>(this);
+    m_diagnosticConnection=aDispatcher.sink<NotifyDiagnosticCapture>().connect<&OverlayService::OnDiagnosticCapture>(this);
     m_boardConnection=aDispatcher.sink<ActivateEvent>().connect<&OverlayService::OnBoardCarriage>(this);
     m_noticeConnection=aDispatcher.sink<NotifyPartyTravel>().connect<&OverlayService::OnTravelNotice>(this);
     EventDispatcherManager::Get()->fastTravelEndEvent.RegisterSink(this);
@@ -322,8 +330,138 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
     m_pOverlay->ExecuteAsync("setHealth", pArguments);
 }
 
+void OverlayService::DiagnosticPlugins(const char* stage) noexcept
+{
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    if(!recorder.Accepting())return;
+    try
+    {
+        if(!m_inGame||m_world.IsLoadingSave())
+        {recorder.Record(stage,"UNKNOWN: native world not ready");return;}
+        auto* manager=ModManager::Get();
+        if(!manager){recorder.Record(stage,"UNKNOWN: mod manager unavailable");return;}
+        unsigned count=0;
+        for(const auto* mod:manager->mods)
+        {
+            if(!mod||!mod->IsLoaded())continue;
+            const auto* end=std::find(mod->filename,mod->filename+sizeof(mod->filename),'\0');
+            if(end==mod->filename+sizeof(mod->filename))continue;
+            std::string name(mod->filename,end);
+            const auto separator=name.find_last_of("/\\");
+            if(separator!=std::string::npos)name.erase(0,separator+1);
+            if(name.empty())continue;
+            recorder.Record(stage,fmt::format("{} {} {}",mod->IsLite()?"light":"full",mod->GetId(),name));
+            ++count;
+        }
+        recorder.Record("plugin_snapshot",fmt::format("stage={} count={}",stage,count));
+    }catch(...){recorder.Record(stage,"UNKNOWN: snapshot failed");}
+}
+void OverlayService::JoinDiagnosticCapture(uint32_t player) noexcept
+{
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    if(!m_transport.IsOnline())return;
+    if(!recorder.Accepting()){LeaveDiagnosticCapture();return;}
+    RequestDiagnosticCapture request{};
+    request.Local=recorder.Id();request.Enabled=true;
+    const bool sent=m_transport.Send(request);
+    if(sent)m_diagnosticRequest=request.Local;
+    RuntimeDiagnostics::RecordLazy("server_join_request",[&]{
+        return fmt::format("player={} client_capture={} sent={}",player,request.Local,sent);});
+}
+void OverlayService::LeaveDiagnosticCapture() noexcept
+{
+    m_diagnosticServer=0;
+    if(!m_diagnosticRequest)return;
+    if(!m_transport.HasWorldSession()){m_diagnosticRequest=0;return;}
+    if(!m_transport.IsOnline())return; // retry on the existing connected/reload event
+    RequestDiagnosticCapture request{};
+    request.Local=m_diagnosticRequest;
+    const bool sent=m_transport.Send(request);
+    RuntimeDiagnostics::RecordLazy("server_leave_request",[&]{
+        return fmt::format("client_capture={} sent={}",request.Local,sent);});
+    if(sent)m_diagnosticRequest=0;
+}
+void OverlayService::OnDiagnosticCapture(const NotifyDiagnosticCapture& reply) noexcept
+{
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    if(!recorder.Accepting()||reply.Local!=recorder.Id()||reply.Local!=m_diagnosticRequest)return;
+    m_diagnosticServer=reply.Server;
+    RuntimeDiagnostics::RecordLazy("server_link",[&]{
+        return fmt::format("player={} client_capture={} server_capture={}",reply.Player,reply.Local,reply.Server);});
+    PublishDiagnosticsStatus();
+}
+void OverlayService::DiagnosticsAction(int action,const std::string& note) noexcept
+{
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    try
+    {
+        if(action==1&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
+        {
+            LeaveDiagnosticCapture();
+            const auto id=recorder.Start(RuntimeDiagnostics::ReportRoot(),"client",BUILD_COMMIT,
+                TiltedPhoques::GetPath()/"BUILD-REVISION.txt");
+            if(id)
+            {
+                recorder.Record("preflight",std::string("runtime=")+VersionDb::Get().GetLoadedVersionString());
+                recorder.Record("preflight",GetModuleHandleW(L"skse64_1_6_1170.dll")?"skse_module=present":"skse_module=not_observed");
+                DiagnosticPlugins("plugin_before");
+                JoinDiagnosticCapture(m_transport.GetLocalPlayerId());
+            }
+        }
+        else if(action==2&&recorder.Accepting())
+        {
+            DiagnosticPlugins("plugin_after");
+            LeaveDiagnosticCapture();
+            recorder.Stop();
+        }
+        else if(action==3&&recorder.Accepting())
+            recorder.Record("user_problem",note.empty()?"USER_REPORTED_FAIL":note.substr(0,960));
+    }
+    catch(...){recorder.Record("diagnostic_error","control action failed");}
+    PublishDiagnosticsStatus();
+}
+void OverlayService::PublishDiagnosticsStatus() noexcept
+{
+    try
+    {
+        auto& recorder=RuntimeDiagnostics::Recorder();
+        const auto state=recorder.GetState();
+        if(state==RuntimeDiagnostics::State::Failed)LeaveDiagnosticCapture();
+        m_diagnosticState=static_cast<int>(state);
+        if(!m_pOverlay)return;
+        std::string status;
+        switch(state)
+        {
+        case RuntimeDiagnostics::State::Idle:status="Диагностика выключена.";break;
+        case RuntimeDiagnostics::State::Starting:status="Подготовка локального отчёта.";break;
+        case RuntimeDiagnostics::State::Recording:status="Запись активна. Можно играть.";break;
+        case RuntimeDiagnostics::State::Stopping:status="Сохранение записанных событий.";break;
+        case RuntimeDiagnostics::State::Complete:status="Локальный отчёт сохранён.";break;
+        case RuntimeDiagnostics::State::Incomplete:status="Отчёт сохранён, но часть событий потеряна.";break;
+        case RuntimeDiagnostics::State::Failed:status="Ошибка записи. Сохранившиеся данные не удалены.";break;
+        }
+        if(recorder.Accepting())
+            status+=m_diagnosticServer?" Сервер принял запрос записи.":m_diagnosticRequest?
+                " Серверный отчёт не подтверждён.":" Локальная запись.";
+        else if(m_diagnosticRequest)status+=" Запрос остановки сервера ожидает подключения.";
+        const auto path=recorder.Path().u8string();
+        auto args=CefListValue::Create();
+        args->SetInt(0,m_diagnosticState);args->SetString(1,status);
+        args->SetString(2,std::string(path.begin(),path.end()));
+        m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
+    }catch(...){}
+}
+void OverlayService::UpdateDiagnostics() noexcept
+{
+    const auto state=RuntimeDiagnostics::Recorder().GetState();
+    if(static_cast<int>(state)==m_diagnosticState)return;
+    if(!RuntimeDiagnostics::Accepts(state))LeaveDiagnosticCapture();
+    PublishDiagnosticsStatus();
+}
+
 void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 {
+    UpdateDiagnostics();
     RunDebugDataUpdates();
     RunPlayerHealthUpdates();
     UpdatePeerHud();
@@ -334,6 +472,8 @@ void OverlayService::OnUpdate(const UpdateEvent&) noexcept
 
 void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 {
+    RuntimeDiagnostics::RecordLazy("connected",[&]{return fmt::format("player={} reload={}",acEvent.PlayerId,acEvent.WorldReload);});
+    JoinDiagnosticCapture(acEvent.PlayerId);
     if(acEvent.WorldReload)return;
     m_pOverlay->ExecuteAsync("connect");
 
@@ -344,6 +484,8 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent& event) noexcept
 {
+    RuntimeDiagnostics::RecordLazy("disconnected",[&]{return fmt::format("keep_session={} world_replaced={}",event.KeepSession,event.WorldReplaced);});
+    if(!event.KeepSession){m_diagnosticRequest=m_diagnosticServer=0;if(RuntimeDiagnostics::Recorder().Accepting())PublishDiagnosticsStatus();}
     ClearCarriage();
     m_peerLocation={};m_peerRoute={};
     ClearPeerHud();

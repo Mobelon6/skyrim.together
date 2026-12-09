@@ -35,6 +35,7 @@ struct NotifyPlayerLevel;
 struct NotifyPlayerCellChanged;
 struct NotifyTeleport;
 struct NotifyPlayerHealthUpdate;
+struct NotifyDiagnosticCapture;
 enum ChatMessageTypes;
 struct PartyJoinedEvent;
 struct PartyLeftEvent;
@@ -75,6 +76,7 @@ struct OverlayService : BSTEventSink<TESFastTravelEndEvent>
     void AnswerCarriage(uint32_t rider,uint32_t trip,bool yes) noexcept;
     void ConfirmMarkerTravel() noexcept;
     void ClearCarriage() noexcept;
+    void DiagnosticsAction(int action,const std::string& note={}) noexcept;
 
 protected:
     void OnUpdate(const UpdateEvent&) noexcept;
@@ -112,6 +114,15 @@ private:
     bool m_promptOpen{}, m_ownsTravelOverlay{}, m_acceptedRide{};
     entt::scoped_connection m_boardConnection, m_noticeConnection;
     void RunDebugDataUpdates() noexcept;
+    void UpdateDiagnostics() noexcept;
+    void PublishDiagnosticsStatus() noexcept;
+    void JoinDiagnosticCapture(uint32_t player) noexcept;
+    void LeaveDiagnosticCapture() noexcept;
+    void OnDiagnosticCapture(const NotifyDiagnosticCapture&) noexcept;
+    void DiagnosticPlugins(const char* stage) noexcept;
+    entt::scoped_connection m_diagnosticConnection;
+    uint64_t m_diagnosticRequest{},m_diagnosticServer{};
+    int m_diagnosticState{-1};
     void RunPlayerHealthUpdates() noexcept;
     void UpdatePeerHud() noexcept;
     void DrawPeerHud() noexcept;

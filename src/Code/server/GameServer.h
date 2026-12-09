@@ -3,6 +3,8 @@
 #include <Messages/AuthenticationRequest.h>
 #include <Messages/Message.h>
 #include <World.h>
+#include <map>
+struct RequestDiagnosticCapture;
 
 using TiltedPhoques::ConnectionId_t;
 using TiltedPhoques::Server;
@@ -107,6 +109,10 @@ protected:
 
 private:
     void UpdateTitle() const;
+    void HandleDiagnosticCapture(const RequestDiagnosticCapture&,ConnectionId_t);
+    void LeaveDiagnosticCapture(ConnectionId_t) noexcept;
+    struct DiagnosticParticipant {uint64_t Local{};uint32_t Player{};};
+    std::map<ConnectionId_t,DiagnosticParticipant> m_diagnosticClients;
     String SanitizeUsername(const String& acUsername) const noexcept;
 
 private:

@@ -24,6 +24,8 @@
 #include <Messages/AssignObjectsRequest.h>
 #include <Messages/NotifyInventoryChanges.h>
 #include <Messages/RequestTrade.h>
+#include <Messages/RequestDiagnosticCapture.h>
+#include <Messages/NotifyDiagnosticCapture.h>
 #include "../common/RescuePotionPolicy.h"
 #include <Messages/NotifyTrade.h>
 #include <Messages/NotifyInventorySnapshot.h>
@@ -2661,4 +2663,18 @@ TEST_CASE("STM native quest inventory keeps ambiguous same-base siblings on eith
     REQUIRE(QuestInventory::ProtectedBase(bases,remote.BaseId));
     REQUIRE_FALSE(QuestInventory::ProtectedBase(bases,other.BaseId));
     REQUIRE_FALSE(QuestInventory::ProtectedBase(QuestInventory::ProtectedBases(local),remote.BaseId));
+}
+
+TEST_CASE("STM diagnostic correlation packets carry only explicit numeric capture IDs","[encoding.stm]")
+{
+    RequestDiagnosticCapture request{},read{};
+    request.Local=0xABCDEF1234567890ull;request.Enabled=true;
+    Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
+    Buffer::Reader r(&b);read.DeserializeRaw(r);
+    REQUIRE(read.Local==request.Local);REQUIRE(read.Enabled);
+    NotifyDiagnosticCapture reply{},received{};
+    reply.Local=request.Local;reply.Server=0x1234567890ABCDEFull;reply.Player=2;
+    Buffer b2(4096);Buffer::Writer w2(&b2);reply.SerializeRaw(w2);
+    Buffer::Reader r2(&b2);received.DeserializeRaw(r2);
+    REQUIRE(received.Local==reply.Local);REQUIRE(received.Server==reply.Server);REQUIRE(received.Player==reply.Player);
 }

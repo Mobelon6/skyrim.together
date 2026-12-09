@@ -65,6 +65,7 @@
 #include <Messages/NotifyPartyTravel.h>
 #include <Messages/NotifyPairedSave.h>
 #include <Messages/NotifyWorldReload.h>
+#include <Messages/NotifyDiagnosticCapture.h>
 
 using TiltedPhoques::UniquePtr;
 
@@ -79,7 +80,7 @@ struct ServerMessageFactory
             NotifyActorValueChanges, NotifyPartyJoined, NotifyPartyLeft, NotifyActorMaxValueChanges, NotifyHealthChangeBroadcast, NotifyActivate, NotifyLockChange, AssignObjectsResponse, NotifyDeathStateChange, NotifyOwnershipTransfer, NotifyObjectInventoryChanges, NotifySpellCast,
             NotifyProjectileLaunch, NotifyInterruptCast, NotifyAddTarget, NotifyScriptAnimation, NotifyDrawWeapon, NotifyMount, NotifyNewPackage, NotifyRespawn, NotifySyncExperience, NotifyEquipmentChanges, NotifyChatMessageBroadcast, TeleportCommandResponse, NotifyPlayerRespawn, NotifyDialogue,
             NotifySubtitle, NotifyPlayerDialogue, NotifyActorTeleport, NotifyPlayerLeft, NotifyPlayerJoined, NotifyDialogue, NotifySubtitle, NotifyPlayerDialogue, NotifyPlayerLevel, NotifyPlayerCellChanged, NotifyTeleport, NotifyPlayerHealthUpdate, NotifySettingsChange,
-            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyFollowerState, NotifyTrade, NotifyPartyTravel, NotifyPairedSave, NotifyWorldReload>;
+            NotifyWeatherChange, NotifySetWaypoint, NotifyRemoveWaypoint, NotifySetTimeResult, NotifyRemoveSpell, NotifyActionEvents, NotifyFollowerState, NotifyTrade, NotifyPartyTravel, NotifyPairedSave, NotifyWorldReload, NotifyDiagnosticCapture>;
 
         return s_visitor(std::forward<T>(func));
     }

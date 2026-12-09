@@ -1,0 +1,216 @@
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace RuntimeDiagnostics
+{
+enum class State { Idle, Starting, Recording, Stopping, Complete, Incomplete, Failed };
+constexpr bool Accepts(State s) noexcept {return s==State::Starting||s==State::Recording;}
+inline std::string Clean(std::string_view text)
+{
+    std::string out(text.substr(0,4096));
+    for(auto& c:out)if(c=='\t'||c=='\n'||c=='\r'||c=='\0')c=' ';
+    return out;
+}
+inline int64_t WallTime() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+inline int64_t MonoTime() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Only explicitly reviewed current messages; no raw chat, connect arguments,
+// names, credentials or arbitrary packet contents.
+inline bool Relevant(std::string_view s) noexcept
+{
+    for(auto prefix:{"STM trade ContainerMenu open refused:","STM trade escrow ",
+        "STM drop ","STM quest ","STM corpse ","STM world boundary:",
+        "STM world reloaded on existing server session ",
+        "Cancelled leveled conform:","VectoredExceptionHandler: crash occurred",
+        "VectoredExceptionHandler: exception code"})
+        if(s.starts_with(prefix))return true;
+    return false;
+}
+inline std::string SourceRevision(const std::filesystem::path& marker)
+{
+    if(marker.empty())return "UNKNOWN";
+    std::ifstream in(marker,std::ios::binary);
+    char bytes[43]{};
+    in.read(bytes,42);
+    std::string value(bytes,static_cast<size_t>(in.gcount()));
+    if(!value.empty()&&value.back()=='\n')value.pop_back();
+    if(!value.empty()&&value.back()=='\r')value.pop_back();
+    return value.size()==40&&value.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos?
+        value:"UNKNOWN";
+}
+// Donor recorder adapted to current independent process lifetime. The single
+// control thread starts/stops; producers may run on any thread. Only the
+// writer opens, writes, flushes or closes the diagnostic file.
+class Session
+{
+    std::mutex Mutex;
+    std::condition_variable Changed;
+    std::deque<std::string> Rows;
+    std::thread Writer;
+    std::atomic<State> Status{State::Idle};
+    std::atomic<uint64_t> Capture{};
+    std::filesystem::path Report;
+    uint64_t Sequence{},Lost{};
+    static constexpr size_t Capacity=4096;
+    static constexpr size_t Batch=64;
+
+    static std::string Row(uint64_t seq,std::string_view stage,std::string_view evidence)
+    {
+        return std::to_string(seq)+"\t"+std::to_string(WallTime())+"\t"+
+            std::to_string(MonoTime())+"\t"+Clean(stage)+"\t"+Clean(evidence)+"\n";
+    }
+    void Run(std::filesystem::path root,std::string role,std::string build,
+             std::filesystem::path revision,uint64_t id,int64_t beginWall,int64_t beginMono) noexcept
+    {
+        try
+        {
+            std::filesystem::create_directories(root);
+            auto dir=root/(role+"-"+std::to_string(id));
+            if(!std::filesystem::create_directory(dir))throw std::runtime_error("diagnostic directory already exists");
+            auto path=dir/"Report.tsv";
+            std::ofstream out;
+            out.exceptions(std::ios::badbit|std::ios::failbit);
+            out.open(path,std::ios::binary|std::ios::out);
+            {
+                std::lock_guard lock(Mutex);
+                Report=path;
+            }
+            out<<"seq\tunix_ms\tmono_ms\tstage\tevidence\n";
+            out<<"0\t"<<beginWall<<"\t"<<beginMono<<"\tBEGIN\t"
+                <<Clean("schema=3;role="+role+";capture="+std::to_string(id)+
+                ";build="+build+";source_revision="+SourceRevision(revision))<<"\n";
+            out.flush();
+            std::unique_lock lock(Mutex);
+            if(Status.load()==State::Starting)Status=State::Recording;
+            for(;;)
+            {
+                Changed.wait(lock,[&]{return Status.load()==State::Stopping||!Rows.empty();});
+                if(Rows.empty()&&Status.load()==State::Stopping)
+                {
+                    const auto lost=Lost;
+                    const auto end=++Sequence;
+                    lock.unlock();
+                    out<<Row(end,"END","lost="+std::to_string(lost)+";io_error=0");
+                    out.flush();
+                    out.close();
+                    Status=lost?State::Incomplete:State::Complete;
+                    return;
+                }
+                std::deque<std::string> batch;
+                while(!Rows.empty()&&batch.size()<Batch)
+                {
+                    batch.push_back(std::move(Rows.front()));
+                    Rows.pop_front();
+                }
+                lock.unlock();
+                for(const auto& row:batch)out<<row;
+                out.flush();
+                lock.lock();
+            }
+        }
+        catch(...)
+        {
+            std::lock_guard lock(Mutex);
+            Rows.clear();
+            Status=State::Failed;
+        }
+    }
+public:
+    ~Session(){Stop();Wait();}
+    State GetState()const noexcept{return Status.load();}
+    bool Accepting()const noexcept{return Accepts(GetState());}
+    uint64_t Id()const noexcept{return Capture.load();}
+    std::filesystem::path Path()
+    {
+        std::lock_guard lock(Mutex);
+        return Report;
+    }
+    uint64_t Start(const std::filesystem::path& root,std::string_view role,
+                   std::string_view build,const std::filesystem::path& revision={}) noexcept
+    {
+        try
+        {
+            if(Accepting()||GetState()==State::Stopping)return 0;
+            Wait(); // a previous terminal writer has already closed its file
+            if(!root.is_absolute()||(role!="client"&&role!="server"))
+            {
+                std::lock_guard lock(Mutex);
+                Report.clear();Capture=0;Status=State::Failed;
+                return 0;
+            }
+            std::random_device random;
+            const uint64_t id=(uint64_t(random())<<32)|uint64_t(random());
+            if(!id){Status=State::Failed;return 0;}
+            const auto beginWall=WallTime(),beginMono=MonoTime();
+            {
+                std::lock_guard lock(Mutex);
+                Rows.clear();Report.clear();Sequence=Lost=0;
+                Capture=id;Status=State::Starting;
+            }
+            Writer=std::thread([this,root,role=std::string(role),build=Clean(build),revision,id,beginWall,beginMono]{
+                Run(root,role,build,revision,id,beginWall,beginMono);
+            });
+            return id;
+        }
+        catch(...)
+        {
+            std::lock_guard lock(Mutex);
+            Rows.clear();Status=State::Failed;
+            return 0;
+        }
+    }
+    void Record(std::string_view stage,std::string_view evidence) noexcept
+    {
+        if(!Accepting())return;
+        const auto id=Id();
+        std::lock_guard lock(Mutex);
+        if(!Accepting()||Id()!=id)return;
+        if(Rows.size()>=Capacity){++Lost;return;}
+        try
+        {
+            Rows.push_back(Row(++Sequence,stage,evidence));
+            Changed.notify_one();
+        }
+        catch(...){++Lost;}
+    }
+    void Stop() noexcept
+    {
+        std::lock_guard lock(Mutex);
+        if(!Accepting())return;
+        Status=State::Stopping;
+        Changed.notify_one();
+    }
+    // Shutdown/tests only, never on a running game's update thread.
+    void Wait() noexcept
+    {
+        if(Writer.joinable())Writer.join();
+    }
+};
+// Process lifetime: a log sink may still be invoked during shutdown.
+inline Session& Recorder(){static auto* instance=new Session;return *instance;}
+template<class F> void RecordLazy(std::string_view stage,F&& evidence) noexcept
+{
+    try{auto& r=Recorder();if(r.Accepting())r.Record(stage,evidence());}
+    catch(...){}
+}
+}

@@ -19,6 +19,10 @@
 #include <Messages/RequestGameplaySetting.h>
 #include <Messages/RequestWorldReload.h>
 #include <Messages/NotifyWorldReload.h>
+#include <Messages/RequestDiagnosticCapture.h>
+#include <Messages/NotifyDiagnosticCapture.h>
+#include <DiagnosticSession.h>
+#include <DiagnosticPaths.h>
 #include <Services/ObjectService.h>
 #include <Services/InventoryService.h>
 #include <Services/TradeService.h>
@@ -213,6 +217,9 @@ GameServer::GameServer(Console::ConsoleRegistry& aConsole) noexcept
 
 GameServer::~GameServer()
 {
+    // Shutdown may drain the writer; no game update waits for disk I/O.
+    RuntimeDiagnostics::Recorder().Stop();
+    RuntimeDiagnostics::Recorder().Wait();
     s_pInstance = nullptr;
 }
 
@@ -306,6 +313,12 @@ void GameServer::BindMessageHandlers()
         if(!player)return;
         const auto request=CastUnique<RequestWorldReload>(std::move(message));
         if(player->AcceptWorldReload(request->Token))ResetPlayerWorld(*player,request->Token);
+    };
+
+    m_messageHandlers[RequestDiagnosticCapture::Opcode]=[this](UniquePtr<ClientMessage>& message,ConnectionId_t connection)
+    {
+        const auto request=CastUnique<RequestDiagnosticCapture>(std::move(message));
+        HandleDiagnosticCapture(*request,connection);
     };
 
     // The existing server admin session is the authority, never the party leader.
@@ -598,8 +611,74 @@ void GameServer::UpdateTimeScale()
     }
 }
 
+void GameServer::LeaveDiagnosticCapture(ConnectionId_t connection) noexcept
+{
+    const auto found=m_diagnosticClients.find(connection);
+    if(found==m_diagnosticClients.end())return;
+    const auto local=found->second.Local;
+    const auto player=found->second.Player;
+    RuntimeDiagnostics::RecordLazy("participant_left",[&]{
+        return fmt::format("player={} client_capture={}",player,local);});
+    m_diagnosticClients.erase(found);
+    if(m_diagnosticClients.empty())RuntimeDiagnostics::Recorder().Stop();
+}
+void GameServer::HandleDiagnosticCapture(const RequestDiagnosticCapture& request,ConnectionId_t connection)
+{
+    auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(connection);
+    if(!player||!request.Local)return;
+    const auto found=m_diagnosticClients.find(connection);
+    if(!request.Enabled)
+    {
+        if(found!=m_diagnosticClients.end()&&found->second.Local==request.Local)
+            LeaveDiagnosticCapture(connection);
+        return;
+    }
+    NotifyDiagnosticCapture reply{};
+    reply.Local=request.Local;reply.Player=player->GetId();
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    try
+    {
+        // This is a two-player diagnostic scope. Never restrict ordinary
+        // connections or gameplay for diagnostic availability.
+        if(m_pWorld->GetPlayerManager().Count()<=2)
+        {
+            if(recorder.GetState()==RuntimeDiagnostics::State::Failed)m_diagnosticClients.clear();
+            if(!recorder.Accepting()&&m_diagnosticClients.empty())
+                recorder.Start(RuntimeDiagnostics::ReportRoot(),"server",BUILD_COMMIT,RuntimeDiagnostics::ServerRevision());
+            if(recorder.Accepting())
+            {
+                const auto existing=m_diagnosticClients.find(connection);
+                if(existing!=m_diagnosticClients.end()&&existing->second.Local!=request.Local)
+                    RuntimeDiagnostics::RecordLazy("participant_left",[&]{
+                        return fmt::format("player={} client_capture={} reason=replaced",existing->second.Player,existing->second.Local);});
+                m_diagnosticClients.insert_or_assign(connection,DiagnosticParticipant{request.Local,player->GetId()});
+                reply.Server=recorder.Id();
+                RuntimeDiagnostics::RecordLazy("participant_join",[&]{
+                    return fmt::format("player={} client_capture={} server_capture={} party={}",
+                        player->GetId(),request.Local,reply.Server,player->GetParty().JoinedPartyId.value_or(0));});
+            }
+        }
+    }catch(...){}
+    if(m_diagnosticClients.empty())recorder.Stop();
+    // Only numeric correlation metadata; never send report contents here.
+    player->Send(reply);
+}
+
 void GameServer::OnUpdate()
 {
+    if(!m_diagnosticClients.empty()&&(RuntimeDiagnostics::Recorder().GetState()==RuntimeDiagnostics::State::Failed||
+        m_pWorld->GetPlayerManager().Count()>2))
+    {
+        RuntimeDiagnostics::RecordLazy("capture_scope_end",[]{return "more than two connected players";});
+        RuntimeDiagnostics::Recorder().Stop();
+        for(const auto& [connection,participant]:m_diagnosticClients)
+        {
+            NotifyDiagnosticCapture unavailable{};
+            unavailable.Local=participant.Local;unavailable.Player=participant.Player;
+            Send(connection,unavailable);
+        }
+        m_diagnosticClients.clear();
+    }
     const auto cNow = std::chrono::high_resolution_clock::now();
     const auto cDelta = cNow - m_lastFrameTime;
     m_lastFrameTime = cNow;
@@ -638,6 +717,7 @@ void GameServer::OnConnection(const ConnectionId_t aHandle)
 
 void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnectReason aReason)
 {
+    LeaveDiagnosticCapture(aConnectionId);
     m_adminSessions.erase(aConnectionId);
 
     auto* pPlayer = m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId);
@@ -707,6 +787,7 @@ void GameServer::ResetPlayerWorld(Player& player,uint64_t token)
     // actor/cell using the normal STR messages after the reliable barrier.
     NotifyPlayerCellChanged location{};location.PlayerId=player.GetId();
     SendToPlayers(location,&player);
+    RuntimeDiagnostics::RecordLazy("world_reload_ack",[&]{return fmt::format("player={} token={}",player.GetId(),token);});
     NotifyWorldReload ready;ready.Token=token;player.Send(ready);
     SendGameplaySettings(player.GetConnectionId());
     m_pWorld->GetPartyService().RefreshPlayer(player);
