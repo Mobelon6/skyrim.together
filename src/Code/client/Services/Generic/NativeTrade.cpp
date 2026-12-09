@@ -1039,7 +1039,10 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
     // on either the visible common chest or the persistent personal stock.
     const PapyrusFunction<void,BGSListForm,TESForm*> changeBinding(change);
     changeBinding(list,point);
-    return Assigned(point)==std::optional<bool>{assigned};
+    const bool confirmed=Assigned(point)==std::optional<bool>{assigned};
+    RuntimeDiagnostics::RecordLazy("personal_assignment",[&]{return fmt::format(
+        "form={} requested={} confirmed={}",point->formID,assigned,confirmed);});
+    return confirmed;
 }
 namespace
 {
@@ -1057,6 +1060,8 @@ bool OpenPersonal(TESObjectREFR* point,uint32_t bed) noexcept
     personalMenuSeen=false;
     rentalBed=bed;
     open(storage,0);
+    RuntimeDiagnostics::RecordLazy("personal_menu_requested",[&]{return fmt::format(
+        "point={} bed={} target={}",menuPoint,bed,storage->formID);});
     return true;
 }
 }

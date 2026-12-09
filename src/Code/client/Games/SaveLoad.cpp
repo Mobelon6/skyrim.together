@@ -334,6 +334,7 @@ bool RequestLatestQuickLoad()
         if(latest.Consider(*entry))selected=path;
     }
     if(!latest.Ready()||selected.empty())return false;
+    RuntimeDiagnostics::RecordLazy("quickload_selected",[&]{return fmt::format("save_number={}",latest.Number);});
     // Do not load synchronously from inside the input handler. The existing
     // world runner invalidates stale requests at world/session boundaries.
     World::Get().GetRunner().Queue([owner,selected]{
@@ -551,8 +552,14 @@ void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
             // SKSE deletion order: remove ESS first, then its companion
             // only if the ESS was actually removed. Do not touch the new
             // file, manual/vanilla saves or unrelated extensions.
-            if(!std::filesystem::remove(old.Ess,ec)||ec)break;
-            if(hadCompanion&&(!std::filesystem::remove(companion,ec)||ec))
+            const bool removed=std::filesystem::remove(old.Ess,ec)&&!ec;
+            RuntimeDiagnostics::RecordLazy("save_rotation_ess",[&]{return fmt::format(
+                "token={} old_token={} kind={} removed={}",token,old.Token,static_cast<unsigned>(kind),removed);});
+            if(!removed)break;
+            const bool companionRemoved=hadCompanion&&std::filesystem::remove(companion,ec)&&!ec;
+            RuntimeDiagnostics::RecordLazy("save_rotation_companion",[&]{return fmt::format(
+                "token={} old_token={} existed={} removed={}",token,old.Token,hadCompanion,companionRemoved);});
+            if(hadCompanion&&!companionRemoved)
             {
                 spdlog::warn("STM save pool: old companion retained after ESS deletion: {}",companion.string());
                 break; // an orphan is safer than touching other saves

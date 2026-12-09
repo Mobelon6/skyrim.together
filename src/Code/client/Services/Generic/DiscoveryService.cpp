@@ -1,4 +1,6 @@
 #include <TiltedOnlinePCH.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <Services/DiscoveryService.h>
 #include <Services/ObjectService.h>
@@ -131,6 +133,9 @@ void DiscoveryService::VisitExteriorCell(bool aForceTrigger) noexcept
 
         cellChangeEvent.CurrentCoords = gameCurrentGrid;
 
+        RuntimeDiagnostics::RecordLazy("native_cell_observed",[&]{return fmt::format(
+            "cell={} cell_mod={} world={} world_mod={} forced={}",cellChangeEvent.CellId.BaseId,
+            cellChangeEvent.CellId.ModId,cellChangeEvent.WorldSpaceId.BaseId,cellChangeEvent.WorldSpaceId.ModId,aForceTrigger);});
         m_dispatcher.trigger(cellChangeEvent);
 
         m_currentGrid = gameCurrentGrid;
@@ -152,6 +157,9 @@ void DiscoveryService::VisitInteriorCell(bool aForceTrigger) noexcept
             return;
         }
 
+        RuntimeDiagnostics::RecordLazy("native_cell_observed",[&]{return fmt::format(
+            "cell={} cell_mod={} world=0 world_mod=0 forced={}",cellChangeEvent.CellId.BaseId,
+            cellChangeEvent.CellId.ModId,aForceTrigger);});
         m_dispatcher.trigger(cellChangeEvent);
         m_interiorCellId = cellId;
     }

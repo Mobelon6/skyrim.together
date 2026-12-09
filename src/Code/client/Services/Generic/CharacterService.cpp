@@ -943,7 +943,12 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             if (acMessage.OwnershipEpoch>=it->second.Request.OwnershipEpoch) it->second.Request=acMessage;
         }
         else if (m_pendingCellSpawns.size()<512)
+        {
             m_pendingCellSpawns.emplace(acMessage.ServerId,PendingCellSpawn{acMessage,m_world.GetTick()+5000});
+            RuntimeDiagnostics::RecordLazy("npc_spawn_deferred",[&]{return fmt::format(
+                "entity={} epoch={} base={} mod={} cell={} cell_mod={}",acMessage.ServerId,acMessage.OwnershipEpoch,
+                acMessage.FormId.BaseId,acMessage.FormId.ModId,acMessage.CellId.BaseId,acMessage.CellId.ModId);});
+        }
         return;
     }
     m_pendingCellSpawns.erase(acMessage.ServerId);
@@ -1105,6 +1110,9 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     if (!pActor)
     {
         spdlog::error("Actor object {:X} could not be created.", acMessage.ServerId);
+        RuntimeDiagnostics::RecordLazy("npc_spawn_unavailable",[&]{return fmt::format(
+            "entity={} epoch={} base={} mod={}",acMessage.ServerId,acMessage.OwnershipEpoch,
+            acMessage.FormId.BaseId,acMessage.FormId.ModId);});
         if (!acMessage.FormId && entity) m_world.destroy(*entity);
         return;
     }
@@ -2829,6 +2837,9 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
             break;
         }
     m_pendingLeveledConforms.erase(pending);
+    RuntimeDiagnostics::RecordLazy("npc_leveled_finished",[&]{
+        const auto* actual=actor&&!actor->IsDeleted()?actor->GetLeveledPick():nullptr;
+        return fmt::format("form={} expected_pick={} actual_pick={} cancelled={}",formId,pick,actual?actual->formID:0,failed);});
     if (failed) spdlog::warn("Cancelled leveled conform: actor {:X}, requested pick {:X}; native enable requested if needed",formId,pick);
 }
 
@@ -3350,6 +3361,14 @@ void CharacterService::RunRemoteUpdates() noexcept
         readyEntities.push_back(entity);
 
         spdlog::info("Applied 3D for actor, form id: {:X}, dead: {}", pActor->formID, pActor->IsDead());
+        RuntimeDiagnostics::RecordLazy("npc_native_ready",[&]{
+            const auto& spawn=waitingFor3D.SpawnRequest;
+            const auto* actual=pActor->GetLeveledPick();
+            const auto* cell=pActor->GetParentCellEx();
+            return fmt::format("entity={} epoch={} form={} base={} mod={} generation={} pick={} pick_mod={} local_pick={} cell={} expected_dead={} actual_dead={} player={}",
+                spawn.ServerId,spawn.OwnershipEpoch,pActor->formID,spawn.FormId.BaseId,spawn.FormId.ModId,
+                spawn.LeveledGeneration,spawn.LeveledNpcPickId.BaseId,spawn.LeveledNpcPickId.ModId,
+                actual?actual->formID:0,cell?cell->formID:0,spawn.IsDead,pActor->IsDead(),spawn.IsPlayer);});
     }
 
     for (auto entity : readyEntities)

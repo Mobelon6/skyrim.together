@@ -547,6 +547,11 @@ void CharacterService::OnCharacterSpawned(const CharacterSpawnedEvent& acEvent) 
     Serialize(m_world, acEvent.Entity, &message);
 
     const auto& ownerComp = m_world.get<OwnerComponent>(acEvent.Entity);
+    RuntimeDiagnostics::RecordLazy("npc_server_spawn",[&]{return fmt::format(
+        "entity={} epoch={} owner={} base={} mod={} cell={} cell_mod={} generation={} pick={} pick_mod={} dead={} player={}",
+        message.ServerId,message.OwnershipEpoch,ownerComp.GetOwner()?ownerComp.GetOwner()->GetId():0,
+        message.FormId.BaseId,message.FormId.ModId,message.CellId.BaseId,message.CellId.ModId,
+        message.LeveledGeneration,message.LeveledNpcPickId.BaseId,message.LeveledNpcPickId.ModId,message.IsDead,message.IsPlayer);});
     if (!GameServer::Get()->SendToPlayersInRange(message, acEvent.Entity, ownerComp.GetOwner()))
         spdlog::error("{}: SendToPlayersInRange failed", __FUNCTION__);
 

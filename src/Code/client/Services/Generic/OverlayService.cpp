@@ -631,6 +631,9 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
         }
     }
 
+    RuntimeDiagnostics::RecordLazy("travel_native_move_requested",[&]{return fmt::format(
+        "player={} cell={} cell_mod={} world={} world_mod={} resolved_form={}",m_transport.GetLocalPlayerId(),
+        acMessage.CellId.BaseId,acMessage.CellId.ModId,acMessage.WorldSpaceId.BaseId,acMessage.WorldSpaceId.ModId,pCell->formID);});
     PlayerCharacter::Get()->MoveTo(pCell, acMessage.Position);
 }
 

@@ -518,7 +518,10 @@ bool ReceiveReward(World& world,const NotifyQuestUpdate& msg)
                 ScopedInventoryOverride inventory;
                 player->RemoveItem(form,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
             }
-            if(player->GetItemCountInInventory(form)==0)
+            const auto remaining=player->GetItemCountInInventory(form);
+            RuntimeDiagnostics::RecordLazy("quest_unique_reward_debit",[&]{return fmt::format(
+                "token={} quest={} stage={} item={} remaining={}",msg.RewardToken,quest,msg.Stage,item,remaining);});
+            if(remaining==0)
             {
                 Inventory::Entry debit{};
                 debit.BaseId=msg.RewardItem;
@@ -841,6 +844,8 @@ void PumpCityPurchases(World& world)
         const auto& piece=it->Piece;
         if (NativeHomePurchase::ConfirmBuiltPiece(piece))
         {
+            RuntimeDiagnostics::RecordLazy("home_build_local_confirmed",[&]{return fmt::format(
+                "plot={} token={} slot={} index={}",piece.Plot,piece.Token,piece.Slot,piece.Index);});
             RequestQuestUpdate packet{};
             if (world.GetModSystem().GetServerModId(piece.Plot,packet.Id)&&
                 world.GetModSystem().GetServerModId(piece.Token,packet.HomePart))
@@ -866,13 +871,19 @@ void PumpCityPurchases(World& world)
         const auto state=NativeHomePurchase::ReadBuildPiece(it->Piece,it->Recovery);
         if (state==B::Complete||state==B::NeedsToken)
         {
-            if ((state==B::NeedsToken||it->Dispatched)&&
-                !NativeHomePurchase::FinishBuildPiece(it->Piece,it->Dispatched))
-                Utils::ShowHudMessage("Не удалось полностью подтвердить строительную деталь.");
+            const bool needsFinish=state==B::NeedsToken||it->Dispatched;
+            const bool finished=!needsFinish||NativeHomePurchase::FinishBuildPiece(it->Piece,it->Dispatched);
+            RuntimeDiagnostics::RecordLazy("home_build_remote_result",[&]{return fmt::format(
+                "plot={} token={} slot={} index={} prior_state={} finish_ok={} recovery={}",
+                it->Piece.Plot,it->Piece.Token,it->Piece.Slot,it->Piece.Index,static_cast<unsigned>(state),finished,it->Recovery);});
+            if(!finished)Utils::ShowHudMessage("Не удалось полностью подтвердить строительную деталь.");
             it=s_incomingBuilds.erase(it);continue;
         }
         if (state==B::Conflict||now>=it->Deadline)
         {
+            RuntimeDiagnostics::RecordLazy("home_build_remote_unresolved",[&]{return fmt::format(
+                "plot={} token={} slot={} index={} conflict={} expired={}",it->Piece.Plot,it->Piece.Token,
+                it->Piece.Slot,it->Piece.Index,state==B::Conflict,now>=it->Deadline);});
             Utils::ShowHudMessage("Строительная деталь не синхронизирована; местное состояние сохранено.");
             it=s_incomingBuilds.erase(it);continue;
         }
@@ -913,7 +924,10 @@ void PumpCityPurchases(World& world)
         auto& pending=it->second;
         const auto state=NativeHomePurchase::ReadRoom(cell);
         if (state&&*state==pending.Choice)
-        {it=s_incomingRooms.erase(it);continue;}
+        {
+            RuntimeDiagnostics::RecordLazy("home_room_confirmed",[&]{return fmt::format("cell={} choice={}",cell,*state);});
+            it=s_incomingRooms.erase(it);continue;
+        }
         if (now>=pending.Deadline)
         {
             Utils::ShowHudMessage("Не удалось подтвердить смену комнаты дома.");
@@ -996,7 +1010,10 @@ void PumpCityPurchases(World& world)
         using T=CityHouseBinding::TrophyState;
         const auto state=NativeHomePurchase::ReadTrophy(it->second);
         if (state==T::Deferred) {++it;continue;}
-        if (state==T::Ready&&!NativeHomePurchase::ApplyTrophy(it->second))
+        const bool applied=state==T::Ready&&NativeHomePurchase::ApplyTrophy(it->second);
+        RuntimeDiagnostics::RecordLazy("home_trophy_result",[&]{return fmt::format(
+            "base={} token={} prior_state={} apply_ok={}",it->second.Base,it->second.Token,static_cast<unsigned>(state),applied);});
+        if(state==T::Ready&&!applied)
             Utils::ShowHudMessage("Не удалось полностью воспроизвести трофей.");
         else if (state==T::Conflict||state==T::Unknown)
             Utils::ShowHudMessage("Состояние трофея не подтверждено; существующие предметы сохранены.");
@@ -1009,8 +1026,10 @@ void PumpCityPurchases(World& world)
         if (state==R::Complete) {it=s_incomingResidents.erase(it);continue;}
         if (state==R::Ready)
         {
-            if (!NativeHomePurchase::ApplyResident(it->second.Purchase))
-                Utils::ShowHudMessage("Не удалось подтвердить покупку для поместья.");
+            const bool applied=NativeHomePurchase::ApplyResident(it->second.Purchase);
+            RuntimeDiagnostics::RecordLazy("home_resident_apply",[&]{const auto& p=it->second.Purchase;return fmt::format(
+                "plot={} kind={} value={} actor={} accepted={}",p.Plot,p.Kind,p.Value,p.Actor,applied);});
+            if(!applied)Utils::ShowHudMessage("Не удалось подтвердить покупку для поместья.");
             it=s_incomingResidents.erase(it);continue;
         }
         if (state==R::Conflict||now>=it->second.Deadline)
@@ -1047,8 +1066,10 @@ void PumpCityPurchases(World& world)
         if (state==R::Complete) {it=s_incomingAliases.erase(it);continue;}
         if (state==R::Ready&&!s_observedAliases.count(it->first))
         {
-            if (!NativeHomePurchase::ApplyStewardChange(it->second.Change))
-                Utils::ShowHudMessage("Не удалось применить смену управляющего.");
+            const bool applied=NativeHomePurchase::ApplyStewardChange(it->second.Change);
+            RuntimeDiagnostics::RecordLazy("home_steward_apply",[&]{const auto& c=it->second.Change;return fmt::format(
+                "plot={} actor={} action={} accepted={}",c.Plot,c.Actor,c.Action,applied);});
+            if(!applied)Utils::ShowHudMessage("Не удалось применить смену управляющего.");
             it=s_incomingAliases.erase(it);continue;
         }
         if (state==R::Conflict||now>=it->second.Deadline)
@@ -1063,6 +1084,7 @@ void PumpCityPurchases(World& world)
         const auto cell=it->first;
         if (it->second.FragmentDone&&NativeHomePurchase::Read(cell)==S::Owned)
         {
+            RuntimeDiagnostics::RecordLazy("home_local_purchase_confirmed",[&]{return fmt::format("cell={} owned=true fragment=true",cell);});
             RequestQuestUpdate packet{};
             if (world.GetModSystem().GetServerModId(cell,packet.Id))
             {
@@ -1087,6 +1109,7 @@ void PumpCityPurchases(World& world)
         if (state==S::Owned)
         {
             NativeHomePurchase::FinishReplay(cell);
+            RuntimeDiagnostics::RecordLazy("home_remote_purchase_confirmed",[&]{return fmt::format("cell={} owned=true",cell);});
             it=s_incomingHouses.erase(it);continue;
         }
         if (now>=it->second.Deadline)
