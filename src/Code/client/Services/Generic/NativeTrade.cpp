@@ -132,7 +132,7 @@ using namespace TradeWire;
 struct ActiveTrade
 {
     uint32_t Session{},Peer{},NextRequest{},PendingNonce{},LastGrant{},LastDebit{};
-    bool Incoming{},Open{},MenuSeen{},RequestPending{},Healing{},Patient{},Closing{},AwaitingResult{};
+    bool Incoming{},Opening{},Open{},MenuSeen{},RequestPending{},Healing{},Patient{},Closing{},AwaitingResult{};
     Clock::time_point Deadline{};
     Inventory Stock{};
 };
@@ -571,17 +571,37 @@ bool GuardRescueRows()
     rescueTable=table;DWORD unused{};VirtualProtect(table+4,3*sizeof(void*),prior,&unused);
     return true;
 }
+bool NativeOpenFailed(const char* reason)
+{
+    spdlog::warn("STM trade ContainerMenu open refused: {} (session {})",reason,trade.Session);
+    return false;
+}
 bool OpenNative()
 {
-    if(!SupportedRuntime() || !ReadyPlayer() || !Escrow() || !Display() ||
-        !Address<uint32_t>(405962) || !Address<void*>(400445) || !Address<void>(13631) ||
-        !GuardPlayer() || !GuardBulk() || (trade.Healing && !GuardRescueRows()))return false;
+    if(!SupportedRuntime())return NativeOpenFailed("unsupported runtime");
+    auto* display=Display();
+    if(!Escrow() || !display || !display->GetHandle().handle.iBits)
+        return NativeOpenFailed("service reference or handle unavailable");
+    if(!ReadyPlayer())return NativeOpenFailed("player or UI not ready");
+    auto** queue=Address<void*>(400445);
     auto* open=Address<void(const TESObjectREFR*,int32_t)>(51140);
-    if(!open || !Display()->GetHandle().handle.iBits || !RefreshDisplay({}))return false;
+    if(!open || !queue || !*queue || !Address<uint32_t>(405962) ||
+        !Address<void>(13631) || !Address<void>(52849))
+        return NativeOpenFailed("native menu or inventory refresh unavailable");
+    if(!GuardPlayer() || !GuardBulk() || (trade.Healing && !GuardRescueRows()))
+        return NativeOpenFailed("inventory/menu hooks unavailable");
+    // A peer may have deposited while this player's UI was busy. Use
+    // the latest server stock, never replace it with an assumed empty list.
+    if(!RefreshDisplay(trade.Stock))return NativeOpenFailed("stock projection failed");
     bulkRegistered=false;
-    trade.Open=true;trade.MenuSeen=false;trade.Deadline=Clock::now()+5s;
-    open(Display(),0);
+    trade.Opening=false;trade.Open=true;trade.MenuSeen=false;trade.Deadline=Clock::now()+5s;
+    open(display,0);
     return true;
+}
+void RequestNativeOpen()
+{
+    trade.Opening=true;
+    trade.Deadline=Clock::now()+5s;
 }
 }
 
@@ -684,12 +704,12 @@ void OnMessage(const NotifyTrade& message) noexcept
         if(!e.Session || !e.Peer || e.Nonce>1 || !player || trade.Session ||
             !PartyPeer(world,e.Peer) || player->IsDead() ||
             (patient?!player->actorState.IsBleedingOut():
-                (!trade.RequestPending || !trade.Healing || trade.Peer!=e.Peer || !ReadyPlayer())))
+                (!trade.RequestPending || !trade.Healing || trade.Peer!=e.Peer || player->actorState.IsBleedingOut())))
         {if(e.Session)Send({Close,e.Session});return;}
         trade={};trade.Session=e.Session;trade.Peer=e.Peer;trade.Healing=true;trade.Patient=patient;
         trade.Deadline=Clock::now()+5s;
         if(patient){trade.Open=true;trade.MenuSeen=true;}
-        else if(!OpenNative()){Finish(true);Utils::ShowHudMessage("Не удалось открыть меню лечения.");}
+        else RequestNativeOpen();
         return;
     }
     if(e.Op==Invited || e.Op==Offer)
@@ -705,15 +725,17 @@ void OnMessage(const NotifyTrade& message) noexcept
     if(!trade.Session || e.Session!=trade.Session)return;
     if(e.Op==Open)
     {
-        if(trade.Open)return;
-        if(e.Peer!=trade.Peer || !OpenNative())
-        {Finish(true);Utils::ShowHudMessage("Не удалось открыть штатное меню обмена.");}
+        if(trade.Open || trade.Opening || trade.Closing)return;
+        if(e.Peer!=trade.Peer || trade.Incoming)
+        {Finish(true);return;}
+        RequestNativeOpen();
         return;
     }
-    if(!trade.Open)return;
     if(e.Op==Stock)
     {
+        if(!trade.Open && !trade.Opening)return;
         trade.Stock=message.Contents;
+        if(trade.Opening)return; // retain the latest stock until the menu is ready
         if(trade.Patient)
         {
             trade.AwaitingResult=false;
@@ -726,6 +748,7 @@ void OnMessage(const NotifyTrade& message) noexcept
         {trade.RequestPending=false;trade.PendingNonce=0;}
         return;
     }
+    if(!trade.Open)return;
     auto* player=PlayerCharacter::Get();
     if(e.Op==Grant)
     {
@@ -773,9 +796,27 @@ void Update(World& world) noexcept
         else if(!player || player->IsDead() ||
             (!trade.Patient && player->actorState.IsBleedingOut()) ||
             (trade.Healing && !PartyPeer(world,trade.Peer)) ||
-            (trade.Peer && !NearPeer(world,nullptr,trade.Healing)) ||
-            ((!trade.Open || trade.RequestPending || !trade.MenuSeen || trade.AwaitingResult) && now>=trade.Deadline))
+            (trade.Peer && !NearPeer(world,nullptr,trade.Healing)))
             Finish(true);
+        else if((!trade.Open || trade.RequestPending || !trade.MenuSeen || trade.AwaitingResult) && now>=trade.Deadline)
+        {
+            if(trade.Opening || (trade.Open && !trade.MenuSeen))
+            {
+                NativeOpenFailed(trade.Opening?"UI readiness timeout":"native menu did not open");
+                Utils::ShowHudMessage("Не удалось открыть штатное меню обмена.");
+            }
+            Finish(true);
+        }
+        else if(trade.Opening)
+        {
+            // Wait only on actual UI readiness using the existing deadline.
+            // Issue the native open once, on the ordinary game update.
+            if(ReadyPlayer() && !OpenNative())
+            {
+                Utils::ShowHudMessage(trade.Healing?"Не удалось открыть меню лечения.":"Не удалось открыть штатное меню обмена.");
+                Finish(true);
+            }
+        }
         else if(trade.Patient)
         {
             if(!player->actorState.IsBleedingOut() && !trade.AwaitingResult)Finish(true);
