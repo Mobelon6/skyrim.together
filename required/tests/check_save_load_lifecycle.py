@@ -14,7 +14,83 @@ def function(signature,source=world):
     return source[start:j]+"\n"
 engine=(root/"Games/SaveLoad.cpp").read_text()
 assert '0x610480' in engine and '0x605F90' in engine and '1.6.1170.0' in engine
-assert 'return original(args...);' in engine
+# Exercise the exact native wrapper rather than requiring a particular
+# spelling of its return statement. Diagnostic recording must not change
+# the call count, result or balanced world boundary.
+wrapper = r"""
+#include <DiagnosticSession.h>
+#include <cassert>
+#include <iterator>
+#include <stdexcept>
+namespace fmt {
+std::string format(const char*,bool value){return value?"accepted=true":"accepted=false";}
+}
+struct World {
+    static inline World* instance{};
+    int begins{},ends{},depth{};
+    static bool Exists(){return instance!=nullptr;}
+    static World& Get(){return *instance;}
+    void BeginSaveLoad(){++begins;++depth;}
+    void EndSaveLoad(){assert(depth==1);--depth;++ends;}
+};
+"""
+wrapper += function('template <class Fn,class... Args>\nbool WithLoadBoundary(',engine)
+wrapper += r"""
+struct BGSSaveLoadManager {};
+using SaveRequest=bool(BGSSaveLoadManager*,int32_t,uint32_t,const char*);
+SaveRequest* realSaveRequest{};
+std::atomic<unsigned> nativeSaveDepth{};
+"""
+wrapper += function('bool ObserveSave(',engine)
+wrapper += r"""
+int calls{};
+bool NativeLoad(bool result,int argument){
+    ++calls;assert(argument==42);
+    if(World::Exists())assert(World::Get().depth==1);
+    return result;
+}
+bool ThrowLoad(){++calls;throw std::runtime_error("native failure");}
+bool NativeWrite(BGSSaveLoadManager*,int32_t device,uint32_t stats,const char*){
+    ++calls;assert(nativeSaveDepth.load()==1&&device==2);
+    return stats!=0;
+}
+int main(int argc,char** argv){
+    assert(argc==2);
+    World w;World::instance=&w;realSaveRequest=&NativeWrite;
+    assert(WithLoadBoundary(&NativeLoad,true,42));
+    assert(!WithLoadBoundary(&NativeLoad,false,42));
+    assert(calls==2&&w.begins==2&&w.ends==2&&!w.depth);
+    auto& recorder=RuntimeDiagnostics::Recorder();
+    assert(recorder.Start(std::filesystem::path(argv[1]),"client","test"));
+    assert(WithLoadBoundary(&NativeLoad,true,42));
+    assert(!WithLoadBoundary(&NativeLoad,false,42));
+    assert(calls==4&&w.begins==4&&w.ends==4&&!w.depth);
+    try{WithLoadBoundary(&ThrowLoad);assert(false);}catch(const std::runtime_error&){}
+    assert(calls==5&&w.begins==5&&w.ends==5&&!w.depth);
+    World::instance=nullptr;
+    assert(WithLoadBoundary(&NativeLoad,true,42));
+    BGSSaveLoadManager manager;
+    assert(ObserveSave(&manager,2,1,"private-name"));
+    assert(!ObserveSave(&manager,2,0,"private-name"));
+    assert(calls==8&&!nativeSaveDepth.load());
+    recorder.Stop();recorder.Wait();
+    assert(recorder.GetState()==RuntimeDiagnostics::State::Complete);
+    std::ifstream in(recorder.Path());
+    std::string report((std::istreambuf_iterator<char>(in)),{});
+    assert(report.find("native_load_return\taccepted=true")!=std::string::npos);
+    assert(report.find("native_load_return\taccepted=false")!=std::string::npos);
+    assert(report.find("native_save_return\taccepted=true")!=std::string::npos);
+    assert(report.find("native_save_return\taccepted=false")!=std::string::npos);
+    assert(report.find("private-name")==std::string::npos);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"wrapper.cpp";path.write_text(wrapper)
+    exe=Path(tmp)/"wrapper"
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe),tmp],check=True)
+print("PASS native save/load wrapper returns unchanged result, balances boundary, records opt-in outcomes")
 assert 'HookSaveRequest' not in engine and 'Campaign' not in engine
 assert 'm_world.NoteWorldLoaded();' in (root/"Services/Generic/DiscoveryService.cpp").read_text()
 assert world.index('m_lateReset.exchange') < world.index('m_dispatcher.trigger(PreUpdateEvent')
