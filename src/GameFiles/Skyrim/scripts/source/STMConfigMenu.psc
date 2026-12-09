@@ -13,6 +13,7 @@ Int Property TimeScale Auto
 Int Property PeriodicSaveMinutes Auto
 Int Property PairQuickSaves Auto
 Int Property QuickSaveInitiator Auto
+Int Property CanSelectQuickSaveInitiator Auto
 
 Function RefreshSharedSettings()
     AccessState = STMSettingsNative.ReadSharedSetting(0)
@@ -30,6 +31,7 @@ Function RefreshSharedSettings()
     PeriodicSaveMinutes = STMSettingsNative.ReadSharedSetting(8)
     PairQuickSaves = STMSettingsNative.ReadSharedSetting(9)
     QuickSaveInitiator = STMSettingsNative.ReadSharedSetting(10)
+    CanSelectQuickSaveInitiator = STMSettingsNative.ReadSharedSetting(11)
     RefreshMenu()
 EndFunction
 

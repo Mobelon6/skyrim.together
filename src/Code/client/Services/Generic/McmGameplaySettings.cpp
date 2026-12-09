@@ -73,6 +73,7 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
     switch(key)
     {
     case 0:return (bits&2u)?2:1;
+    case 11:return (bits&2u)&&(bits>>32)?1:0; // admin + confirmed duo; UI only
     case Difficulty:return (bits>>2)&7u;
     case Greetings:return (bits>>5)&1u;
     case PvP:return (bits>>6)&1u;
@@ -89,8 +90,9 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
 
 int32_t McmGameplaySettings::Submit(int32_t key,int32_t value) noexcept
 {
-    if(!World::Exists()||Read(0)!=2||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
-    const auto peer=static_cast<uint32_t>(snapshot.load(std::memory_order_acquire)>>32);
+    const auto confirmed=snapshot.load(std::memory_order_acquire);
+    if(!World::Exists()||(confirmed&3u)!=3u||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
+    const auto peer=static_cast<uint32_t>(confirmed>>32);
     if(key==GameplaySetting::QuickSaveInitiator&&(!peer||value<0||value>2))return 0;
     World::Get().GetRunner().Queue([key,value,peer]{
         if(!World::Exists())return;

@@ -134,6 +134,7 @@ void TransportService::ResetForSaveLoad(bool worldReplaced) noexcept
     // authentication, no resetting party or server session identity.
     if(++m_reloadToken==0)++m_reloadToken;
     m_reloadSent=false;
+    McmGameplaySettings::Reset(); // local world is suspended; fresh values follow reload acknowledgement
     m_dispatcher.trigger(DisconnectedEvent(worldReplaced,true));
 }
 
