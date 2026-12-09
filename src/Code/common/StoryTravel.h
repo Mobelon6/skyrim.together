@@ -9,12 +9,15 @@ namespace StoryTravel
 // 200 movePlayerToSky, 300 movePlayerToEarth, 450 TeleportPlayerToSky,
 // 500 movePlayerToEarth. They include latent waits and native controls/FX.
 // DBEntranceQuest.OnSleepStart is individual and deliberately absent.
-// Early fallback for the proven latent sequence, until native fragment
+// DA16 TorporEffect sets 145. Its drinking-handler fragment yields
+// before it moves the player and initializes the shared dream sequence.
+// Early fallback only for proven latent fragments, until native fragment
 // identification BEFORE its first movement is established. This is not
 // the allowlist of quests eligible for native story travel observation.
 constexpr bool EarlyFallback(uint32_t quest,uint16_t stage) noexcept
 {
-    return quest==0x4E4E1&&(stage==200||stage==300||stage==450||stage==500);
+    return (quest==0x4E4E1&&(stage==200||stage==300||stage==450||stage==500))||
+        (quest==0x242AF&&stage==145);
 }
 // Observe only actual original native player movement functions, not
 // GetPosition, NPC movements, control locks or arbitrary Utility.Wait.

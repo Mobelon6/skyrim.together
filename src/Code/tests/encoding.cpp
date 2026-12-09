@@ -1778,6 +1778,10 @@ TEST_CASE("STM story travel waits only on proven latent native fragments","[stm.
     REQUIRE(EarlyFallback(0x4E4E1,450));
     REQUIRE(EarlyFallback(0x4E4E1,500));
     REQUIRE_FALSE(EarlyFallback(0x4E4E1,410));
+    REQUIRE(EarlyFallback(0x242AF,145)); // Torpor QF yields before entering the dream
+    REQUIRE_FALSE(EarlyFallback(0x242AF,140)); // ordinary preceding objective
+    REQUIRE_FALSE(EarlyFallback(0x242AF,160)); // no speculative wake-up stage mapping
+    REQUIRE_FALSE(EarlyFallback(0x1234,145));
     REQUIRE_FALSE(EarlyFallback(0x50F2E,30)); // Astrid sleep registration
     REQUIRE_FALSE(EarlyFallback(0x1EA51,200));
     REQUIRE_FALSE(EarlyFallback(0x1234,200));
