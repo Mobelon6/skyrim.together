@@ -2,6 +2,9 @@
 
 The active `stm` branch reconstructs the standalone replacement for STR against the pinned upstream baseline. The candidate packaging route is for isolated two-player acceptance only, not a final release or verified save migration. Check the actual revision and CI in [current status](docs/COOP-STATUS.md) before using any artifact. [Установка и диагностика](docs/INSTALL-COOP-RU.md) describes the current candidate; preserve existing profiles, ESS, SKSE co-saves and former Campaigns data. No old profile-specific PEX is bundled. See [AGENTS.md](AGENTS.md) and [architecture](docs/architecture/README.md). Historical donor: [34c8d4de](https://github.com/Mobelon6/skyrim.together/tree/34c8d4de5a261d7168897191f4c99e4c8e8edfed).
 
+
+**Verified acceptance candidate:** [STM-SE-1170-acceptance-candidate.zip](https://github.com/Mobelon6/skyrim.together/actions/runs/48386017549/artifacts/16326577503) — build `2f254a2`, [CI 48386017549](https://github.com/Mobelon6/skyrim.together/actions/runs/48386017549) success. For isolated tests on copied profiles/saves only. Known functional gaps and runtime checks remain in [COOP-STATUS](docs/COOP-STATUS.md); this is not a finished release.
+
 ---
 
 Historical donor description follows (not current STM installation instructions):
