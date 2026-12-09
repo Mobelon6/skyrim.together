@@ -949,8 +949,9 @@ void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSet
     // Native NPC/container quest originals have real local alias state.
     // Generic network inventory changes carry no such identity. Keep
     // player replicas' normal visual inventory route unchanged.
-    const auto* actor=Cast<Actor>(this);
-    const bool nativeInventory=(actor&&actor->GetExtension()&&!actor->GetExtension()->IsPlayer())||
+    auto* actor=Cast<Actor>(this);
+    auto* extension=actor?actor->GetExtension():nullptr;
+    const bool nativeInventory=(extension&&!extension->IsPlayer())||
         (!IsTemporary()&&baseForm&&baseForm->formType==FormType::Container);
     if(nativeInventory&&(arEntry.IsQuestItem||
         (!aIsSettingInventory&&arEntry.Count<0&&HasNativeQuestStack(this,pObject))))return;
