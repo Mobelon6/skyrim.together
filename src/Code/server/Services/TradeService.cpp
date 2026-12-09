@@ -1,4 +1,6 @@
 #include <GameServer.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Components.h>
 #include <World.h>
 #include <Services/TradeService.h>
@@ -69,6 +71,8 @@ void TradeService::Finish(uint32_t id) noexcept
     auto it=m_sessions.find(id);
     if (it==m_sessions.end()) return;
     const auto players=it->second.Players;
+    RuntimeDiagnostics::RecordLazy("trade_session_close",[&]{return fmt::format(
+        "session={} player_a={} player_b={}",id,players[0],players[1]);});
     m_sessions.erase(it);
     for (const auto player:players) Send(player,{TradeWire::Close,id});
 }
@@ -86,6 +90,9 @@ void TradeService::NextGrant(uint32_t id,Session& s) noexcept
     s.Deadline=std::chrono::steady_clock::now()+10s;
     const auto& part=s.Pending.front();
     Send(s.Recipient,{TradeWire::Grant,id,part.Owner,s.Grant,part.Item});
+    RuntimeDiagnostics::RecordLazy("trade_grant_dispatched",[&]{return fmt::format(
+        "session={} player={} owner={} grant={} base={} mod={} count={}",id,s.Recipient,part.Owner,s.Grant,
+        part.Item.BaseId.BaseId,part.Item.BaseId.ModId,part.Item.Count);});
 }
 void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
 {
@@ -94,6 +101,9 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
     auto* player=packet.pPlayer;
     if (!player) return;
     const auto who=player->GetId();
+    RuntimeDiagnostics::RecordLazy("trade_request",[&]{return fmt::format(
+        "session={} player={} peer={} op={} nonce={} base={} mod={} count={}",
+        e.Session,who,e.Peer,static_cast<unsigned>(e.Op),e.Nonce,e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count);});
     auto& manager=m_world.GetPlayerManager();
     const auto existing=Find(who);
     if (e.Op==Invite || e.Op==RescueInvite)
@@ -110,6 +120,8 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         s.Players={who,e.Peer};
         s.Deadline=std::chrono::steady_clock::now()+20s;
         s.Healing=healing;
+        RuntimeDiagnostics::RecordLazy("trade_session_created",[&]{return fmt::format(
+            "session={} player={} peer={} healing={}",m_nextSession,who,e.Peer,healing);});
         if (healing)
         {
             s.Open=true;
@@ -159,7 +171,11 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         {Finish(existing);return;}
         auto item=part.Item;item.Count=-e.Item.Count;
         auto& source=s.Contributions[s.Players[0]==part.Owner?0:1];
-        if (ApplySharedContainerDelta(source,item)!=item.Count)
+        const auto applied=ApplySharedContainerDelta(source,item);
+        RuntimeDiagnostics::RecordLazy("trade_receipt_applied",[&]{return fmt::format(
+            "session={} player={} owner={} grant={} expected={} actual={} base={} mod={}",existing,who,
+            part.Owner,e.Nonce,item.Count,applied,item.BaseId.BaseId,item.BaseId.ModId);});
+        if (applied!=item.Count)
         {Finish(existing);return;}
         if (part.Owner!=who)
         {
@@ -181,7 +197,10 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         if (!Supported(e.Item) || (s.Healing && e.Item.ContainsExtraData()) || s.Contributions[0].Entries.size()+s.Contributions[1].Entries.size()>=MaxStacks ||
             Count(s.Contributions[0],e.Item)+Count(s.Contributions[1],e.Item)+e.Item.Count>std::numeric_limits<int32_t>::max())
         {Finish(existing);return;} // the actual unaccepted deposit is still in the local escrow
-        ApplySharedContainerDelta(s.Contributions[index],e.Item);
+        const auto applied=ApplySharedContainerDelta(s.Contributions[index],e.Item);
+        RuntimeDiagnostics::RecordLazy("trade_deposit_applied",[&]{return fmt::format(
+            "session={} player={} nonce={} base={} mod={} expected={} actual={}",existing,who,e.Nonce,
+            e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count,applied);});
         if(s.Healing)
         {
             // The same current-take path is used, but only the helper can

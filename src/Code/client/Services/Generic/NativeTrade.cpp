@@ -1,4 +1,6 @@
 #include <TiltedOnlinePCH.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/NativeTrade.h>
 #include <Services/NativePersonalStorage.h>
 #include <PersonalStorageHud.h>
@@ -165,7 +167,13 @@ bool Send(Event event)
 {
     if (!World::Exists()) return false;
     RequestTrade request{};request.Trade=std::move(event);
-    return World::Get().GetTransport().Send(request);
+    const bool sent=World::Get().GetTransport().Send(request);
+    RuntimeDiagnostics::RecordLazy("trade_send",[&]{return fmt::format(
+        "session={} player={} peer={} op={} nonce={} base={} mod={} count={} sent={}",
+        request.Trade.Session,World::Get().GetTransport().GetLocalPlayerId(),request.Trade.Peer,
+        static_cast<unsigned>(request.Trade.Op),request.Trade.Nonce,request.Trade.Item.BaseId.BaseId,
+        request.Trade.Item.BaseId.ModId,request.Trade.Item.Count,sent);});
+    return sent;
 }
 void Finish(bool notify)
 {
@@ -428,6 +436,10 @@ int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
         if(RescuePotionPolicy::ObservedRestore(healthBefore,healthAfter))
             World::Get().ctx().at<PlayerService>().ObserveNativeRescueHeal();
         const auto afterDrink=Count(player,item);
+        RuntimeDiagnostics::RecordLazy("rescue_native_drink",[&]{return fmt::format(
+            "session={} player={} grant={} base={} mod={} accepted={} hp_before={} hp_after={} count_before={} count_after_drink={}",
+            trade.Session,World::Get().GetTransport().GetLocalPlayerId(),trade.LastGrant,item.BaseId.BaseId,
+            item.BaseId.ModId,accepted,healthBefore,healthAfter,before,afterDrink);});
         if(afterDrink==before+1)
         {
             // Some native paths apply the effect but leave the staged
@@ -621,6 +633,9 @@ bool OpenNative()
     bulkRegistered=false;
     trade.Opening=false;trade.Open=true;trade.MenuSeen=false;trade.Deadline=Clock::now()+5s;
     open(display,0);
+    RuntimeDiagnostics::RecordLazy("trade_menu_requested",[&]{return fmt::format(
+        "session={} player={} target={} healing={}",trade.Session,
+        World::Get().GetTransport().GetLocalPlayerId(),display->formID,trade.Healing);});
     return true;
 }
 void RequestNativeOpen()
@@ -674,6 +689,9 @@ bool InterceptRemove(TESObjectREFR* from,TESObjectREFR* to,TESBoundObject* base,
     {ScopedInventoryOverride guard;player->RemoveItem(base,count,ITEM_REMOVE_REASON::kStoreInContainer,extra,escrow);}
     const auto debit=before-Count(*player,item);
     const auto credit=Count(*escrow,item)-old;
+    RuntimeDiagnostics::RecordLazy("trade_escrow_move",[&]{return fmt::format(
+        "session={} player={} nonce={} base={} mod={} requested={} debit={} credit={}",
+        trade.Session,world.GetTransport().GetLocalPlayerId(),nonce,item.BaseId.BaseId,item.BaseId.ModId,count,debit,credit);});
     if(debit!=0 || credit!=0)PublishPlayerInventory(world,*player);
     if(debit<=0 || debit!=credit || debit>count)
     {Finish(true);return true;}
@@ -716,6 +734,10 @@ void OnMessage(const NotifyTrade& message) noexcept
     auto& world=World::Get();
     if(!world.GetTransport().IsOnline() || world.IsLoadingSave())return;
     const auto& e=message.Trade;
+    RuntimeDiagnostics::RecordLazy("trade_receive",[&]{return fmt::format(
+        "session={} player={} peer={} op={} nonce={} base={} mod={} count={}",
+        e.Session,world.GetTransport().GetLocalPlayerId(),e.Peer,static_cast<unsigned>(e.Op),e.Nonce,
+        e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count);});
     if(e.Op==Close)
     {
         if(e.Session==trade.Session || (!e.Session && trade.RequestPending && !trade.Session))
@@ -768,7 +790,14 @@ void OnMessage(const NotifyTrade& message) noexcept
             if(p && !p->actorState.IsBleedingOut() && !trade.Closing)Finish(true);
             return;
         }
-        if(!trade.Closing && !RefreshDisplay(trade.Stock)){Finish(true);return;}
+        if(!trade.Closing)
+        {
+            const bool projected=RefreshDisplay(trade.Stock);
+            RuntimeDiagnostics::RecordLazy("trade_stock_projection",[&]{return fmt::format(
+                "session={} player={} nonce={} rows={} projected={}",trade.Session,
+                world.GetTransport().GetLocalPlayerId(),e.Nonce,trade.Stock.Entries.size(),projected);});
+            if(!projected){Finish(true);return;}
+        }
         if(e.Nonce && e.Nonce==trade.PendingNonce)
         {trade.RequestPending=false;trade.PendingNonce=0;}
         return;
@@ -794,6 +823,10 @@ void OnMessage(const NotifyTrade& message) noexcept
             if(n>0)PublishPlayerInventory(world,*player);
         }
         item.Count=n;
+        RuntimeDiagnostics::RecordLazy("trade_grant_result",[&]{return fmt::format(
+            "session={} player={} grant={} base={} mod={} expected={} actual={} healing={}",
+            e.Session,world.GetTransport().GetLocalPlayerId(),e.Nonce,item.BaseId.BaseId,item.BaseId.ModId,
+            e.Item.Count,n,trade.Healing);});
         if(!Send({Received,trade.Session,0,e.Nonce,item}))Finish(true);
         else trade.Deadline=Clock::now()+10s;
         return;
@@ -802,7 +835,11 @@ void OnMessage(const NotifyTrade& message) noexcept
     {
         if(!e.Nonce || e.Nonce<=trade.LastDebit)return;
         trade.LastDebit=e.Nonce;
-        if(MoveEscrow(e.Item,nullptr)!=e.Item.Count)
+        const auto removed=MoveEscrow(e.Item,nullptr);
+        RuntimeDiagnostics::RecordLazy("trade_escrow_debit",[&]{return fmt::format(
+            "session={} player={} grant={} base={} mod={} expected={} actual={}",e.Session,
+            world.GetTransport().GetLocalPlayerId(),e.Nonce,e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count,removed);});
+        if(removed!=e.Item.Count)
         {Utils::ShowHudMessage("Передача не полностью подтверждена; остаток сохранён.");Finish(true);}
     }
 }
@@ -850,6 +887,9 @@ void Update(World& world) noexcept
         {
             if(MenuOpen())
             {
+                if(!trade.MenuSeen)RuntimeDiagnostics::RecordLazy("trade_menu_observed",[&]{return fmt::format(
+                    "session={} player={} target_plugin_local={} bulk_ready={} healing={}",trade.Session,
+                    world.GetTransport().GetLocalPlayerId(),DisplayRef,bulkRegistered,trade.Healing);});
                 trade.MenuSeen=true;
                 if(!bulkRegistered){Finish(true);Utils::ShowHudMessage("Штатные действия меню обмена недоступны.");}
             }

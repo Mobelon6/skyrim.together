@@ -1,4 +1,6 @@
 #include <Services/InventoryService.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/LiveDropClient.h>
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
@@ -116,7 +118,11 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
     request.UpdateClients = acEvent.UpdateClients;
     request.Ground=acEvent.Ground;
 
-    m_transport.Send(request);
+    const bool sent=m_transport.Send(request);
+    if(request.Ground.Token)RuntimeDiagnostics::RecordLazy("drop_send",[&]{return fmt::format(
+        "token={} player={} entity={} epoch={} base={} mod={} count={} drop={} sent={}",
+        request.Ground.Token,m_transport.GetLocalPlayerId(),request.ServerId,request.OwnershipEpoch,
+        request.Item.BaseId.BaseId,request.Item.BaseId.ModId,request.Item.Count,request.Drop,sent);});
 
     spdlog::info("Sending item request, item: {:X}, count: {}, target object: {:X}", acEvent.Item.BaseId.BaseId, acEvent.Item.Count, acEvent.FormId);
 }
@@ -170,6 +176,11 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
 {
     if (m_world.IsLoadingSave()||!m_transport.IsOnline()) return;
+    if(acMessage.Ground.Token&&acMessage.Ground.Motion==LiveDropWire::None)
+        RuntimeDiagnostics::RecordLazy("drop_receive",[&]{return fmt::format(
+            "token={} player={} entity={} epoch={} count={} drop={} previous={} remaining={}",
+            acMessage.Ground.Token,m_transport.GetLocalPlayerId(),acMessage.ServerId,acMessage.OwnershipEpoch,
+            acMessage.Item.Count,acMessage.Drop,acMessage.Ground.PreviousRemaining,acMessage.Ground.Remaining);});
     if (acMessage.ContainerId)
     {
         m_world.ctx().at<ObjectService>().OnSharedInventoryDelta(acMessage);

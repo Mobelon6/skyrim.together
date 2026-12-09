@@ -1,4 +1,6 @@
 #include <TiltedOnlinePCH.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/LiveDropClient.h>
 #include <World.h>
 #include <Services/TransportService.h>
@@ -194,6 +196,9 @@ LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inven
         }
         // Keep the native inventory instance data used to create the drop.
         // Count is set by the caller from the observed physical reference.
+        RuntimeDiagnostics::RecordLazy("drop_native_origin",[&]{return fmt::format(
+            "token={} player={} form={} base={} cell={} world={} requested={} observed={}",wire.Token,
+            world.GetTransport().GetLocalPlayerId(),ref->formID,base,wire.Cell.BaseId,wire.World.BaseId,requested,count);});
         return wire;
     }
     catch (...) { return {}; }
@@ -259,6 +264,8 @@ bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t 
         std::scoped_lock lock(guard);
         if(stacks.size()>=65536||!stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second)return false;
         if(!Persist(stacks.at(wire.Token),ref))spdlog::debug("STM drop {}: co-save binding unavailable",wire.Token);
+        RuntimeDiagnostics::RecordLazy("drop_native_replica",[&]{return fmt::format(
+            "token={} form={} base={} expected={} observed={}",wire.Token,ref->formID,base,wire.Remaining,count);});
         return true;
     }
     catch (...) {return false;}
@@ -434,6 +441,9 @@ void ApplyRemaining(uint64_t token,uint32_t remaining,uint32_t previous) noexcep
         if (!remaining) pendingPoses.erase(token);
     }
     const auto result=Retire(token,remaining);
+    RuntimeDiagnostics::RecordLazy("drop_native_retire",[&]{return fmt::format(
+        "token={} previous={} remaining={} result={}",token,previous,remaining,
+        result==Applied::Done?"done":result==Applied::Conflict?"conflict":"unavailable");});
     if (result!=Applied::Unavailable)
     {
         std::scoped_lock lock(guard);

@@ -1,4 +1,6 @@
 #include <Structs/ObjectData.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include "InventoryService.h"
 
 #include <Components.h>
@@ -196,6 +198,10 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         return; // pose only, never modify an inventory
     }
     if (!message.Item.Count) return;
+    if(ground.Token)RuntimeDiagnostics::RecordLazy("drop_request",[&]{return fmt::format(
+        "token={} player={} entity={} epoch={} base={} mod={} count={} drop={}",ground.Token,
+        acMessage.pPlayer->GetId(),message.ServerId,message.OwnershipEpoch,message.Item.BaseId.BaseId,
+        message.Item.BaseId.ModId,message.Item.Count,message.Drop);});
     bool publishDrop=false;
     if (bEnableItemDrops&&ownPlayer&&ground.Token&&!message.Item.IsQuestItem)
     {
@@ -225,6 +231,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
                 const auto count=static_cast<uint32_t>(message.Item.Count);
                 const auto before=stack.Remaining;
                 stack.Remaining-=count;
+                RuntimeDiagnostics::RecordLazy("drop_pickup_applied",[&]{return fmt::format(
+                    "token={} player={} previous={} count={} remaining={}",ground.Token,
+                    acMessage.pPlayer->GetId(),before,count,stack.Remaining);});
                 if(!it->second.PickupBaseline)it->second.PickupBaseline=before;
                 if (!stack.Remaining) {it->second.Mover=0;it->second.MotionUntil=0;}
                 NotifyInventoryChanges status{};
@@ -290,6 +299,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
 
     notify.Drop=publishDrop;
     if (publishDrop) notify.Ground=ground;
+    if(ground.Token)RuntimeDiagnostics::RecordLazy("drop_relay_decision",[&]{return fmt::format(
+        "token={} player={} entity={} epoch={} count={} projected_drop={}",ground.Token,
+        acMessage.pPlayer->GetId(),message.ServerId,message.OwnershipEpoch,appliedItem.Count,publishDrop);});
 
     const entt::entity cOrigin = entity;
     if (!GameServer::Get()->SendToPlayersInRange(notify, cOrigin, acMessage.GetSender()))
