@@ -1,4 +1,6 @@
 #include <Services/PlayerService.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <OverlayApp.hpp>
 #include <VersionDb.h>
 #include <cmath>
@@ -399,6 +401,8 @@ bool PlayerService::RiseFromBleedout(PlayerCharacter& player,float health) noexc
             player.SendAnimationEvent(&event);
             player.InitiateGetUpPackage();
             player.SetNoBleedoutRecovery(true);
+            RuntimeDiagnostics::RecordLazy("rescue_native_rise",[&]{return fmt::format(
+                "player={} before={} expected={} life_state_verified=true",m_transport.GetLocalPlayerId(),before,health);});
             return true;
         }
     }
@@ -442,6 +446,8 @@ bool PlayerService::InPlaceRescue(PlayerCharacter& player) noexcept
             player.ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,0.f);
         player.SetNoBleedoutRecovery(true);
         player.PayCrimeGoldToAllFactions(); // preserve upstream penalty
+        RuntimeDiagnostics::RecordLazy("rescue_native_down",[&]{return fmt::format(
+            "player={} health_before={}",m_transport.GetLocalPlayerId(),health);});
         Utils::ShowHudMessage("Вы упали. Напарник может вас вылечить.");
     }
     if (party) m_rescueReturn=false;

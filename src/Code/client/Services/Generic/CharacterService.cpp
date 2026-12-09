@@ -1,4 +1,6 @@
 #include <Services/SavedInventoryEvidence.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/PendingInventorySave.h>
 #include <Services/ObjectService.h>
 #include "Forms/TESObjectCELL.h"
@@ -1179,7 +1181,11 @@ void CharacterService::TryClaimNativeGuardReaction(entt::entity entity) const no
     claim.ServerId=remote->Id;
     claim.ExpectedOwnershipEpoch=remote->OwnershipEpoch;
     claim.NativeGuard=true;
-    if(m_transport.Send(claim))remote->GuardClaimEpoch=remote->OwnershipEpoch;
+    const bool sent=m_transport.Send(claim);
+    RuntimeDiagnostics::RecordLazy("guard_native_claim",[&]{return fmt::format(
+        "player={} entity={} epoch={} form={} sent={}",m_transport.GetLocalPlayerId(),
+        claim.ServerId,claim.ExpectedOwnershipEpoch,form->Id,sent);});
+    if(sent)remote->GuardClaimEpoch=remote->OwnershipEpoch;
 }
 
 void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest& acMessage) const noexcept
@@ -1563,8 +1569,15 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     {
         auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
         if(quest&&quest->GetAliasedRef(0)==actor)
+        {
             EvaluateNativeFollowerPackage(actor);
+            RuntimeDiagnostics::RecordLazy("follower_native_evaluate",[&]{return fmt::format(
+                "entity={} epoch={} form={}",grant.ServerId,grant.OwnershipEpoch,actor->formID);});
+        }
     }
+    RuntimeDiagnostics::RecordLazy("npc_owner_adopted",[&]{return fmt::format(
+        "player={} entity={} epoch={} form={} generation={} dead={}",m_transport.GetLocalPlayerId(),
+        grant.ServerId,grant.OwnershipEpoch,form->Id,grant.LeveledGeneration,local.IsDead);});
     return true;
 }
 
@@ -2040,7 +2053,9 @@ void CharacterService::PublishAcceptedDialogue(const String& text) noexcept
     selected.Interaction=DialogueRequest::Session; selected.ScenePhase=DialogueRequest::SessionChoice;
     selected.ChoiceId=m_dialogueSession.Token;
     selected.SoundFilename=text; // UI text only in SessionChoice; never a voice filename
-    m_transport.Send(selected);
+    const bool sent=m_transport.Send(selected);
+    RuntimeDiagnostics::RecordLazy("dialogue_choice_send",[&]{return fmt::format(
+        "player={} token={} sent={}",m_transport.GetLocalPlayerId(),selected.ChoiceId,sent);});
 }
 
 void CharacterService::OnDialogueEvent(const DialogueEvent& acEvent) noexcept
@@ -2103,6 +2118,8 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
                  !acMessage.SoundFilename.empty()&&acMessage.SoundFilename.size()<=2048)
         {
             m_peerDialogue.Text=acMessage.SoundFilename;
+            RuntimeDiagnostics::RecordLazy("dialogue_choice_received",[&]{return fmt::format(
+                "player={} speaker={} token={}",m_transport.GetLocalPlayerId(),acMessage.SpeakerPlayerId,acMessage.ChoiceId);});
             m_peerDialogue.Deadline=now+12s;
         }
         // Pure HUD data. Never replay a dialogue, alter NPC ownership or
@@ -2988,6 +3005,9 @@ void CharacterService::CancelNativeHire() noexcept
 void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
 {
     if (!msg.Npc) return;
+    RuntimeDiagnostics::RecordLazy("follower_state_receive",[&]{return fmt::format(
+        "player={} base={} mod={} token={} kind={}",m_transport.GetLocalPlayerId(),
+        msg.Npc.BaseId,msg.Npc.ModId,msg.Token,static_cast<unsigned>(msg.Kind));});
     if (msg.Kind==NotifyFollowerState::Busy || msg.Kind==NotifyFollowerState::Free)
     {
         const auto form=m_world.GetModSystem().GetGameId(msg.Npc);

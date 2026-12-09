@@ -1,4 +1,6 @@
 #include <Services/CalendarService.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/TransportService.h>
 #include <Services/PartyService.h>
 #include <Events/DisconnectedEvent.h>
@@ -186,6 +188,10 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& msg) noexcept
     }
     m_lastTick=m_world.GetTick();
     if(msg.RestAdvance||wasLocked)m_fadeTimer=kTransitionSpeed;
+    if(msg.RestAdvance||!wasLocked)RuntimeDiagnostics::RecordLazy("calendar_model_updated",[&]{return fmt::format(
+        "revision={} rest={} elapsed_hours={} sync_date={} server_hour={} local_hour={} scale={}",msg.Revision,
+        msg.RestAdvance,hours,m_world.GetServerSettings().SyncPlayerCalendar,msg.timeModel.Time,
+        m_localTime.m_timeModel.Time,msg.timeModel.TimeScale);});
 }
 
 float CalendarService::TimeInterpolate(const TimeModel& from,TimeModel& to) const

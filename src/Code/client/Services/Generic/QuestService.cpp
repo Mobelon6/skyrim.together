@@ -1,4 +1,6 @@
 #include <set>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <vector>
 #include <TiltedOnlinePCH.h>
 
@@ -720,6 +722,9 @@ void PumpLumber(World& world)
         // Do not publish a failed/partial network adjustment as acquisition.
         local.LastNative=NativeHomePurchase::ReadLumber();
         local.HaveBalance=applied&&local.LastNative.has_value();
+        RuntimeDiagnostics::RecordLazy("home_lumber_native",[&]{return fmt::format(
+            "ticket={} sequence={} before={} expected={} known={} actual={} accepted={}",local.Ticket,
+            notice.Sequence,*current,target,local.LastNative.has_value(),local.LastNative.value_or(0),applied);});
         s_lumberSynchronized.store(local.HaveBalance&&notice.BothKnown,std::memory_order_release);
         if (!local.HaveBalance)
             Utils::ShowHudMessage("Не удалось подтвердить общий остаток пиломатериалов; местный остаток сохранён.");
@@ -1130,6 +1135,8 @@ void NativeHomePurchase::ObservedBuildPiece(const BuildPiece& e) noexcept
         if (!RefreshNativeStages(world)||!world.GetRunner().AllowsWorldTicket(ticket)||
             generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
         s_observedBuilds.push_back({e,StageClock::now()+std::chrono::seconds(30),false});
+        RuntimeDiagnostics::RecordLazy("home_build_observed",[&]{return fmt::format(
+            "plot={} token={}",e.Plot,e.Token);});
     });
 }
 void NativeHomePurchase::ObservedStewardChange(const StewardChange& e) noexcept
@@ -1543,7 +1550,10 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                         // the server can invalidate stale target evidence.
                         update.Targets=CaptureRepeatTargets(m_world,quest);
                     }
-                    m_world.GetTransport().Send(update);
+                    const bool sent=m_world.GetTransport().Send(update);
+                    RuntimeDiagnostics::RecordLazy("quest_native_stage_send",[&]{return fmt::format(
+                        "base={} mod={} form={} instance={} stage={} repeat={} local={} reward={} sent={}",
+                        Id.BaseId,Id.ModId,formId,instance,stageId,update.Repeat,update.LocalStage,update.RewardCandidate,sent);});
                 }
             });
     }
@@ -1568,6 +1578,8 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, 
                 RefreshNativeStages(m_world))
                 if (auto it=s_paidHouses.find(questFormId);it!=s_paidHouses.end()) it->second.FragmentDone=true;
             if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
+            if(hasQuest)RuntimeDiagnostics::RecordLazy("quest_fragment_observed",[&]{return fmt::format(
+                "form={} instance={} stage={}",questFormId,instance,stage);});
             auto it = m_heldStages.find(questFormId);
             if (it == m_heldStages.end()||!hasQuest||it.value().Instance!=instance||
                 it.value().WorldTicket!=m_world.GetRunner().WorldTicket())
@@ -1821,7 +1833,11 @@ void QuestService::HoldStage(TESQuest* quest,uint16_t stage) noexcept
         return;
     }
     if (std::find(held.Stages.begin(),held.Stages.end(),stage)==held.Stages.end())
+    {
         held.Stages.push_back(stage);
+        RuntimeDiagnostics::RecordLazy("quest_stage_held",[&]{return fmt::format(
+            "form={} instance={} stage={} queued={}",quest->formID,held.Instance,stage,held.Stages.size());});
+    }
     if (held.Deadline==StageClock::time_point{}) held.Deadline=StageClock::now()+std::chrono::seconds(60);
 }
 static void AdvanceHeldFront(HeldStages& held)
@@ -1847,7 +1863,10 @@ static void ApplyNextHeldStage(TESQuest* quest,HeldStages& held) noexcept
     const bool waitForFragment=IsCheckedByPlayingScene(quest,stage)||
         StoryTravel::EarlyFallback(quest->formID,stage);
     ScopedQuestOverride _;
-    if (!quest->ScriptSetStage(stage))
+    const bool accepted=quest->ScriptSetStage(stage);
+    RuntimeDiagnostics::RecordLazy("quest_held_stage_native",[&]{return fmt::format(
+        "form={} instance={} stage={} accepted={}",quest->formID,held.Instance,stage,accepted);});
+    if(!accepted)
     {
         AbandonMirrorChain(quest,held,stage,"native stage was not accepted");
         return;
@@ -2190,8 +2209,14 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         HoldStage(pQuest,aUpdate.Stage);
         if (auto* held=GetHeldStages(formId,pQuest)) ApplyNextHeldStage(pQuest,*held);
     }
-    else if (!pQuest->ScriptSetStage(aUpdate.Stage))
-        spdlog::warn("STM quest {:X}: native stage {} was not accepted",formId,aUpdate.Stage);
+    else
+    {
+        const bool accepted=pQuest->ScriptSetStage(aUpdate.Stage);
+        RuntimeDiagnostics::RecordLazy("quest_stage_native",[&]{return fmt::format(
+            "base={} mod={} form={} instance={} stage={} accepted={}",aUpdate.Id.BaseId,aUpdate.Id.ModId,
+            formId,pQuest->currentInstanceID,aUpdate.Stage,accepted);});
+        if(!accepted)spdlog::warn("STM quest {:X}: native stage {} was not accepted",formId,aUpdate.Stage);
+    }
 
 }
 

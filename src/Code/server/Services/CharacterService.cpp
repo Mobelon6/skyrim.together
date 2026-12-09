@@ -1,4 +1,6 @@
 #include <Messages/NotifyInventorySnapshot.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Structs/ObjectData.h>
 #include <SharedContainerDelta.h>
 #include <GuardReaction.h>
@@ -1363,6 +1365,9 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
 
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
+    RuntimeDiagnostics::RecordLazy("npc_owner_server_transfer",[&]{return fmt::format(
+        "entity={} old_player={} player={} old_epoch={} epoch={} reason={} generation={}",
+        notify.ServerId,oldOwnerId,notify.OwnerPlayerId,oldEpoch,newEpoch,pReasonName,notify.LeveledGeneration);});
     ownerComponent.NativeBrawl=aReason==OwnershipTransferReason::NativeBrawl;
     ownerComponent.NativeFollower=aReason==OwnershipTransferReason::NativeFollower;
     ownerComponent.NativeGuard=aReason==OwnershipTransferReason::NativeGuard;

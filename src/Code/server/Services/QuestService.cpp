@@ -1,4 +1,6 @@
 #include <GameServer.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Components.h>
 
 #include <World.h>
@@ -30,6 +32,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);
     if (!pParty) return;
+    RuntimeDiagnostics::RecordLazy("quest_server_request",[&]{return fmt::format(
+        "player={} base={} mod={} stage={} status={} repeat={} instance={} local={}",
+        pPlayer->GetId(),message.Id.BaseId,message.Id.ModId,message.Stage,
+        static_cast<unsigned>(message.Status),message.Repeat,message.Instance,message.LocalStage);});
     if (message.Status==RequestQuestUpdate::HomeStateRequest||
         message.Status==RequestQuestUpdate::HomeStateReport)
     {
@@ -102,6 +108,9 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
             notice.Stage=pool.BothKnown()?2:1;
             notice.HomeTicket=known->Ticket;notice.HomeSequence=known->Sequence;
             notice.HomeBalance=*pool.Balance;
+            RuntimeDiagnostics::RecordLazy("home_lumber_server_balance",[&]{return fmt::format(
+                "player={} ticket={} sequence={} balance={} both_known={}",peer->GetId(),
+                notice.HomeTicket,notice.HomeSequence,notice.HomeBalance,pool.BothKnown());});
             peer->Send(notice);
         }
         return;
@@ -414,5 +423,10 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
 
     // Stop removes only the sender's live record; another client must finish natively.
     if (message.Status!=RequestQuestUpdate::Stopped)
+    {
         GameServer::Get()->SendToParty(notify, partyComponent, acMessage.GetSender());
+        RuntimeDiagnostics::RecordLazy("quest_server_dispatch",[&]{return fmt::format(
+            "player={} base={} mod={} stage={} status={} first={}",pPlayer->GetId(),
+            notify.Id.BaseId,notify.Id.ModId,notify.Stage,static_cast<unsigned>(notify.Status),first);});
+    }
 }

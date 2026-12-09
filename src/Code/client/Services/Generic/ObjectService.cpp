@@ -1,4 +1,6 @@
 #include <Services/ObjectService.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/NativeTrade.h>
 #include <Services/NativePersonalStorage.h>
 #include <Services/PapyrusService.h>
@@ -1134,6 +1136,10 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     Inventory current{};
     if (!ReadContainerInventory(ref,current,nativeVendor)) return false;
     const bool applied=ApplyNativeSharedInventory(m_world,ref,current,data.CurrentInventory);
+    RuntimeDiagnostics::RecordLazy("container_native_snapshot",[&]{return fmt::format(
+        "base={} mod={} form={} generation={} vendor={} expected_rows={} previous_rows={} applied={}",
+        data.Id.BaseId,data.Id.ModId,ref->formID,data.InventoryGeneration,nativeVendor,
+        data.CurrentInventory.Entries.size(),current.Entries.size(),applied);});
     if(nativeVendor)RefreshVendorItems(ref);
     if(!applied)return false;
     m_observedGenerations.insert_or_assign(ref->formID,data.InventoryGeneration);
@@ -1185,6 +1191,9 @@ bool ObjectService::RestorePendingInventory(TESObjectREFR* ref,const ObjectData*
     }
     if(nativeVendor)RefreshVendorItems(ref);
     if(!applied)return false;
+    RuntimeDiagnostics::RecordLazy("container_pending_restore",[&]{return fmt::format(
+        "form={} cell={} vendor={} online={} applied=true",ref->formID,cell->formID,nativeVendor,
+        m_transport.IsOnline());});
     PendingInventorySave::Erase(ref->formID);
     SavedInventoryEvidence::Remember(ref->formID);
     if(confirmed&&confirmed->InventoryGeneration)m_observedGenerations.insert_or_assign(ref->formID,confirmed->InventoryGeneration);
@@ -1205,7 +1214,12 @@ void ObjectService::KeepPendingInventory(uint32_t form,const ObjectData& data) n
     const auto seen=m_observedGenerations.find(form);
     const bool exact=seen!=m_observedGenerations.end()&&seen->second==data.InventoryGeneration&&
         !m_nativeResets.contains(form);
-    if(!PendingInventorySave::Store(m_world.GetModSystem(),data,exact))
+    const bool stored=PendingInventorySave::Store(m_world.GetModSystem(),data,exact);
+    RuntimeDiagnostics::RecordLazy("container_pending_store",[&]{return fmt::format(
+        "base={} mod={} form={} generation={} exact={} known={} rows={} stored={}",
+        data.Id.BaseId,data.Id.ModId,form,data.InventoryGeneration,exact,data.HasInventory,
+        data.CurrentInventory.Entries.size(),stored);});
+    if(!stored)
     {
         // A failed encoding must not discard the only recoverable
         // previous known property. Retain it as disputed, not exact.
@@ -1266,9 +1280,13 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
         return;
     }
     auto desired=current;
-    if (ApplySharedContainerDelta(desired,message.Item)!=message.Item.Count ||
-        !ApplyNativeSharedInventory(m_world,ref,current,desired))
-        RequestSharedSnapshot(id);
+    const auto delta=ApplySharedContainerDelta(desired,message.Item);
+    const bool applied=delta==message.Item.Count&&ApplyNativeSharedInventory(m_world,ref,current,desired);
+    RuntimeDiagnostics::RecordLazy("container_native_delta",[&]{return fmt::format(
+        "base={} mod={} generation={} item={} item_mod={} expected={} delta={} applied={}",
+        id.BaseId,id.ModId,message.ContainerGeneration,message.Item.BaseId.BaseId,
+        message.Item.BaseId.ModId,message.Item.Count,delta,applied);});
+    if(!applied)RequestSharedSnapshot(id);
     if(CurrentVendorContainer()==ref)RefreshVendorItems(ref);
 }
 
@@ -1582,6 +1600,9 @@ void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexce
     state.IsLocked=acMessage.IsLocked;
     state.LockLevel=acMessage.LockLevel;
     ApplyNativeLockState(pObject,state);
+    RuntimeDiagnostics::RecordLazy("lock_native_requested",[&]{return fmt::format(
+        "base={} mod={} form={} locked={} level={}",acMessage.Id.BaseId,acMessage.Id.ModId,
+        cObjectId,state.IsLocked,static_cast<unsigned>(state.LockLevel));});
 }
 
 void ObjectService::OnScriptAnimationEvent(const ScriptAnimationEvent& acEvent) noexcept

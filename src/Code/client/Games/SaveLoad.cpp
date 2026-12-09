@@ -1,4 +1,6 @@
 #include <TiltedOnlinePCH.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <SaveLoad.h>
 #include <Games/Overrides.h>
@@ -168,7 +170,10 @@ bool WithLoadBoundary(Fn* original,Args... args)
     World* world=World::Exists()?&World::Get():nullptr;
     if (world) world->BeginSaveLoad();
     struct Scope { World* Instance; ~Scope(){if (Instance) Instance->EndSaveLoad();} } scope{world};
-    return original(args...); // always preserve the native result
+    RuntimeDiagnostics::RecordLazy("native_load_begin",[]{return "requested=true";});
+    const bool result=original(args...); // always preserve the native result
+    RuntimeDiagnostics::RecordLazy("native_load_return",[&]{return fmt::format("accepted={}",result);});
+    return result;
 }
 
 bool HookLoadRequest(BGSSaveLoadManager* manager,const char* name,int32_t device,uint32_t stats,uint32_t check)
@@ -196,7 +201,9 @@ bool ObserveSave(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,const
 {
     nativeSaveDepth.fetch_add(1,std::memory_order_acq_rel);
     struct Guard{~Guard(){nativeSaveDepth.fetch_sub(1,std::memory_order_acq_rel);}} guard;
-    return realSaveRequest(manager,device,stats,name); // ordinary saves are never gated
+    const bool result=realSaveRequest(manager,device,stats,name); // ordinary saves are never gated
+    RuntimeDiagnostics::RecordLazy("native_save_return",[&]{return fmt::format("accepted={}",result);});
+    return result;
 }
 
 BGSSaveLoadManager* SaveManager() noexcept
@@ -491,7 +498,10 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         const bool ok=ObserveSave(manager,2,0,name.c_str());
         // A successful request alone is not proof of an ESS. The unique
         // target was absent before the call; confirm an actual nonempty file.
-        if(!ok||!ConfirmedFiles(path))return false;
+        const bool confirmed=ok&&ConfirmedFiles(path);
+        RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
+            "token={} kind={} accepted={} files_confirmed={}",token,static_cast<unsigned>(kind),ok,confirmed);});
+        if(!confirmed)return false;
         evidence={token,path,owner};
         return true;
     }

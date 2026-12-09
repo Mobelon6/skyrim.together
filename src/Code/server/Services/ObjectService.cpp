@@ -1,4 +1,6 @@
 #include <Services/ObjectService.h>
+#include <DiagnosticSession.h>
+#include <spdlog/fmt/fmt.h>
 #include <Services/CharacterService.h>
 #include <climits>
 
@@ -179,7 +181,11 @@ void ObjectService::ApplyRetiredInventoryDelta(const GameId& id,const Inventory:
 {
     const auto it=m_retiredInventories.find(id);
     if (it==m_retiredInventories.end() || !it->second.HasInventory) return;
-    if (!ApplySharedContainerDelta(it->second.CurrentInventory,item)) return;
+    const auto applied=ApplySharedContainerDelta(it->second.CurrentInventory,item);
+    RuntimeDiagnostics::RecordLazy("container_retired_delta",[&]{return fmt::format(
+        "base={} mod={} generation={} player={} item={} item_mod={} expected={} actual={}",id.BaseId,id.ModId,
+        it->second.InventoryGeneration,origin?origin->GetId():0,item.BaseId.BaseId,item.BaseId.ModId,item.Count,applied);});
+    if(!applied)return;
     it->second.InventoryBasis=ObjectData::LiveInventory;
     AssignObjectsResponse response{};
     response.Objects.push_back(it->second);
@@ -215,6 +221,9 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
                 result=retired->second;
             result.InventoryOnly=true;
             result.IsSenderFirst=false;
+            RuntimeDiagnostics::RecordLazy("container_server_catchup",[&]{return fmt::format(
+                "base={} mod={} player={} known={} generation={} rows={}",object.Id.BaseId,object.Id.ModId,
+                acMessage.pPlayer->GetId(),result.HasInventory,result.InventoryGeneration,result.CurrentInventory.Entries.size());});
             response.Objects.push_back(std::move(result));
             continue;
         }
@@ -324,6 +333,10 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             result.CurrentInventory={};
             result.IsSenderFirst=false;
         }
+        if(object.HasInventory||result.HasInventory)RuntimeDiagnostics::RecordLazy("container_server_snapshot",[&]{return fmt::format(
+            "base={} mod={} player={} generation={} known={} native_reset={} first={} merged={} unresolved={} rows={}",
+            object.Id.BaseId,object.Id.ModId,acMessage.pPlayer->GetId(),result.InventoryGeneration,result.HasInventory,
+            object.NativeReset,firstInventory,changedSaved,unresolvedSaved,result.CurrentInventory.Entries.size());});
         response.Objects.push_back(std::move(result));
         if (firstInventory || changedSaved) PublishInventory(entity,acMessage.pPlayer,true);
     }
