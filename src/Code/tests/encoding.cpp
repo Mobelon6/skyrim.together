@@ -1736,6 +1736,15 @@ TEST_CASE("STM rescue filter identifies actual positive restore health effects",
     REQUIRE_FALSE(RestoresHealth(true,true,0,-20.f));
     REQUIRE_FALSE(RestoresHealth(true,true,0,0.f));
 }
+TEST_CASE("STM rescue row filter is scoped to the native exchange display","[stm.rescue]")
+{
+    using RescuePotionPolicy::FilterTarget;
+    REQUIRE(FilterTarget(true,false,false)); // initial native row construction
+    REQUIRE(FilterTarget(true,true,true));
+    REQUIRE_FALSE(FilterTarget(true,true,false)); // stale handle after close
+    REQUIRE_FALSE(FilterTarget(false,false,false));
+    REQUIRE_FALSE(FilterTarget(false,true,true)); // ordinary container
+}
 TEST_CASE("STM rescue observes a real native health increase, not merely positive HP","[stm.rescue]")
 {
     using RescuePotionPolicy::ObservedRestore;

@@ -143,13 +143,16 @@ bool IsDisplay(const TESObjectREFR* ref)
 {
     return ref && (ref->formID&0xfffu)==DisplayRef && IsServiceContainer(ref);
 }
-bool MenuOpen()
+bool DisplaySelected()
 {
     if (!SupportedRuntime()) return false;
-    auto* ui=UI::Get();
     auto* handle=Address<uint32_t>(405962);
-    return ui && handle && *handle && ui->GetMenuOpen(BSFixedString("ContainerMenu")) &&
-        IsDisplay(TESObjectREFR::GetByHandle(*handle));
+    return handle && *handle && IsDisplay(TESObjectREFR::GetByHandle(*handle));
+}
+bool MenuOpen()
+{
+    auto* ui=UI::Get();
+    return ui && ui->GetMenuOpen(BSFixedString("ContainerMenu")) && DisplaySelected();
 }
 void Hide()
 {
@@ -558,10 +561,16 @@ RescueEnabledFn* oldRescueEnabled{};
 void** rescueTable{};
 bool HideRescueRow(RescueItemRow* row)
 {
-    if(!trade.Healing || trade.Patient || !trade.Open || !row)return false;
+    if(!trade.Healing || trade.Patient || !trade.Open || trade.Closing || !row)return false;
     auto* player=PlayerCharacter::Get();
-    return player && row->Owner==player->GetHandle().handle.iBits &&
-        (!row->Desc || !row->Desc->pObject || !HealingItem(row->Desc->pObject));
+    if(!player || row->Owner!=player->GetHandle().handle.iBits)return false;
+    // StandardItemData is shared with normal inventory menus. Do not
+    // filter unrelated rows while the session awaits a Close receipt.
+    // Permit initial row construction only for the native display target.
+    auto* ui=UI::Get();
+    if(!ui || !RescuePotionPolicy::FilterTarget(DisplaySelected(),trade.MenuSeen,
+        ui->GetMenuOpen(BSFixedString("ContainerMenu"))))return false;
+    return !row->Desc || !row->Desc->pObject || !HealingItem(row->Desc->pObject);
 }
 uint32_t RescueFlag(RescueItemRow* row){return HideRescueRow(row)?0:oldRescueFlag(row);}
 bool RescueEnabled(RescueItemRow* row){return !HideRescueRow(row)&&oldRescueEnabled(row);}
