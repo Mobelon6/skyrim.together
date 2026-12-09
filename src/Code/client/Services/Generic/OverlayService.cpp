@@ -402,6 +402,7 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
                 TiltedPhoques::GetPath()/"BUILD-REVISION.txt");
             if(id)
             {
+                m_diagnosticPlan.Reset();
                 recorder.Record("preflight",std::string("runtime=")+VersionDb::Get().GetLoadedVersionString());
                 recorder.Record("preflight",GetModuleHandleW(L"skse64_1_6_1170.dll")?"skse_module=present":"skse_module=not_observed");
                 DiagnosticPlugins("plugin_before");
@@ -410,12 +411,23 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
         }
         else if(action==2&&recorder.Accepting())
         {
+            m_diagnosticPlan.Finish(recorder,"INCOMPLETE");
             DiagnosticPlugins("plugin_after");
             LeaveDiagnosticCapture();
             recorder.Stop();
         }
-        else if(action==3&&recorder.Accepting())
-            recorder.Record("user_problem",note.empty()?"USER_REPORTED_FAIL":note.substr(0,960));
+        else if(action==3)
+            m_diagnosticPlan.Problem(recorder,note);
+        else if(action==4)
+            m_diagnosticPlan.Begin(recorder,note);
+        else if(action==5)
+            m_diagnosticPlan.Finish(recorder,"USER_OBSERVED");
+        else if(action==6)
+            m_diagnosticPlan.Finish(recorder,"USER_REPORTED_FAIL");
+        else if(action==7)
+            m_diagnosticPlan.Finish(recorder,"NOT_RUN");
+        else if(action==8)
+            m_diagnosticPlan.Finish(recorder,"INCOMPLETE");
     }
     catch(...){recorder.Record("diagnostic_error","control action failed");}
     PublishDiagnosticsStatus();
@@ -448,6 +460,7 @@ void OverlayService::PublishDiagnosticsStatus() noexcept
         auto args=CefListValue::Create();
         args->SetInt(0,m_diagnosticState);args->SetString(1,status);
         args->SetString(2,std::string(path.begin(),path.end()));
+        args->SetString(3,recorder.Accepting()?std::string(m_diagnosticPlan.Active()):std::string{});
         m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
     }catch(...){}
 }

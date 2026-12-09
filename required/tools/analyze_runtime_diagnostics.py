@@ -207,10 +207,67 @@ def trace_groups(reports,scope):
             group["status"]="INCOMPLETE"
     return list(groups.values())
 
+def guided_attempts(report):
+    """Preserve each local attempt, manual status and evidence interval.
+    Do not infer completion from a missing result or merge attempts across PCs.
+    """
+    attempts,issues=[],[]
+    active=None
+    last=0
+    for row in report["events"]:
+        stage,f=row["stage"],row["fields"]
+        if stage not in ("scenario_begin","scenario_result","scenario_problem"):
+            continue
+        if stage=="scenario_problem":
+            match=re.fullmatch(r"id=([A-Z_]+) attempt=([0-9]+) note=(.*)",row["evidence"])
+            f={"id":match[1],"attempt":match[2],"note":match[3]} if match else {}
+        case,num=f.get("id"),f.get("attempt")
+        if case not in SCENARIOS or not positive(num):
+            issues.append({"reason":"INVALID_MARKER","evidence":ref(report,row)})
+            continue
+        n=int(num)
+        if stage=="scenario_begin":
+            if active is not None or n<=last:
+                issues.append({"reason":"OVERLAPPING_OR_REPEATED_BEGIN","evidence":ref(report,row)})
+                continue
+            last=n
+            active={"id":case,"attempt":n,"file":report["file"],"capture":report["capture"],
+                    "begin":ref(report,row),"end":None,"status":"INCOMPLETE","problems":[]}
+            attempts.append(active)
+            continue
+        if not active or active["id"]!=case or active["attempt"]!=n:
+            issues.append({"reason":"UNMATCHED_MARKER","evidence":ref(report,row)})
+            continue
+        if stage=="scenario_problem":
+            active["problems"].append({"status":"USER_REPORTED_FAIL","note":f["note"],"evidence":ref(report,row)})
+            continue
+        status=f.get("status")
+        if status not in ("USER_OBSERVED","USER_REPORTED_FAIL","NOT_RUN","INCOMPLETE"):
+            issues.append({"reason":"INVALID_MANUAL_RESULT","evidence":ref(report,row)})
+            continue
+        active["status"]=status
+        active["end"]=ref(report,row)
+        active=None
+    # The intervals are same-source only. Incomplete streams remain
+    # explicitly incomplete even if an individual manual marker survived.
+    for attempt in attempts:
+        start=attempt["begin"]["seq"]
+        end=attempt["end"]["seq"] if attempt["end"] else None
+        attempt["stream_complete"]=report["complete"]
+        attempt["event_refs"]=[ref(report,row) for row in report["events"]
+            if row["seq"]>start and (end is None or row["seq"]<end) and row["stage"] in SCENARIOS[attempt["id"]]]
+    return attempts,issues
+
 def analyze(reports):
     scope=membership(reports)
     findings=[finding for report in reports if report["valid"] for finding in observations(report)]
     traces=trace_groups(reports,scope)
+    attempts,marker_issues=[],[]
+    for report in reports:
+        if report["valid"] and report["role"]=="client":
+            local,issues=guided_attempts(report)
+            attempts.extend(local)
+            marker_issues.extend(issues)
     scenarios=[]
     for scenario,stages in SCENARIOS.items():
         counts={r["file"]:sum(row["stage"] in stages for row in r["events"]) for r in reports}
@@ -220,12 +277,14 @@ def analyze(reports):
         # not NOT_RUN; the user may have exercised uninstrumented actions.
         scenarios.append({"id":scenario,"status":"NOT_VERIFIED" if scope["status"]=="CORRELATED" else "INCOMPLETE",
                           "event_counts":counts,"finding_indices":relevant,
+                          "manual_attempts":[i for i,a in enumerate(attempts) if a["id"]==scenario],
                           "missing_sources":[name for name,count in counts.items() if not count],
                           "note":"Full gameplay result not established; manual or additional native evidence required."})
     metadata=[{k:v for k,v in r.items() if k!="events"} for r in reports]
     return {"schema_version":3,"repository":"Mobelon6/skyrim.together",
             "sources":metadata,"correlation":scope,"findings":findings,
-            "traces":traces,"scenarios":scenarios}
+            "traces":traces,"scenarios":scenarios,
+            "guided_attempts":attempts,"marker_issues":marker_issues}
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

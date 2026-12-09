@@ -1,4 +1,5 @@
 #pragma once
+#include <DiagnosticPlan.h>
 
 #include <include/internal/cef_ptr.h>
 #include <Games/Primitives.h>
@@ -123,6 +124,7 @@ private:
     entt::scoped_connection m_diagnosticConnection;
     uint64_t m_diagnosticRequest{},m_diagnosticServer{};
     int m_diagnosticState{-1};
+    RuntimeDiagnostics::GuidedPlan m_diagnosticPlan;
     void RunPlayerHealthUpdates() noexcept;
     void UpdatePeerHud() noexcept;
     void DrawPeerHud() noexcept;

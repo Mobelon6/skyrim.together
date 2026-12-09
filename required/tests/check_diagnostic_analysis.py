@@ -1,5 +1,6 @@
 """Verify schema-3 parsing, scoped correlation and honest result semantics."""
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -99,4 +100,37 @@ with tempfile.TemporaryDirectory() as temp:
     absent=diag.read_report(None,LABELS[2],"server")
     assert "SOURCE_MISSING" in absent["issues"]
     assert diag.analyze([*reports()[:2],absent])["correlation"]["status"]=="INCOMPLETE"
-print("PASS schema-3 diagnostics, local postconditions, membership, partial streams, manual evidence and archive")
+    marks=[("scenario_begin","id=DROP attempt=1"),
+           ("drop_native_replica","token=9 expected=2 observed=2"),
+           ("scenario_problem","id=DROP attempt=1 note=Стек появился с задержкой"),
+           ("scenario_result","id=DROP attempt=1 status=USER_REPORTED_FAIL"),
+           ("scenario_begin","id=DROP attempt=2"),
+           ("scenario_result","id=DROP attempt=2 status=USER_OBSERVED"),
+           ("scenario_begin","id=PERF attempt=3")]
+    setup(a=A+marks)
+    write(paths[0],"client",101,A+marks,clock=60000,end=False)
+    r=diag.analyze(reports())
+    attempts=r["guided_attempts"]
+    assert [a["status"] for a in attempts]==["USER_REPORTED_FAIL","USER_OBSERVED","INCOMPLETE"]
+    assert attempts[0]["problems"][0]["note"]=="Стек появился с задержкой"
+    assert len(attempts[0]["event_refs"])==1 and not attempts[1]["event_refs"]
+    assert attempts[2]["end"] is None and not attempts[2]["stream_complete"] and not r["marker_issues"]
+    assert next(s for s in r["scenarios"] if s["id"]=="DROP")["status"]!="PASS_OBSERVED"
+    setup(a=A+[("scenario_result","id=DROP attempt=5 status=USER_OBSERVED"),
+               ("scenario_begin","id=DROP attempt=6"),
+               ("scenario_result","id=DROP attempt=6 status=PASS_OBSERVED")])
+    r=diag.analyze(reports())
+    assert len(r["marker_issues"])==2 and r["guided_attempts"][0]["status"]=="INCOMPLETE"
+# Verify plan ID parity and the actual bridge contract in the overlay sources.
+source=tool.parents[2]/"src/Code"
+header=(source/"common/DiagnosticPlan.h").read_text(encoding="utf-8")
+component=(source/"skyrim_ui/src/app/components/settings/settings.component.ts").read_text(encoding="utf-8")
+html=(source/"skyrim_ui/src/app/components/settings/settings.component.html").read_text(encoding="utf-8")
+ids=re.findall(r'"([A-Z_]+)"',header.split("ScenarioIds{",1)[1].split("};",1)[0])
+ui_ids=re.findall(r"\{id: '([A-Z_]+)'",component)
+assert ids==ui_ids==list(diag.SCENARIOS)
+assert all(f"diagnosticsAction({action})" in html for action in range(1,9))
+bridge=(source/"client/Services/Generic/OverlayService.cpp").read_text(encoding="utf-8")
+assert all(f"action=={action}" in bridge for action in range(1,9))
+assert 'm_diagnosticPlan.Finish(recorder,"INCOMPLETE")' in bridge
+print("PASS schema-3 diagnostics, local postconditions, membership, partial streams, manual evidence, plan/bridge contract and archive")

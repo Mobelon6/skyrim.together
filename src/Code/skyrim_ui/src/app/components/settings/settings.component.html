@@ -174,6 +174,25 @@
         @if (diag.state === 1 || diag.state === 2) {
           <input type="text" maxlength="240" [(ngModel)]="diagnosticNote" placeholder="Описание проблемы (без личных данных)" />
           <button data-style-ornament="simple" (click)="diagnosticsAction(3)">Отметить проблему</button>
+          <h3>Сценарии проверки (необязательно)</h3>
+          <p>Проверяйте только нужные функции. Для рискованных действий используйте отдельные сохранения. Повторите проверку с другой ролью, если это важно. Ничего в игре не выполняется автоматически.</p>
+          @if (diag.scenario) {
+            <p><strong>Текущий сценарий: {{ diag.scenario }}</strong></p>
+            <p>{{ scenarioInstruction(diag.scenario) }}</p>
+            <button data-style-ornament="simple" (click)="diagnosticsAction(5)">Наблюдал ожидаемое</button>
+            <button data-style-ornament="simple" (click)="diagnosticsAction(6)">Наблюдал ошибку</button>
+            <button data-style-ornament="simple" (click)="diagnosticsAction(7)">Не проверял</button>
+            <button data-style-ornament="simple" (click)="diagnosticsAction(8)">Не завершил</button>
+          } @else {
+            <app-dropdown [noTranslate]="true" [(ngModel)]="selectedScenario">
+              @for (scenario of diagnosticScenarios; track scenario.id) {
+                <app-dropdown-option [text]="scenario.title" [value]="scenario.id"></app-dropdown-option>
+              }
+            </app-dropdown>
+            <p>{{ scenarioInstruction(selectedScenario) }}</p>
+            <button data-style-ornament="simple" (click)="diagnosticsAction(4)">Начать выбранную проверку</button>
+          }
+          <p>Отметки игрока не заменяют подтверждение игровыми данными.</p>
         }
         @if (diag.path) { <p style="overflow-wrap:anywhere">{{ diag.path }}</p> }
       }
