@@ -50,6 +50,7 @@ jobs:
         run: |
           python3 required/tests/check_runtime_diagnostics.py upstream
           python3 required/tests/check_diagnostic_analysis.py
+          python3 required/tests/check_diagnostic_archive.py upstream
       - name: Verify the retained server configuration route
         run: python3 required/tests/check_server_settings_path.py upstream
       - name: Verify compatibility plugin generation

@@ -2,6 +2,7 @@
 
 #include <Services/OverlayService.h>
 #include <DiagnosticSession.h>
+#include <DiagnosticArchive.h>
 #include <DiagnosticPaths.h>
 #include <Games/TES.h>
 #include <VersionDb.h>
@@ -428,6 +429,10 @@ void OverlayService::DiagnosticsAction(int action,const std::string& note) noexc
             m_diagnosticPlan.Finish(recorder,"NOT_RUN");
         else if(action==8)
             m_diagnosticPlan.Finish(recorder,"INCOMPLETE");
+        else if(action==9&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping&&recorder.Id())
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",recorder.Id());
+        else if(action==10&&!recorder.Accepting()&&recorder.GetState()!=RuntimeDiagnostics::State::Stopping)
+            RuntimeDiagnostics::LocalExporter().Start(RuntimeDiagnostics::ReportRoot(),"client",0,recorder.Id());
     }
     catch(...){recorder.Record("diagnostic_error","control action failed");}
     PublishDiagnosticsStatus();
@@ -461,13 +466,21 @@ void OverlayService::PublishDiagnosticsStatus() noexcept
         args->SetInt(0,m_diagnosticState);args->SetString(1,status);
         args->SetString(2,std::string(path.begin(),path.end()));
         args->SetString(3,recorder.Accepting()?std::string(m_diagnosticPlan.Active()):std::string{});
+        auto& exporter=RuntimeDiagnostics::LocalExporter();
+        const auto exportState=exporter.GetState();
+        m_diagnosticExportState=static_cast<int>(exportState);
+        const auto exported=exporter.Path().u8string();
+        args->SetInt(4,m_diagnosticExportState);
+        args->SetString(5,std::string(exported.begin(),exported.end()));
+        args->SetBool(6,recorder.Id()!=0);
         m_pOverlay->ExecuteAsync("diagnosticsStatus",args);
     }catch(...){}
 }
 void OverlayService::UpdateDiagnostics() noexcept
 {
     const auto state=RuntimeDiagnostics::Recorder().GetState();
-    if(static_cast<int>(state)==m_diagnosticState)return;
+    if(static_cast<int>(state)==m_diagnosticState&&
+        static_cast<int>(RuntimeDiagnostics::LocalExporter().GetState())==m_diagnosticExportState)return;
     if(!RuntimeDiagnostics::Accepts(state))LeaveDiagnosticCapture();
     PublishDiagnosticsStatus();
 }

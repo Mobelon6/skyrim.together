@@ -104,7 +104,7 @@ declare const skyrimtogether: SkyrimTogether;
 /** Global Skyrim: Together object type. */
 interface SkyrimTogether {
   diagnosticsAction(action: number, note: string): void;
-  on(event: 'diagnosticsStatus', callback: (state: number, message: string, path: string, scenario: string) => void): void;
+  on(event: 'diagnosticsStatus', callback: (state: number, message: string, path: string, scenario: string, exportState: number, exportPath: string, hasCapture: boolean) => void): void;
   off(event: 'diagnosticsStatus'): void;
   on(event: 'rescueReturn', callback: (visible: boolean) => void): void;
   off(event: 'rescueReturn', callback?: (visible: boolean) => void): void;

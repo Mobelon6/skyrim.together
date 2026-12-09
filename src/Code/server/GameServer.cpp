@@ -22,6 +22,7 @@
 #include <Messages/RequestDiagnosticCapture.h>
 #include <Messages/NotifyDiagnosticCapture.h>
 #include <DiagnosticSession.h>
+#include <DiagnosticArchive.h>
 #include <DiagnosticPaths.h>
 #include <Services/ObjectService.h>
 #include <Services/InventoryService.h>
@@ -666,6 +667,39 @@ void GameServer::HandleDiagnosticCapture(const RequestDiagnosticCapture& request
 
 void GameServer::OnUpdate()
 {
+    try
+    {
+        // A server-side capture was explicitly started by a participant.
+        // Keep an independent local archive after the writer closes; never
+        // transmit it or infer peer consent from its existence.
+        auto& diagnostic=RuntimeDiagnostics::Recorder();
+        const auto diagnosticState=diagnostic.GetState();
+        static uint64_t archivedCapture{};
+        static auto priorExport=RuntimeDiagnostics::ExportState::Idle;
+        auto& exporter=RuntimeDiagnostics::LocalExporter();
+        if((diagnosticState==RuntimeDiagnostics::State::Complete||
+            diagnosticState==RuntimeDiagnostics::State::Incomplete||
+            diagnosticState==RuntimeDiagnostics::State::Failed)&&diagnostic.Id()&&
+            diagnostic.Id()!=archivedCapture&&exporter.GetState()!=RuntimeDiagnostics::ExportState::Working)
+        {
+            archivedCapture=diagnostic.Id();
+            exporter.Start(RuntimeDiagnostics::ReportRoot(),"server",archivedCapture);
+            priorExport=RuntimeDiagnostics::ExportState::Working;
+        }
+        const auto exportState=exporter.GetState();
+        if(exportState!=priorExport)
+        {
+            if(exportState==RuntimeDiagnostics::ExportState::Complete)
+            {
+                const auto path=exporter.Path().u8string();
+                spdlog::info("STM local diagnostic ZIP: {}",std::string(path.begin(),path.end()));
+            }
+            else if(exportState==RuntimeDiagnostics::ExportState::Failed)
+                spdlog::warn("STM local diagnostic ZIP failed; original report retained");
+            priorExport=exportState;
+        }
+    }
+    catch(...){} // diagnostics must never interrupt the server update
     if(!m_diagnosticClients.empty()&&(RuntimeDiagnostics::Recorder().GetState()==RuntimeDiagnostics::State::Failed||
         m_pWorld->GetPlayerManager().Count()>2))
     {

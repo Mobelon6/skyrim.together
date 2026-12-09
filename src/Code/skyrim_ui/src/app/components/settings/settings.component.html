@@ -195,6 +195,14 @@
           <p>Отметки игрока не заменяют подтверждение игровыми данными.</p>
         }
         @if (diag.path) { <p style="overflow-wrap:anywhere">{{ diag.path }}</p> }
+        <h3>Локальный ZIP</h3>
+        <p>В архив включается только запись этого клиента, список модов и ваши отметки, манифест и описание ограничений. Данные напарника и сервера, исходные сохранения и полный crash dump не включаются и не отправляются. Проверьте свои заметки перед передачей архива.</p>
+        <button data-style-ornament="simple" [disabled]="!diag.hasCapture || diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(9)">Создать ZIP текущей записи</button>
+        <button data-style-ornament="simple" [disabled]="diag.state === 1 || diag.state === 2 || diag.state === 3 || diag.exportState === 1" (click)="diagnosticsAction(10)">Создать ZIP последней предыдущей записи</button>
+        <p>После вылета загрузите игру, откройте эти настройки и выберите предыдущую запись до начала новой диагностики. Неполные данные сохраняются.</p>
+        @if (diag.exportState === 1) { <p>Создаётся локальный архив.</p> }
+        @if (diag.exportState === 2) { <p>ZIP создан: <span style="overflow-wrap:anywhere">{{ diag.exportPath }}</span></p> }
+        @if (diag.exportState === 3) { <p>Не удалось создать ZIP: запись отсутствует, неоднозначна, превышает 64 МиБ или недоступна для чтения/записи. Исходные данные не удалены.</p> }
       }
     </section>
     <section>

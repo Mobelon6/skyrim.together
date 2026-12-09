@@ -123,7 +123,7 @@ private:
     void DiagnosticPlugins(const char* stage) noexcept;
     entt::scoped_connection m_diagnosticConnection;
     uint64_t m_diagnosticRequest{},m_diagnosticServer{};
-    int m_diagnosticState{-1};
+    int m_diagnosticState{-1},m_diagnosticExportState{-1};
     RuntimeDiagnostics::GuidedPlan m_diagnosticPlan;
     void RunPlayerHealthUpdates() noexcept;
     void UpdatePeerHud() noexcept;
