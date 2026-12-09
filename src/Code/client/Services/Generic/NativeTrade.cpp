@@ -267,7 +267,7 @@ bool ResolveItem(const Inventory::Entry& item)
     else if (item.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(item.ExtraEnchantId))) return false;
     return !item.ExtraPoisonId || TESForm::GetById(mods.GetGameId(item.ExtraPoisonId));
 }
-bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item)
+bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item,bool countOnly=false)
 {
     if (!extra) return true;
     bool valid=true;unsigned n=0;
@@ -275,7 +275,9 @@ bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item)
     for (auto* p=extra->data;p;p=p->next)
     {
         if (++n>128) {valid=false;break;}
-        switch(p->GetType())
+        const auto type=p->GetType();
+        if(countOnly && type!=ExtraDataType::Count) {valid=false;break;}
+        switch(type)
         {
             case ExtraDataType::Count:case ExtraDataType::Health:case ExtraDataType::Charge:
             case ExtraDataType::Enchantment:case ExtraDataType::Poison:case ExtraDataType::Soul:
@@ -299,7 +301,15 @@ bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32
             {
                 if (row->IsQuestObject()) return false;
                 if (!extra && row->dataList)
-                    for (auto* list:*row->dataList) if(list)return false;
+                    for (auto* list:*row->dataList)
+                    {
+                        if(!list)continue;
+                        // ExtraCount is only the native stack quantity,
+                        // not an independently modified instance. A null
+                        // selection is safe when all lists are plain.
+                        Inventory::Entry plain{};plain.BaseId=item.BaseId;plain.Count=1;
+                        if(!ReadExtra(list,plain,true)||plain.Count<=0||plain.ContainsExtraData())return false;
+                    }
             }
     if (!ReadExtra(extra,item)) return false;
     item.Count=count;
@@ -406,25 +416,31 @@ int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
         if(before<0 || before>=INT32_MAX)break;
         player.AddObjectToContainer(base,nullptr,1,nullptr);
         if(Count(player,item)!=before+1)break;
+        const float healthBefore=player.GetActorValue(ActorValueInfo::kHealth);
         const bool accepted=drink(&player,potion,nullptr);
+        const float healthAfter=player.GetActorValue(ActorValueInfo::kHealth);
+        // Observe actual healing, not the mere presence of positive HP
+        // from an earlier effect. The native effect event still handles
+        // later duration ticks and independent healing spells.
+        if(RescuePotionPolicy::ObservedRestore(healthBefore,healthAfter))
+            World::Get().ctx().at<PlayerService>().ObserveNativeRescueHeal();
         const auto afterDrink=Count(player,item);
         if(afterDrink==before+1)
         {
             // Some native paths apply the effect but leave the staged
-            // copy in inventory. Remove ONLY that one fungible copy.
+            // copy in inventory. Remove ONLY one still-fungible copy;
+            // a native effect may have changed the inventory in between.
+            Inventory::Entry remaining{};
+            if(!Capture(player,base,nullptr,1,remaining)||!remaining.CanBeMerged(item))break;
             player.RemoveItem(base,1,ITEM_REMOVE_REASON::kRemove,nullptr,nullptr);
             if(Count(player,item)!=before)break;
             if(!accepted)break;
         }
         else if(afterDrink!=before)break;
         ++consumed;
-        // The existing native HealthChangeEvent/PlayerService handles
-        // actual restoration (including later duration ticks).
-        if(player.GetActorValue(ActorValueInfo::kHealth)>0.f)
-        {
-            World::Get().ctx().at<PlayerService>().ObserveNativeRescueHeal();
-            break;
-        }
+        // Do not spend another dose once health is positive. Getting
+        // up is still governed by the existing actual-heal observation.
+        if(std::isfinite(healthAfter)&&healthAfter>0.f)break;
     }
     return consumed;
 }

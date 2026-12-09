@@ -1688,6 +1688,15 @@ TEST_CASE("STM rescue filter identifies actual positive restore health effects",
     REQUIRE_FALSE(RestoresHealth(true,true,0,-20.f));
     REQUIRE_FALSE(RestoresHealth(true,true,0,0.f));
 }
+TEST_CASE("STM rescue observes a real native health increase, not merely positive HP","[stm.rescue]")
+{
+    using RescuePotionPolicy::ObservedRestore;
+    REQUIRE(ObservedRestore(0.f,20.f));
+    REQUIRE(ObservedRestore(-5.f,0.f)); // a later native tick can complete recovery
+    REQUIRE_FALSE(ObservedRestore(20.f,20.f));
+    REQUIRE_FALSE(ObservedRestore(20.f,10.f));
+    REQUIRE_FALSE(ObservedRestore(0.f,0.f));
+}
 TEST_CASE("STM rescue reuses trade wire with distinct patient role","[encoding.stm.trade]")
 {
     NotifyTrade sent{},received{};
