@@ -1893,7 +1893,22 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
     {m_heldStages.erase(it);return nullptr;}
     if (held.Stages.empty()&&held.PendingItems.empty())
     {m_heldStages.erase(it);return nullptr;}
-    if (held.Deadline!=StageClock::time_point{}&&StageClock::now()>=held.Deadline)
+    // A player's local amulet/vision sequence may legitimately take longer
+    // than a fragment timeout. Do not lose the actual peer stage while
+    // waiting for those native actions. Resume the existing watchdog only
+    // once the prerequisite stages have been reached (or the front is done).
+    if(held.PendingItems.empty()&&!held.Stages.empty()&&
+        QuestRecovery::RequiresLocalPassage(form,held.Stages.front())&&
+        QuestRecovery::AwaitingLocalPassage(form,held.Stages.front(),
+            quest->IsStageReached(held.Stages.front()),false,
+            quest->IsStageReached(40),quest->IsStageReached(50)))
+    {
+        held.Deadline={};
+        return &held;
+    }
+    if(held.Deadline==StageClock::time_point{})
+        held.Deadline=StageClock::now()+std::chrono::seconds(60);
+    if (StageClock::now()>=held.Deadline)
     {
         const auto blocked=!held.PendingItems.empty()?held.PendingItems.front():held.Stages.front();
         AbandonMirrorChain(quest,held,blocked,"native fragment/scene wait expired without proof");

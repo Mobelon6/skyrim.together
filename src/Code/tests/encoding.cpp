@@ -2230,6 +2230,21 @@ TEST_CASE("STM late repeat targets refresh only the registered native run", "[st
     REQUIRE(copy==req);
 }
 
+TEST_CASE("STM local passage waiting is not a native fragment timeout", "[stm.quests]")
+{
+    using namespace QuestRecovery;
+    for(uint16_t stage:{60,70,200})
+    {
+        REQUIRE(AwaitingLocalPassage(Saarthal,stage,false,false,false,false));
+        REQUIRE(AwaitingLocalPassage(Saarthal,stage,false,false,true,false));
+        REQUIRE_FALSE(AwaitingLocalPassage(Saarthal,stage,false,false,true,true));
+        REQUIRE_FALSE(AwaitingLocalPassage(Saarthal,stage,true,false,false,false));
+        REQUIRE_FALSE(AwaitingLocalPassage(Saarthal,stage,false,true,false,false));
+    }
+    REQUIRE_FALSE(AwaitingLocalPassage(Saarthal,30,false,false,false,false));
+    REQUIRE_FALSE(AwaitingLocalPassage(0x1234,60,false,false,false,false));
+}
+
 TEST_CASE("STM Saarthal local trap and vision are not ordinary mirrored stages", "[stm.quests]")
 {
     using namespace QuestRecovery;

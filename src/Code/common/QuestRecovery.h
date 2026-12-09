@@ -21,6 +21,15 @@ constexpr bool RequiresLocalPassage(uint32_t quest,uint16_t stage) noexcept
 {
     return quest==Saarthal&&(stage==60||stage==70||stage==200);
 }
+// Waiting for the player's own required actions is not a stalled native
+// fragment. Keep the bounded live queue until the prerequisite is reached
+// (or its existing quest/session lifetime ends).
+constexpr bool AwaitingLocalPassage(uint32_t quest,uint16_t stage,bool reached,
+    bool fragmentPending,bool amuletStage,bool visionStage) noexcept
+{
+    return RequiresLocalPassage(quest,stage)&&!reached&&!fragmentPending&&
+        (!amuletStage||!visionStage);
+}
 constexpr bool PassageReady(bool amuletStage,bool visionStage,bool visionEntered,
     bool collisionKnown,bool collisionDisabled) noexcept
 {
