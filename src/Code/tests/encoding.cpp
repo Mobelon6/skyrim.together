@@ -1925,7 +1925,7 @@ TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
     REQUIRE(Valid(TimeScale,1000)); REQUIRE_FALSE(Valid(TimeScale,1001));
     REQUIRE(Valid(Calendar,0)); REQUIRE_FALSE(Valid(Calendar,2));
     REQUIRE_FALSE(Valid(0,0)); REQUIRE(Valid(PeriodicSaveMinutes,0)); REQUIRE(Valid(PeriodicSaveMinutes,120));
-    REQUIRE_FALSE(Valid(PeriodicSaveMinutes,121)); REQUIRE(Valid(PairQuickSaves,1)); REQUIRE_FALSE(Valid(PairQuickSaves,2)); REQUIRE_FALSE(Valid(10,1));
+    REQUIRE_FALSE(Valid(PeriodicSaveMinutes,121)); REQUIRE(Valid(PairQuickSaves,1)); REQUIRE_FALSE(Valid(PairQuickSaves,2)); REQUIRE(Valid(QuickSaveInitiator,0)); REQUIRE(Valid(QuickSaveInitiator,123)); REQUIRE_FALSE(Valid(11,1));
     RequestGameplaySetting request{},decoded{};
     request.Key=TimeScale;request.Value=1000;
     Buffer b(4096);Buffer::Writer w(&b);request.SerializeRaw(w);
@@ -1934,17 +1934,32 @@ TEST_CASE("STM gameplay settings are a closed validated range","[stm.settings]")
     settings.Settings.SyncPlayerCalendar=true;
     settings.Settings.TimeScale=37;settings.Settings.PeriodicSaveMinutes=10;settings.Settings.CanEditGameplay=true;
     settings.Settings.PairQuickSaves=true;settings.Settings.CanStartPairedQuick=true;
+    settings.Settings.QuickSavePeer=19;settings.Settings.QuickSaveChoice=1;
     Buffer b2(4096);Buffer::Writer w2(&b2);settings.SerializeRaw(w2);
     Buffer::Reader r2(&b2);copy.DeserializeRaw(r2);REQUIRE(copy==settings);
     copy.Settings.CanEditGameplay=false;REQUIRE_FALSE(copy==settings);
     copy=settings;copy.Settings.SyncPlayerCalendar=false;REQUIRE_FALSE(copy==settings);
     copy=settings;copy.Settings.PairQuickSaves=false;REQUIRE_FALSE(copy==settings);
     copy=settings;copy.Settings.CanStartPairedQuick=false;REQUIRE_FALSE(copy==settings);
+    copy=settings;copy.Settings.QuickSavePeer=20;REQUIRE_FALSE(copy==settings);
+    copy=settings;copy.Settings.QuickSaveChoice=2;REQUIRE_FALSE(copy==settings);
 }
 
 #include "../common/PairedSave.h"
 #include <Messages/RequestPairedSave.h>
 #include <Messages/NotifyPairedSave.h>
+TEST_CASE("STM quick initiator uses exact pair membership, not leader or admin","[stm.saves]")
+{
+    using PairedSave::QuickInitiator;
+    REQUIRE(QuickInitiator(0,7,9,true,false)==7);
+    REQUIRE(QuickInitiator(0,7,9,false,true)==9);
+    REQUIRE(QuickInitiator(0,7,9,true,true)==0);
+    REQUIRE(QuickInitiator(0,7,9,false,false)==0);
+    REQUIRE(QuickInitiator(9,7,9,true,false)==9);
+    REQUIRE(QuickInitiator(7,7,9,false,false)==7);
+    REQUIRE(QuickInitiator(13,7,9,true,false)==0);
+    REQUIRE(QuickInitiator(7,7,0,true,false)==0);
+}
 TEST_CASE("STM paired periodic saves require two distinct ready clients and two confirmed writes","[stm.saves]")
 {
     using namespace PairedSave;

@@ -17,7 +17,7 @@
 namespace
 {
 // Transient confirmed server values for the Papyrus VM, never authorization.
-std::atomic<uint32_t> snapshot{};
+std::atomic<uint64_t> snapshot{}; // upper 32: confirmed peer ID
 struct RefreshArguments final:BSScript::IFunctionArguments
 {
     static void operator delete(void* p) noexcept {Memory::Free(p);}
@@ -55,8 +55,8 @@ void McmGameplaySettings::Publish(const ServerSettings& s) noexcept
     const uint32_t bits=1u|(uint32_t(s.CanEditGameplay)<<1)|((s.Difficulty&7u)<<2)|
         (uint32_t(s.GreetingsEnabled)<<5)|(uint32_t(s.PvpEnabled)<<6)|
         (uint32_t(s.SyncPlayerCalendar)<<7)|(uint32_t(s.AutoPartyJoin)<<8)|
-        (uint32_t(s.ConsoleCommandsAllowed)<<9)|((s.TimeScale&1023u)<<10)|((s.PeriodicSaveMinutes&127u)<<20)|(uint32_t(s.PairQuickSaves)<<27);
-    snapshot.store(bits,std::memory_order_release);
+        (uint32_t(s.ConsoleCommandsAllowed)<<9)|((s.TimeScale&1023u)<<10)|((s.PeriodicSaveMinutes&127u)<<20)|(uint32_t(s.PairQuickSaves)<<27)|((s.QuickSaveChoice&3u)<<28);
+    snapshot.store((uint64_t(s.QuickSavePeer)<<32)|bits,std::memory_order_release);
     RefreshOpenMenu();
 }
 
@@ -82,6 +82,7 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
     case TimeScale:return (bits>>10)&1023u;
     case PeriodicSaveMinutes:return (bits>>20)&127u;
     case PairQuickSaves:return (bits>>27)&1u;
+    case QuickSaveInitiator:return (bits>>28)&3u;
     default:return 0;
     }
 }
@@ -89,11 +90,21 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
 int32_t McmGameplaySettings::Submit(int32_t key,int32_t value) noexcept
 {
     if(!World::Exists()||Read(0)!=2||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
-    World::Get().GetRunner().Queue([key,value]{
+    const auto peer=static_cast<uint32_t>(snapshot.load(std::memory_order_acquire)>>32);
+    if(key==GameplaySetting::QuickSaveInitiator&&(!peer||value<0||value>2))return 0;
+    World::Get().GetRunner().Queue([key,value,peer]{
         if(!World::Exists())return;
         auto& world=World::Get();
         if(world.IsLoadingSave()||!world.GetTransport().IsOnline()||!world.GetServerSettings().CanEditGameplay)return;
         RequestGameplaySetting request;request.Key=static_cast<uint32_t>(key);request.Value=static_cast<uint32_t>(value);
+        if(key==GameplaySetting::QuickSaveInitiator)
+        {
+            // Do not turn a queued "peer" click into an assignment to a
+            // different player. Use the actual confirmed member identity.
+            if(world.GetServerSettings().QuickSavePeer!=peer)return;
+            request.Value=value==1?world.GetTransport().GetLocalPlayerId():value==2?peer:0;
+            if(value&&!request.Value)return;
+        }
         world.GetTransport().Send(request);
     });
     return 1;

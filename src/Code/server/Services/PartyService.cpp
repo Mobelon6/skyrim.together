@@ -162,6 +162,7 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
                 if (otherPlayer->GetId() != player->GetId())
                 {
                     party.QuestStages.clear();
+                    party.SelectedQuickInitiator=0;
                     party.NativeQuestRuns.clear();
                     party.Members.push_back(otherPlayer);
                     otherPlayer->GetParty().JoinedPartyId = partyId;
@@ -265,6 +266,7 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
                 Party& party = m_parties[*playerPartyComponent.JoinedPartyId];
 
                 party.QuestStages.clear();
+                party.SelectedQuickInitiator=0;
                 party.NativeQuestRuns.clear();
                 party.Members.push_back(acEvent.pPlayer);
                 acEvent.pPlayer->GetParty().JoinedPartyId = *playerPartyComponent.JoinedPartyId;
@@ -370,6 +372,7 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         }
 
         party.QuestStages.clear();
+        party.SelectedQuickInitiator=0;
         party.NativeQuestRuns.clear();
         party.Members.push_back(pSelf);
         selfPartyComponent.JoinedPartyId = partyId;
@@ -409,6 +412,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         party.NativeQuestRuns.clear();
         party.RewardStages.clear();
         party.QuestStages.clear();
+        party.SelectedQuickInitiator=0;
         party.Lumber={};
 
         if (members.empty())
@@ -433,6 +437,7 @@ void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
         spdlog::debug("[PartyService]: Sending party left event to player.");
         NotifyPartyLeft leftMessage;
         apPlayer->Send(leftMessage);
+        GameServer::Get()->SendGameplaySettings(apPlayer->GetConnectionId());
     }
 }
 
@@ -481,6 +486,7 @@ void PartyService::BroadcastPartyInfo(uint32_t aPartyId) const noexcept
     {
         message.IsLeader = pPlayer->GetId() == party.LeaderPlayerId;
         pPlayer->Send(message);
+        GameServer::Get()->SendGameplaySettings(pPlayer->GetConnectionId());
     }
 }
 
@@ -521,11 +527,13 @@ void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noe
         const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
         if(!PairedSave::ValidQuickToken(msg.Token,m_lastSaveToken,wall)||!msg.Success||!party||party->Members.size()!=2||
-            !server->PairQuickSavesEnabled()||!server->IsLocalSaveHost(player->GetConnectionId())||
+            !server->PairQuickSavesEnabled()||
             !player->GetCharacter())
         {reject();return;}
         auto* peer=party->Members[0]==player?party->Members[1]:party->Members[0];
-        if(!peer||peer==player||!peer->GetCharacter()||server->IsLocalSaveHost(peer->GetConnectionId())||
+        if(!peer||peer==player||!peer->GetCharacter()||
+            PairedSave::QuickInitiator(party->SelectedQuickInitiator,player->GetId(),peer->GetId(),
+                server->IsLocalSaveHost(player->GetConnectionId()),server->IsLocalSaveHost(peer->GetConnectionId()))!=player->GetId()||
             party->Save.Stage==PairedSave::Write)
         {reject();return;}
         if(party->Save.Token)SendPairedSave(*party,PairedSave::Cancelled);

@@ -24,6 +24,7 @@
 #include <Services/TradeService.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include <GameplaySetting.h>
+#include <PairedSave.h>
 #include <console/ConsoleRegistry.h>
 #include <resources/ResourceCollection.h>
 
@@ -327,6 +328,17 @@ void GameServer::BindMessageHandlers()
         case TimeScale:uTimeScale=value;UpdateTimeScale();break;
         case PeriodicSaveMinutes:uPeriodicSaveMinutes=value;break;
         case PairQuickSaves:bPairQuickSaves=value!=0;break;
+        case QuickSaveInitiator:
+        {
+            auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(connection);
+            auto* party=player?m_pWorld->GetPartyService().GetPlayerParty(player):nullptr;
+            if(!party||party->Members.size()!=2||
+                (value&&value!=party->Members[0]->GetId()&&value!=party->Members[1]->GetId()))
+            {SendGameplaySettings(connection);return;}
+            party->SelectedQuickInitiator=value;
+            UpdateSettings();
+            return; // transient session member identity, not an INI setting
+        }
         default:return;
         }
         m_commands.MarkDirty();
@@ -1002,7 +1014,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
         serverResponse.Settings = GetSettings();
         serverResponse.Settings.CanEditGameplay=m_adminSessions.contains(aConnectionId);
-        serverResponse.Settings.CanStartPairedQuick=IsLocalSaveHost(aConnectionId);
+        FillQuickSaveSettings(serverResponse.Settings,aConnectionId);
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
         Send(aConnectionId, serverResponse);
@@ -1048,7 +1060,7 @@ void GameServer::SendGameplaySettings(ConnectionId_t connection) const
     NotifySettingsChange notify{};
     notify.Settings=GetSettings();
     notify.Settings.CanEditGameplay=m_adminSessions.contains(connection);
-    notify.Settings.CanStartPairedQuick=IsLocalSaveHost(connection);
+    FillQuickSaveSettings(notify.Settings,connection);
     Send(connection,notify);
 }
 
@@ -1062,6 +1074,22 @@ bool GameServer::IsLocalSaveHost(ConnectionId_t connection) const noexcept
 {
     const auto info=GetConnectionInfo(connection);
     return info.m_eState==k_ESteamNetworkingConnectionState_Connected&&info.m_addrRemote.IsLocalHost();
+}
+
+void GameServer::FillQuickSaveSettings(ServerSettings& settings,ConnectionId_t connection) const noexcept
+{
+    auto* player=m_pWorld->GetPlayerManager().GetByConnectionId(connection);
+    const auto* party=player?m_pWorld->GetPartyService().GetPlayerParty(player):nullptr;
+    if(!party||party->Members.size()!=2)return;
+    auto* first=party->Members[0];
+    auto* second=party->Members[1];
+    if(!first||!second||(player!=first&&player!=second))return;
+    auto* peer=player==first?second:first;
+    settings.QuickSavePeer=peer->GetId();
+    const auto selected=party->SelectedQuickInitiator;
+    settings.QuickSaveChoice=selected==player->GetId()?1u:selected==peer->GetId()?2u:0u;
+    settings.CanStartPairedQuick=PairedSave::QuickInitiator(selected,first->GetId(),second->GetId(),
+        IsLocalSaveHost(first->GetConnectionId()),IsLocalSaveHost(second->GetConnectionId()))==player->GetId();
 }
 
 void GameServer::UpdateSettings()

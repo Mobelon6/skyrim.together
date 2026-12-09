@@ -12,6 +12,7 @@ Int Property ConsoleCommands Auto
 Int Property TimeScale Auto
 Int Property PeriodicSaveMinutes Auto
 Int Property PairQuickSaves Auto
+Int Property QuickSaveInitiator Auto
 
 Function RefreshSharedSettings()
     AccessState = STMSettingsNative.ReadSharedSetting(0)
@@ -28,6 +29,7 @@ Function RefreshSharedSettings()
     TimeScale = STMSettingsNative.ReadSharedSetting(7)
     PeriodicSaveMinutes = STMSettingsNative.ReadSharedSetting(8)
     PairQuickSaves = STMSettingsNative.ReadSharedSetting(9)
+    QuickSaveInitiator = STMSettingsNative.ReadSharedSetting(10)
     RefreshMenu()
 EndFunction
 
@@ -59,6 +61,8 @@ Event OnSettingChange(String settingID)
             STMSettingsNative.SubmitSharedSetting(8, PeriodicSaveMinutes)
         ElseIf settingID == "STM_PairQuickSaves"
             STMSettingsNative.SubmitSharedSetting(9, PairQuickSaves)
+        ElseIf settingID == "STM_QuickSaveInitiator"
+            STMSettingsNative.SubmitSharedSetting(10, QuickSaveInitiator)
         EndIf
     EndIf
     ; A local edit is not acceptance; show the confirmed view until reply.

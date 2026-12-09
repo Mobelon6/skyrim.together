@@ -54,6 +54,7 @@ struct GameServer final : Server
     uint32_t GetPeriodicSaveMinutes() const noexcept;
     bool PairQuickSavesEnabled() const noexcept;
     bool IsLocalSaveHost(ConnectionId_t connection) const noexcept;
+    void FillQuickSaveSettings(ServerSettings& settings,ConnectionId_t connection) const noexcept;
     void SendGameplaySettings(ConnectionId_t connection) const;
     void ResetPlayerWorld(Player& player,uint64_t token);
     void ReleasePlayerActors(Player& player);

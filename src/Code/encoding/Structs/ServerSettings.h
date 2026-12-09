@@ -22,5 +22,7 @@ struct ServerSettings
     uint32_t PeriodicSaveMinutes{};
     bool CanEditGameplay{};
     bool PairQuickSaves{};
-    bool CanStartPairedQuick{}; // actual loopback connection, not party leader/admin
+    bool CanStartPairedQuick{};
+    uint32_t QuickSavePeer{}; // confirmed current duo peer; 0 outside duo
+    uint32_t QuickSaveChoice{}; // relative UI: 0 automatic, 1 self, 2 peer
 };

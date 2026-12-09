@@ -8,6 +8,13 @@ enum Phase : uint8_t { Idle, Prepare, Write, Complete, Partial, Cancelled, Quick
 constexpr bool ValidQuickToken(uint64_t token,uint64_t last,uint64_t wall) noexcept
 {return token>last&&token!=0&&token>= (wall>60000?wall-60000:0)&&
     (token<=wall||token-wall<=60000);}
+// A selected live player is independent of admin, leader and address.
+constexpr uint32_t QuickInitiator(uint32_t selected,uint32_t first,uint32_t second,bool firstLocal,bool secondLocal) noexcept
+{
+    if(!first||!second||first==second)return 0;
+    if(selected)return selected==first||selected==second?selected:0;
+    return firstLocal==secondLocal?0:firstLocal?first:second;
+}
 struct Round
 {
     uint64_t Token{},Deadline{};

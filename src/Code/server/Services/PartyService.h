@@ -57,6 +57,7 @@ struct PartyService
         PairedSave::Round Save{};
         uint64_t NextSave{};
         uint32_t SaveMinutes{};
+        uint32_t SelectedQuickInitiator{}; // current duo only, zero = unique local host
     };
 
     PartyService(World& aWorld, entt::dispatcher& aDispatcher) noexcept;
