@@ -234,6 +234,9 @@ void DiscoveryService::VisitForms() noexcept
 
         if (!m_forms.count(formId))
         {
+            // A native reference can be visible before its cell is resolved.
+            // Leave it undiscovered so the next ordinary scan can admit it.
+            if (!apReference->GetParentCellEx()) return;
             m_forms.insert(formId);
             if(auto* actor=Cast<Actor>(apReference);actor&&actor->IsDead())
                 m_world.ctx().at<ObjectService>().RestorePendingCorpse(actor);

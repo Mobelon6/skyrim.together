@@ -2374,9 +2374,11 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         return;
     }
 
-    if (!m_world.GetModSystem().GetServerModId(pActor->parentCell->formID, message.CellId))
+    const auto* cell=pActor->GetParentCellEx();
+    if (!cell) return;
+    if (!m_world.GetModSystem().GetServerModId(cell->formID, message.CellId))
     {
-        spdlog::error("Server cell id not found for cell id {:X}", pActor->parentCell->formID);
+        spdlog::error("Server cell id not found for cell id {:X}", cell->formID);
         return;
     }
 
@@ -2413,16 +2415,19 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
 
         const auto& tints = PlayerCharacter::Get()->GetTints();
 
-        entries.resize(tints.length);
+        entries.reserve(tints.length);
 
         for (auto i = 0u; i < tints.length; ++i)
         {
-            entries[i].Alpha = tints[i]->alpha;
-            entries[i].Color = tints[i]->color;
-            entries[i].Type = tints[i]->type;
+            const auto* tint=tints[i];
+            if (!tint) continue;
+            auto& entry=entries.emplace_back();
+            entry.Alpha = tint->alpha;
+            entry.Color = tint->color;
+            entry.Type = tint->type;
 
-            if (tints[i]->texture)
-                entries[i].Name = tints[i]->texture->name.AsAscii();
+            if (tint->texture)
+                entry.Name = tint->texture->name.AsAscii();
         }
     }
 
@@ -2433,7 +2438,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
 
         for (const auto& objective : PlayerCharacter::Get()->objectives)
         {
-            auto* pQuest = objective.instance->quest;
+            auto* pQuest = objective.instance?objective.instance->quest:nullptr;
             if (!pQuest)
                 continue;
 
@@ -2462,7 +2467,8 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     message.FactionsContent = pActor->GetFactions();
     message.IsDragon = pActor->IsDragon();
     message.IsMount = pActor->IsMount();
-    message.IsPlayerSummon = pActor->GetCommandingActor() && pActor->GetCommandingActor()->formID == 0x14;
+    const auto* commander=pActor->GetCommandingActor();
+    message.IsPlayerSummon = commander && commander->formID == 0x14;
     message.HasSavedCorpseInventory=!isPlayer && !isTemporary && !message.IsPlayerSummon &&
         message.CurrentActorData.IsDead && message.HasNativeInventory && !message.ResetLeveledGeneration &&
         SavedInventoryEvidence::Known(pActor->formID) && !m_seenLeveled.contains(pActor->formID);

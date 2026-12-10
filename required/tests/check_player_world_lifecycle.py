@@ -52,7 +52,7 @@ struct View{
 struct World{
     bool loading{},assigned{};int beast{};
     bool IsLoadingSave()const{return loading;}
-    template<class... T>View view()const{return {assigned?std::vector<unsigned>{0x14}:std::vector<unsigned>{0x20}}};}
+    template<class... T>View view()const{return View{assigned?std::vector<unsigned>{0x14}:std::vector<unsigned>{0x20}};}
     World& GetDispatcher(){return *this;}
     void trigger(BeastFormChangeEvent){++beast;}
 };
@@ -122,3 +122,47 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-missing-field-initializers","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS player observation lifecycle: offline, unassigned, reconnect, failed send, same-level reload, beast appearance")
+
+
+# Read the actual assignment route and discovery visitor; isolate only the
+# native fields needed to run their production null-handling code.
+assignment=function(character,"void CharacterService::RequestServerAssignment(")
+discovery=(root/"Services/Generic/DiscoveryService.cpp").read_text()
+visitor=discovery[discovery.index("    const auto visitor = [this]"):discovery.index("    ProcessLists* const pProcessLists")]
+assert visitor.index("if (!apReference->GetParentCellEx()) return;")<visitor.index("m_forms.insert(formId)")
+assert "pActor->parentCell->formID" not in assignment
+assert "objective.instance?objective.instance->quest:nullptr" in assignment
+assert assignment.count("pActor->GetCommandingActor()")==1
+tint=assignment[assignment.index("        entries.reserve(tints.length);"):assignment.index("\n    }\n\n    if (isPlayer)",assignment.index("        entries.reserve(tints.length);"))]
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <string>
+#include <vector>
+struct Name {std::string AsAscii()const{return "texture";}};
+struct Texture {Name name;};
+struct Tint {float alpha;uint32_t color,type;Texture* texture;};
+struct Tints {
+    std::vector<Tint*> items;
+    size_t length;
+    Tint* operator[](size_t i)const{return items[i];}
+};
+struct Entry {float Alpha{};uint32_t Color{},Type{};std::string Name;};
+void collect(std::vector<Entry>& entries,const Tints& tints){
+""" + tint + r"""
+}
+int main(){
+    Texture tex;Tint a{0.25f,10,2,&tex},b{0.5f,20,3,nullptr};
+    Tints t{{nullptr,&a,nullptr,&b},4};
+    std::vector<Entry> entries;
+    collect(entries,t);
+    assert(entries.size()==2&&entries[0].Alpha==0.25f&&entries[0].Color==10&&entries[0].Type==2&&entries[0].Name=="texture");
+    assert(entries[1].Alpha==0.5f&&entries[1].Color==20&&entries[1].Type==3&&entries[1].Name.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"tint.cpp";src.write_text(code)
+    exe=Path(d)/"tint"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native tint serialization skips null entries; structural checks discovery/assignment")
