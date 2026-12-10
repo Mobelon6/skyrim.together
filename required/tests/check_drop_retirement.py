@@ -98,3 +98,133 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS native drop retirement keeps pending identity on missing/unconfirmed result; confirmed and partial paths")
+
+
+# Actual recovery-report adapter and Update: steady idle must not enumerate
+# ECS actors; native recovery uses the existing 250 ms retry cadence.
+report = source[source.index("void ReportRestoredDrops("):source.index("\n}\n}\n\nvoid Update(World& world)",source.index("void ReportRestoredDrops("))+2]
+update = source[source.index("void Update(World& world)"):source.index("void ForgetNative(")]
+code = r"""
+#include <cassert>
+#include <cstdint>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <vector>
+#include <utility>
+struct Clock {
+ using time_point=std::chrono::steady_clock::time_point;
+ static inline time_point current= time_point{}+std::chrono::seconds(1);
+ static time_point now(){return current;}
+};
+struct Cell{uint32_t formID=9;bool attached=true;bool IsAttached(){return attached;}};
+struct TESObjectREFR{
+ Cell* cell{};bool disabled{},protectedItem{};uint32_t count=3;
+ Cell* GetParentCellEx(){return cell;}bool IsDisabled(){return disabled;}
+ static TESObjectREFR* GetByHandle(uint32_t){return nullptr;}
+};
+struct PlayerCharacter:TESObjectREFR {
+ uint32_t formID=0x14;
+ static inline PlayerCharacter* current{};
+ static PlayerCharacter* Get(){return current;}
+};
+struct LiveDropWire {
+ enum{Restore=1,Held,Settling,Released};
+ uint64_t Token{};unsigned Motion{};
+};
+struct Stack{LiveDropWire Wire{};uint32_t Handle{},Form{},Base{},Count{};};
+std::mutex guard;
+std::map<uint64_t,Stack> stacks;
+std::map<uint64_t,bool> restoredReports;
+std::map<uint64_t,uint32_t> pendingCounts;
+std::map<uint64_t,LiveDropWire> pendingPoses;
+std::vector<std::pair<uint32_t,uint64_t>> restoreCandidates;
+size_t restoreCursor{};
+uint32_t restoredCell{};
+bool wasOnline{};
+uint64_t moving{};
+Clock::time_point nextMotion{},settleUntil{},nextPending{};
+std::map<uint32_t,TESObjectREFR*> refs;
+unsigned resolutions{};
+TESObjectREFR* Resolve(const Stack& s){++resolutions;auto it=refs.find(s.Form);return it==refs.end()?nullptr:it->second;}
+bool Protected(TESObjectREFR* ref){return ref->protectedItem;}
+uint32_t Count(TESObjectREFR* ref){return ref->count;}
+struct RequestInventoryChanges {
+ uint32_t ServerId{},OwnershipEpoch{};
+ LiveDropWire Ground{};
+ struct{uint32_t BaseId{};} Item;
+};
+struct FormIdComponent{uint32_t Id{};};struct LocalComponent{};
+struct Transport{
+ bool online=true,session=false,sendOK=true;
+ std::vector<RequestInventoryChanges> sent;
+ bool IsOnline(){return online;}bool HasWorldSession(){return session;}
+ bool Send(const RequestInventoryChanges& r){if(!sendOK)return false;sent.push_back(r);return true;}
+};
+struct Mods{bool GetServerModId(uint32_t base,uint32_t& result){result=base;return base!=0;}};
+struct World{
+ unsigned scans{};bool assigned=true,loading=false;
+ Transport t;Mods mods;FormIdComponent local{0x14};
+ bool IsLoadingSave(){return loading;}
+ Transport& GetTransport(){return t;}Mods& GetModSystem(){return mods;}
+ template<class... T>std::vector<int> view(){++scans;return {1};}
+ template<class T>T& get(int){return local;}
+};
+namespace OwnershipSystem{
+ struct Owner{uint32_t ServerId=2,OwnershipEpoch=8;};
+ std::optional<Owner> GetOutgoingOwnership(World& w,int,bool){if(w.assigned)return Owner{};return {};}
+}
+void Clear(){stacks.clear();restoredReports.clear();pendingCounts.clear();pendingPoses.clear();restoredCell=0;wasOnline=false;nextPending={};}
+void RestoreSavedCell(World&,PlayerCharacter& player,bool,bool){
+ restoredCell=player.cell?player.cell->formID:0;
+}
+unsigned countRetries{};
+void ApplyRemaining(uint64_t,uint32_t){++countRetries;}
+void ReceiveMotion(const LiveDropWire&){}
+uint32_t GrabbedHandle(PlayerCharacter&){return 0;}
+LiveDropWire DescribePickup(TESObjectREFR*){return {};}
+bool SendPose(World&,PlayerCharacter&,uint64_t,unsigned){return true;}
+""" + report + update + r"""
+int main(){
+ World w;Cell cell,other{10};PlayerCharacter player;player.cell=&cell;
+ PlayerCharacter::current=&player;
+ // Idle online frames, including a scheduled retry, don't scan actors.
+ Update(w);Clock::current+=std::chrono::milliseconds(250);Update(w);
+ assert(w.scans==0&&resolutions==0&&w.t.sent.empty());
+ TESObjectREFR item;item.cell=&cell;refs[101]=&item;
+ stacks[1]={{1,0},1,101,7,3};restoredReports[1]=false;
+ Update(w);assert(w.scans==0); // no extra retry between pending ticks
+ Clock::current+=std::chrono::milliseconds(250);w.assigned=false;Update(w);
+ assert(w.scans==1&&resolutions==0&&restoredReports.contains(1));
+ Clock::current+=std::chrono::milliseconds(250);w.assigned=true;w.t.sendOK=false;Update(w);
+ assert(w.scans==2&&resolutions==1&&restoredReports.contains(1));
+ Update(w);assert(w.scans==2);
+ Clock::current+=std::chrono::milliseconds(250);w.t.sendOK=true;Update(w);
+ assert(w.scans==3&&w.t.sent.size()==1&&w.t.sent[0].Ground.Token==1&&
+     w.t.sent[0].Ground.Motion==LiveDropWire::Restore&&restoredReports.empty());
+ Clock::current+=std::chrono::milliseconds(250);Update(w);assert(w.scans==3);
+ // A changed cell is handled in the same frame rather than waiting.
+ stacks[2]={{2,0},2,101,7,3};restoredReports[2]=false;item.cell=&other;player.cell=&other;
+ Update(w);assert(w.scans==4&&w.t.sent.size()==2&&w.t.sent.back().Ground.Token==2);
+ // A known remaining-count update takes priority over a restored report.
+ stacks[3]={{3,0},3,101,7,3};restoredReports[3]=false;pendingCounts[3]=2;
+ Clock::current+=std::chrono::milliseconds(250);Update(w);
+ assert(w.scans==5&&w.t.sent.size()==2&&countRetries==1&&restoredReports.contains(3));
+ pendingCounts.clear();item.count=2;
+ Clock::current+=std::chrono::milliseconds(250);Update(w);
+ assert(w.t.sent.size()==2&&restoredReports.contains(3));
+ item.count=3;item.protectedItem=true;
+ Clock::current+=std::chrono::milliseconds(250);Update(w);
+ assert(w.t.sent.size()==2&&restoredReports.contains(3));
+ item.protectedItem=false;
+ Clock::current+=std::chrono::milliseconds(250);Update(w);
+ assert(w.t.sent.size()==3&&restoredReports.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"restore_idle.cpp");src.write_text(code)
+    exe=Path(tmp,"restore_idle")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS restored drop reports skip idle actor scan, retry on existing cadence and preserve native/ownership checks")

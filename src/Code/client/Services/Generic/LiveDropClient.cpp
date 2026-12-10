@@ -605,25 +605,21 @@ void RestoreSavedCell(World& world,PlayerCharacter& player,bool online,bool pend
 }
 }
 
-void Update(World& world) noexcept
+namespace
 {
-    if(world.IsLoadingSave())return;
-    const bool online=world.GetTransport().IsOnline();
-    if(!online&&wasOnline){Clear();wasOnline=false;}
-    if(online&&!wasOnline){restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=true;}
-    auto* player=PlayerCharacter::Get();
-    if(!player)return;
-    if(!online&&world.GetTransport().HasWorldSession())return;
-    const auto now=Clock::now();
-    const bool pendingTick=now>=nextPending;
-    if(pendingTick)nextPending=now+std::chrono::milliseconds(250);
-    RestoreSavedCell(world,*player,online,pendingTick);
-    if(!online)return;
+void ReportRestoredDrops(World& world,PlayerCharacter& player) noexcept
+{
+    {
+        std::scoped_lock lock(guard);
+        if (restoredReports.empty()) return;
+    }
     // Register a recovered reference only after native actor assignment.
     // The report itself never changes either player's inventory.
+    auto* playerCell=player.GetParentCellEx();
+    if (!playerCell) return;
     for(auto entity:world.view<FormIdComponent,LocalComponent>())
     {
-        if(world.get<FormIdComponent>(entity).Id!=player->formID)continue;
+        if(world.get<FormIdComponent>(entity).Id!=player.formID)continue;
         const auto owner=OwnershipSystem::GetOutgoingOwnership(world,entity,false);
         if(!owner)break;
         std::scoped_lock lock(guard);
@@ -636,7 +632,7 @@ void Update(World& world) noexcept
             auto* ref=Resolve(it->second);
             if(!ref||ref->IsDisabled()||Protected(ref)||Count(ref)!=it->second.Count)continue;
             auto* cell=ref->GetParentCellEx();
-            if(!cell||!cell->IsAttached()||cell!=player->GetParentCellEx())continue;
+            if(!cell||!cell->IsAttached()||cell!=playerCell)continue;
             RequestInventoryChanges report{};
             report.ServerId=owner->ServerId;report.OwnershipEpoch=owner->OwnershipEpoch;
             report.Ground=it->second.Wire;report.Ground.Motion=LiveDropWire::Restore;
@@ -645,6 +641,28 @@ void Update(World& world) noexcept
         }
         break;
     }
+
+}
+}
+
+void Update(World& world) noexcept
+{
+    if(world.IsLoadingSave())return;
+    const bool online=world.GetTransport().IsOnline();
+    if(!online&&wasOnline){Clear();wasOnline=false;}
+    if(online&&!wasOnline){restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=true;}
+    auto* player=PlayerCharacter::Get();
+    if(!player)return;
+    if(!online&&world.GetTransport().HasWorldSession())return;
+    const auto now=Clock::now();
+    const bool pendingTick=now>=nextPending;
+    if(pendingTick)nextPending=now+std::chrono::milliseconds(250);
+    const auto previousCell=restoredCell;
+    RestoreSavedCell(world,*player,online,pendingTick);
+    if(!online)return;
+    // Recovery reports describe previously saved references, not live drops.
+    // Retry on the existing pending cadence, immediately on entering a cell.
+    if (pendingTick||restoredCell!=previousCell) ReportRestoredDrops(world,*player);
     if (pendingTick)
     {
         // Retry only confirmed updates for already known references, not

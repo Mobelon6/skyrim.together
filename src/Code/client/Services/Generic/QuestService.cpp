@@ -687,6 +687,13 @@ void PumpLumber(World& world)
 {
     auto& local=s_lumber;
     if (!local.Ticket) return;
+    // A confirmed, unchanged balance needs neither a plugin/form lookup
+    // nor a mod mapping on every frame. Keep the dirty flag until the
+    // actual observation can run; do not defer any new mutation/notice.
+    const bool canSendDelta=local.HaveBalance&&local.Known&&!local.InFlight&&
+        local.Pending&&local.Sequence!=UINT32_MAX;
+    if (local.Reported&&local.Known&&!local.Notice&&!canSendDelta&&
+        !s_lumberDirty.load(std::memory_order_acquire)) return;
     const auto form=NativeHomePurchase::LumberForm();
     if (!form) return;
     GameId id{};

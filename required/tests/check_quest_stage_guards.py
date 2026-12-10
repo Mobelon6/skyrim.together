@@ -284,3 +284,78 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native quest callbacks: deferred prompt/send, override/offline, restart, city/plot fragment, held stage and epoch during lookup")
+
+
+# Production lumber pump must skip only settled idle work, not an actual
+# native mutation, unknown initial state, incoming notice or send retry.
+local = body("struct LumberNotice {","uint32_t s_nextLumberTicket")
+pump = body("void PumpLumber(World& world)","// A fresh pair or a reloaded client")
+code=r"""
+#include <cassert>
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <LumberSync.h>
+struct GameId{uint32_t BaseId{};explicit operator bool()const{return BaseId!=0;}};
+struct RequestQuestUpdate {
+ enum{HomeLumberReport,HomeLumberDelta};
+ GameId Id{};unsigned Status{},HomeTicket{},Stage{},HomeBalance{},HomeSequence{};
+};
+struct Mods {
+ unsigned mappings{};bool available=true;
+ bool GetServerModId(uint32_t f,GameId& id){++mappings;id.BaseId=available?f:0;return available;}
+};
+struct Transport {
+ bool ok=true;std::vector<RequestQuestUpdate> sent;
+ bool Send(RequestQuestUpdate p){if(!ok)return false;sent.push_back(p);return true;}
+};
+struct World{Mods mods;Transport t;Mods& GetModSystem(){return mods;}Transport& GetTransport(){return t;}};
+namespace NativeHomePurchase {
+ unsigned forms{},reads{},applies{};bool available=true;
+ std::optional<uint32_t> count;
+ uint32_t LumberForm(){++forms;return available?1:0;}
+ std::optional<uint32_t> ReadLumber(){++reads;return count;}
+ bool ApplyLumber(uint32_t value){++applies;count=value;return true;}
+}
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+namespace fmt{template<class...T>std::string format(const char*,T...){return {};}}
+namespace Utils{void ShowHudMessage(const char*){}}
+std::atomic_bool s_lumberDirty{true},s_lumberSynchronized{};
+""" + local + pump + r"""
+int main(){
+ using namespace NativeHomePurchase;
+ World w;
+ PumpLumber(w);assert(forms==0);
+ s_lumber.Ticket=1;
+ PumpLumber(w);assert(forms==1&&reads==1&&w.t.sent.size()==1&&!s_lumber.Known);
+ count=20;PumpLumber(w);assert(s_lumber.Known&&s_lumber.LastNative==20&&w.t.sent.size()==2);
+ s_lumber.Notice=LumberNotice{20,0,true};
+ PumpLumber(w);assert(s_lumber.HaveBalance&&s_lumberSynchronized.load());
+ auto oldForms=forms,oldReads=reads,oldMaps=w.mods.mappings;
+ for(unsigned i=0;i<120;++i)PumpLumber(w);
+ assert(forms==oldForms&&reads==oldReads&&w.mods.mappings==oldMaps);
+ count=25;s_lumberDirty=true;available=false;PumpLumber(w);assert(s_lumberDirty.load());
+ available=true;w.mods.available=false;PumpLumber(w);assert(s_lumberDirty.load());
+ w.mods.available=true;w.t.ok=false;PumpLumber(w);
+ assert(s_lumber.Pending==5&&s_lumber.InFlight==0&&!s_lumberDirty.load());
+ w.t.ok=true;PumpLumber(w);assert(w.t.sent.size()==3&&s_lumber.InFlight==5&&s_lumber.Pending==0);
+ // A new native mutation while a prior delta is in flight must be observed.
+ count=27;s_lumberDirty=true;PumpLumber(w);
+ assert(s_lumber.Pending==2&&s_lumber.InFlight==5);
+ oldForms=forms;oldReads=reads;oldMaps=w.mods.mappings;
+ for(unsigned i=0;i<120;++i)PumpLumber(w);
+ assert(forms==oldForms&&reads==oldReads&&w.mods.mappings==oldMaps);
+ s_lumber.Notice=LumberNotice{25,1,true};PumpLumber(w);
+ assert(w.t.sent.size()==4&&s_lumber.InFlight==2&&s_lumber.Pending==0&&count==27);
+ // Another actual notice still performs native application/readback.
+ s_lumber.Notice=LumberNotice{30,2,true};PumpLumber(w);
+ assert(count==30&&applies==1&&s_lumber.InFlight==0&&s_lumberSynchronized.load());
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"lumber_idle.cpp";cpp.write_text(code)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(client.parent/"common"),str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS production lumber pump: idle and blocked delta skip native lookup, dirty/unknown/notice/retry remain active")
