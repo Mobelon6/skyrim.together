@@ -2946,7 +2946,7 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress&&apFunction->usesLongSignature<=1)
     {
         PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress,apFunction->usesLongSignature==1);
-        World::Get().ctx().at<PapyrusService>().HandlePapyrusFunctionEvent(event);
+        PapyrusService::PublishBinding(event);
     }
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
 }

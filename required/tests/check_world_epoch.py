@@ -47,10 +47,10 @@ binding=(client/"Games/Misc/BSScript.cpp").read_text(encoding="utf-8")
 start=binding.index("void TP_MAKE_THISCALL(HookRegisterPapyrusFunction,")
 end=binding.index("\nnamespace\n{",start)
 hook=binding[start:end]
-assert "HandlePapyrusFunctionEvent(event)" in hook
-assert "runner.Trigger(" not in hook and "GetRunner()" not in hook
+assert "PapyrusService::PublishBinding(event)" in hook
+assert "World::Get()" not in hook and "runner.Trigger(" not in hook and "GetRunner()" not in hook
 registry=(client/"Services/Generic/PapyrusService.cpp").read_text(encoding="utf-8")
-start=registry.index("PapyrusBinding PapyrusService::Get(")
+start=registry.index("PapyrusService::Registry& PapyrusService::Bindings()")
 methods=registry[start:]
 refr=(client/"Games/Skyrim/TESObjectREFR.cpp").read_text(encoding="utf-8")
 start=refr.index("TESObjectREFR::OpenState TESObjectREFR::GetOpenState()")
@@ -79,11 +79,12 @@ using String=std::string;
 struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function; bool LongSignature{};};
 struct PapyrusBinding{const void* Address{};bool LongSignature{};explicit operator bool()const{return Address!=nullptr;}};
 struct PapyrusService{
-    PapyrusBinding Get(const String&,const String&)const noexcept;
-    PapyrusBinding Get(const String&)const noexcept;
+    static PapyrusBinding Get(const String&,const String&)noexcept;
+    static PapyrusBinding Get(const String&)noexcept;
+    static void PublishBinding(const PapyrusFunctionRegisterEvent&)noexcept;
     void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&)noexcept;
-    mutable std::mutex m_functionsMutex;
-    std::map<String,PapyrusBinding> m_functions;
+    struct Registry {std::mutex Mutex;std::map<String,PapyrusBinding> Functions;};
+    static Registry& Bindings()noexcept;
 };
 struct GameVM{
     void* virtualMachine{};
@@ -113,8 +114,11 @@ int main(){
  assert(ref.GetOpenState()==TESObjectREFR::kNone);
  assert(world.Suspend());
  int32_t open=TESObjectREFR::kOpen,closed=TESObjectREFR::kClosed,invalid=257;
- std::thread registerAtTitle([&]{papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&open});});
+ World::exists=false;
+ std::thread registerAtTitle([&]{PapyrusService::PublishBinding({"GetOpenState","ObjectReference",&open});});
  registerAtTitle.join();
+ assert(PapyrusService::Get("ObjectReference","GetOpenState").Address==&open);
+ World::exists=true;
  // Binding is available even though ordinary world tasks are still suspended.
  assert(!world.Allows(world.Ticket()));
  assert(ref.GetOpenState()==TESObjectREFR::kOpen);

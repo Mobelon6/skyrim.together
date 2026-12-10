@@ -25,15 +25,21 @@ struct PapyrusService
 
     TP_NOCOPYMOVE(PapyrusService);
 
-    PapyrusBinding Get(const String& acNamespace, const String& acFunction) const noexcept;
-    PapyrusBinding Get(const String& key) const noexcept;
+    static PapyrusBinding Get(const String& acNamespace, const String& acFunction) noexcept;
+    static PapyrusBinding Get(const String& key) noexcept;
+    static void PublishBinding(const PapyrusFunctionRegisterEvent&) noexcept;
 
     void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&) noexcept;
 
 private:
-    // Papyrus registration and native lookups can run on different threads.
-    mutable std::mutex m_functionsMutex;
-    Map<String, PapyrusBinding> m_functions;
+    // Hooks are installed before World::Create. Initialize the single
+    // process registry on first access, not in an ECS service constructor.
+    struct Registry
+    {
+        std::mutex Mutex;
+        Map<String, PapyrusBinding> Functions;
+    };
+    static Registry& Bindings() noexcept;
 
     entt::scoped_connection m_papyrusFunctionRegisterConnection;
 };
@@ -67,4 +73,4 @@ using PapyrusMember = PapyrusFunction<Result, Scope, Args...>;
 
 #define PAPYRUS_FUNCTION(scope, name, ...) \
     static const String key##name = #scope "::" #name; \
-    const PapyrusMember<scope, __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(key##name));
+    const PapyrusMember<scope, __VA_ARGS__> s_p##name(PapyrusService::Get(key##name));

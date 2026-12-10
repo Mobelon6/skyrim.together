@@ -14,8 +14,9 @@ home_binding = home[home.index("PapyrusBinding HomeNativeBinding("):home.index("
 trophy_link = home[home.index("TESObjectREFR* TrophyLink("):home.index("\nstruct TrophyBinding")]
 steward_flag = home[home.index("bool SetStewardFlag("):home.index("\nstruct StewardPieceBinding")]
 assert "s_trophyLinkedLong" not in home and "s_stewardSetValueLong" not in home
-assert "HandlePapyrusFunctionEvent(event);" in hook
-assert "runner.Trigger" not in hook
+assert "PapyrusService::PublishBinding(event);" in hook
+registration = hook[:hook.index("\nnamespace\n{")]
+assert "World::Get()" not in registration and "runner.Trigger" not in registration
 
 with tempfile.TemporaryDirectory() as directory:
     tmp = pathlib.Path(directory)
@@ -84,7 +85,7 @@ void flagLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESGlobal* self,float
 }
 void flagShort(TESGlobal* self,float n) {assert(self);self->f=n;}
 void publishHome(const char* type,const char* method,void* fn,bool isLong) {
-    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
 }
 int callOne(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+1; }
 int callTwo(const ObjectReference* self, int n) { assert(self); return n+2; }
@@ -98,19 +99,32 @@ bool readNoArgs(ObjectReference* ref) {
     return s_pNoArgs(ref);
 }
 void publish(void* pointer, bool longSignature=true) {
-    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer, longSignature));
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer, longSignature));
 }
 int main() {
     ObjectReference object;
     BSScript::IVirtualMachine ivm;
     GameVM vm{&ivm};
     GameVM::current = &vm;
+    // Engine hooks can register before BeginMain has constructed World.
+    World::exists=false;
     assert(!readNoArgs(&object));
-    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(
-        "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs), false));
+    std::thread early([] {
+        PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+            "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs), false));
+        publish(reinterpret_cast<void*>(&callOne));
+    });
+    early.join();
     assert(readNoArgs(&object));
-    assert(read(&object) == 0);
-    publish(reinterpret_cast<void*>(&callOne));
+    assert(read(&object) == 41);
+    // Construction and destruction of a world service cannot replace the map.
+    { entt::dispatcher dispatcher; PapyrusService transient(dispatcher);
+      assert(transient.Get("ObjectReference","Fixture")); }
+    World::exists=true;
+    assert(World::Get().service.Get("ObjectReference","NoArgs"));
+    assert(read(&object) == 41);
+    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(
+        "Fixture", "ObjectReference", reinterpret_cast<void*>(&callOne), true));
     assert(read(&object) == 41);
     publish(reinterpret_cast<void*>(&callTwo), false);
     assert(read(&object) == 42);
@@ -177,4 +191,4 @@ int main() {
                     str(client / "Services/Generic/PapyrusService.cpp"), str(tmp / "fixture.cpp"),
                     "-o", str(tmp / "fixture")], check=True)
     subprocess.run([str(tmp / "fixture")], check=True)
-print("Papyrus registry: immediate registration, missing/retry, re-registration, VM guards, and concurrency passed")
+print("Papyrus registry: pre-World registration, service lifetime, missing/retry, re-registration, VM guards, and concurrency passed")
