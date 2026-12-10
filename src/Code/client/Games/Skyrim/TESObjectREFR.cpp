@@ -1218,7 +1218,7 @@ struct ContainerCountObservation
 void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)
 {
     if (NativeTrade::BlockAdd(apThis,apOldOwner)) return;
-    const bool lumber=apThis==PlayerCharacter::Get()&&apItem&&apItem->formID==NativeHomePurchase::LumberForm();
+    const bool lumber=apThis==PlayerCharacter::Get()&&apItem&&NativeHomePurchase::IsLumberForm(apItem->formID);
     if (lumber&&!apOldOwner&&!apExtraData&&NativeHomePurchase::SkipMirroredStarter(apItem->formID,aCount))
         return;
     QuestRewardObservation reward(apThis,apItem,apExtraData,aCount,apOldOwner);
@@ -1325,7 +1325,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
 
     auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
     observed.Publish(false,apMoveToRef,aCount);
-    if (apThis==PlayerCharacter::Get()&&apItem&&apItem->formID==NativeHomePurchase::LumberForm())
+    if (apThis==PlayerCharacter::Get()&&apItem&&NativeHomePurchase::IsLumberForm(apItem->formID))
         NativeHomePurchase::LumberChanged();
     ObserveNativeContainer(apThis);
     return result;

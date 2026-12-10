@@ -17,6 +17,7 @@ TESObjectREFR* RentalLinkedStorage(TESObjectREFR*) noexcept;
 bool IsConstructionHoldingContainer(const TESObjectREFR*) noexcept;
 // The original BYOHMaterialLog inventory item is the persisted balance.
 uint32_t LumberForm() noexcept;
+bool IsLumberForm(uint32_t form) noexcept;
 std::optional<uint32_t> ReadLumber() noexcept;
 bool ApplyLumber(uint32_t count) noexcept;
 void LumberChanged() noexcept;

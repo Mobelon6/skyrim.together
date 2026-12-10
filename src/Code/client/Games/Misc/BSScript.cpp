@@ -158,19 +158,25 @@ uint32_t CityCharge(void* stackArgument)
     auto* stack=*static_cast<RewardStack**>(stackArgument);
     auto* frame=stack?stack->Top:nullptr;
     auto* caller=frame?frame->Previous:nullptr;
-    auto* game=GameVM::Get();
-    auto* policy=game&&game->virtualMachine&&!game->inactive?game->virtualMachine->GetObjectHandlePolicy():nullptr;
-    auto* self=frame?frame->Self.GetObject():nullptr;
-    if (!frame||!frame->Parent||!caller||caller->Parent!=frame->Parent||
-        !self||!ExactHandle(policy,static_cast<uint32_t>(Actor::Type),self->GetHandle(),PlayerCharacter::Get())||
-        !caller->Function) return 0;
+    if (!frame||!frame->Parent||!caller||caller->Parent!=frame->Parent||!caller->Function) return 0;
     const auto* script=caller->Function->GetObjectTypeName().AsAscii();
     const auto* method=caller->Function->GetName().AsAscii();
     if (!script||!method) return 0;
+    // Reject unrelated AddItem/RemoveItem callers before VM handle
+    // resolution. These are precisely the existing three candidate routes.
+    const auto argc=caller->Function->GetParamCount();
+    const bool plotCandidate=argc==0&&!_stricmp(script,"BYOHHouseScript")&&!_stricmp(method,"BuyProperty");
+    const bool decorationCandidate=argc==1&&!_stricmp(method,"Fragment_1");
+    const bool cityCandidate=argc==4&&caller->Size>=4&&!_stricmp(script,CityHouseBinding::Script)&&
+        !_stricmp(method,"PurchaseHouse");
+    if (!plotCandidate&&!decorationCandidate&&!cityCandidate) return 0;
+    auto* game=GameVM::Get();
+    auto* policy=game&&game->virtualMachine&&!game->inactive?game->virtualMachine->GetObjectHandlePolicy():nullptr;
+    auto* self=frame->Self.GetObject();
+    if (!self||!ExactHandle(policy,static_cast<uint32_t>(Actor::Type),self->GetHandle(),PlayerCharacter::Get())) return 0;
     // Only the exact native paid plot QF calling BuyProperty can be a
     // Hearthfire acquisition, not every stage of a land quest.
-    if (!_stricmp(script,"BYOHHouseScript")&&!_stricmp(method,"BuyProperty")&&
-        caller->Function->GetParamCount()==0)
+    if (plotCandidate)
     {
         const auto* prior=caller->Previous;
         auto* object=caller->Self.GetObject();
@@ -187,9 +193,10 @@ uint32_t CityCharge(void* stackArgument)
     }
     // The donor's simple TIFs have one speaker argument and a direct gold
     // debit. Match the actual bound INFO and script, not dialogue text.
-    if (auto* object=caller->Self.GetObject();object&&caller->Function->GetParamCount()==1&&
-        !_stricmp(method,"Fragment_1"))
+    if (decorationCandidate)
     {
+        auto* object=caller->Self.GetObject();
+        if (!object) return 0;
         const auto h=object->GetHandle();
         if (h&&policy->HandleIsType(kInfoType,h)&&policy->IsHandleObjectAvailable(h))
         {
@@ -199,8 +206,7 @@ uint32_t CityCharge(void* stackArgument)
                     return form->formID;
         }
     }
-    if (!FrameIsHouseQuest(caller,policy)||caller->Size<4||_stricmp(script,CityHouseBinding::Script)||
-        _stricmp(method,"PurchaseHouse")||caller->Function->GetParamCount()!=4) return 0;
+    if (!cityCandidate||!FrameIsHouseQuest(caller,policy)) return 0;
     auto* args=reinterpret_cast<BSScript::StackFrame*>(caller);
     auto* arg=args->GetStackFrameVariable(0,args->GetPageForFrame());
     auto* object=arg?arg->GetObject():nullptr;
@@ -1672,6 +1678,9 @@ NativeHomePurchase::ResidentPurchase ObserveResidentCharge(void* argument)
     auto* master=caller?caller->Previous:nullptr;
     if (!frame||!frame->Parent||!caller||!master||frame->Parent!=caller->Parent||
         caller->Parent!=master->Parent||!caller->Function) return {};
+    const auto* method=caller->Function->GetName().AsAscii();
+    if (!method||!HomeFrameIs(caller,"BYOHHouseScript",method,0)||
+        !HomeFrameIs(master,"BYOHHouseBuildingScript",method,1)) return {};
     auto* game=GameVM::Get();
     auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
     if (!vm||HomeForm(vm,frame->Self,static_cast<uint32_t>(Actor::Type))!=PlayerCharacter::Get()||
@@ -1679,9 +1688,6 @@ NativeHomePurchase::ResidentPurchase ObserveResidentCharge(void* argument)
     auto* q=static_cast<TESQuest*>(HomeForm(vm,caller->Self,kQuestType));
     const auto* plot=q?RuntimePlot(q->formID):nullptr;
     if (!plot) return {};
-    const auto* method=caller->Function->GetName().AsAscii();
-    if (!method||!HomeFrameIs(caller,"BYOHHouseScript",method,0)||
-        !HomeFrameIs(master,"BYOHHouseBuildingScript",method,1)) return {};
     auto* mods=ModManager::Get();
     auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
     if (!dlc||!dlc->IsLoaded()||HomeForm(vm,master->Self,kQuestType)!=
@@ -1709,9 +1715,10 @@ NativeHomePurchase::ResidentPurchase ObserveResidentCharge(void* argument)
 struct RoomObservation {uint32_t Cell{};uint16_t Choice{};};
 RoomObservation ObserveRoom(const void* function,void* argument)
 {
-    if (!argument||!World::Exists()||World::Get().IsLoadingSave()||
+    if (!function||!argument||
         (function!=s_roomEnable.load(std::memory_order_acquire)&&
-         function!=s_roomDisable.load(std::memory_order_acquire))) return {};
+         function!=s_roomDisable.load(std::memory_order_acquire))||
+        !World::Exists()||World::Get().IsLoadingSave()) return {};
     auto* stack=*static_cast<RewardStack**>(argument);
     auto* native=stack?stack->Top:nullptr;
     auto* helper=native?native->Previous:nullptr;
@@ -1763,7 +1770,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         auto* caller=frame?frame->Previous:nullptr;
         // CityCharge matches the exact original player/BuyProperty/QF stack.
         const auto plot=CityCharge(stackArgument);
-        if (RuntimePlot(plot))
+        if (plot&&RuntimePlot(plot))
         {
             const auto* arg=HomeFrameArg(frame,0);
             const auto* count=HomeFrameArg(frame,1);
@@ -1774,20 +1781,22 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         }
         if (frame&&frame->Parent&&caller&&caller->Parent&&caller->Function)
         {
-            auto* gameVM=GameVM::Get();
-            auto* policy=gameVM&&gameVM->virtualMachine?gameVM->virtualMachine->GetObjectHandlePolicy():nullptr;
-            auto* object=caller->Self.GetObject();
-            const auto handle=object?object->GetHandle():0;
-            constexpr auto questType=static_cast<uint32_t>(FormType::QuestItem);
-            if (policy&&handle&&policy->HandleIsType(questType,handle)&&policy->IsHandleObjectAvailable(handle))
+            const auto* script=caller->Function->GetObjectTypeName().AsAscii();
+            const auto* fragment=caller->Function->GetName().AsAscii();
+            if (script&&fragment&&!_strnicmp(script,"qf_",3)&&!_strnicmp(fragment,"fragment_",9))
             {
-                const auto* quest=static_cast<const TESQuest*>(policy->GetObjectForHandle(questType,handle));
-                const auto* script=caller->Function->GetObjectTypeName().AsAscii();
-                const auto* fragment=caller->Function->GetName().AsAscii();
-                if (quest&&quest->formType==FormType::QuestItem&&script&&fragment&&
-                    !_strnicmp(script,"qf_",3)&&!_strnicmp(fragment,"fragment_",9)&&
-                    (quest->flags&TESQuest::RunOnce)&&!(quest->flags&TESQuest::AllowRepeatStages)&&quest->currentStage)
-                    s_rewardContext={quest->formID,quest->currentInstanceID,quest->currentStage};
+                auto* gameVM=GameVM::Get();
+                auto* policy=gameVM&&gameVM->virtualMachine?gameVM->virtualMachine->GetObjectHandlePolicy():nullptr;
+                auto* object=caller->Self.GetObject();
+                const auto handle=object?object->GetHandle():0;
+                constexpr auto questType=static_cast<uint32_t>(FormType::QuestItem);
+                if (policy&&handle&&policy->HandleIsType(questType,handle)&&policy->IsHandleObjectAvailable(handle))
+                {
+                    const auto* quest=static_cast<const TESQuest*>(policy->GetObjectForHandle(questType,handle));
+                    if (quest&&quest->formType==FormType::QuestItem&&
+                        (quest->flags&TESQuest::RunOnce)&&!(quest->flags&TESQuest::AllowRepeatStages)&&quest->currentStage)
+                        s_rewardContext={quest->formID,quest->currentInstanceID,quest->currentStage};
+                }
             }
         }
     }
@@ -1893,6 +1902,12 @@ uint32_t NativeHomePurchase::LumberForm() noexcept
     }
 #endif
     return 0;
+}
+bool NativeHomePurchase::IsLumberForm(uint32_t form) noexcept
+{
+    // LumberForm resolves the non-light HearthFires plugin and validates
+    // the actual form. Reject other local IDs without querying the engine.
+    return (form&0xFFFFFFu)==LumberSync::Logs&&form==LumberForm();
 }
 std::optional<uint32_t> NativeHomePurchase::ReadLumber() noexcept
 {
