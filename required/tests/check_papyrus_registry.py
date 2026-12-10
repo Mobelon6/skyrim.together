@@ -65,8 +65,13 @@ struct ObjectReference : TESObjectREFR {};
 int callOne(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+1; }
 int callTwo(const ObjectReference* self, int n) { assert(self); return n+2; }
 int read(ObjectReference* ref) {
-    PAPYRUS_FUNCTION(int, ObjectReference, Fixture, int);
+    PAPYRUS_FUNCTION(ObjectReference, Fixture, int, int);
     return s_pFixture(ref, 40);
+}
+bool noArgs(const ObjectReference* self) { return self != nullptr; }
+bool readNoArgs(ObjectReference* ref) {
+    PAPYRUS_FUNCTION(ObjectReference, NoArgs, bool);
+    return s_pNoArgs(ref);
 }
 void publish(void* pointer, bool longSignature=true) {
     World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer, longSignature));
@@ -76,6 +81,10 @@ int main() {
     BSScript::IVirtualMachine ivm;
     GameVM vm{&ivm};
     GameVM::current = &vm;
+    assert(!readNoArgs(&object));
+    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(
+        "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs), false));
+    assert(readNoArgs(&object));
     assert(read(&object) == 0);
     publish(reinterpret_cast<void*>(&callOne));
     assert(read(&object) == 41);

@@ -62,6 +62,9 @@ private:
     PapyrusBinding m_binding;
 };
 
-#define PAPYRUS_FUNCTION(returnType, scope, name, ...) \
+template<class Scope, class Result, class... Args>
+using PapyrusMember = PapyrusFunction<Result, Scope, Args...>;
+
+#define PAPYRUS_FUNCTION(scope, name, ...) \
     static const String key##name = #scope "::" #name; \
-    const PapyrusFunction<returnType, scope __VA_OPT__(,) __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(key##name));
+    const PapyrusMember<scope, __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(key##name));

@@ -22,7 +22,6 @@
 #include <Services/PapyrusService.h>
 #include <Events/ActivateEvent.h>
 #include <Events/InventoryChangeEvent.h>
-#include <Events/ScriptAnimationEvent.h>
 #include <Events/LockChangeEvent.h>
 
 #include <ExtraData/ExtraDataList.h>
@@ -93,8 +92,6 @@ TP_THIS_FUNCTION(TActivate, bool, TESObjectREFR, TESObjectREFR* apActivator, uin
 TP_THIS_FUNCTION(TAddInventoryItem, void, TESObjectREFR, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner);
 TP_THIS_FUNCTION(
     TRemoveInventoryItem, BSPointerHandle<TESObjectREFR>*, TESObjectREFR, BSPointerHandle<TESObjectREFR>* apResult, TESBoundObject* apItem, int32_t aCount, ITEM_REMOVE_REASON aReason, ExtraDataList* apExtraList, TESObjectREFR* apMoveToRef, const NiPoint3* apDropLoc, const NiPoint3* apRotate);
-TP_THIS_FUNCTION(TPlayAnimationAndWait, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apAnimation, BSFixedString* apEventName);
-TP_THIS_FUNCTION(TPlayAnimation, bool, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apEventName);
 TP_THIS_FUNCTION(TRotate, void, TESObjectREFR, float aAngle);
 TP_THIS_FUNCTION(TLockChange, void, TESObjectREFR);
 TP_THIS_FUNCTION(TSetLeveledCreature, void, TESObjectREFR, TESActorBase* apOriginalBase, TESActorBase* apTemplateBase);
@@ -102,8 +99,6 @@ TP_THIS_FUNCTION(TSetLeveledCreature, void, TESObjectREFR, TESActorBase* apOrigi
 static TActivate* RealActivate = nullptr;
 static TAddInventoryItem* RealAddInventoryItem = nullptr;
 static TRemoveInventoryItem* RealRemoveInventoryItem = nullptr;
-static TPlayAnimationAndWait* RealPlayAnimationAndWait = nullptr;
-static TPlayAnimation* RealPlayAnimation = nullptr;
 static TRotate* RealRotateX = nullptr;
 static TRotate* RealRotateY = nullptr;
 static TRotate* RealRotateZ = nullptr;
@@ -385,7 +380,7 @@ void TESObjectREFR::Delete() const noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(void, ObjectReference, Delete);
+    PAPYRUS_FUNCTION(ObjectReference, Delete, void);
 
     s_pDelete(this);
 }
@@ -394,7 +389,7 @@ void TESObjectREFR::Disable() const noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(void, ObjectReference, Disable, bool);
+    PAPYRUS_FUNCTION(ObjectReference, Disable, void, bool);
 
     s_pDisable(this, true);
 }
@@ -403,7 +398,7 @@ void TESObjectREFR::Enable() const noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(void, ObjectReference, Enable, bool);
+    PAPYRUS_FUNCTION(ObjectReference, Enable, void, bool);
 
     s_pEnable(this, true);
 }
@@ -489,7 +484,7 @@ void TESObjectREFR::RemoveAllItems() noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(void, ObjectReference, RemoveAllItems, TESObjectREFR*, bool, bool);
+    PAPYRUS_FUNCTION(ObjectReference, RemoveAllItems, void, TESObjectREFR*, bool, bool);
 
     ScopedEquipOverride equipOverride;
 
@@ -1025,68 +1020,33 @@ uint32_t TESObjectREFR::GetAnimationVariableInt(BSFixedString* apVariableName) n
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(uint32_t, ObjectReference, GetAnimationVariableInt, BSFixedString*);
+    PAPYRUS_FUNCTION(ObjectReference, GetAnimationVariableInt, uint32_t, BSFixedString*);
 
     return s_pGetAnimationVariableInt(this, apVariableName);
 }
 
-static thread_local bool s_cancelAnimationWaitEvent = false;
 
 bool TESObjectREFR::PlayAnimationAndWait(BSFixedString* apAnimation, BSFixedString* apEventName) noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(bool, ObjectReference, PlayAnimationAndWait, BSFixedString*, BSFixedString*);
+    PAPYRUS_FUNCTION(ObjectReference, PlayAnimationAndWait, bool, BSFixedString*, BSFixedString*);
 
-    s_cancelAnimationWaitEvent = true;
-    bool result = s_pPlayAnimationAndWait(this, apAnimation, apEventName);
-    s_cancelAnimationWaitEvent = false;
-    return result;
+    return s_pPlayAnimationAndWait(this, apAnimation, apEventName);
 }
-
-#define OBJECT_ANIM_SYNC 0
-
-bool TP_MAKE_THISCALL(HookPlayAnimationAndWait, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apAnimation, BSFixedString* apEventName)
-{
-    spdlog::debug("Animation: {}, EventName: {}", apAnimation->AsAscii(), apEventName->AsAscii());
-
-#if OBJECT_ANIM_SYNC
-    if (!s_cancelAnimationWaitEvent && (apSelf->formID < 0xFF000000))
-        World::Get().GetRunner().Trigger(ScriptAnimationEvent(apSelf->formID, apAnimation->AsAscii(), apEventName->AsAscii()));
-#endif
-
-    return TiltedPhoques::ThisCall(RealPlayAnimationAndWait, apThis, auiStackID, apSelf, apAnimation, apEventName);
-}
-
-static thread_local bool s_cancelAnimationEvent = false;
 
 bool TESObjectREFR::PlayAnimation(BSFixedString* apEventName) noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(bool, ObjectReference, PlayAnimation, BSFixedString*);
+    PAPYRUS_FUNCTION(ObjectReference, PlayAnimation, bool, BSFixedString*);
 
-    s_cancelAnimationEvent = true;
-    bool result = s_pPlayAnimation(this, apEventName);
-    s_cancelAnimationEvent = false;
-    return result;
+    return s_pPlayAnimation(this, apEventName);
 }
 
 bool TESObjectREFR::SendAnimationEvent(BSFixedString* apEventName) noexcept
 {
     return animationGraphHolder.SendAnimationEvent(apEventName);
-}
-
-bool TP_MAKE_THISCALL(HookPlayAnimation, void, uint32_t auiStackID, TESObjectREFR* apSelf, BSFixedString* apEventName)
-{
-    spdlog::debug("EventName: {}", apEventName->AsAscii());
-
-#if OBJECT_ANIM_SYNC
-    if (!s_cancelAnimationEvent && (apSelf->formID < 0xFF000000))
-        World::Get().GetRunner().Trigger(ScriptAnimationEvent(apSelf->formID, String{}, apEventName->AsAscii()));
-#endif
-
-    return TiltedPhoques::ThisCall(RealPlayAnimation, apThis, auiStackID, apSelf, apEventName);
 }
 
 bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, uint8_t aUnk1, TESBoundObject* apObjectToGet, int32_t aCount, char aDefaultProcessing)
@@ -1397,8 +1357,6 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         POINTER_SKYRIMSE(TActivate, s_activate, 19796);
         POINTER_SKYRIMSE(TAddInventoryItem, s_addInventoryItem, 19708);
         POINTER_SKYRIMSE(TRemoveInventoryItem, s_removeInventoryItem, 19689);
-        POINTER_SKYRIMSE(TPlayAnimationAndWait, s_playAnimationAndWait, 56206);
-        POINTER_SKYRIMSE(TPlayAnimation, s_playAnimation, 56205);
 
         RealLockChange = s_lockChange.Get();
         // RealSetLeveledCreature = s_SetLeveledCreature.Get();
@@ -1408,8 +1366,6 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         RealActivate = s_activate.Get();
         RealAddInventoryItem = s_addInventoryItem.Get();
         RealRemoveInventoryItem = s_removeInventoryItem.Get();
-        RealPlayAnimationAndWait = s_playAnimationAndWait.Get();
-        RealPlayAnimation = s_playAnimation.Get();
 
         TP_HOOK(&RealLockChange, HookLockChange);
         // TP_HOOK(&RealSetLeveledCreature, HookSetLeveledCreature);
@@ -1419,6 +1375,4 @@ static TiltedPhoques::Initializer s_objectReferencesHooks(
         TP_HOOK(&RealActivate, HookActivate);
         TP_HOOK(&RealAddInventoryItem, HookAddInventoryItem);
         TP_HOOK(&RealRemoveInventoryItem, HookRemoveInventoryItem);
-        TP_HOOK(&RealPlayAnimationAndWait, HookPlayAnimationAndWait);
-        TP_HOOK(&RealPlayAnimation, HookPlayAnimation);
     });

@@ -245,7 +245,7 @@ unsigned GetStageItemCount(uint16_t stage){return stage==100||(nativeFragment&&s
 bool IsStopped(){return stopped;}void SetActive(bool){}
 void SetStopped(){actions.push_back(-1);stopped=true;reached.clear();}
 } quest;
-#define PAPYRUS_FUNCTION(result, type, name, arg) auto s_p##name = [](type* self, arg s) -> result {self->NativeSetCurrentStageID(s);}
+#define PAPYRUS_FUNCTION(type, name, result, arg) auto s_p##name = [](type* self, arg s) -> result {self->NativeSetCurrentStageID(s);}
 enum class BSTEventResult{kOk};
 template<class T> struct EventDispatcher{};
 struct TESQuestStageItemDoneEvent{uint32_t formId;uint16_t stageId;};

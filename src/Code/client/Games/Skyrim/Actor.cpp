@@ -360,7 +360,7 @@ void Actor::DispelAllSpells(bool aNow) noexcept
 
 bool Actor::IsInCombat(bool ifUnavailable) const noexcept
 {
-    PAPYRUS_FUNCTION(bool, Actor, IsInCombat);
+    PAPYRUS_FUNCTION(Actor, IsInCombat, bool);
     auto* vm = GameVM::Get();
     if (!s_pIsInCombat || !vm || !vm->virtualMachine)
         return ifUnavailable;
@@ -369,7 +369,7 @@ bool Actor::IsInCombat(bool ifUnavailable) const noexcept
 
 Actor* Actor::GetCombatTarget() const noexcept
 {
-    PAPYRUS_FUNCTION(Actor*, Actor, GetCombatTarget);
+    PAPYRUS_FUNCTION(Actor, GetCombatTarget, Actor*);
     return s_pGetCombatTarget(this);
 }
 
@@ -392,13 +392,13 @@ void Actor::SetCombatTargetEx(Actor* apTarget) noexcept
 
 void Actor::StartCombat(Actor* apTarget) noexcept
 {
-    PAPYRUS_FUNCTION(void, Actor, StartCombat, Actor*);
+    PAPYRUS_FUNCTION(Actor, StartCombat, void, Actor*);
     s_pStartCombat(this, apTarget);
 }
 
 void Actor::StopCombat() noexcept
 {
-    PAPYRUS_FUNCTION(void, Actor, StopCombat);
+    PAPYRUS_FUNCTION(Actor, StopCombat, void);
     s_pStopCombat(this);
 }
 
@@ -800,7 +800,7 @@ void Actor::UnEquipAll() noexcept
 
 void Actor::RemoveFromAllFactions() noexcept
 {
-    PAPYRUS_FUNCTION(void, Actor, RemoveFromAllFactions);
+    PAPYRUS_FUNCTION(Actor, RemoveFromAllFactions, void);
 
     s_pRemoveFromAllFactions(this);
 }
@@ -849,7 +849,7 @@ void Actor::Kill() noexcept
 
     // Papyrus kill will not go through if it is queued by a kill move
     /*
-    PAPYRUS_FUNCTION(void, Actor, Kill, void*);
+    PAPYRUS_FUNCTION(Actor, Kill, void, void*);
     s_pKill(this, NULL);
     */
 }
@@ -858,14 +858,14 @@ void Actor::Reset() noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(void, ObjectReference, Reset, int, TESObjectREFR*);
+    PAPYRUS_FUNCTION(ObjectReference, Reset, void, int, TESObjectREFR*);
 
     s_pReset(this, 0, nullptr);
 }
 
 bool Actor::PlayIdle(TESIdleForm* apIdle) noexcept
 {
-    PAPYRUS_FUNCTION(bool, Actor, PlayIdle, TESIdleForm*);
+    PAPYRUS_FUNCTION(Actor, PlayIdle, bool, TESIdleForm*);
     return s_pPlayIdle(this, apIdle);
 }
 

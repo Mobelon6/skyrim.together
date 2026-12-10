@@ -104,7 +104,7 @@ bool TESQuest::ScriptSetStage(uint16_t stageIndex)
         return false;
 
     using Quest = TESQuest;
-    PAPYRUS_FUNCTION(void, Quest, SetCurrentStageID, int);
+    PAPYRUS_FUNCTION(Quest, SetCurrentStageID, void, int);
     s_pSetCurrentStageID(this, stageIndex);
     return IsStageReached(stageIndex);
 }
