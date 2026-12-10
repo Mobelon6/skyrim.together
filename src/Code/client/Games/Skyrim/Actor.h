@@ -206,7 +206,7 @@ struct Actor : TESObjectREFR
     [[nodiscard]] bool IsDead() const noexcept;
     [[nodiscard]] bool IsDragon() const noexcept;
     [[nodiscard]] bool IsPlayerSummon() const noexcept;
-    [[nodiscard]] bool IsInCombat() const noexcept;
+    [[nodiscard]] bool IsInCombat(bool ifUnavailable = false) const noexcept;
     [[nodiscard]] Actor* GetCombatTarget() const noexcept;
     [[nodiscard]] bool HasPerk(uint32_t aPerkFormId) const noexcept;
     [[nodiscard]] uint8_t GetPerkRank(uint32_t aPerkFormId) const noexcept;

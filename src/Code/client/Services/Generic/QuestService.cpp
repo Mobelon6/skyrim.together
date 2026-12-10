@@ -113,7 +113,7 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
         else if (std::string_view(type)=="Loc")
         {
             kind='l';
-            const auto* method=world.ctx().at<PapyrusService>().Get("LocationAlias","GetLocation");
+            const auto method=world.ctx().at<PapyrusService>().Get("LocationAlias","GetLocation");
             auto* vm=GameVM::Get();
             if (!method || !vm || !vm->virtualMachine) return {};
             form=PapyrusFunction<TESForm*,NativeQuestAlias>(method)(alias);

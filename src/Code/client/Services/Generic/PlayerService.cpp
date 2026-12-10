@@ -332,7 +332,7 @@ void PlayerService::RequestRescueReturn() noexcept
 
 bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
 {
-    if (player.IsInCombat()) return true;
+    if (player.IsInCombat(true)) return true;
     const auto& party=m_world.GetPartyService().GetPartyMembers();
     if (party.size()!=2) return false;
     const auto* cell=player.GetParentCellEx();

@@ -33,30 +33,8 @@ inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t receiv
 // Only the shared remainder; never a veto or player-inventory correction.
 inline int32_t ApplySharedContainerDelta(Inventory& inventory,const Inventory::Entry& item) noexcept
 {
-    if (!item.BaseId || !item.HasUsableNameData() || item.Count==0 || item.Count==std::numeric_limits<int32_t>::min()) return 0;
-    if (item.Count>0)
-    {
-        for (auto& entry:inventory.Entries)
-            if (entry.Count>0 && entry.CanBeMerged(item) &&
-                item.Count<=std::numeric_limits<int32_t>::max()-entry.Count)
-            {
-                entry.Count+=item.Count;
-                return item.Count;
-            }
-        inventory.Entries.push_back(item);
-        return item.Count;
-    }
-    int32_t remaining=-item.Count;
-    for (auto it=inventory.Entries.begin();it!=inventory.Entries.end() && remaining;)
-    {
-        if (it->Count<=0 || !it->CanBeMerged(item)) {++it;continue;}
-        const auto debit=std::min(it->Count,remaining);
-        it->Count-=debit;
-        remaining-=debit;
-        if (!it->Count) it=inventory.Entries.erase(it);
-        else ++it;
-    }
-    return item.Count+remaining;
+    if (item.Count==std::numeric_limits<int32_t>::min()) return 0;
+    return inventory.AddOrRemoveEntry(item);
 }
 
 // Match positive counts across split native stacks. Callers retain the

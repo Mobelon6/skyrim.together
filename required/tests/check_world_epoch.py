@@ -1,6 +1,8 @@
 """Compile the production generation gate; verify queued callbacks cannot cross a world boundary."""
 import subprocess, tempfile, sys
 from pathlib import Path
+subprocess.run([sys.executable, str(Path(__file__).with_name("check_papyrus_registry.py")), sys.argv[1]], check=True)
+
 common=Path(sys.argv[1],"Code/common").resolve()
 with tempfile.TemporaryDirectory() as tmp:
     src=Path(tmp,"test.cpp")
@@ -48,7 +50,7 @@ hook=binding[start:end]
 assert "HandlePapyrusFunctionEvent(event)" in hook
 assert "runner.Trigger(" not in hook and "GetRunner()" not in hook
 registry=(client/"Services/Generic/PapyrusService.cpp").read_text(encoding="utf-8")
-start=registry.index("const void* PapyrusService::Get(")
+start=registry.index("PapyrusBinding PapyrusService::Get(")
 methods=registry[start:]
 refr=(client/"Games/Skyrim/TESObjectREFR.cpp").read_text(encoding="utf-8")
 start=refr.index("TESObjectREFR::OpenState TESObjectREFR::GetOpenState()")
@@ -70,12 +72,14 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <thread>
 #include "WorldTaskEpoch.h"
 using String=std::string;
-struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function;};
+struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function; bool LongSignature{};};
+struct PapyrusBinding{const void* Address{};bool LongSignature{};explicit operator bool()const{return Address!=nullptr;}};
 struct PapyrusService{
-    const void* Get(const String&,const String&)const noexcept;
+    PapyrusBinding Get(const String&,const String&)const noexcept;
+    PapyrusBinding Get(const String&)const noexcept;
     void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&)noexcept;
     mutable std::mutex m_functionsMutex;
-    std::map<String,void*> m_functions;
+    std::map<String,PapyrusBinding> m_functions;
 };
 struct GameVM{
     void* virtualMachine{};
@@ -92,7 +96,7 @@ struct World{
 };
 struct TESObjectREFR{enum OpenState{kNone,kOpen,kClosed};OpenState GetOpenState()noexcept;};
 template<class Return,class Type>struct PapyrusFunction{
-    explicit PapyrusFunction(const void* ptr):address(ptr){}
+    explicit PapyrusFunction(PapyrusBinding b):address(b.Address){}
     Return operator()(Type*)const{return *static_cast<const Return*>(address);}
     const void* address;
 };

@@ -107,10 +107,10 @@ std::map<unsigned,TESForm*> TESForm::forms;
 template<class T>T* Cast(TESForm*p){return dynamic_cast<T*>(p);}
 struct TESObjectREFR:TESForm{glm::vec3 position{};TESForm* space{};auto GetWorldSpace(){return space;}};
 struct TESQuest:TESForm{TESObjectREFR* alias{};auto GetAliasedRef(unsigned i){assert(i==14);return alias;}};
-struct PlayerCharacter:TESObjectREFR{TESForm* parentCell{};bool combat{};
+struct PlayerCharacter:TESObjectREFR{TESForm* parentCell{};bool combat{},combatKnown=true;
  static PlayerCharacter*Get(){static PlayerCharacter p;return &p;} auto GetParentCellEx(){return parentCell;}
  struct State{bool IsBleedingOut(){return false;}} actorState;
- bool IsInCombat(){return combat;}bool IsDead(){return false;}bool GetNiNode(){return true;}};
+ bool IsInCombat(bool ifUnavailable){return combatKnown ? combat : ifUnavailable;}bool IsDead(){return false;}bool GetNiNode(){return true;}};
 using BSFixedString=std::string;struct UI{bool blocked{},open{},loading{},menuSystemVisible=true,modal{};unsigned numPausesGame{},numItemMenus{};bool GetMenuOpen(const BSFixedString& n)const{return n=="MapMenu"?open:loading;}static UI*Get(){static UI ui;return &ui;}bool IsUnpausedMenuOpen()const{return blocked;}};
 struct ActivateEvent{TESObjectREFR*pObject,*pActivator;};
 struct Party{bool joined=true;unsigned leader=7;bool IsInParty(){return joined;}bool IsLeader(){return joined&&leader==7;}unsigned GetLeaderPlayerId(){return leader;}};
@@ -155,6 +155,7 @@ int main(){
  notice.Kind=TransportPassenger;notice.Cell=12;notice.World=1;s.OnTravelNotice(notice);s.UpdateCarriage();assert(s.jumps.empty());
  notice.Kind=InvitePassenger;notice.Trip++;s.OnTravelNotice(notice);s.UpdateCarriage();s.AnswerCarriage(9,21,true);
  s.AnswerCarriage(9,21,true);notice.Kind=TransportPassenger;s.OnTravelNotice(notice);
+ player->combatKnown=false;s.UpdateCarriage();assert(s.jumps.empty());player->combatKnown=true;
  player->combat=true;s.UpdateCarriage();assert(s.jumps.empty());player->combat=false;s.UpdateCarriage();
  s.OnTravelNotice(notice);s.UpdateCarriage();assert(s.jumps.size()==1&&s.jumps[0].CellId==12);
  notice.Kind=InvitePassenger;notice.Trip++;s.OnTravelNotice(notice);s.UpdateCarriage();s.client.active=false;

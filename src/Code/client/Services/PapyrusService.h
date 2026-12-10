@@ -7,6 +7,14 @@ struct TESForm;
 struct TESObjectREFR;
 struct PapyrusFunctionRegisterEvent;
 
+struct PapyrusBinding
+{
+    const void* Address{};
+    bool LongSignature{};
+
+    explicit operator bool() const noexcept { return Address != nullptr; }
+};
+
 /**
  * @brief Handles registering and executing Papyrus functions.
  */
@@ -17,14 +25,15 @@ struct PapyrusService
 
     TP_NOCOPYMOVE(PapyrusService);
 
-    const void* Get(const String& acNamespace, const String& acFunction) const noexcept;
+    PapyrusBinding Get(const String& acNamespace, const String& acFunction) const noexcept;
+    PapyrusBinding Get(const String& key) const noexcept;
 
     void HandlePapyrusFunctionEvent(const PapyrusFunctionRegisterEvent&) noexcept;
 
 private:
     // Papyrus registration and native lookups can run on different threads.
     mutable std::mutex m_functionsMutex;
-    Map<String, void*> m_functions;
+    Map<String, PapyrusBinding> m_functions;
 
     entt::scoped_connection m_papyrusFunctionRegisterConnection;
 };
@@ -33,59 +42,26 @@ template <class Return, class Type, class... Args> struct PapyrusFunction
 {
     using TFunction = Return(__fastcall*)(BSScript::IVirtualMachine*, uint32_t, const Type*, Args...);
 
-    PapyrusFunction(const void* apAddress)
-        : m_pFunction(reinterpret_cast<TFunction>(apAddress))
-    {
-    }
+    using ShortFunction = Return(__fastcall*)(const Type*, Args...);
 
-    Return operator()(const Type* apThis, Args... args) const noexcept { return m_pFunction(GameVM::Get()->virtualMachine, 0, apThis, std::forward<Args>(args)...); }
+    explicit PapyrusFunction(PapyrusBinding binding) : m_binding(binding) {}
 
-private:
-    TFunction m_pFunction;
-};
-
-template <class Return, class... Args> struct GlobalPapyrusFunction
-{
-    using TFunction = Return(__fastcall*)(BSScript::IVirtualMachine*, Args...);
-
-    GlobalPapyrusFunction(const void* apAddress)
-        : m_pFunction(reinterpret_cast<TFunction>(apAddress))
-    {
-    }
-
-    Return operator()(Args... args) const noexcept { return m_pFunction(GameVM::Get()->virtualMachine, std::forward<Args>(args)...); }
-
-private:
-    TFunction m_pFunction;
-};
-
-struct RefrOrInventoryObj
-{
-    const TESObjectREFR* pRefr;
-    TESForm* pInventoryForm;
-    uint16_t itemCount;
-};
-
-template <class Return, class Type, class... Args> struct LatentPapyrusFunction
-{
-    using TFunction = Return(__fastcall*)(BSScript::IVirtualMachine*, uint32_t, const RefrOrInventoryObj&, Args...);
-
-    LatentPapyrusFunction(const void* apAddress)
-        : m_pFunction(reinterpret_cast<TFunction>(apAddress))
-    {
-    }
+    explicit operator bool() const noexcept { return static_cast<bool>(m_binding); }
 
     Return operator()(const Type* apThis, Args... args) const noexcept
     {
-        RefrOrInventoryObj self{apThis, nullptr, 0};
-
-        return m_pFunction(GameVM::Get()->virtualMachine, 0, self, std::forward<Args>(args)...);
+        auto* vm = GameVM::Get();
+        if (!m_binding || !vm || !vm->virtualMachine || !apThis)
+            return Return();
+        if (m_binding.LongSignature)
+            return reinterpret_cast<TFunction>(m_binding.Address)(vm->virtualMachine, 0, apThis, std::forward<Args>(args)...);
+        return reinterpret_cast<ShortFunction>(m_binding.Address)(apThis, std::forward<Args>(args)...);
     }
 
 private:
-    TFunction m_pFunction;
+    PapyrusBinding m_binding;
 };
 
-#define PAPYRUS_FUNCTION(returnType, scope, name, ...) static PapyrusFunction<returnType, scope, __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(#scope, #name));
-#define GLOBAL_PAPYRUS_FUNCTION(returnType, scope, name, ...) static GlobalPapyrusFunction<returnType, __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(#scope, #name));
-#define LATENT_PAPYRUS_FUNCTION(returnType, scope, name, ...) static LatentPapyrusFunction<returnType, scope, __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(#scope, #name));
+#define PAPYRUS_FUNCTION(returnType, scope, name, ...) \
+    static const String key##name = #scope "::" #name; \
+    const PapyrusFunction<returnType, scope __VA_OPT__(,) __VA_ARGS__> s_p##name(World::Get().ctx().at<PapyrusService>().Get(key##name));

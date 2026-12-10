@@ -1,4 +1,5 @@
 #include <Structs/Inventory.h>
+#include <limits>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
@@ -151,22 +152,32 @@ int32_t Inventory::GetEntryCountById(GameId& aItemId) const noexcept
     return entry->Count;
 }
 
-// TODO: unit testing
-void Inventory::AddOrRemoveEntry(const Entry& acEntry) noexcept
+int32_t Inventory::AddOrRemoveEntry(const Entry& item) noexcept
 {
-    if (!acEntry.HasUsableNameData()) return; // not an interchangeable native instance
-    auto duplicate = std::find_if(Entries.begin(), Entries.end(), [acEntry](Entry& entry) { return entry.CanBeMerged(acEntry); });
-
-    if (duplicate != Entries.end())
+    if (!item.BaseId || !item.HasUsableNameData() || item.Count==0) return 0;
+    if (item.Count>0)
     {
-        duplicate->Count += acEntry.Count;
-        if (duplicate->Count <= 0)
-            Entries.erase(duplicate);
+        for (auto& entry:Entries)
+            if (entry.Count>0 && entry.CanBeMerged(item) &&
+                item.Count<=std::numeric_limits<int32_t>::max()-entry.Count)
+            {
+                entry.Count+=item.Count;
+                return item.Count;
+            }
+        Entries.push_back(item);
+        return item.Count;
     }
-    else
+    int64_t remaining=-static_cast<int64_t>(item.Count);
+    for (auto it=Entries.begin();it!=Entries.end() && remaining;)
     {
-        Entries.push_back(acEntry);
+        if (it->Count<=0 || !it->CanBeMerged(item)) {++it;continue;}
+        const auto debit=static_cast<int32_t>(std::min<int64_t>(it->Count,remaining));
+        it->Count-=debit;
+        remaining-=debit;
+        if (!it->Count) it=Entries.erase(it);
+        else ++it;
     }
+    return static_cast<int32_t>(item.Count+remaining);
 }
 
 void Inventory::UpdateEquipment(const Inventory& acNewInventory) noexcept

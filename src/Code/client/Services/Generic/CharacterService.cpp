@@ -191,7 +191,7 @@ bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
         auto* game=GameVM::Get();
         if (ui&&ui->GetMenuOpen(BSFixedString("Dialogue Menu"))&&game&&game->virtualMachine)
         {
-            const auto* method=world.ctx().at<PapyrusService>().Get("Actor","IsArrested");
+            const auto method=world.ctx().at<PapyrusService>().Get("Actor","IsArrested");
             arrest=method&&PapyrusFunction<bool,Actor>{method}(player);
         }
     }
@@ -199,9 +199,9 @@ bool HasNativeGuardReaction(World& world,Actor* actor) noexcept
     auto* game=GameVM::Get();
     if (!game||!game->virtualMachine) return false;
     auto& papyrus=world.ctx().at<PapyrusService>();
-    const auto* isGuard=papyrus.Get("Actor","IsGuard");
-    const auto* crimeFaction=papyrus.Get("Actor","GetCrimeFaction");
-    const auto* crimeGold=papyrus.Get("Faction","GetCrimeGold");
+    const auto isGuard=papyrus.Get("Actor","IsGuard");
+    const auto crimeFaction=papyrus.Get("Actor","GetCrimeFaction");
+    const auto crimeGold=papyrus.Get("Faction","GetCrimeGold");
     if (!isGuard||!crimeFaction||!crimeGold||
         !PapyrusFunction<bool,Actor>{isGuard}(actor)) return false;
     auto* faction=PapyrusFunction<TESFaction*,Actor>{crimeFaction}(actor);
@@ -1944,7 +1944,7 @@ namespace
 {
 std::optional<int32_t> NativeRelationship(World& world,Actor* actor) noexcept
 {
-    const auto* method=world.ctx().at<PapyrusService>().Get("Actor","GetRelationshipRank");
+    const auto method=world.ctx().at<PapyrusService>().Get("Actor","GetRelationshipRank");
     auto* player=PlayerCharacter::Get();
     if (!method || !actor || !player || !GameVM::Get() || !GameVM::Get()->virtualMachine) return {};
     return PapyrusFunction<int32_t,Actor,Actor*>{method}(actor,player);
@@ -2027,7 +2027,7 @@ void CharacterService::ObserveNativeDialogue() noexcept
     auto* player=PlayerCharacter::Get();
     auto* menu=MenuTopicManager::Get();
     auto* ui=UI::Get();
-    const bool open=ready&&player&&!player->IsDead()&&!player->IsInCombat()&&menu&&menu->menuOpen&&ui&&
+    const bool open=ready&&player&&!player->IsDead()&&menu&&menu->menuOpen&&ui&&!player->IsInCombat(true)&&
         ui->GetMenuOpen(BSFixedString("Dialogue Menu"));
     if (!open)
     {
@@ -2149,7 +2149,7 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
         if (!rank) return;
         if (*rank<acMessage.Rank)
         {
-            const auto* setter=m_world.ctx().at<PapyrusService>().Get("Actor","SetRelationshipRank");
+            const auto setter=m_world.ctx().at<PapyrusService>().Get("Actor","SetRelationshipRank");
             auto* player=PlayerCharacter::Get();
             if (!setter || !player) return;
             PapyrusFunction<void,Actor,Actor*,int32_t>{setter}(actor,player,static_cast<int32_t>(acMessage.Rank));

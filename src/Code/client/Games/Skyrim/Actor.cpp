@@ -358,9 +358,12 @@ void Actor::DispelAllSpells(bool aNow) noexcept
     magicTarget.DispelAllSpells(aNow);
 }
 
-bool Actor::IsInCombat() const noexcept
+bool Actor::IsInCombat(bool ifUnavailable) const noexcept
 {
     PAPYRUS_FUNCTION(bool, Actor, IsInCombat);
+    auto* vm = GameVM::Get();
+    if (!s_pIsInCombat || !vm || !vm->virtualMachine)
+        return ifUnavailable;
     return s_pIsInCombat(this);
 }
 

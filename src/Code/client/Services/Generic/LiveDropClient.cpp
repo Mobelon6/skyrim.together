@@ -396,7 +396,7 @@ Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
         wire.World!=s->Wire.World) return Applied::Conflict;
     if (ref->GetWorldSpace()!=player->GetWorldSpace()||
         (!wire.World&&cell!=player->GetParentCellEx())) return Applied::Unavailable;
-    const auto* setPosition=world.ctx().at<PapyrusService>().Get("ObjectReference","SetPosition");
+    const auto setPosition=world.ctx().at<PapyrusService>().Get("ObjectReference","SetPosition");
     if (!setPosition||!GameVM::Get()||!GameVM::Get()->virtualMachine) return Applied::Unavailable;
     // Existing native setter; no raw NiNode/physics writes, no teleport or
     // forcibly loaded cell. Final pose is sent by the actual grabbing client.

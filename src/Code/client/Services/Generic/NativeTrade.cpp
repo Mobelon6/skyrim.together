@@ -106,7 +106,7 @@ ReturnResult ReturnEscrow(World& world) noexcept
         !cell || !cell->IsAttached() || !escrow || !vm || !vm->virtualMachine ||
         !ui || ui->IsUnpausedMenuOpen() || ui->GetMenuOpen(BSFixedString("ContainerMenu")))
         return ReturnResult::NotReady;
-    const auto* native=world.ctx().at<PapyrusService>().Get("ObjectReference","RemoveAllItems");
+    const auto native=world.ctx().at<PapyrusService>().Get("ObjectReference","RemoveAllItems");
     if (!native) return ReturnResult::NotReady;
     // Do NOT delete/recreate items. The destination is the actual player,
     // the source is the dedicated persistent escrow in this ESS. The
@@ -975,8 +975,8 @@ void AnnounceSaved() noexcept
     if (announced||!World::Get().GetTransport().IsOnline()) return;
     auto* list=Bindings();
     auto& papyrus=World::Get().ctx().at<PapyrusService>();
-    const auto* size=papyrus.Get("FormList","GetSize");
-    const auto* get=papyrus.Get("FormList","GetAt");
+    const auto size=papyrus.Get("FormList","GetSize");
+    const auto get=papyrus.Get("FormList","GetAt");
     if (!list||!size||!get) return;
     const auto count=PapyrusFunction<int32_t,BGSListForm>(size)(list);
     if (count<0||!SendPoint(ActivateRequest::PersonalReset)) return;
@@ -1022,7 +1022,7 @@ std::optional<bool> Assigned(TESObjectREFR* point) noexcept
         !point->baseForm||point->baseForm->formType!=FormType::Container||
         NativeTrade::IsServiceContainer(point)) return {};
     auto* list=Bindings();
-    const auto* has=World::Get().ctx().at<PapyrusService>().Get("FormList","HasForm");
+    const auto has=World::Get().ctx().at<PapyrusService>().Get("FormList","HasForm");
     if (!list||!has) return {};
     return PapyrusFunction<bool,BGSListForm,TESForm*>(has)(list,point);
 }
@@ -1033,7 +1033,7 @@ bool SetAssigned(TESObjectREFR* point,bool assigned) noexcept
     if (*before==assigned) return true;
     if (assigned&&(!Storage()||!World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point))) return false;
     auto* list=Bindings();
-    const auto* change=World::Get().ctx().at<PapyrusService>().Get("FormList",assigned?"AddForm":"RemoveAddedForm");
+    const auto change=World::Get().ctx().at<PapyrusService>().Get("FormList",assigned?"AddForm":"RemoveAddedForm");
     if (!list||!change) return false;
     // Only the native FormList changes. No inventory operation is issued
     // on either the visible common chest or the persistent personal stock.

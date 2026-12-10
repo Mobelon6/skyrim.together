@@ -659,6 +659,25 @@ TEST_CASE("StringCache", "[encoding.string_cache]")
     }
 }
 
+TEST_CASE("Inventory deltas cannot create negative stacks or overflow positive stacks", "[encoding.stm.inventory]")
+{
+    Inventory inventory;
+    Inventory::Entry item;
+    item.BaseId = {0, 10};
+    item.Count = -2;
+    REQUIRE(inventory.AddOrRemoveEntry(item) == 0);
+    REQUIRE(inventory.Entries.empty());
+    item.Count = std::numeric_limits<int32_t>::max();
+    REQUIRE(inventory.AddOrRemoveEntry(item) == item.Count);
+    item.Count = 8;
+    REQUIRE(inventory.AddOrRemoveEntry(item) == 8);
+    REQUIRE(inventory.Entries.size() == 2);
+    item.Count = std::numeric_limits<int32_t>::min();
+    REQUIRE(inventory.AddOrRemoveEntry(item) == item.Count);
+    REQUIRE(inventory.Entries.size() == 1);
+    REQUIRE(inventory.Entries.front().Count == 7);
+}
+
 TEST_CASE("STM actor handoff protocol", "[encoding.stm.npc]")
 {
     SECTION("handoff includes factions and optional native location")

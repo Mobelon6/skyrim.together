@@ -2873,6 +2873,17 @@ void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 
 void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
+    // SKSE plugins can register other subclasses (including std::function
+    // callbacks). Only engine-owned vtables have the vanilla callback layout.
+    HMODULE owner{};
+    if (!apFunction || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(*reinterpret_cast<void* const*>(apFunction)), &owner) ||
+        owner != GetModuleHandleW(nullptr))
+    {
+        TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
+        return;
+    }
 #ifdef TP_SKYRIM_1_6_1170
     if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii())
     {
@@ -2975,9 +2986,9 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     // multiplayer world. The world runner deliberately rejects work at title,
     // during load and across disconnect; it must never discard registration.
     // Publish before the original registration makes the callback callable.
-    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress)
+    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress&&apFunction->usesLongSignature<=1)
     {
-        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress);
+        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress,apFunction->usesLongSignature==1);
         World::Get().ctx().at<PapyrusService>().HandlePapyrusFunctionEvent(event);
     }
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);

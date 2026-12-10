@@ -470,7 +470,7 @@ TESObjectREFR::OpenState TESObjectREFR::GetOpenState() noexcept
     if(!World::Exists())return kNone;
     const auto* vm=GameVM::Get();
     if(!vm||!vm->virtualMachine)return kNone;
-    const auto* address=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","GetOpenState");
+    const auto address=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","GetOpenState");
     if(!address)return kNone;
     PapyrusFunction<OpenState,ObjectReference> getOpenState(address);
     return getOpenState(this);

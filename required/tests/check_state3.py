@@ -34,7 +34,7 @@ headers = '''
 #include <type_traits>
 #include <vector>
 '''
-inventory = extract('encoding/Structs/Inventory.cpp', 'void Inventory::AddOrRemoveEntry', 'void Inventory::UpdateEquipment')
+inventory = extract('encoding/Structs/Inventory.cpp', 'int32_t Inventory::AddOrRemoveEntry', 'void Inventory::UpdateEquipment')
 game_id = extract('encoding/Structs/GameId.cpp','GameId::GameId','void GameId::Serialize')
 run('actual inventory snapshot methods',headers+'''
 namespace TiltedPhoques {
@@ -49,14 +49,15 @@ int main(){
     Inventory::Entry sword;
     sword.BaseId={0,10};
     auto change=[&](Inventory::Entry item,int count){item.Count=count;inv.AddOrRemoveEntry(item);};
-    change(sword,-1);change(sword,0);assert(inv.Entries.empty());
+    change(sword,-1);assert(inv.Entries.empty());change(sword,0);assert(inv.Entries.empty());
     Inventory::Entry frost=sword,fire=sword;
+    frost.ExtraEnchantId={0xFFFFFFFFu,1};fire.ExtraEnchantId={0xFFFFFFFFu,2};
     Inventory::EffectItem magic;magic.EffectId={0,31};magic.Magnitude=12;
     frost.EnchantData.Effects.push_back(magic);magic.EffectId={0,32};fire.EnchantData.Effects.push_back(magic);
     change(frost,2);change(fire,3);change(sword,8);assert(inv.Entries.size()==3);
     change(frost,-8);assert(inv.Entries.size()==2&&inv.Entries[0].CanBeMerged(fire)&&inv.Entries[0].Count==3);
     const auto max=std::numeric_limits<int32_t>::max();
-    change(sword,max);assert(inv.Entries.size()==3&&inv.Entries[1].Count==max&&inv.Entries[2].Count==8);
+    change(sword,max);assert(inv.Entries.size()==3&&inv.Entries[1].Count==8&&inv.Entries[2].Count==max);
     change(sword,std::numeric_limits<int32_t>::min());assert(inv.Entries.size()==2&&inv.Entries[1].Count==7);
     change(sword,-7);change(fire,-3);change(fire,-3);assert(inv.Entries.empty());
     change(sword,1);change(sword,-1);assert(inv.Entries.empty());

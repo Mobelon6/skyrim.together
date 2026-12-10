@@ -202,7 +202,7 @@ void OverlayService::UpdateCarriage() noexcept
         AnswerCarriage(m_offer->Rider, m_offer->Trip, false);
         return;
     }
-    if (!GetInGame()||!player||!player->parentCell||TravelBlocked(ui)||player->IsInCombat()||
+    if (!GetInGame()||!player||!player->parentCell||TravelBlocked(ui)||player->IsInCombat(true)||
         player->IsDead()||player->actorState.IsBleedingOut()||!player->GetNiNode())
         return;
     if (m_offer->Kind == TransportPassenger && m_acceptedRide)
