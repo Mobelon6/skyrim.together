@@ -18,6 +18,8 @@
 #include "Game/Player.h"
 
 #include <regex>
+#include <algorithm>
+#include <cmath>
 
 
 OverlayService::OverlayService(World& aWorld, entt::dispatcher& aDispatcher)
@@ -106,9 +108,10 @@ void OverlayService::OnTeleport(const PacketEvent<TeleportRequest>& acMessage) c
 
 void OverlayService::OnPlayerHealthUpdate(const PacketEvent<RequestPlayerHealthUpdate>& acMessage) const noexcept
 {
+    if (!std::isfinite(acMessage.Packet.Percentage)) return;
     NotifyPlayerHealthUpdate notify{};
     notify.PlayerId = acMessage.pPlayer->GetId();
-    notify.Percentage = acMessage.Packet.Percentage;
+    notify.Percentage = std::clamp(acMessage.Packet.Percentage,0.f,100.f);
 
     GameServer::Get()->SendToParty(notify, acMessage.pPlayer->GetParty(), acMessage.GetSender());
 }

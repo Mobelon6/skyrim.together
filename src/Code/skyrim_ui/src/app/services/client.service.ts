@@ -535,7 +535,7 @@ export class ClientService implements OnDestroy {
     });
   }
 
-  private onSetPlayer3dLoaded(playerId: number, health: number) {
+  private onSetPlayer3dLoaded(playerId: number, health?: number) {
     if (environment.game) {
       console.log(
         `%conSetPlayer3dLoaded`,

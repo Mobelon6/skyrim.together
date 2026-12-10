@@ -9,6 +9,7 @@
 #include <Games/TES.h>
 #include <VersionDb.h>
 #include <algorithm>
+#include <cmath>
 #include <Messages/RequestDiagnosticCapture.h>
 #include <Messages/NotifyDiagnosticCapture.h>
 #include <Services/NativePersonalStorage.h>
@@ -109,20 +110,15 @@ String GetCellName(const GameId& aWorldSpaceId, const GameId& aCellId) noexcept
     return cellName;
 }
 
-float CalculateHealthPercentage(Actor* apActor) noexcept
+std::optional<float> CalculateHealthPercentage(Actor* apActor) noexcept
 {
-    const float maxHealth = apActor->GetActorPermanentValue(ActorValueInfo::kHealth);
-    const float tempModHealth = apActor->healthModifiers.temporaryModifier;
-
-    if (maxHealth == 0.f)
-        return 0.f;
-    const float health = apActor->GetActorValue(ActorValueInfo::kHealth);
-
-    float percentage = health / (maxHealth + tempModHealth) * 100.f;
-    if (percentage < 0.f)
-        percentage = 0.f;
-
-    return percentage;
+    if (!apActor || apActor->IsDeleted() || apActor->IsStillLoading()) return {};
+    const double maximum = static_cast<double>(apActor->GetActorPermanentValue(ActorValueInfo::kHealth)) +
+        apActor->healthModifiers.temporaryModifier;
+    const double health = apActor->GetActorValue(ActorValueInfo::kHealth);
+    if (!std::isfinite(maximum) || maximum<=0.0 || !std::isfinite(health)) return {};
+    // Presentation only; never modify a native actor value.
+    return static_cast<float>(std::clamp(health/maximum*100.0,0.0,100.0));
 }
 
 OverlayService::OverlayService(World& aWorld, TransportService& transport, entt::dispatcher& aDispatcher)
@@ -299,7 +295,8 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
         return;
     }
 
-    float percentage = CalculateHealthPercentage(pActor);
+    const auto percentage = CalculateHealthPercentage(pActor);
+    if (!percentage || !m_pOverlay) return;
 
     auto view = m_world.view<FormIdComponent, PlayerComponent>();
     auto entityIt = std::find_if(view.begin(), view.end(), [view, aFormId](auto aEntity) { return view.get<FormIdComponent>(aEntity).Id == aFormId; });
@@ -314,7 +311,7 @@ void OverlayService::SetPlayerHealthPercentage(uint32_t aFormId) const noexcept
 
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, playerComponent.Id);
-    pArguments->SetDouble(1, static_cast<double>(percentage));
+    pArguments->SetDouble(1, static_cast<double>(*percentage));
     m_pOverlay->ExecuteAsync("setHealth", pArguments);
 }
 
@@ -529,6 +526,8 @@ void OverlayService::OnConnectedEvent(const ConnectedEvent& acEvent) noexcept
 
 void OverlayService::OnDisconnectedEvent(const DisconnectedEvent& event) noexcept
 {
+    m_reportedHealth.reset();
+    m_healthParty.clear();
     DiagnosticShareClient::Cancel(m_world);
     RuntimeDiagnostics::RecordLazy("disconnected",[&]{return fmt::format("keep_session={} world_replaced={}",event.KeepSession,event.WorldReplaced);});
     if(!event.KeepSession){m_diagnosticRequest=m_diagnosticServer=0;if(RuntimeDiagnostics::Recorder().Accepting())PublishDiagnosticsStatus();}
@@ -549,10 +548,12 @@ void OverlayService::OnWaitingFor3DRemoved(entt::registry& aRegistry, entt::enti
     Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent->Id));
     if (!pActor) return;
 
-    float percentage = CalculateHealthPercentage(pActor);
+    const auto percentage = CalculateHealthPercentage(pActor);
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, pPlayerComponent->Id);
-    pArguments->SetInt(1, static_cast<int>(percentage));
+    // 3D readiness is independent of whether health could be read.
+    // The existing UI event accepts an absent optional health sample.
+    if (percentage) pArguments->SetDouble(1, static_cast<double>(*percentage));
     m_pOverlay->ExecuteAsync("setPlayer3dLoaded", pArguments);
 }
 
@@ -685,7 +686,8 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
 
 void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& acMessage) noexcept
 {
-    const float percentage = acMessage.Percentage >= 0.f ? acMessage.Percentage : 0.f;
+    if (!std::isfinite(acMessage.Percentage) || !m_pOverlay) return;
+    const float percentage = std::clamp(acMessage.Percentage,0.f,100.f);
 
     auto pArguments = CefListValue::Create();
     pArguments->SetInt(0, acMessage.PlayerId);
@@ -695,12 +697,16 @@ void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& 
 
 void OverlayService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
 {
+    m_reportedHealth.reset();
+    m_healthParty.clear();
     if (acEvent.IsLeader)
         m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("partyCreated");
 }
 
 void OverlayService::OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept
 {
+    m_reportedHealth.reset();
+    m_healthParty.clear();
     ClearCarriage();
     m_peerLocation={};m_peerRoute={};
     ClearPeerHud();
@@ -736,8 +742,13 @@ void OverlayService::RunDebugDataUpdates() noexcept
 // health sync code being somewhat broken for players.
 void OverlayService::RunPlayerHealthUpdates() noexcept
 {
-    if (!m_transport.IsConnected() || !m_world.GetPartyService().IsInParty())
+    const auto& party=m_world.GetPartyService();
+    if (!m_transport.IsConnected() || m_world.IsLoadingSave() || !party.IsInParty())
+    {
+        m_reportedHealth.reset();
+        m_healthParty.clear();
         return;
+    }
 
     static std::chrono::steady_clock::time_point lastSendTimePoint;
     constexpr auto cDelayBetweenUpdates = 500ms;
@@ -748,16 +759,23 @@ void OverlayService::RunPlayerHealthUpdates() noexcept
 
     lastSendTimePoint = now;
 
-    static float s_previousPercentage = -1.f;
-
-    const float newPercentage = CalculateHealthPercentage(PlayerCharacter::Get());
-    if (newPercentage == s_previousPercentage)
+    const auto& members=party.GetPartyMembers();
+    if (members.size()<2)
+    {
+        m_reportedHealth.reset();
+        m_healthParty.clear();
         return;
-
-    s_previousPercentage = newPercentage;
+    }
+    const auto percentage=CalculateHealthPercentage(PlayerCharacter::Get());
+    if (!percentage) return;
+    if (percentage==m_reportedHealth && members==m_healthParty) return;
 
     RequestPlayerHealthUpdate request{};
-    request.Percentage = newPercentage;
+    request.Percentage = *percentage;
 
-    m_transport.Send(request);
+    if (m_transport.Send(request))
+    {
+        m_reportedHealth=percentage;
+        m_healthParty=members;
+    }
 }

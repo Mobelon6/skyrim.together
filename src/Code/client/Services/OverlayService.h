@@ -130,6 +130,8 @@ private:
     int m_diagnosticState{-1},m_diagnosticExportState{-1},m_diagnosticShareState{-1};
     RuntimeDiagnostics::GuidedPlan m_diagnosticPlan;
     void RunPlayerHealthUpdates() noexcept;
+    std::optional<float> m_reportedHealth;
+    Vector<uint32_t> m_healthParty;
     void UpdatePeerHud() noexcept;
     void DrawPeerHud() noexcept;
     void ClearPeerHud() noexcept;

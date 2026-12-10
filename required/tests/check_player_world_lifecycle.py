@@ -443,3 +443,106 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS weapon poll: missing/deleted/loading native actor, offline, failed-send retry, unchanged-state suppression and 500ms cadence")
+
+
+# Production health display calculation and sender. Invalid native state
+# is not a zero health sample; rebind/new recipients must get a fresh value.
+overlay=(root/"Services/Generic/OverlayService.cpp").read_text()
+health=function(overlay,"std::optional<float> CalculateHealthPercentage(")
+poll=function(overlay,"void OverlayService::RunPlayerHealthUpdates(")
+code=r"""
+#include <cassert>
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#include <optional>
+#include <vector>
+#include <cstdint>
+#include <limits>
+using namespace std::chrono_literals;
+struct TestClock{
+ using time_point=std::chrono::steady_clock::time_point;
+ static inline time_point time=time_point{}+1s;
+ static time_point now(){return time;}
+};
+enum class ActorValueInfo { kHealth };
+struct Actor {
+ bool deleted{},loading{};
+ float base=100.f,health=50.f;
+ struct {float temporaryModifier{};} healthModifiers;
+ bool IsDeleted(){return deleted;}bool IsStillLoading(){return loading;}
+ float GetActorPermanentValue(ActorValueInfo){return base;}
+ float GetActorValue(ActorValueInfo){return health;}
+};
+struct PlayerCharacter:Actor{
+ static inline PlayerCharacter* current{};
+ static PlayerCharacter* Get(){return current;}
+};
+struct Party {
+ bool inParty=true;
+ std::vector<uint32_t> members{1,2};
+ bool IsInParty()const{return inParty;}
+ const auto& GetPartyMembers()const{return members;}
+};
+struct World {Party party;bool loading{};const Party& GetPartyService(){return party;}bool IsLoadingSave(){return loading;}};
+struct RequestPlayerHealthUpdate {float Percentage{};};
+struct Transport {
+ bool online=true,ok=true;unsigned attempts{};
+ std::vector<float> sent;
+ bool IsConnected(){return online;}
+ bool Send(RequestPlayerHealthUpdate p){++attempts;if(!ok)return false;sent.push_back(p.Percentage);return true;}
+};
+struct OverlayService {
+ World m_world;Transport m_transport;
+ std::optional<float> m_reportedHealth;
+ std::vector<uint32_t> m_healthParty;
+ void RunPlayerHealthUpdates() noexcept;
+};
+""" + health + poll.replace("std::chrono::steady_clock","TestClock") + r"""
+int main(){
+ OverlayService s;auto& transport=s.m_transport;auto& party=s.m_world.party;
+ auto tick=[&]{TestClock::time+=500ms;s.RunPlayerHealthUpdates();};
+ assert(!CalculateHealthPercentage(nullptr));tick();assert(!transport.attempts);
+ PlayerCharacter player;PlayerCharacter::current=&player;
+ assert(CalculateHealthPercentage(&player)==50.f);
+ player.healthModifiers.temporaryModifier=-100.f;tick();assert(!transport.attempts);
+ player.healthModifiers.temporaryModifier=-110.f;assert(!CalculateHealthPercentage(&player));
+ player.healthModifiers.temporaryModifier=0.f;
+ player.health=std::numeric_limits<float>::quiet_NaN();assert(!CalculateHealthPercentage(&player));
+ player.health=std::numeric_limits<float>::infinity();assert(!CalculateHealthPercentage(&player));
+ player.health=150.f;assert(CalculateHealthPercentage(&player)==100.f);
+ player.health=-10.f;assert(CalculateHealthPercentage(&player)==0.f);
+ player.health=50.f;player.loading=true;tick();assert(!transport.attempts);
+ player.loading=false;player.deleted=true;tick();assert(!transport.attempts);
+ player.deleted=false;transport.ok=false;tick();assert(transport.attempts==1&&!s.m_reportedHealth);
+ transport.ok=true;tick();assert(s.m_reportedHealth==50.f&&transport.sent.size()==1);
+ tick();assert(transport.attempts==2);
+ party.members={1,3};tick();assert(transport.sent.size()==2&&s.m_healthParty==party.members);
+ party.members={1};tick();assert(!s.m_reportedHealth);
+ party.members={1,3};tick();assert(transport.sent.size()==3);
+ transport.online=false;tick();assert(!s.m_reportedHealth);
+ transport.online=true;tick();assert(transport.sent.size()==4);
+ s.m_world.loading=true;tick();assert(!s.m_reportedHealth);
+ s.m_world.loading=false;tick();assert(transport.sent.size()==5);
+ player.health=0.f;tick();assert(transport.sent.back()==0.f&&transport.sent.size()==6);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"health.cpp";src.write_text(code)
+    exe=Path(d)/"health"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+for sig in ("OnDisconnectedEvent","OnPartyJoinedEvent","OnPartyLeftEvent"):
+    reset=function(overlay,"void OverlayService::"+sig+"(")
+    assert "m_reportedHealth.reset();" in reset and "m_healthParty.clear();" in reset
+loaded=function(overlay,"void OverlayService::OnWaitingFor3DRemoved(")
+assert "if (percentage) pArguments->SetDouble" in loaded and 'ExecuteAsync("setPlayer3dLoaded"' in loaded
+received=function(overlay,"void OverlayService::OnNotifyPlayerHealthUpdate(")
+assert "std::isfinite(acMessage.Percentage)" in received and "std::clamp" in received
+relay=(root.parent/"server/Services/OverlayService.cpp").read_text()
+relay=function(relay,"void OverlayService::OnPlayerHealthUpdate(")
+assert relay.index("std::isfinite") < relay.index("SendToParty")
+assert "std::clamp" in relay
+ui=(root.parent/"skyrim_ui/src/app/services/client.service.ts").read_text()
+assert "onSetPlayer3dLoaded(playerId: number, health?: number)" in ui
+print("PASS health HUD: invalid native data, finite display range, failed send, same-value new recipients and rebind; structural UI/relay checks")
