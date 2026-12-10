@@ -141,6 +141,7 @@ void TransportService::ResetForSaveLoad(bool worldReplaced) noexcept
 
 bool TransportService::PrepareWorldFrame() noexcept
 {
+    if(m_world.IsWorldResetPending()) return false;
     const bool title=TitleOpen();
     if (title)
     {
@@ -221,8 +222,8 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
 
 void TransportService::OnConsume(const void* apData, uint32_t aSize)
 {
-    const bool reloading=m_reloadPending.load(std::memory_order_acquire);
-    if ((AtTitle()&&!reloading) || !m_connectionRequested) return;
+    if (!m_connectionRequested) return;
+    const auto ticket=m_world.GetRunner().WorldTicket();
     ServerMessageFactory factory;
     TiltedPhoques::ViewBuffer buf((uint8_t*)apData, aSize);
     Buffer::Reader reader(&buf);
@@ -234,22 +235,29 @@ void TransportService::OnConsume(const void* apData, uint32_t aSize)
         return;
     }
 
-    if (!m_connected && pMessage->GetOpcode()!=AuthenticationResponse::Opcode) return;
-    if(reloading)
+    const auto opcode=pMessage->GetOpcode();
+    if (!m_connectionRequested || (!m_connected && opcode!=AuthenticationResponse::Opcode)) return;
+
+    // Dictionary messages are scoped to the authenticated connection, not
+    // the loaded ESS. Do not lose one while the load gate is being closed.
+    if(opcode==StringCacheUpdate::Opcode)
     {
-        // String cache is connection-scoped, contains no native pointers
-        // and must retain ordered dictionary updates across the boundary.
-        if(pMessage->GetOpcode()==StringCacheUpdate::Opcode)
-            m_messageHandlers[pMessage->GetOpcode()](pMessage);
-        else if(pMessage->GetOpcode()==NotifyWorldReload::Opcode)
-        {
-            auto message=TiltedPhoques::CastUnique<NotifyWorldReload>(std::move(pMessage));
-            HandleWorldReload(*message);
-        }
+        m_messageHandlers[opcode](pMessage);
         return;
     }
-    if(pMessage->GetOpcode()!=NotifyWorldReload::Opcode)
-        m_messageHandlers[pMessage->GetOpcode()](pMessage);
+
+    // A loader may suspend the world while a packet is being decoded.
+    // Recheck the live gate, not a pre-decode snapshot of reloadPending.
+    if(m_world.IsWorldResetPending() || ticket!=m_world.GetRunner().WorldTicket()) return;
+    if(opcode==NotifyWorldReload::Opcode)
+    {
+        auto message=TiltedPhoques::CastUnique<NotifyWorldReload>(std::move(pMessage));
+        HandleWorldReload(*message);
+        return;
+    }
+    if(AtTitle() || m_reloadPending.load(std::memory_order_acquire) ||
+        !m_world.GetRunner().AllowsWorldTicket(ticket)) return;
+    m_messageHandlers[opcode](pMessage);
 }
 
 void TransportService::OnConnected()
@@ -470,7 +478,7 @@ void TransportService::HandleNotifySettingsChange(const NotifySettingsChange& ac
 void TransportService::HandleWorldReload(const NotifyWorldReload& message) noexcept
 {
     if(!m_connected||!m_reloadPending.load(std::memory_order_acquire)||!m_reloadSent||
-        !message.Token||message.Token!=m_reloadToken||m_world.IsLoadingSave())return;
+        !message.Token||message.Token!=m_reloadToken||m_world.IsWorldResetPending())return;
     RuntimeDiagnostics::RecordLazy("world_reload_ack",[&]{return "player="+std::to_string(m_localPlayerId)+" token="+std::to_string(message.Token);});
     if(!ReadyToConnect())
     {

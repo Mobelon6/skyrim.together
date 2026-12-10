@@ -161,8 +161,9 @@ void World::NoteWorldLoaded() noexcept
     if (IsLoadingSave() || m_transport.AtTitle()) return;
     SavedInventoryEvidence::Clear(); // fallback: provenance not established
     NativeHomePurchase::ClearWorld();
-    m_lateReset.store(true,std::memory_order_release);
+    // Close the native/network gate before advertising a pending reset.
     m_transport.SuspendForSaveLoad();
+    m_lateReset.store(true,std::memory_order_release);
 }
 
 void World::ResetWorldTracking() noexcept

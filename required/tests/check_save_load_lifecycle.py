@@ -172,8 +172,8 @@ print("PASS early/nested/worker/native-event load boundaries; native load never 
 # modeled independently of the local world gate.
 assert 'm_transport.CloseWorld' not in function('void World::BeginSaveLoad()')
 assert 'm_transport.ResetForSaveLoad(true)' in world
-assert 'pMessage->GetOpcode()==StringCacheUpdate::Opcode' in transport
-assert 'pMessage->GetOpcode()==NotifyWorldReload::Opcode' in transport
+assert 'opcode==StringCacheUpdate::Opcode' in transport
+assert 'opcode==NotifyWorldReload::Opcode' in transport
 code=r"""
 #include <atomic>
 #include <chrono>
@@ -191,7 +191,7 @@ struct Dispatcher {
  void trigger(ConnectedEvent event){assert(event.reload);++joins;id=event.id;}
 };
 struct Runner {bool suspended{};void SuspendWorld(){suspended=true;}void ResumeWorld(){suspended=false;}};
-struct World {Runner runner;bool loading{};Runner& GetRunner(){return runner;}bool IsLoadingSave(){return loading;}};
+struct World {Runner runner;bool loading{},late{};Runner& GetRunner(){return runner;}bool IsLoadingSave(){return loading;}bool IsWorldResetPending(){return loading||late;}};
 namespace Utils {void ShowHudMessage(const char*){}}
 namespace McmGameplaySettings {int resets{};void Reset() noexcept{++resets;}}
 namespace spdlog {template<class...T>void info(const char*,T...){}}
@@ -226,6 +226,8 @@ int main(){
  ready=false;assert(!t.PrepareWorldFrame()&&!t.sent);
  ready=true;assert(!t.PrepareWorldFrame()&&t.sent==1);
  t.HandleWorldReload({2});assert(t.AtTitle()&&!t.m_dispatcher.joins);
+ t.m_world.late=true;t.HandleWorldReload({1});assert(t.AtTitle()&&!t.m_dispatcher.joins);
+ assert(!t.PrepareWorldFrame());t.m_world.late=false;
  t.HandleWorldReload({1});assert(!t.AtTitle()&&t.socket&&t.m_connected&&t.m_dispatcher.id==42&&t.m_dispatcher.joins==1&&!t.m_world.runner.suspended);
  t.SuspendForSaveLoad();t.ResetForSaveLoad(true);assert(t.m_dispatcher.replaced&&!t.closes);
  assert(!t.PrepareWorldFrame()&&t.sent==2);
@@ -265,3 +267,107 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS authenticated world reload barrier, stale reply, repeated load, readiness change, failed send, title, timeout and solo")
+
+
+# Test the production packet gate itself, including a boundary that starts
+# inside the parser. Network and engine APIs are deterministic stubs.
+code=r"""
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <WorldTaskEpoch.h>
+template<class T>using UniquePtr=std::unique_ptr<T>;
+struct ServerMessage {
+    unsigned opcode;explicit ServerMessage(unsigned op):opcode(op){}
+    virtual ~ServerMessage()=default;
+    unsigned GetOpcode()const{return opcode;}
+};
+struct AuthenticationResponse:ServerMessage {static constexpr unsigned Opcode=0;};
+struct StringCacheUpdate:ServerMessage {static constexpr unsigned Opcode=1;};
+struct NotifyWorldReload:ServerMessage {
+    static constexpr unsigned Opcode=2;
+    NotifyWorldReload():ServerMessage(Opcode){}
+};
+namespace TiltedPhoques {
+struct ViewBuffer{ViewBuffer(uint8_t*,uint32_t){}};
+template<class T,class U>UniquePtr<T> CastUnique(UniquePtr<U> p){return UniquePtr<T>(static_cast<T*>(p.release()));}
+}
+struct Buffer{struct Reader{explicit Reader(TiltedPhoques::ViewBuffer*){}};};
+unsigned packetOpcode=3;bool invalidPacket{};
+std::function<void()> decodeHook;
+struct ServerMessageFactory{
+    UniquePtr<ServerMessage> Extract(Buffer::Reader&){
+        if(decodeHook)decodeHook();
+        if(invalidPacket)return {};
+        if(packetOpcode==NotifyWorldReload::Opcode)return std::make_unique<NotifyWorldReload>();
+        return std::make_unique<ServerMessage>(packetOpcode);
+    }
+};
+namespace spdlog{void error(const char*){}}
+struct Runner{
+    WorldTaskEpoch epoch;
+    uint64_t WorldTicket()const{return epoch.Ticket();}
+    bool AllowsWorldTicket(uint64_t t)const{return epoch.Allows(t);}
+};
+struct World{
+    Runner runner;bool pending{};
+    Runner& GetRunner(){return runner;}
+    bool IsWorldResetPending()const{return pending;}
+};
+struct TransportService{
+    World m_world;
+    std::atomic<bool> m_connected{true},m_title{},m_reloadPending{};
+    bool m_connectionRequested=true;
+    int auth{},cache{},ack{},game{};
+    bool AtTitle()const{return m_title;}
+    void HandleWorldReload(const NotifyWorldReload&){++ack;}
+    std::function<void(UniquePtr<ServerMessage>&)> m_messageHandlers[4];
+    TransportService(){
+        m_messageHandlers[0]=[&](auto&){++auth;};
+        m_messageHandlers[1]=[&](auto&){++cache;};
+        m_messageHandlers[3]=[&](auto&){++game;};
+    }
+    void OnConsume(const void*,uint32_t);
+};
+"""
+code+=function("void TransportService::OnConsume(",transport)
+code+=r"""
+int main(){
+    TransportService t;uint8_t payload{};
+    auto receive=[&](unsigned opcode){packetOpcode=opcode;t.OnConsume(&payload,1);};
+    receive(3);assert(t.game==1);
+    // Transition begins before parsing finishes.
+    decodeHook=[&]{t.m_title=true;t.m_world.runner.epoch.Suspend();t.m_world.pending=true;};
+    receive(3);assert(t.game==1);
+    decodeHook={};
+    // Even in the interval before reloadPending is published, keep cache.
+    receive(1);assert(t.cache==1);
+    receive(3);assert(t.game==1);
+    t.m_reloadPending=true;
+    receive(2);assert(t.ack==0);
+    t.m_world.pending=false;
+    receive(2);assert(t.ack==1);
+    receive(3);assert(t.game==1);
+    t.m_title=false;t.m_reloadPending=false;t.m_world.runner.epoch.Resume();
+    receive(3);assert(t.game==2);
+    // Epoch changes even if the gate is open again by dispatch time.
+    decodeHook=[&]{t.m_world.runner.epoch.Invalidate();};
+    receive(3);assert(t.game==2);
+    receive(1);assert(t.cache==2);
+    decodeHook={};
+    t.m_connected=false;receive(1);assert(t.cache==2);receive(0);assert(t.auth==1);
+    t.m_connectionRequested=false;receive(0);assert(t.auth==1);
+    t.m_connectionRequested=true;t.m_connected=true;invalidPacket=true;
+    receive(3);assert(t.game==2);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"packet.cpp";path.write_text(code)
+    exe=Path(tmp)/"packet"
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS packet gate rechecked after decode; stale gameplay rejected and connection dictionary preserved")

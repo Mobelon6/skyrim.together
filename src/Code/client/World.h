@@ -28,6 +28,7 @@ struct World : entt::registry
     void MarkTrackingReset() noexcept { m_trackingReset.store(true,std::memory_order_release); }
     bool IsGameThread() const noexcept {return GetCurrentThreadId()==m_gameThreadId;}
     bool IsLoadingSave() const noexcept { return m_loadDepth.load(std::memory_order_acquire)!=0; }
+    bool IsWorldResetPending() const noexcept { return IsLoadingSave() || m_lateReset.load(std::memory_order_acquire); }
 
     RunnerService& GetRunner() noexcept;
     TransportService& GetTransport() noexcept;
