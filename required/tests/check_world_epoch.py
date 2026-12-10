@@ -180,3 +180,101 @@ assert 'refuse("protected_or_service_container")' in residence and 'refuse("merc
 assert 'refuse("residence_bed_not_confirmed")' in residence
 assert 'access.Crime&&ResidencePlayer(ExplicitResidenceOwner(bed),player)' in residence
 print("PASS personal storage native ownership route and retained restrictions (structural checks)")
+
+
+# Pinned TiltedUI uses multi_threaded_message_loop=true. Exercise real CEF
+# action methods using the production world epoch/Queue, no CEF/native calls.
+ui=(client/"Services/Generic/OverlayClient.cpp").read_text()
+runnerSource=(client/"Services/Generic/RunnerService.cpp").read_text()
+def extract(source,signature):
+    i=source.index(signature)
+    j=source.index("{",i);end=j+1;depth=1
+    while depth:
+        depth+=(source[end]=="{")-(source[end]=="}");end+=1
+    return source[i:end]+"\n"
+dispatch=extract(ui,"bool OverlayClient::OnProcessMessageReceived(")
+for action in ("CreateParty","LeaveParty","CreateInvite","AcceptInvite","KickPartyMember","ChangePartyLeader"):
+    line=next(line for line in dispatch.splitlines() if "GetPartyService()."+action+"(" in line)
+    assert "GetRunner().Queue(" in line
+assert "if (!eventArgs) return false;" in dispatch
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <utility>
+#include <vector>
+#include <memory>
+#include <WorldTaskEpoch.h>
+struct TaskQueue {
+    std::vector<std::function<void()>> tasks;
+    void Add(std::function<void()> f){tasks.push_back(std::move(f));}
+    void Drain(){auto batch=std::move(tasks);tasks.clear();for(auto& f:batch)f();}
+};
+struct RunnerService {
+    WorldTaskEpoch m_epoch;TaskQueue m_runner;
+    void Queue(std::function<void()> aFunctor) noexcept;
+};
+struct Args{int v[2]{};int GetInt(int i){return v[i];}};
+template<class T>using CefRefPtr=std::shared_ptr<T>;
+using CefListValue=Args;
+struct SetTimeCommandEvent{uint8_t hours,minutes;uint32_t sender;};
+struct Dispatcher{
+    std::vector<SetTimeCommandEvent> times;
+    void trigger(SetTimeCommandEvent e){times.push_back(e);}
+};
+struct TeleportRequest{uint32_t PlayerId{};};
+struct Transport{
+    uint32_t id=1;std::vector<uint32_t> teleports;
+    uint32_t GetLocalPlayerId()const{return id;}
+    void Send(const TeleportRequest& e){teleports.push_back(e.PlayerId);}
+};
+struct Overlay{bool active=true;void SetActive(bool a){active=a;}};
+struct Magic{int reveals{};void StartRevealingOtherPlayers(){++reveals;}};
+struct Debug{bool m_showDebugStuff{};};
+struct World{
+    RunnerService runner;Transport transport;Dispatcher dispatcher;
+    Overlay overlay;Magic magic;Debug debug;
+    static World& Get(){static World w;return w;}
+    RunnerService& GetRunner(){return runner;}
+    Transport& GetTransport(){return transport;}
+    Dispatcher& GetDispatcher(){return dispatcher;}
+    Overlay& GetOverlayService(){return overlay;}
+    Magic& GetMagicService(){return magic;}
+    Debug& GetDebugService(){return debug;}
+};
+struct OverlayClient{
+    void ProcessRevealPlayersMessage();
+    void ProcessSetTimeCommand(CefRefPtr<CefListValue>);
+    void ProcessTeleportMessage(CefRefPtr<CefListValue>);
+    void ProcessToggleDebugUI();
+};
+"""
+code+=extract(runnerSource,"void RunnerService::Queue(")
+for name in ("ProcessRevealPlayersMessage","ProcessSetTimeCommand","ProcessTeleportMessage","ProcessToggleDebugUI"):
+    code+=extract(ui,"void OverlayClient::"+name+"(")
+code+=r"""
+int main(){
+    auto& w=World::Get();OverlayClient client;
+    auto args=std::make_shared<Args>();args->v[0]=10;args->v[1]=30;
+    client.ProcessSetTimeCommand(args);client.ProcessRevealPlayersMessage();
+    client.ProcessTeleportMessage(args);client.ProcessToggleDebugUI();
+    assert(w.dispatcher.times.empty()&&w.transport.teleports.empty()&&w.overlay.active&&!w.magic.reveals&&!w.debug.m_showDebugStuff);
+    args->v[0]=99;args->v[1]=0;args.reset();
+    w.transport.id=5;w.runner.m_runner.Drain();
+    assert(w.dispatcher.times.size()==1&&w.dispatcher.times[0].hours==10&&w.dispatcher.times[0].minutes==30&&w.dispatcher.times[0].sender==5);
+    assert(w.transport.teleports.size()==1&&w.transport.teleports[0]==10&&!w.overlay.active&&w.magic.reveals==1&&w.debug.m_showDebugStuff);
+    client.ProcessToggleDebugUI();client.ProcessRevealPlayersMessage();
+    w.runner.m_epoch.Suspend();w.runner.m_epoch.Resume();
+    w.runner.m_runner.Drain();
+    assert(w.magic.reveals==1&&w.debug.m_showDebugStuff);
+    w.runner.m_epoch.Suspend();client.ProcessToggleDebugUI();
+    w.runner.m_epoch.Resume();w.runner.m_runner.Drain();
+    assert(w.debug.m_showDebugStuff);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"cef_actions.cpp");src.write_text(code)
+    exe=Path(tmp,"cef_actions")
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS CEF action dispatch: copied arguments, game-thread drain, stale world and suspended callbacks")

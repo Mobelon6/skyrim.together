@@ -73,3 +73,60 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS activation snapshot: live, removed, wrong identity, deleted, wrong actor type, invalid handle")
+
+
+# The upstream spell-cast event used to retain an ActorMagicCaster* until
+# RunnerService drained it. Exercise the new production snapshot/lookup.
+spellHeader=(root/"Events/SpellCastEvent.h").read_text()
+spellSource=(root/"Games/Skyrim/Magic/ActorMagicCaster.cpp").read_text()
+spellImpl=spellSource[spellSource.index("SpellCastEvent::SpellCastEvent("):spellSource.index("void TP_MAKE_THISCALL(HookSpellCast,")]
+spellHook=spellSource[spellSource.index("void TP_MAKE_THISCALL(HookSpellCast,"):spellSource.index("static TiltedPhoques::Initializer")]
+assert spellHook.index("WorldTicket()")<spellHook.index("TriggerAt(ticket,SpellCastEvent")<spellHook.index("ThisCall(RealSpellCast")
+magic=(root/"Services/Generic/MagicService.cpp").read_text()
+handler=magic[magic.index("void MagicService::OnSpellCastEvent("):magic.index("void MagicService::OnNotifySpellCast(")]
+assert "acEvent.ResolveCaster()" in handler and "acEvent.pCaster" not in handler
+assert "request.CastingSource = acEvent.CastingSource;" in handler
+assert "request.IsDualCasting = acEvent.IsDualCasting;" in handler
+# Reuse exactly the native handle stubs from the activation fixture.
+code=fixture[:fixture.index("struct ActivateEvent")] + r"""
+struct ActorMagicCaster {
+    Actor* pCasterActor{};
+    int32_t source{};
+    bool dual{};
+    int32_t GetCastingSource(){return source;}
+    bool GetIsDualCasting(){return dual;}
+};
+""" + spellHeader.replace("#pragma once","") + spellImpl + r"""
+int main(){
+    static_assert(std::is_trivially_copyable_v<SpellCastEvent>);
+    auto* actor=new Actor;
+    actor->formID=100;actor->handleValue=10;
+    auto* caster=new ActorMagicCaster{actor,2,true};
+    TESObjectREFR::refs[10]=actor;
+    SpellCastEvent event(caster,200,300);
+    caster->source=1;caster->dual=false;
+    delete caster;
+    assert(event.ResolveCaster()==actor&&event.CasterFormID==100);
+    assert(event.SpellId==200&&event.DesiredTargetID==300&&event.CastingSource==2&&event.IsDualCasting);
+    TESObjectREFR::refs.erase(10);delete actor;
+    assert(!event.ResolveCaster());
+    Actor replacement;replacement.formID=101;replacement.handleValue=10;
+    TESObjectREFR::refs[10]=&replacement;
+    assert(!event.ResolveCaster());
+    replacement.formID=100;replacement.deleted=true;
+    assert(!event.ResolveCaster());
+    TESObjectREFR nonActor;nonActor.formID=100;
+    TESObjectREFR::refs[10]=&nonActor;
+    assert(!event.ResolveCaster());
+    SpellCastEvent missing(nullptr,1,2);
+    assert(!missing.ResolveCaster());
+}
+"""
+# The activation header prefix includes a forward declaration/comment;
+# it contains no incomplete definition before 'struct ActivateEvent'.
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"spell.cpp";src.write_text(code)
+    exe=Path(d)/"spell"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS spell cast snapshot: original casting state, expired caster, missing/reused/deleted/wrong-type actor")
