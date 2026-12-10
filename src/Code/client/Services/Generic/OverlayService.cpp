@@ -674,7 +674,7 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
         if (!pCell)
         {
             spdlog::error("Failed to fetch cell to teleport to.");
-            m_world.GetOverlayService().SendSystemMessage("Teleporting to player failed.");
+            m_world.GetOverlayService().SendSystemMessage("Не удалось переместиться к напарнику.");
             return;
         }
     }
