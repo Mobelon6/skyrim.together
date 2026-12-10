@@ -133,7 +133,7 @@ struct Actor{static constexpr uint32_t Type=62;};
 struct TESForm{uint32_t formID{};FormType formType{};};
 struct TESQuest:TESForm{};
 struct Object {uint64_t handle{};uint64_t GetHandle(){return handle;}};
-struct Variable{Object* object{};Object* GetObject(){return object;}};
+struct Variable{Object* object{};Object* GetObject() const noexcept{return object;}};
 struct Text{const char* value{};const char* AsAscii(){return value;}};
 struct Function{
  Text script,method;uint32_t argc{};

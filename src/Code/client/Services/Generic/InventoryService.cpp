@@ -439,18 +439,20 @@ void InventoryService::RunWeaponStateUpdates() noexcept
     {
         const auto& formIdComponent = view.get<FormIdComponent>(entity);
         Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
+        // Discovery/ownership may outlive the native reference during
+        // cell transitions or a leveled actor conform. Unknown is not a
+        // new weapon state; leave the last transmitted value untouched.
+        if (!pActor || pActor->IsDeleted() || pActor->IsStillLoading()) continue;
         auto& localComponent = view.get<LocalComponent>(entity);
 
-        bool isWeaponDrawn = pActor->actorState.IsWeaponDrawn();
+        const bool isWeaponDrawn = pActor->actorState.IsWeaponDrawn();
         if (isWeaponDrawn != localComponent.IsWeaponDrawn)
         {
-            localComponent.IsWeaponDrawn = isWeaponDrawn;
-
             DrawWeaponRequest request;
             request.Id = localComponent.Id;
             request.IsWeaponDrawn = isWeaponDrawn;
 
-            m_transport.Send(request);
+            if (m_transport.Send(request)) localComponent.IsWeaponDrawn = isWeaponDrawn;
         }
     }
 }

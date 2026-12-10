@@ -370,3 +370,76 @@ connected=function(discovery,"void DiscoveryService::OnConnected(")
 assert connected.index("ResetCachedCellData();")<connected.index("VisitCell(true);")
 assert connected.index("m_interiorCellId = 0;")<connected.index("VisitCell(true);")
 print("PASS cell discovery: missing native cell/world/mapping, same-coordinate world transition, retry and interior")
+
+
+# Native actor lifetime and send acceptance in the actual 500ms weapon poll.
+inventory=(root/"Services/Generic/InventoryService.cpp").read_text()
+weapon=function(inventory,"void InventoryService::RunWeaponStateUpdates(")
+code=r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <vector>
+#include <type_traits>
+using namespace std::chrono_literals;
+// Deterministic clock in the production body; no sleep or changed cadence.
+struct TestClock{
+ using time_point=std::chrono::steady_clock::time_point;
+ static inline time_point time=time_point{}+1s;
+ static time_point now(){return time;}
+};
+struct Actor{
+ bool deleted{},loading{};
+ struct State{bool drawn{};bool IsWeaponDrawn(){return drawn;}} actorState;
+ bool IsDeleted(){return deleted;}bool IsStillLoading(){return loading;}
+};
+struct TESForm{static inline Actor* native{};static Actor* GetById(uint32_t){return native;}};
+template<class T> T* Cast(Actor* a){return a;}
+struct FormIdComponent{uint32_t Id=1;};
+struct LocalComponent{uint32_t Id=17;bool IsWeaponDrawn{};};
+struct DrawWeaponRequest{uint32_t Id{};bool IsWeaponDrawn{};};
+struct Transport{
+ bool online=true,ok=true;
+ unsigned attempts{};
+ std::vector<DrawWeaponRequest> sent;
+ bool IsConnected(){return online;}
+ bool Send(DrawWeaponRequest r){++attempts;if(!ok)return false;sent.push_back(r);return true;}
+};
+struct World{
+ FormIdComponent form;
+ LocalComponent local;
+ struct View{
+  World* world;
+  std::vector<int> entities{0};
+  auto begin(){return entities.begin();}auto end(){return entities.end();}
+  template<class T>T& get(int){
+   if constexpr(std::is_same_v<T,FormIdComponent>)return world->form;
+   else return world->local;
+  }
+ };
+ template<class... Ts>View view(){return View{this};}
+};
+struct InventoryService{World m_world;Transport m_transport;void RunWeaponStateUpdates() noexcept;};
+""" + weapon.replace("std::chrono::steady_clock","TestClock") + r"""
+int main(){
+ InventoryService service;auto& state=service.m_world.local;auto& transport=service.m_transport;
+ auto tick=[&]{TestClock::time+=500ms;service.RunWeaponStateUpdates();};
+ tick();assert(!state.IsWeaponDrawn&&transport.attempts==0);
+ Actor actor;actor.actorState.drawn=true;TESForm::native=&actor;
+ actor.deleted=true;tick();assert(!state.IsWeaponDrawn&&transport.attempts==0);
+ actor.deleted=false;actor.loading=true;tick();assert(!state.IsWeaponDrawn&&transport.attempts==0);
+ actor.loading=false;transport.online=false;tick();assert(transport.attempts==0);
+ transport.online=true;transport.ok=false;tick();assert(!state.IsWeaponDrawn&&transport.attempts==1);
+ service.RunWeaponStateUpdates();assert(transport.attempts==1);
+ transport.ok=true;tick();assert(state.IsWeaponDrawn&&transport.sent.size()==1&&transport.sent[0].Id==17&&transport.sent[0].IsWeaponDrawn);
+ tick();assert(transport.attempts==2);
+ actor.actorState.drawn=false;tick();assert(!state.IsWeaponDrawn&&transport.sent.size()==2&&!transport.sent.back().IsWeaponDrawn);
+ TESForm::native=nullptr;tick();assert(transport.attempts==3);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"weapon.cpp";src.write_text(code)
+    exe=Path(d)/"weapon"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS weapon poll: missing/deleted/loading native actor, offline, failed-send retry, unchanged-state suppression and 500ms cadence")
