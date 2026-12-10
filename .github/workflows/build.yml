@@ -49,6 +49,7 @@ jobs:
           python3 required/tests/check_quest_stage_guards.py upstream
           python3 required/tests/check_drop_retirement.py upstream
           python3 required/tests/check_native_home_observation.py upstream
+          python3 required/tests/check_native_function_return.py upstream
           python3 important/tests/check_party_travel.py upstream
           python3 required/tests/check_save_load_lifecycle.py upstream
       - name: Check asynchronous diagnostic recorder

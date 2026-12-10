@@ -80,7 +80,9 @@ struct BSScript
         virtual BSFixedString& GetName() = 0;
         virtual BSFixedString& GetObjectTypeName() = 0;
         virtual BSFixedString& GetStateName() = 0;
-        virtual Variable::Type& GetReturnType() = 0;
+        // Native MS x64 ABI: TypeInfo is returned through a hidden result buffer
+        // (SKSE 2.2.8 IFunction::GetReturnType(UInt64* dst), slot 04).
+        virtual Variable::Type* GetReturnType(Variable::Type* apResult) = 0;
         virtual uint32_t GetParamCount() = 0;
         virtual void GetParam(uint32_t aIndex, BSFixedString& apNameOut, Variable::Type& apTypeOut) = 0;
         virtual uint32_t GetStackFrameSize() = 0;
@@ -221,7 +223,7 @@ struct BSScript
         BSFixedString& GetName() override;
         BSFixedString& GetObjectTypeName() override;
         BSFixedString& GetStateName() override;
-        Variable::Type& GetReturnType() override;
+        Variable::Type* GetReturnType(Variable::Type* apResult) override;
         std::uint32_t GetParamCount() override;
         void GetParam(uint32_t aIndex, BSFixedString& apNameOut, Variable::Type& a_typeOut) override;
         uint32_t GetStackFrameSize() override;
