@@ -105,14 +105,35 @@ struct TESForm{unsigned formID{};static std::map<unsigned,TESForm*> forms;
  static TESForm* GetById(unsigned id){return forms[id];}virtual ~TESForm()=default;};
 std::map<unsigned,TESForm*> TESForm::forms;
 template<class T>T* Cast(TESForm*p){return dynamic_cast<T*>(p);}
-struct TESObjectREFR:TESForm{glm::vec3 position{};TESForm* space{};auto GetWorldSpace(){return space;}};
+struct TESObjectREFR:TESForm{
+ glm::vec3 position{};TESForm* space{};auto GetWorldSpace(){return space;}
+ enum OpenState:uint8_t{kNone,kOpen,kOpening,kClosed,kClosing};
+ uint32_t handleValue{};bool deleted{};
+ struct Handle{struct{uint32_t iBits;}handle;};
+ Handle GetHandle()const noexcept{return {{handleValue}};}
+ bool IsDeleted()const{return deleted;}
+ static inline uint32_t nullHandle=0xffffffff;
+ static inline std::map<uint32_t,TESObjectREFR*> refs;
+ static uint32_t* GetNullHandle(){return &nullHandle;}
+ static TESObjectREFR* GetByHandle(uint32_t h){auto i=refs.find(h);return i==refs.end()?nullptr:i->second;}
+};
+struct Actor:TESObjectREFR{};
+struct TESBoundObject:TESForm{};
 struct TESQuest:TESForm{TESObjectREFR* alias{};auto GetAliasedRef(unsigned i){assert(i==14);return alias;}};
-struct PlayerCharacter:TESObjectREFR{TESForm* parentCell{};bool combat{},combatKnown=true;
+struct PlayerCharacter:Actor{TESForm* parentCell{};bool combat{},combatKnown=true;
  static PlayerCharacter*Get(){static PlayerCharacter p;return &p;} auto GetParentCellEx(){return parentCell;}
  struct State{bool IsBleedingOut(){return false;}} actorState;
  bool IsInCombat(bool ifUnavailable){return combatKnown ? combat : ifUnavailable;}bool IsDead(){return false;}bool GetNiNode(){return true;}};
 using BSFixedString=std::string;struct UI{bool blocked{},open{},loading{},menuSystemVisible=true,modal{};unsigned numPausesGame{},numItemMenus{};bool GetMenuOpen(const BSFixedString& n)const{return n=="MapMenu"?open:loading;}static UI*Get(){static UI ui;return &ui;}bool IsUnpausedMenuOpen()const{return blocked;}};
-struct ActivateEvent{TESObjectREFR*pObject,*pActivator;};
+"""
+# Use the actual activation event declaration and identity resolver. A mock
+# with the old raw-pointer fields previously hid an invalid consumer API.
+activation_header=(root/'client/Events/ActivateEvent.h').read_text()
+activation_source=(root/'client/Games/Skyrim/TESObjectREFR.cpp').read_text()
+begin=activation_source.index('ActivateEvent::ActivateEvent(')
+end=activation_source.index('bool TP_MAKE_THISCALL(HookActivate,',begin)
+client += activation_header.replace('#pragma once','') + activation_source[begin:end]
+client += r"""
 struct Party{bool joined=true;unsigned leader=7;bool IsInParty(){return joined;}bool IsLeader(){return joined&&leader==7;}unsigned GetLeaderPlayerId(){return leader;}};
 struct Mods{bool GetServerModId(unsigned id,unsigned&out){out=id;return id!=0;}};
 struct World{Party p;Mods m;auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return false;}};
@@ -139,10 +160,22 @@ int main(){
  OverlayService s;s.m_gameOverlayClient=&s.client;
  auto* player=PlayerCharacter::Get();TESForm cell,world;cell.formID=12;world.formID=1;
  player->parentCell=&cell;player->space=&world;
- TESObjectREFR tavern,seat,marker;seat.formID=0x1070F0;marker.space=&world;marker.position.x=15000;
- TESForm::forms[0x108D8D]=&marker;
- s.OnBoardCarriage({&tavern,player});s.OnBoardCarriage({&seat,&tavern});assert(s.m_transport.sent.empty());
- s.OnBoardCarriage({&seat,player});s.OnBoardCarriage({&seat,player});assert(s.m_transport.sent.size()==1);
+ TESObjectREFR tavern,seat,marker;Actor npc;
+ tavern.formID=101;tavern.handleValue=1;seat.formID=0x1070F0;seat.handleValue=2;
+ npc.formID=102;npc.handleValue=3;player->formID=0x14;player->handleValue=4;
+ TESObjectREFR::refs={{1,&tavern},{2,&seat},{3,&npc},{4,player}};
+ marker.space=&world;marker.position.x=15000;TESForm::forms[0x108D8D]=&marker;
+ auto activation=[](TESObjectREFR* object,Actor* actor){
+     return ActivateEvent(object,actor,nullptr,1,true,0,TESObjectREFR::kNone);
+ };
+ s.OnBoardCarriage(activation(&tavern,player));s.OnBoardCarriage(activation(&seat,&npc));assert(s.m_transport.sent.empty());
+ auto board=activation(&seat,player);
+ TESObjectREFR::refs.erase(2);s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());
+ TESObjectREFR::refs[2]=&tavern;s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());
+ TESObjectREFR::refs[2]=&seat;seat.deleted=true;s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());seat.deleted=false;
+ TESObjectREFR::refs.erase(4);s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());
+ TESObjectREFR::refs[4]=player;
+ s.OnBoardCarriage(board);s.OnBoardCarriage(board);assert(s.m_transport.sent.size()==1);
  s.UpdateCarriage();assert(s.m_transport.sent.size()==1);
  player->position.x=9000;s.UpdateCarriage();assert(s.m_transport.sent.size()==1);
  player->position=marker.position;s.UpdateCarriage();s.UpdateCarriage();
@@ -163,7 +196,7 @@ int main(){
  s.client.active=true;notice.Trip++;s.OnTravelNotice(notice);s.UpdateCarriage();s.AnswerCarriage(9,23,false);assert(s.client.active);
  notice.Trip++;s.client.active=false;s.OnTravelNotice(notice);s.UpdateCarriage();s.ClearCarriage();assert(!s.client.active&&!s.m_offer);
  s.m_world.p.leader=7;
- s.m_shareNpc=false;size_t count=s.m_transport.sent.size();s.OnBoardCarriage({&seat,player});assert(s.m_transport.sent.size()==count);
+ s.m_shareNpc=false;size_t count=s.m_transport.sent.size();s.OnBoardCarriage(activation(&seat,player));assert(s.m_transport.sent.size()==count);
  s.m_shareMap=false;UI::Get()->open=true;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count);
  s.m_shareMap=true;s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==OpenTravelMap);
  UI::Get()->open=false;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count+1);

@@ -62,8 +62,9 @@ bool NearDestination(PlayerCharacter* player)
 void OverlayService::OnBoardCarriage(const ActivateEvent& event) noexcept
 {
     auto* player = PlayerCharacter::Get();
-    if (!m_shareNpc || !player || event.pActivator != player || m_boardedTrip || !m_transport.IsConnected() ||
-        m_world.IsLoadingSave() || !m_world.GetPartyService().IsLeader() || !IsPassengerSeat(event.pObject))
+    if (!m_shareNpc || !player || m_boardedTrip || !m_transport.IsConnected() ||
+        m_world.IsLoadingSave() || !m_world.GetPartyService().IsLeader() ||
+        event.ResolveActivator()!=player || !IsPassengerSeat(event.ResolveObject()))
         return;
     if (++m_tripCounter == 0)
         ++m_tripCounter;
