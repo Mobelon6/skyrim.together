@@ -61,6 +61,10 @@ end=refr.index("\nnamespace\n{",start)
 activation=refr[start:end]
 assert activation.index("GetTransport().IsOnline()")<activation.index("apThis->GetOpenState()")
 assert "return TiltedPhoques::ThisCall(RealActivate" in activation
+# The absence of both player and actor is never a local-player activation.
+assert "const bool localPlayer=pActivator&&pActivator==PlayerCharacter::Get();" in activation
+assert activation.count("pActivator==PlayerCharacter::Get()")==1
+assert "const bool protectedOriginal=localPlayer" in activation
 
 with tempfile.TemporaryDirectory() as tmp:
     src=Path(tmp,"papyrus.cpp")

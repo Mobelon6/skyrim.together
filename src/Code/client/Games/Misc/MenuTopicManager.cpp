@@ -51,10 +51,21 @@ bool NativeDialogueOpen(const MenuTopicManager* menu)
     auto* ui=UI::Get();
     return menu && menu->menuOpen && ui && ui->GetMenuOpen(BSFixedString("Dialogue Menu"));
 }
+bool DialogueWorldReady() noexcept
+{
+    return World::Exists()&&!World::Get().IsLoadingSave()&&World::Get().GetTransport().IsOnline();
+}
+bool DialogueWorldTicketReady(uint64_t ticket) noexcept
+{
+    return DialogueWorldReady()&&World::Get().GetRunner().AllowsWorldTicket(ticket);
+}
 }
 
 bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
 {
+    if (!DialogueWorldReady()||!World::Get().IsGameThread()) return false;
+    const auto ticket=World::Get().GetRunner().WorldTicket();
+    if (!DialogueWorldTicketReady(ticket)) return false;
     const auto* npc=TESObjectREFR::GetByHandle(speaker.handle.iBits);
     if (!NativeDialogueOpen(this) || !pOptions || !npc || npc->formID!=form) return false;
     int index=0;
@@ -67,10 +78,9 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
             const String text=option->text;
             // Do not access menu option storage after native code changes it.
             // Never retry a hire merely because its native return is false.
-            if (TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index))
-            {
+            const bool accepted=TiltedPhoques::ThisCall(RealPlayDialogueOption,this,index);
+            if (accepted&&DialogueWorldTicketReady(ticket))
                 service.PublishAcceptedDialogue(text);
-            }
             return true;
         }
         ++index;
@@ -80,6 +90,13 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
 
 bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
 {
+    // Do not observe or defer native dialogue in a suspended/absent world.
+    // The original option must remain available, including solo play.
+    if (!DialogueWorldReady()||!World::Get().IsGameThread())
+        return TiltedPhoques::ThisCall(RealPlayDialogueOption,apThis,aIndex);
+    const auto ticket=World::Get().GetRunner().WorldTicket();
+    if (!DialogueWorldTicketReady(ticket))
+        return TiltedPhoques::ThisCall(RealPlayDialogueOption,apThis,aIndex);
     uint32_t outcomeToken{};
     String selectedText;
     if (apThis->pOptions)
@@ -116,6 +133,7 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
     }
 
     const bool accepted=TiltedPhoques::ThisCall(RealPlayDialogueOption, apThis, aIndex);
+    if (!DialogueWorldTicketReady(ticket)) return accepted;
     if (accepted)
     {
         if (!selectedText.empty()) World::Get().GetCharacterService().PublishAcceptedDialogue(selectedText);
@@ -135,7 +153,7 @@ static TFollowerCondition* RealFollowerCondition{};
 bool TP_MAKE_THISCALL(HookFollowerCondition,TESConditionItem,FollowerConditionContext& context)
 {
     const auto fn=apThis->function;
-    if ((fn==74 || fn==71) && apThis->params[0] && !(apThis->flags&0x1E) && apThis->object==0 &&
+    if (DialogueWorldReady() && (fn==74 || fn==71) && apThis->params[0] && !(apThis->flags&0x1E) && apThis->object==0 &&
         apThis->GetOpCode()==TESConditionItem::OpCode::kEqualTo && context.action && context.quest && context.quest->formID==0x750BA)
     {
         const auto* menu=MenuTopicManager::Get();

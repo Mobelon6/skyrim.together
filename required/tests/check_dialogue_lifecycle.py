@@ -1,0 +1,146 @@
+"""Run the actual dialogue hooks with a minimal engine/world fixture."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+source=(Path(sys.argv[1])/"Code/client/Games/Misc/MenuTopicManager.cpp").read_text(encoding="utf-8")
+def extract(signature):
+    start=source.index(signature)
+    i=source.index("{",start)
+    end=i+1
+    depth=1
+    while depth:
+        depth+=(source[end]=="{")-(source[end]=="}")
+        end+=1
+    return source[start:end]+"\n"
+
+fixture=r"""
+#include <cassert>
+#include <cstdint>
+#include <string>
+#include <vector>
+using String=std::string;
+#define TP_SKYRIM_1_6_1170
+#define TP_MAKE_THISCALL(name,type,...) name(type* apThis,__VA_ARGS__)
+namespace TiltedPhoques {template<class Fn,class... Args>auto ThisCall(Fn fn,Args... args){return fn(args...);}}
+struct TESForm {uint32_t formID{};};
+struct TESObjectREFR:TESForm {
+    static inline TESObjectREFR* current{};
+    static TESObjectREFR* GetByHandle(uint32_t){return current;}
+    uint32_t GetHandle()const{return formID;}
+};
+struct TESQuest:TESForm {};
+struct TESTopicInfo:TESForm {bool hire{};};
+bool IsNativeHireOption(const TESTopicInfo* info){return info&&info->hire;}
+struct UI {
+    static UI* Get(){static UI u;return &u;}
+    bool GetMenuOpen(const char*)const{return true;}
+};
+using BSFixedString=const char*;
+struct MenuTopicManager {
+    struct Option {const char* text{};TESTopicInfo* info{};TESQuest* quest{};};
+    std::vector<Option*>* pOptions{};
+    struct {struct {uint32_t iBits{};} handle;} speaker;
+    bool menuOpen=true;
+    static inline MenuTopicManager* current{};
+    static MenuTopicManager* Get(){return current;}
+    bool IsCurrentSpeaker(uint32_t)const{return true;}
+    bool ResumeNativeHire(uint32_t,uint32_t)noexcept;
+};
+struct Service {
+    int observations{},choices{},begins{},cancels{},hires{};
+    bool foreign{},defer{};
+    void ObserveNativeDialogue(){++observations;}
+    bool IsForeignFollower(uint32_t)const{return foreign;}
+    bool BeginNativeHire(uint32_t,uint32_t){++hires;return defer;}
+    void CancelNativeHire(){}
+    uint32_t BeginDialogueOutcome(uint32_t,uint32_t,uint32_t){++begins;return 7;}
+    void PublishAcceptedDialogue(const String& text){assert(text=="line");++choices;}
+    void CancelDialogueOutcome(uint32_t t){assert(t==7);++cancels;}
+};
+struct Transport{bool online=true;bool IsOnline()const{return online;}};
+struct Runner{uint64_t ticket=2;uint64_t WorldTicket()const{return ticket;}bool AllowsWorldTicket(uint64_t t)const{return t==ticket&&!(t&1);}};
+struct World {
+    static inline bool exists=true;
+    bool loading{},gameThread=true;
+    Transport transport;Runner runner;Service service;
+    static bool Exists(){return exists;}
+    static World& Get(){assert(exists);static World w;return w;}
+    bool IsLoadingSave()const{return loading;}
+    bool IsGameThread()const{return gameThread;}
+    Transport& GetTransport(){return transport;}
+    Runner& GetRunner(){return runner;}
+    Service& GetCharacterService(){return service;}
+};
+namespace Utils{void ShowHudMessage(const char*){}}
+bool nativeResult=true,replaceWorld=false;
+int calls{};
+bool NativeOption(MenuTopicManager*,int32_t index){
+    assert(index==0);++calls;
+    if(replaceWorld)World::Get().runner.ticket+=2;
+    return nativeResult;
+}
+auto RealPlayDialogueOption=&NativeOption;
+struct TESConditionItem {
+    enum class OpCode{kEqualTo};
+    uint16_t function=74;void* params[2]{};uint8_t flags{},object{};float comparisonValue=1.f;
+    OpCode GetOpCode()const{return OpCode::kEqualTo;}
+};
+struct FollowerConditionContext {TESObjectREFR* action;TESObjectREFR* target;TESQuest* quest;};
+int conditions{};
+bool NativeCondition(TESConditionItem*,FollowerConditionContext&){++conditions;return false;}
+auto RealFollowerCondition=&NativeCondition;
+"""
+for signature in ("bool NativeDialogueOpen(", "bool DialogueWorldReady(", "bool DialogueWorldTicketReady(",
+                  "bool MenuTopicManager::ResumeNativeHire(", "bool TP_MAKE_THISCALL(HookPlayDialogueOption,",
+                  "bool TP_MAKE_THISCALL(HookFollowerCondition,"):
+    fixture+=extract(signature)
+fixture+=r"""
+int main(){
+    auto& w=World::Get();auto& s=w.service;
+    TESObjectREFR npc;npc.formID=12;TESObjectREFR::current=&npc;
+    TESTopicInfo info;info.formID=34;TESQuest quest;quest.formID=0x750BA;
+    MenuTopicManager menu;MenuTopicManager::current=&menu;
+    MenuTopicManager::Option option{"line",&info,&quest};std::vector<MenuTopicManager::Option*> options{&option};menu.pOptions=&options;
+    TESForm global{0xBCC98};TESConditionItem condition;condition.params[0]=&global;
+    FollowerConditionContext ctx{&npc,nullptr,&quest};
+    s.foreign=true;
+    World::exists=false;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==1&&!s.observations);
+    assert(!menu.ResumeNativeHire(12,34)&&calls==1);
+    assert(!HookFollowerCondition(&condition,ctx)&&conditions==1);
+    World::exists=true;
+    w.loading=true;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==2&&!s.observations);
+    assert(!menu.ResumeNativeHire(12,34)&&!HookFollowerCondition(&condition,ctx)&&conditions==2);
+    w.loading=false;w.transport.online=false;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==3&&!s.observations);
+    assert(!HookFollowerCondition(&condition,ctx)&&conditions==3);
+    w.transport.online=true;w.gameThread=false;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==4&&!s.observations);
+    assert(!menu.ResumeNativeHire(12,34));
+    w.gameThread=true;
+    assert(HookFollowerCondition(&condition,ctx)&&conditions==3);
+    assert(!HookPlayDialogueOption(&menu,0)&&calls==4&&s.observations==1);
+    s.foreign=false;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==5&&s.choices==1&&s.begins==1);
+    nativeResult=false;assert(!HookPlayDialogueOption(&menu,0)&&calls==6&&s.cancels==1);
+    nativeResult=true;replaceWorld=true;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==7&&s.choices==1);
+    replaceWorld=false;info.hire=true;s.defer=true;
+    assert(!HookPlayDialogueOption(&menu,0)&&calls==7&&s.hires==1);
+    assert(menu.ResumeNativeHire(12,34)&&calls==8&&s.choices==2);
+    replaceWorld=true;
+    assert(menu.ResumeNativeHire(12,34)&&calls==9&&s.choices==2);
+    replaceWorld=false;w.runner.ticket|=1;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==10&&s.choices==2);
+    assert(!menu.ResumeNativeHire(12,34));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"dialogue.cpp";src.write_text(fixture,encoding="utf-8")
+    exe=Path(d)/"dialogue"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native dialogue fallback, suspended/absent world, accepted/rejected choice, follower condition, hire and stale epoch")

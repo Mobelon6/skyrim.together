@@ -1055,16 +1055,17 @@ bool TESObjectREFR::SendAnimationEvent(BSFixedString* apEventName) noexcept
 bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, uint8_t aUnk1, TESBoundObject* apObjectToGet, int32_t aCount, char aDefaultProcessing)
 {
     Actor* pActivator = Cast<Actor>(apActivator);
-    if (!ScopedActivateOverride::IsOverriden() && pActivator && pActivator==PlayerCharacter::Get() &&
+    const bool localPlayer=pActivator&&pActivator==PlayerCharacter::Get();
+    if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && World::Exists() &&
         World::Get().ctx().at<ObjectService>().TryBeginWorkbench(apThis,aUnk1,aDefaultProcessing!=0))
         return false;
 
-    if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
+    if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
-    if (!ScopedActivateOverride::IsOverriden() && pActivator==PlayerCharacter::Get() &&
+    if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && NativeTrade::TryActivate(apThis)) return true;
-    if(!ScopedActivateOverride::IsOverriden()&&pActivator==PlayerCharacter::Get()&&
+    if(!ScopedActivateOverride::IsOverriden()&&localPlayer&&
        !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
         World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);
 
@@ -1073,7 +1074,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     // A placed quest original has its own confirmed-pickup relay.
     // Unknown or personal originals stay native rather than being moved
     // by an unconfirmed generic activation on the other client.
-    const bool protectedOriginal=pActivator==PlayerCharacter::Get()&&!apThis->IsTemporary()&&
+    const bool protectedOriginal=localPlayer&&!apThis->IsTemporary()&&
         apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
     // Offline/native loading must not require a multiplayer door snapshot
