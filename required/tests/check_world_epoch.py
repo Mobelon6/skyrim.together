@@ -458,3 +458,148 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS single-target stash filters match batch rules; HUD eligibility evaluated once per point/frame, next frame fresh")
+
+
+# QA-01 D: run actual native input buffer/conversion/cursor helpers and
+# capture requests against a deterministic Win32/CEF fixture.
+input_source=(client/"Services/Generic/InputService.cpp").read_text()
+overlay_source=(client/"Services/Generic/OverlayService.cpp").read_text()
+overlay_client=(client/"Services/Generic/OverlayClient.cpp").read_text()
+def input_body(src,signature):
+    start=src.index(signature)
+    i=src.index("{",start);end=i+1;depth=1
+    while depth:
+        depth+=(src[end]=="{")-(src[end]=="}");end+=1
+    return src[start:end]+"\n"
+parts=[
+ input_body(input_source,"bool ReadRawInput("),
+ input_body(input_source,"bool ReadCursor("),
+ input_body(input_source,"bool DecodeAnsiChar("),
+ input_body(overlay_source,"void OverlayService::SetActive("),
+ input_body(input_source,"void SetUIActive("),
+ input_body(input_source,"void RepairMapCapture("),
+ input_body(overlay_client,"void OverlayClient::SetUIVisible("),
+]
+code=r"""
+#include <cassert>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+using UINT=unsigned;using LPARAM=intptr_t;using HRAWINPUT=void*;using HWND=void*;
+constexpr UINT RID_INPUT=1,RIM_TYPEKEYBOARD=1,RIM_TYPEMOUSE=0,RIM_TYPEHID=2,MB_PRECOMPOSED=1;
+struct RAWINPUTHEADER{UINT dwType{},dwSize{};void* device{};uintptr_t param{};};
+struct RAWKEYBOARD{uint16_t keys[8]{};};
+struct RAWMOUSE{uint16_t buttons[12]{};};
+struct RAWINPUT{RAWINPUTHEADER header{};union Data{RAWKEYBOARD keyboard;RAWMOUSE mouse;Data():mouse{} {}} data;};
+RAWINPUT native;
+UINT nativeBytes{};
+UINT GetRawInputData(HRAWINPUT,UINT,void* p,UINT* size,UINT header){
+ assert(header==sizeof(RAWINPUTHEADER)&&*size==sizeof(RAWINPUT));
+ if(nativeBytes!=static_cast<UINT>(-1)&&nativeBytes<=*size)std::memcpy(p,&native,nativeBytes);
+ return nativeBytes;
+}
+struct POINT{long x{},y{};};
+POINT cursor;bool cursorOK=true,clientOK=true;HWND expectedWindow{};
+bool GetCursorPos(POINT* p){if(!cursorOK)return false;*p=cursor;return true;}
+bool ScreenToClient(HWND h,POINT*){assert(h==expectedWindow);return clientOK;}
+int conversionResult=1,convertedBytes{},convertedCapacity{};
+int MultiByteToWideChar(UINT cp,UINT flags,const char* src,int n,wchar_t* out,int cap){
+ assert(cp==1251&&flags==MB_PRECOMPOSED&&src);
+ convertedBytes=n;convertedCapacity=cap;
+ if(conversionResult==1)*out=L'\u0410';
+ return conversionResult;
+}
+constexpr auto BUILD_COMMIT="test";
+int ShowCursor(int){return -1;}
+constexpr int FALSE=0,VK_RCONTROL=1,VK_F2=2;
+bool held{};int GetAsyncKeyState(int){return held?0x8000:0;}
+using BSFixedString=const char*;
+struct UI{
+ static inline bool map{};
+ static UI* Get(){static UI u;return &u;}
+ bool GetMenuOpen(const char* name){assert(std::string(name)=="MapMenu");return map;}
+};
+namespace TiltedPhoques{
+ struct DInputHook{
+  bool enabled{};
+  static DInputHook& Get(){static DInputHook h;return h;}
+  bool IsEnabled(){return enabled;}void SetEnabled(bool b){enabled=b;}
+ };
+}
+struct Renderer {bool visible{};void SetCursorVisible(bool b){visible=b;}};
+struct Client {Renderer* renderer{};Renderer* GetOverlayRenderHandler(){return renderer;}};
+struct App {Client client;unsigned enter{},activate{},deactivate{};
+ Client* GetClient(){return &client;}
+ void ExecuteAsync(const char* n){if(std::string(n)=="enterGame")++enter;
+ else if(std::string(n)=="activate")++activate;else if(std::string(n)=="deactivate")++deactivate;}
+};
+struct OverlayService{
+ bool m_active{},m_inGame{};App* m_pOverlay{};
+ unsigned versions{};
+ void SetActive(bool) noexcept;
+ bool GetActive(){return m_active;}bool GetInGame(){return m_inGame;}
+ App* GetOverlayApp(){return m_pOverlay;}void SetVersion(const char*){++versions;}
+};
+struct World{
+ static inline bool exists=true;OverlayService overlay;
+ static bool Exists(){return exists;}static World& Get(){static World w;return w;}
+ OverlayService& GetOverlayService(){return overlay;}
+};
+struct OverlayClient{Renderer* renderer{};Renderer* GetOverlayRenderHandler(){return renderer;}void SetUIVisible(bool)noexcept;};
+"""+"\n".join(parts)+r"""
+int main(){
+ RAWINPUT received{};
+ nativeBytes=static_cast<UINT>(-1);assert(!ReadRawInput(1,received));
+ nativeBytes=sizeof(RAWINPUTHEADER)-1;assert(!ReadRawInput(1,received));
+ nativeBytes=sizeof(RAWINPUT)+1;assert(!ReadRawInput(1,received));
+ native.header.dwType=RIM_TYPEKEYBOARD;nativeBytes=sizeof(RAWINPUTHEADER);native.header.dwSize=nativeBytes;
+ assert(!ReadRawInput(1,received));
+ nativeBytes=offsetof(RAWINPUT,data)+sizeof(RAWKEYBOARD);native.header.dwSize=nativeBytes;
+ assert(ReadRawInput(1,received));
+ native.header.dwSize=0;assert(!ReadRawInput(1,received));
+ native.header.dwType=RIM_TYPEMOUSE;nativeBytes=offsetof(RAWINPUT,data)+sizeof(RAWMOUSE);native.header.dwSize=nativeBytes;
+ assert(ReadRawInput(1,received));
+ native.header.dwType=RIM_TYPEHID;assert(!ReadRawInput(1,received));
+ POINT p{};expectedWindow=reinterpret_cast<HWND>(1);
+ cursorOK=false;assert(!ReadCursor(expectedWindow,p));cursorOK=true;
+ clientOK=false;assert(!ReadCursor(expectedWindow,p));clientOK=true;
+ cursor={-2,70000};assert(ReadCursor(expectedWindow,p)&&p.x==0&&p.y==65535);
+ cursor={100,200};assert(ReadCursor(expectedWindow,p)&&p.x==100&&p.y==200);
+ uint16_t key=0xc0;assert(DecodeAnsiChar(1251,key)&&key==0x410&&convertedBytes==1&&convertedCapacity==1);
+ key=0x81ff;assert(DecodeAnsiChar(1251,key)&&convertedBytes==2&&convertedCapacity==1);
+ conversionResult=0;key=0xc0;assert(!DecodeAnsiChar(1251,key)&&key==0xc0);
+ conversionResult=2;assert(!DecodeAnsiChar(1251,key)&&key==0xc0);
+ auto& o=World::Get().overlay;auto& hook=TiltedPhoques::DInputHook::Get();
+ App app;Renderer r;o.m_pOverlay=&app;app.client.renderer=&r;OverlayClient c{&r};
+ hook.enabled=r.visible=true;
+ SetUIActive(o,&r,true);
+ assert(!o.GetActive()&&!hook.enabled&&!r.visible&&!app.enter);
+ c.SetUIVisible(true);assert(!o.GetActive()&&!hook.enabled&&!r.visible);
+ o.m_inGame=true;SetUIActive(o,&r,true);
+ assert(o.GetActive()&&hook.enabled&&r.visible&&app.activate==1&&app.enter==1);
+ c.SetUIVisible(false);assert(!o.GetActive()&&!hook.enabled&&!r.visible&&app.deactivate==1);
+ hook.enabled=r.visible=true;UI::map=true;held=true;RepairMapCapture(o);
+ assert(hook.enabled&&r.visible);
+ held=false;RepairMapCapture(o);assert(!hook.enabled&&!r.visible);
+ hook.enabled=r.visible=true;UI::map=false;RepairMapCapture(o);assert(hook.enabled&&r.visible);
+ c.SetUIVisible(true);assert(o.GetActive()&&hook.enabled&&r.visible);
+ o.m_inGame=false;c.SetUIVisible(true);assert(!o.GetActive()&&!hook.enabled&&!r.visible);
+ o.m_inGame=true;c.SetUIVisible(true);c.renderer=nullptr;c.SetUIVisible(false);
+ assert(!o.GetActive()&&!hook.enabled&&!r.visible);
+}
+"""
+wnd=input_body(input_source,"LRESULT CALLBACK InputService::WndProc(")
+assert wnd.index("!s_pOverlay||!World::Exists()")<wnd.index("s_pOverlay->GetOverlayApp()")
+assert wnd.index("if (!ReadRawInput(lParam,input)) return 0;")<wnd.index("imgui.RawInputHandler(input)")
+assert wnd.index("RepairMapCapture(*s_pOverlay)")<wnd.index("if (!cursorValid) return 0;")
+assert "active&&ReadCursor(hwnd,position)" in wnd and "GetActiveWindow()" not in wnd
+assert "!DecodeAnsiChar(s_currentACP,virtualKey)" in wnd
+assert "SetEnabled(resumed)" in wnd and "SetCursorVisible(resumed)" in wnd
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"input.cpp";src.write_text(code,encoding="utf-8")
+    exe=Path(d)/"input"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS Win32 input: failed/truncated raw data, ANSI output capacity, cursor conversion, rejected activation and orphaned map capture")

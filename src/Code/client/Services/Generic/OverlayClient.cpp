@@ -200,11 +200,11 @@ void OverlayClient::ProcessOpenPlayGuide()
 
 void OverlayClient::SetUIVisible(bool aVisible) noexcept
 {
+    if (!World::Exists()) return;
     auto pRenderer = GetOverlayRenderHandler();
-    if (!pRenderer)
-        return;
-
-    TiltedPhoques::DInputHook::Get().SetEnabled(aVisible);
-    World::Get().GetOverlayService().SetActive(aVisible);
-    pRenderer->SetCursorVisible(aVisible);
+    auto& overlay=World::Get().GetOverlayService();
+    overlay.SetActive(aVisible&&bool(pRenderer));
+    const bool visible=overlay.GetActive()&&overlay.GetInGame();
+    TiltedPhoques::DInputHook::Get().SetEnabled(visible);
+    if (pRenderer) pRenderer->SetCursorVisible(visible);
 }

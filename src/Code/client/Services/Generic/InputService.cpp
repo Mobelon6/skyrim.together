@@ -1,4 +1,6 @@
 #include <TiltedOnlinePCH.h>
+#include <algorithm>
+#include <cstddef>
 
 #include <Services/InputService.h>
 #include <Services/OverlayService.h>
@@ -100,14 +102,15 @@ bool IsDisableKey(int aKey) noexcept
 
 void SetUIActive(OverlayService& aOverlay, auto apRenderer, bool aActive)
 {
-    TiltedPhoques::DInputHook::Get().SetEnabled(aActive);
     aOverlay.SetActive(aActive);
+    const bool active=aOverlay.GetActive()&&aOverlay.GetInGame();
+    TiltedPhoques::DInputHook::Get().SetEnabled(active);
+    apRenderer->SetCursorVisible(active);
+    if (!aOverlay.GetInGame()) return;
 
     // Ensures the game is actually loaded, in case the initial event was sent too early
     aOverlay.SetVersion(BUILD_COMMIT);
     aOverlay.GetOverlayApp()->ExecuteAsync("enterGame");
-
-    apRenderer->SetCursorVisible(aActive);
 
     // This is to disable the Windows cursor
     while (ShowCursor(FALSE) >= 0)
@@ -196,7 +199,7 @@ void ProcessKeyboard(uint16_t aKey, uint16_t aScanCode, cef_key_event_type_t aTy
     {
         if (!overlay.GetInGame())
         {
-            TiltedPhoques::DInputHook::Get().SetEnabled(false);
+            overlay.SetActive(false);
         }
         else if (aType == KEYEVENT_KEYUP)
         {
@@ -257,9 +260,8 @@ void ProcessMouseButton(uint16_t aX, uint16_t aY, cef_mouse_button_type_t aButto
     }
 }
 
-void ProcessMouseWheel(uint16_t aX, uint16_t aY, int16_t aZ)
+void RepairMapCapture(OverlayService& overlay)
 {
-    auto& overlay = *s_pOverlay;
     // Native map wheel must not be captured by an invisible overlay. Only
     // repair an orphaned capture; never synthesize zoom or block a real
     // overlay toggle that is still held down.
@@ -267,7 +269,11 @@ void ProcessMouseWheel(uint16_t aX, uint16_t aY, int16_t aZ)
         !((GetAsyncKeyState(VK_RCONTROL)|GetAsyncKeyState(VK_F2))&0x8000))
         if(auto* ui=UI::Get();ui&&ui->GetMenuOpen(BSFixedString("MapMenu")))
             overlay.SetActive(false);
+}
 
+void ProcessMouseWheel(uint16_t aX, uint16_t aY, int16_t aZ)
+{
+    auto& overlay = *s_pOverlay;
     const auto pApp = overlay.GetOverlayApp();
     if (!pApp)
         return;
@@ -306,8 +312,47 @@ UINT GetRealACP()
     return acp;
 }
 
+namespace
+{
+bool ReadRawInput(LPARAM lParam,RAWINPUT& input) noexcept
+{
+    UINT size=sizeof(input);
+    const auto bytes=GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam),RID_INPUT,&input,&size,sizeof(RAWINPUTHEADER));
+    if (bytes==static_cast<UINT>(-1)||bytes<sizeof(RAWINPUTHEADER)||
+        bytes>sizeof(input)||input.header.dwSize!=bytes) return false;
+    if (input.header.dwType==RIM_TYPEKEYBOARD)
+        return bytes>=offsetof(RAWINPUT,data)+sizeof(RAWKEYBOARD);
+    if (input.header.dwType==RIM_TYPEMOUSE)
+        return bytes>=offsetof(RAWINPUT,data)+sizeof(RAWMOUSE);
+    return false; // no HID consumer in this bridge
+}
+
+bool ReadCursor(HWND hwnd,POINT& position) noexcept
+{
+    if (!GetCursorPos(&position)||!ScreenToClient(hwnd,&position)) return false;
+    // The pinned TiltedUI API takes uint16_t client coordinates. Do not
+    // wrap negative coordinates (e.g. on another monitor) to its far edge.
+    position.x=std::clamp(position.x,0L,65535L);
+    position.y=std::clamp(position.y,0L,65535L);
+    return true;
+}
+
+bool DecodeAnsiChar(UINT codePage,uint16_t& key) noexcept
+{
+    wchar_t converted{};
+    const int bytes=key>0xffu?2:1;
+    // cchWideChar is a count of wchar_t elements, NOT sizeof(wchar_t).
+    // Only one element is available; refuse failed or multi-char conversion.
+    if (MultiByteToWideChar(codePage,MB_PRECOMPOSED,reinterpret_cast<const char*>(&key),bytes,&converted,1)!=1)
+        return false;
+    key=static_cast<uint16_t>(converted);
+    return true;
+}
+}
+
 LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
+    if (!s_pOverlay||!World::Exists()) return 0;
     const auto pApp = s_pOverlay->GetOverlayApp();
     if (!pApp)
         return 0;
@@ -330,19 +375,15 @@ LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
         imgui.WndProcHandler(hwnd, uMsg, wParam, lParam);
     }
 
-    POINT position;
-
-    GetCursorPos(&position);
-    ScreenToClient(GetActiveWindow(), &position);
-
-    ProcessMouseMove(static_cast<uint16_t>(position.x), static_cast<uint16_t>(position.y));
+    POINT position{};
+    const bool cursorValid=active&&ReadCursor(hwnd,position);
+    if (cursorValid)
+        ProcessMouseMove(static_cast<uint16_t>(position.x),static_cast<uint16_t>(position.y));
 
     if (uMsg == WM_INPUT)
     {
-        RAWINPUT input;
-        UINT size = sizeof(RAWINPUT);
-
-        GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER));
+        RAWINPUT input{};
+        if (!ReadRawInput(lParam,input)) return 0;
 
         if (active)
         {
@@ -359,6 +400,10 @@ LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
         else if (input.header.dwType == RIM_TYPEMOUSE)
         {
             const auto mouse = input.data.mouse;
+            // Orphaned capture must also be repaired when no CEF cursor
+            // position is available (in particular, with the UI hidden).
+            if (mouse.usButtonFlags & RI_MOUSE_WHEEL) RepairMapCapture(*s_pOverlay);
+            if (!cursorValid) return 0;
 
             if (mouse.usButtonFlags & RI_MOUSE_WHEEL)
             {
@@ -400,21 +445,17 @@ LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
     {
         uint16_t scancode = (lParam >> 16) & 0xFF;
         uint16_t virtualKey = static_cast<uint16_t>(wParam);
-        if (!IsWindowUnicode(hwnd))
-        {
-            wchar_t wch;
-            ::MultiByteToWideChar(s_currentACP, MB_PRECOMPOSED, reinterpret_cast<char*>(&virtualKey), 2, &wch, sizeof(wchar_t));
-            virtualKey = wch;
-        }
+        if (!IsWindowUnicode(hwnd)&&!DecodeAnsiChar(s_currentACP,virtualKey)) return 0;
         ProcessKeyboard(virtualKey, scancode, KEYEVENT_CHAR, false, false);
     }
     // If the player tabs out/in with UI visible, this WndProc doesn't run during mouse or keyboard events.
     // When player tabs in, force the UI state
     else if (uMsg == WM_SETFOCUS && s_pOverlay->GetActive())
     {
-        TiltedPhoques::DInputHook::Get().SetEnabled(true);
         s_pOverlay->SetActive(true);
-        pRenderer->SetCursorVisible(true);
+        const bool resumed=s_pOverlay->GetActive()&&s_pOverlay->GetInGame();
+        TiltedPhoques::DInputHook::Get().SetEnabled(resumed);
+        pRenderer->SetCursorVisible(resumed);
     }
     else if (uMsg == WM_INPUTLANGCHANGE)
     {
