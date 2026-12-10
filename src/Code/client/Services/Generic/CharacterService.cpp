@@ -396,11 +396,14 @@ void CharacterService::ReconcileActorData(
         pWaitingFor3D->SpawnRequest.IsDead = acActorData.IsDead;
         pWaitingFor3D->SpawnRequest.IsWeaponDrawn = acActorData.IsWeaponDrawn;
         pWaitingFor3D->SpawnRequest.OwnershipEpoch = aOwnershipEpoch;
-        // The server's inventory already contains them
+        // The server's inventory already contains them.
         pWaitingFor3D->PendingEquipmentChanges.clear();
+        // NPC state is applied once to the finished native reference by
+        // RunRemoteUpdates. Players retain their existing immediate value path.
+        if (!pWaitingFor3D->SpawnRequest.IsPlayer) return;
     }
 
-    if (!apActor)
+    if (!apActor || apActor->IsDeleted() || !apActor->GetExtension())
         return;
 
     apActor->SetActorValues(acActorData.InitialActorValues);
@@ -1018,14 +1021,13 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         AnimationSystem::Setup(m_world,*remoteItor);
         AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(*remoteItor),acMessage.ActionsToReplay);
 
-        InventoryService::ApplyRemoteInventory(m_world, *remoteItor, acMessage.InventoryContent);
-
         if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*remoteItor))
         {
             // A newer epoch is a complete replacement snapshot. Do not mix
             // the former owner's weapon state, position or replay variables
             // into the native materialization of the new owner.
             pWaitingFor3D->SpawnRequest=acMessage;
+            pWaitingFor3D->PendingEquipmentChanges.clear();
             if (const auto* form=m_world.try_get<FormIdComponent>(*remoteItor))
                 if (auto* actor=Cast<Actor>(TESForm::GetById(form->Id))) ApplyLeveledNpcPick(actor,acMessage.LeveledNpcPickId);
         }
@@ -1035,10 +1037,13 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             {
                 if (pActor->GetParentCellEx()!=spawnCell) pActor->MoveTo(spawnCell,acMessage.Position);
                 if (acMessage.FormId) ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
-                if (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end())
+                if (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() ||
+                    (!acMessage.IsPlayer && (!pActor->GetNiNode() || pActor->IsStillLoading())))
                     m_world.emplace_or_replace<WaitingFor3D>(*remoteItor,acMessage);
-                else
+                else if (!remoteComponent.FailedLeveledPick)
                 {
+                    // Do not install a new template's inventory on the old base.
+                    InventoryService::ApplyRemoteInventory(m_world,*remoteItor,acMessage.InventoryContent);
                     pActor->SetActorValues(acMessage.InitialActorValues);
                     pActor->SetFactions(acMessage.FactionsContent);
                     if (!acMessage.IsPlayer && pActor->IsDead() != acMessage.IsDead)
@@ -1160,9 +1165,16 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     pActor->rotation.z = acMessage.Rotation.y;
     if (pActor->GetParentCellEx()!=spawnCell || glm::distance(static_cast<const glm::vec3&>(pActor->position),static_cast<const glm::vec3&>(acMessage.Position))>1.f)
         pActor->MoveTo(spawnCell, acMessage.Position);
-    pActor->SetActorValues(acMessage.InitialActorValues);
-
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
+    // Resolve a placed actor's template before projecting any life state.
+    if (acMessage.FormId != GameId{})
+    {
+        RememberLeveledGeneration(pActor->formID,acMessage.LeveledGeneration);
+        ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
+    }
+    const bool rebuilding=m_pendingLeveledConforms.count(pActor->formID)!=0;
+    if (!rebuilding) pActor->SetActorValues(acMessage.InitialActorValues);
+
     if (acMessage.IsPlayer)
     {
         pActor->SetIgnoreFriendlyHit(true);
@@ -1170,7 +1182,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         m_world.emplace_or_replace<PlayerComponent>(*entity, acMessage.PlayerId);
     }
 
-    if (pActor->IsDead() != acMessage.IsDead)
+    if (!rebuilding && pActor->IsDead() != acMessage.IsDead)
         acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
 
     spdlog::info("Spawn Request Is summon {}", acMessage.IsPlayerSummon);
@@ -1179,13 +1191,6 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     {
         // Prevents remote summons agroing other players.
         pActor->SetCommandingActor(PlayerCharacter::Get()->GetHandle());
-    }
-
-    // Static references arrive with their own locally rolled leveled pick; conform to the owner's.
-    if (acMessage.FormId != GameId{})
-    {
-        RememberLeveledGeneration(pActor->formID,acMessage.LeveledGeneration);
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
     }
 
     m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
@@ -1526,10 +1531,35 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         AnimationSystem::Setup(m_world,cEntity);
     }
 
+    if (pActor)
+    {
+        ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId);
+        // A visible replica (or former local simulator) can need a new
+        // template after handoff too. Reuse its native-ready snapshot.
+        if (!waiting && !pActor->IsTemporary() && !pActor->GetExtension()->IsPlayer() &&
+            m_pendingLeveledConforms.count(pActor->formID))
+        {
+            CharacterSpawnRequest spawn{};
+            spawn.ServerId=acMessage.ServerId;
+            m_world.GetModSystem().GetServerModId(pActor->formID,spawn.FormId);
+            if (const auto* cell=pActor->GetParentCellEx())
+                m_world.GetModSystem().GetServerModId(cell->formID,spawn.CellId);
+            if (const auto* space=pActor->GetWorldSpace())
+                m_world.GetModSystem().GetServerModId(space->formID,spawn.WorldSpaceId);
+            spawn.Position=pActor->position;
+            spawn.IsPlayerSummon=pActor->IsPlayerSummon();
+            ApplyHandoffToSpawn(spawn,acMessage);
+            m_world.emplace_or_replace<WaitingFor3D>(cEntity,spawn);
+        }
+        // The old template's failed conform must not apply a new snapshot
+        // for the same unresolved pick. A different pick clears this flag.
+        if (const auto* replica=m_world.try_get<RemoteComponent>(cEntity);
+            replica && replica->FailedLeveledPick && !m_pendingLeveledConforms.count(pActor->formID)) return;
+        if (m_world.any_of<WaitingFor3D>(cEntity))
+            m_weaponDrawUpdates.erase(pActor->formID);
+    }
     ApplyFactionSnapshot(cEntity,pActor,acMessage.FactionsContent);
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
-    if (pActor)
-        ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId);
 
     spdlog::info("Actor {:X} is now owned by player {:X} at epoch {}", acMessage.ServerId, acMessage.OwnerPlayerId, acMessage.OwnershipEpoch);
 
@@ -1540,8 +1570,11 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 void CharacterService::ApplyFactionSnapshot(entt::entity entity,Actor* actor,const Factions& factions) const noexcept
 {
     if (auto* waiting=m_world.try_get<WaitingFor3D>(entity))
+    {
         waiting->SpawnRequest.FactionsContent=factions;
-    if (!actor || !actor->GetNiNode()) return;
+        if (!waiting->SpawnRequest.IsPlayer) return;
+    }
+    if (!actor || actor->IsDeleted() || !actor->GetNiNode()) return;
     actor->SetFactions(factions);
     if (auto* cache=m_world.try_get<CacheComponent>(entity)) cache->FactionsContent=factions;
 }
@@ -1552,13 +1585,14 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     if (!entity || m_world.any_of<WaitingFor3D>(*entity)) return false;
     const auto* form=m_world.try_get<FormIdComponent>(*entity);
     auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
-    if (!actor || actor->IsDeleted() || actor->IsDisabled() || !actor->GetNiNode() || actor->IsStillLoading()) return false;
+    if (!actor || actor->IsDeleted() || actor->IsDisabled() || !actor->GetNiNode() || actor->IsStillLoading() ||
+        !actor->GetExtension() || actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_pendingLeveledConforms.count(actor->formID)) return false;
     const auto* remote=m_world.try_get<RemoteComponent>(*entity);
     if (!remote || remote->CachedRefId!=form->Id || remote->OwnershipEpoch>grant.OwnershipEpoch) return false;
     // Wait for the existing STR asynchronous leveled rebuild before taking AI ownership.
     if (!actor->IsTemporary() && grant.LeveledNpcPickId)
     {
-        if (actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None || m_pendingLeveledConforms.find(actor->formID)!=m_pendingLeveledConforms.end()) return false;
         const auto pickId=m_world.GetModSystem().GetGameId(grant.LeveledNpcPickId);
         const auto* pick=Cast<TESNPC>(TESForm::GetById(pickId));
         if (pickId && remote->FailedLeveledPick==pickId && actor->GetLeveledPick()!=pick) return false;
@@ -3624,8 +3658,17 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
             continue;
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
-        if (!pActor || !pActor->GetExtension()->IsRemote())
+        if (!pActor || pActor->IsDeleted() || !pActor->GetExtension() || !pActor->GetExtension()->IsRemote())
         {
+            toRemove.push_back(cId);
+            continue;
+        }
+        if (m_pendingLeveledConforms.count(cId) ||
+            pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+            pActor->IsStillLoading() || !pActor->GetNiNode())
+        {
+            // Drop old draw requests rather than replaying them on the new
+            // template; native-ready setup publishes the current snapshot.
             toRemove.push_back(cId);
             continue;
         }

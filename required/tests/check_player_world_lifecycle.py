@@ -1017,3 +1017,102 @@ with tempfile.TemporaryDirectory() as d:
 assert "if (!pActor || pActor->IsDeleted()) return;" in function(magic,"void MagicService::OnNotifyAddTarget(")
 assert "if (!data.pEffectItem) return;" in function(magic,"void MagicService::UpdateRevealOtherPlayersEffect(")
 print("PASS remote magic: actual cast/interrupt entry, missing or rebuilding native actors, invalid source, missing left/source caster, transmitted spell identity and no remote summon")
+
+
+# QA-01 E: native handoff snapshot must wait for the template rebuild.
+# Execute the actual data and faction reconciliation methods, with native
+# mutation counters; ensure no old-template writes while WaitingFor3D exists.
+reconcile=function(character,"void CharacterService::ReconcileActorData(")
+faction=function(character,"void CharacterService::ApplyFactionSnapshot(")
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <type_traits>
+#include <vector>
+namespace entt{using entity=int;}
+namespace spdlog{template<class... Ts>void info(const char*,Ts...){}}
+struct ActorValues{int health{};};
+struct Inventory{std::vector<int> Entries;int CurrentMagicEquipment{};};
+struct Factions{int rank{};};
+struct ActorData{ActorValues InitialActorValues;Inventory InitialInventory;bool IsDead{},IsWeaponDrawn{};};
+struct CharacterSpawnRequest{
+ ActorValues InitialActorValues;Inventory InventoryContent;Factions FactionsContent;
+ bool IsDead{},IsWeaponDrawn{},IsPlayer{};uint32_t OwnershipEpoch{};
+};
+struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;std::vector<int> PendingEquipmentChanges;};
+struct CacheComponent{Factions FactionsContent;};
+struct Extension{bool player{},remote=true;bool IsPlayer(){return player;}bool IsRemote(){return remote;}};
+struct Actor{
+ uint32_t formID=10;bool dead{},deleted{},temporary{},node=true;
+ unsigned values{},inventory{},kills{},restores{},factions{},draws{};
+ Extension ext;ActorValues lastValues;Inventory stock;Factions lastFactions;
+ struct State{bool drawn{};bool IsWeaponDrawn(){return drawn;}} actorState;
+ bool IsDeleted(){return deleted;}bool IsTemporary(){return temporary;}bool IsDead(){return dead;}
+ bool GetNiNode(){return node;}Extension* GetExtension(){return &ext;}
+ void SetActorValues(ActorValues x){++values;lastValues=x;}
+ Inventory GetActorInventory(){return stock;}
+ void SetActorInventory(Inventory x){++inventory;stock=x;}
+ void Kill(){++kills;dead=true;}void RestoreRemoteLife(){++restores;dead=false;}
+ void SetFactions(Factions x){++factions;lastFactions=x;}
+ void SetWeaponDrawnEx(bool x){++draws;actorState.drawn=x;}
+};
+namespace PendingInventorySave{bool Has(uint32_t){return false;}}
+struct ObjectService{unsigned corpse{};void RestorePendingCorpse(Actor*){++corpse;}
+ void ApplySharedCorpseInventory(Actor*,const Inventory&){++corpse;}};
+struct World{
+ bool waiting=true;WaitingFor3D wait;CacheComponent cache;ObjectService objects;
+ template<class T>T* try_get(int){if constexpr(std::is_same_v<T,WaitingFor3D>)return waiting?&wait:nullptr;else return &cache;}
+ World& ctx(){return *this;}template<class T>T& at(){return objects;}
+};
+struct DrawData{bool drawn{};};
+struct CharacterService{
+ World& m_world;std::map<uint32_t,DrawData> m_weaponDrawUpdates;
+ void ReconcileActorData(entt::entity,Actor*,uint32_t,const ActorData&,bool,bool) noexcept;
+ void ApplyFactionSnapshot(entt::entity,Actor*,const Factions&) const noexcept;
+};
+""" + reconcile + faction + r"""
+int main(){
+ World world;CharacterService service{world,{}};Actor actor;
+ ActorData snapshot{{42},{{1,2},3},true,true};
+ world.wait.PendingEquipmentChanges={99};
+ service.ApplyFactionSnapshot(0,&actor,{4});
+ service.ReconcileActorData(0,&actor,5,snapshot,true,false);
+ const auto& queued=world.wait.SpawnRequest;
+ assert(queued.InitialActorValues.health==42&&queued.InventoryContent.Entries==snapshot.InitialInventory.Entries);
+ assert(queued.FactionsContent.rank==4&&queued.IsDead&&queued.IsWeaponDrawn&&queued.OwnershipEpoch==5);
+ assert(world.wait.PendingEquipmentChanges.empty());
+ assert(!actor.values&&!actor.inventory&&!actor.kills&&!actor.restores&&!actor.factions&&!actor.draws);
+ assert(service.m_weaponDrawUpdates.empty()&&world.objects.corpse==0);
+ // A newer handoff replaces the pending state without touching old native base.
+ snapshot.InitialActorValues.health=70;snapshot.IsDead=false;snapshot.InitialInventory.Entries={8};
+ service.ApplyFactionSnapshot(0,&actor,{6});
+ service.ReconcileActorData(0,&actor,6,snapshot,true,false);
+ assert(queued.OwnershipEpoch==6&&!queued.IsDead&&queued.InitialActorValues.health==70&&queued.FactionsContent.rank==6);
+ assert(!actor.values&&!actor.inventory&&!actor.factions);
+ // Ready non-waiting actor retains the ordinary native route.
+ world.waiting=false;service.ApplyFactionSnapshot(0,&actor,{6});
+ service.ReconcileActorData(0,&actor,6,snapshot,true,false);
+ assert(actor.values==1&&actor.inventory==1&&actor.factions==1&&actor.stock.Entries==snapshot.InitialInventory.Entries);
+ assert(world.cache.FactionsContent.rank==6&&service.m_weaponDrawUpdates.at(10).drawn);
+ // Existing player waiting path retains immediate values.
+ world.waiting=true;world.wait.SpawnRequest.IsPlayer=true;actor.ext.player=true;
+ service.ReconcileActorData(0,&actor,7,snapshot,false,false);
+ assert(actor.values==2);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"handoff_native_ready.cpp";src.write_text(code)
+    exe=Path(d)/"handoff_native_ready"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+transfer=function(character,"void CharacterService::OnOwnershipTransfer(")
+assert transfer.rindex("ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId)") < transfer.index("ReconcileActorData(cEntity")
+assert transfer.index("m_world.emplace_or_replace<WaitingFor3D>(cEntity,spawn)") < transfer.index("ReconcileActorData(cEntity")
+spawn=function(character,"void CharacterService::OnCharacterSpawn(")
+assert spawn.index("m_pendingLeveledConforms.find(pActor->formID)") < spawn.index("InventoryService::ApplyRemoteInventory(m_world,*remoteItor")
+assert spawn.rindex("ApplyLeveledNpcPick(pActor,acMessage.LeveledNpcPickId)") < spawn.index("if (!rebuilding) pActor->SetActorValues")
+assert "if (!rebuilding && pActor->IsDead() != acMessage.IsDead)" in spawn
+adopt=function(character,"bool CharacterService::TryAdoptOwnership(")
+assert adopt.index("m_pendingLeveledConforms.count(actor->formID)") < adopt.index("if (!actor->IsTemporary() && grant.LeveledNpcPickId)")
+print("PASS native handoff snapshot: deferred state and faction writes, newest replacement, ordinary ready route and existing player path")
