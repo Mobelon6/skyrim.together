@@ -1739,7 +1739,8 @@ static bool IsPhaseWaitingOnConditions(BGSScene* apScene, uint32_t aPhaseIndex) 
             continue;
 
         // The player's own lines wait for this player to answer, while a member may have answered instead
-        if (apScene->owningQuest && apScene->owningQuest->GetAliasedRef(pAction->actorId) == PlayerCharacter::Get())
+        auto* player = PlayerCharacter::Get();
+        if (player && apScene->owningQuest && apScene->owningQuest->GetAliasedRef(pAction->actorId) == player)
             continue;
 
         return false;
@@ -1849,18 +1850,16 @@ void QuestService::HoldStage(TESQuest* quest,uint16_t stage) noexcept
         }
         held.Targets=targets;
     }
+    if (std::find(held.Stages.begin(),held.Stages.end(),stage)!=held.Stages.end()) return;
     if (held.Stages.size()>=64)
     {
         const auto blocked=!held.PendingItems.empty()?held.PendingItems.front():held.Stages.front();
         AbandonMirrorChain(quest,held,blocked,"too many dependent scene stages");
         return;
     }
-    if (std::find(held.Stages.begin(),held.Stages.end(),stage)==held.Stages.end())
-    {
-        held.Stages.push_back(stage);
-        RuntimeDiagnostics::RecordLazy("quest_stage_held",[&]{return fmt::format(
-            "form={} instance={} stage={} queued={}",quest->formID,held.Instance,stage,held.Stages.size());});
-    }
+    held.Stages.push_back(stage);
+    RuntimeDiagnostics::RecordLazy("quest_stage_held",[&]{return fmt::format(
+        "form={} instance={} stage={} queued={}",quest->formID,held.Instance,stage,held.Stages.size());});
     if (held.Deadline==StageClock::time_point{}) held.Deadline=StageClock::now()+std::chrono::seconds(60);
 }
 static void AdvanceHeldFront(HeldStages& held)
