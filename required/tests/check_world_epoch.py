@@ -603,3 +603,151 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS Win32 input: failed/truncated raw data, ANSI output capacity, cursor conversion, rejected activation and orphaned map capture")
+
+
+# D: actual personal-storage press and click snapshot gate. Reusing the
+# same visual mode on another native target is not the same click.
+click=input_body(personal,"uint64_t ClickFrame(")
+code=r"""
+#include <cassert>
+#include <atomic>
+#include <limits>
+#include "PersonalStorageHud.h"
+using namespace PersonalStorageHud;
+struct TESObjectREFR{uint32_t formID{};};
+std::atomic<uint64_t> hudFrame{};
+uint32_t hudPoint{};
+bool ready=true;TESObjectREFR* current{};
+bool Ready(){return ready;}
+TESObjectREFR* CurrentPoint(){return current;}
+""" + click + r"""
+int main(){
+ constexpr uint64_t a=(uint64_t(1)<<32)|Common,b=(uint64_t(2)<<32)|Common;
+ Point inside{(Left+Right)*.5f,(Top+Bottom)*.5f},outside{.1f,.1f};
+ TESObjectREFR first{11},second{22};
+ current=&first;hudPoint=11;hudFrame=a;
+ assert(ClickFrame(a)==a);
+ assert(!ClickFrame(b));
+ ready=false;assert(!ClickFrame(a));ready=true;
+ current=nullptr;assert(!ClickFrame(a));
+ current=&second;assert(!ClickFrame(a));current=&first;
+ Press p;bool toggle=true;
+ assert(!p.Down(a,outside));
+ assert(p.Down(ClickFrame(a),inside));
+ assert(p.Up(ClickFrame(a),inside,toggle)&&toggle);
+ assert(p.Down(a,inside));hudFrame=b;hudPoint=22;current=&second;
+ assert(p.Up(ClickFrame(b),inside,toggle)&&!toggle);
+ assert(p.Down(b,inside));current=nullptr;
+ assert(!p.Down(ClickFrame(b),outside)&&!p.Captured);
+ assert(!p.Up(0,inside,toggle)&&!toggle);
+ current=&second;assert(p.Down(b,inside));hudFrame=a;
+ assert(!p.Down(ClickFrame(a),outside)&&!p.Captured);
+ assert(p.Down(a,inside));assert(p.Up(0,inside,toggle)&&!toggle);
+ assert(!p.Down(a,{std::numeric_limits<float>::quiet_NaN(),inside.Y}));
+ assert(!p.Down(a,{Right,inside.Y}));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"chest_click.cpp";src.write_text(code)
+    exe=Path(d)/"chest_click"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(common),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+chest=input_body(personal,"UI_MESSAGE_RESULTS ChestMessage(")
+assert "press.Down(clickFrame,p)" in chest and "press.Up(clickFrame,p,toggle)" in chest
+assert "Toggle(frame)" in chest and "ClickFrame(frame)" in chest
+assert "hudFrame.load()!=expected" in input_body(personal,"void Toggle(")
+print("PASS personal chest press: native target, modal absence, stale generation and lost release")
+
+# D: run actual MCM snapshot/read/submit through the existing world epoch,
+# including invalid settings, guest access, failed admission and rebind
+# in the narrow interval where Queue would otherwise take a new ticket.
+mcm=(client/"Services/Generic/McmGameplaySettings.cpp").read_text()
+methods="".join(input_body(mcm,s) for s in (
+ "void McmGameplaySettings::Publish(","void McmGameplaySettings::Reset(",
+ "int32_t McmGameplaySettings::Read(","int32_t McmGameplaySettings::Submit("))
+code=r"""
+#include <cassert>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <vector>
+#include <utility>
+#include "GameplaySetting.h"
+#include "WorldTaskEpoch.h"
+struct ServerSettings{
+ bool CanEditGameplay{},GreetingsEnabled{},PvpEnabled{},SyncPlayerCalendar{},AutoPartyJoin{},ConsoleCommandsAllowed{},PairQuickSaves{};
+ uint32_t Difficulty{},TimeScale{},PeriodicSaveMinutes{},QuickSaveChoice{},QuickSavePeer{};
+};
+std::atomic<uint64_t> snapshot{};
+unsigned refresh{};
+void RefreshOpenMenu(){++refresh;}
+namespace McmGameplaySettings{
+ void Publish(const ServerSettings&)noexcept;void Reset()noexcept;
+ int32_t Read(int32_t)noexcept;int32_t Submit(int32_t,int32_t)noexcept;
+}
+struct RequestGameplaySetting{uint32_t Key{},Value{};};
+struct Transport{
+ bool online=true;uint32_t self=10;std::vector<RequestGameplaySetting> sent;
+ bool IsOnline(){return online;}uint32_t GetLocalPlayerId(){return self;}
+ bool Send(RequestGameplaySetting r){sent.push_back(r);return true;}
+};
+struct Runner{
+ WorldTaskEpoch epoch;
+ bool race{};std::vector<std::function<void()>> queued;
+ uint64_t WorldTicket(){return epoch.Ticket();}
+ bool AllowsWorldTicket(uint64_t t){return epoch.Allows(t);}
+ void Queue(std::function<void()> fn){
+   if(race){epoch.Invalidate();race=false;}
+   const auto t=epoch.Ticket();
+   if(epoch.Allows(t))queued.emplace_back([this,t,fn=std::move(fn)]{if(epoch.Allows(t))fn();});
+ }
+ void Drain(){auto tasks=std::move(queued);queued.clear();for(auto& f:tasks)f();}
+};
+struct World{
+ static inline bool exists=true;
+ bool loading{},pending{};ServerSettings settings;Runner runner;Transport transport;
+ static bool Exists(){return exists;}static World& Get(){static World w;return w;}
+ Runner& GetRunner(){return runner;}Transport& GetTransport(){return transport;}
+ const ServerSettings& GetServerSettings(){return settings;}
+ bool IsLoadingSave(){return loading;}bool IsWorldResetPending(){return pending;}
+};
+""" + methods + r"""
+int main(){
+ using namespace McmGameplaySettings;
+ auto& w=World::Get();auto& r=w.runner;auto& t=w.transport;
+ Reset();assert(Read(0)==0&&!Submit(GameplaySetting::Difficulty,4));
+ w.settings.QuickSavePeer=20;w.settings.TimeScale=20;w.settings.Difficulty=2;
+ Publish(w.settings);assert(Read(0)==1&&Read(11)==0&&!Submit(GameplaySetting::Difficulty,4));
+ w.settings.CanEditGameplay=true;Publish(w.settings);
+ assert(Read(0)==2&&Read(11)==1&&Read(GameplaySetting::TimeScale)==20);
+ assert(!Submit(-1,0)&&!Submit(GameplaySetting::Difficulty,6)&&!Submit(GameplaySetting::QuickSaveInitiator,3));
+ assert(Submit(GameplaySetting::Difficulty,4));assert(t.sent.empty());r.Drain();
+ assert(t.sent.size()==1&&t.sent.back().Value==4);
+ assert(Submit(GameplaySetting::QuickSaveInitiator,2));r.Drain();
+ assert(t.sent.size()==2&&t.sent.back().Value==20);
+ assert(Submit(GameplaySetting::QuickSaveInitiator,1));r.Drain();
+ assert(t.sent.size()==3&&t.sent.back().Value==10);
+ assert(Submit(GameplaySetting::QuickSaveInitiator,2));w.settings.QuickSavePeer=30;r.Drain();
+ assert(t.sent.size()==3);
+ Publish(w.settings);
+ assert(Submit(GameplaySetting::Difficulty,5));w.settings.CanEditGameplay=false;r.Drain();
+ assert(t.sent.size()==3);
+ w.settings.CanEditGameplay=true;
+ assert(Submit(GameplaySetting::Difficulty,5));w.pending=true;r.Drain();w.pending=false;
+ assert(t.sent.size()==3);
+ assert(Submit(GameplaySetting::Difficulty,5));r.epoch.Invalidate();r.Drain();
+ assert(t.sent.size()==3);
+ r.race=true;assert(Submit(GameplaySetting::Difficulty,5));r.Drain();
+ assert(t.sent.size()==3);
+ r.epoch.Suspend();assert(!Submit(GameplaySetting::Difficulty,5));r.epoch.Resume();
+ Reset();assert(Read(0)==0&&!Submit(GameplaySetting::Difficulty,5));
+ Publish(w.settings);assert(Submit(GameplaySetting::Difficulty,5));r.Drain();
+ assert(t.sent.size()==4&&t.sent.back().Value==5);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"mcm_epoch.cpp";src.write_text(code)
+    exe=Path(d)/"mcm_epoch"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(common),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS MCM confirmed settings, admin/peer checks, original world ticket across enqueue/rebind")

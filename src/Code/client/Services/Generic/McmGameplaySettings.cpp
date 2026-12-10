@@ -90,14 +90,22 @@ int32_t McmGameplaySettings::Read(int32_t key) noexcept
 
 int32_t McmGameplaySettings::Submit(int32_t key,int32_t value) noexcept
 {
+    if(!World::Exists())return 0;
+    auto& runner=World::Get().GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if(!runner.AllowsWorldTicket(ticket))return 0;
     const auto confirmed=snapshot.load(std::memory_order_acquire);
-    if(!World::Exists()||(confirmed&3u)!=3u||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
+    if((confirmed&3u)!=3u||!GameplaySetting::Valid(static_cast<uint32_t>(key),static_cast<uint32_t>(value)))return 0;
     const auto peer=static_cast<uint32_t>(confirmed>>32);
     if(key==GameplaySetting::QuickSaveInitiator&&(!peer||value<0||value>2))return 0;
-    World::Get().GetRunner().Queue([key,value,peer]{
+    if(!runner.AllowsWorldTicket(ticket))return 0;
+    runner.Queue([key,value,peer,ticket]{
         if(!World::Exists())return;
         auto& world=World::Get();
-        if(world.IsLoadingSave()||!world.GetTransport().IsOnline()||!world.GetServerSettings().CanEditGameplay)return;
+        // Queue itself takes a fresh ticket. Also require the original
+        // settings observation's ticket, even if a rebind raced enqueue.
+        if(!world.GetRunner().AllowsWorldTicket(ticket)||world.IsWorldResetPending()||
+            world.IsLoadingSave()||!world.GetTransport().IsOnline()||!world.GetServerSettings().CanEditGameplay)return;
         RequestGameplaySetting request;request.Key=static_cast<uint32_t>(key);request.Value=static_cast<uint32_t>(value);
         if(key==GameplaySetting::QuickSaveInitiator)
         {

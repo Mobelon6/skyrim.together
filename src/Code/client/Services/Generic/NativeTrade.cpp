@@ -1337,6 +1337,14 @@ using MessageFn=UI_MESSAGE_RESULTS(IMenu*,UIMessage&);
 MessageFn* previousMessage{};
 void** guardedTable{};
 Press press;
+uint64_t ClickFrame(uint64_t frame) noexcept
+{
+    // A visible snapshot can precede a native menu/target change by one
+    // update. Do not steal a click from the new menu or a modal dialog.
+    if (!frame||!Ready()) return 0;
+    auto* point=CurrentPoint();
+    return point&&point->formID==hudPoint&&hudFrame.load()==frame?frame:0;
+}
 UI_MESSAGE_RESULTS ChestMessage(IMenu* menu,UIMessage& message)
 {
     if (message.eType==UIMessage::kHide||message.eType==UIMessage::kForceHide||
@@ -1358,12 +1366,13 @@ UI_MESSAGE_RESULTS ChestMessage(IMenu* menu,UIMessage& message)
                 uint32_t button{};std::memcpy(&button,static_cast<const char*>(event)+0x10,sizeof(button));
                 if (!button)
                 {
+                    const auto clickFrame=ClickFrame(frame);
                     const auto p=Cursor().value_or(Point{-1,-1});
-                    if (type==2&&press.Down(frame,p)) return UI_MESSAGE_RESULTS::kHandled;
+                    if (type==2&&press.Down(clickFrame,p)) return UI_MESSAGE_RESULTS::kHandled;
                     if (type==3)
                     {
                         bool toggle=false;
-                        if (press.Up(frame,p,toggle))
+                        if (press.Up(clickFrame,p,toggle))
                         {
                             if (toggle&&World::Exists())
                                 World::Get().GetRunner().Queue([frame]{Toggle(frame);});

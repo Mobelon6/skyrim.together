@@ -50,13 +50,16 @@ struct Press
     bool Captured{};
     bool Down(uint64_t frame,Point p) noexcept
     {
-        if (Captured) return true;
+        // A missing mouse-up must not turn a later unrelated press into
+        // a click on an obsolete HUD generation.
+        if (Captured&&Frame==frame) return true;
+        if (Captured) *this={};
         if (!frame||!Hit(p)) return false;
         Frame=frame;Captured=true;return true;
     }
     bool Up(uint64_t frame,Point p,bool& toggle) noexcept
     {
-        toggle=Captured&&Frame==frame&&Hit(p);
+        toggle=Captured&&frame&&Frame==frame&&Hit(p);
         if (!Captured) return false;
         *this={};return true;
     }
