@@ -86,3 +86,201 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++", "-std=c++20", str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print("PASS scene player identity and duplicate stage at queue limit")
+
+
+# Production native event callbacks: keep instance and world at observation,
+# run party/ECS-dependent work on the game thread. The queue/native APIs are
+# modeled here; check_world_epoch exercises the real generation gate.
+start=body("BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent*","BSTEventResult QuestService::OnEvent(const TESSceneEvent*")
+party=(client/"Services/PartyService.h").read_text()
+assert "std::atomic<bool> m_inParty" in party
+assert "m_inParty.load(std::memory_order_acquire)" in party
+assert "if (auto* app=m_world.GetOverlayService().GetOverlayApp())" in source
+code=r"""
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+using StageClock=std::chrono::steady_clock;
+template<class T>using Vector=std::vector<T>;
+enum class BSTEventResult{kOk};
+template<class T>struct EventDispatcher{};
+struct TESQuestStartStopEvent{uint32_t formId;bool started,failed;};
+struct TESQuestStageEvent{void* callback;uint32_t formId;uint16_t stageId;bool bUnk;};
+struct TESQuestStageItemDoneEvent{uint32_t formId;uint16_t stageId;bool unk;};
+struct TESQuest{
+    enum class Type:uint8_t{None,Miscellaneous,Main};
+    static constexpr unsigned RunOnce=1,AllowRepeatStages=2;
+    uint32_t formID{},currentInstanceID{1};
+    uint16_t currentStage{5};
+    Type type{Type::Main};
+    unsigned flags{RunOnce};
+    bool reached=true,excluded=false;
+    unsigned GetStageItemCount(uint16_t){return 1;}
+    bool IsStageReached(uint16_t){return reached;}
+};
+bool gameThread=true,overrideQuest=false;
+struct ScopedQuestOverride{static bool IsOverriden(){return overrideQuest;}};
+struct TESForm{
+    static inline std::map<uint32_t,TESQuest*> forms;
+    static inline std::function<void()> duringLookup;
+    static TESQuest* GetById(uint32_t form){
+        if(duringLookup){auto fn=std::move(duringLookup);duringLookup={};fn();}
+        auto it=forms.find(form);return it==forms.end()?nullptr:it->second;
+    }
+};
+template<class T>T* Cast(TESQuest* q){return q;}
+struct GameId{uint32_t BaseId{},ModId{};};
+struct RequestQuestUpdate{
+    enum{Stopped,Started,StageUpdate};
+    GameId Id{};uint16_t Stage{};int Status{};
+    uint8_t ClientQuestType{};bool JournalQuest{},Repeat{},LocalStage{},RewardCandidate{};
+    uint32_t Instance{};std::string Targets;
+};
+struct ModSystem{
+    bool GetServerModId(uint32_t form,GameId& id){assert(gameThread);id={form,1};return true;}
+};
+struct Transport{
+    bool online=true;
+    std::vector<RequestQuestUpdate> sent;
+    bool IsOnline(){return online;}
+    bool Send(const RequestQuestUpdate& p){assert(gameThread);sent.push_back(p);return true;}
+};
+struct Runner{
+    uint64_t ticket=1;bool open=true;
+    std::vector<std::pair<uint64_t,std::function<void()>>> jobs;
+    uint64_t WorldTicket(){return ticket;}
+    bool AllowsWorldTicket(uint64_t t){return open&&t==ticket;}
+    void Queue(std::function<void()> f){if(open)jobs.emplace_back(ticket,std::move(f));}
+    void Drain(){
+        assert(gameThread);
+        auto batch=std::move(jobs);jobs.clear();
+        for(auto& [t,f]:batch)if(AllowsWorldTicket(t))f();
+    }
+};
+struct Party{bool in=true;bool IsInParty(){return in;}};
+struct World{
+    Runner runner;Party party;Transport transport;ModSystem mods;bool loading{};
+    Runner& GetRunner(){return runner;}
+    Party& GetPartyService(){return party;}
+    Transport& GetTransport(){return transport;}
+    ModSystem& GetModSystem(){assert(gameThread);return mods;}
+    bool IsLoadingSave(){return loading;}
+};
+struct HeldStages{
+    uint32_t Instance{};uint64_t WorldTicket{};
+    Vector<uint16_t> PendingItems;
+    StageClock::time_point Deadline{};
+};
+// Production uses Tilted Map iterator::value().
+struct HeldMap {
+    std::map<uint32_t,HeldStages> data;
+    struct Iterator {
+        std::map<uint32_t,HeldStages>::iterator it;
+        bool operator==(const Iterator&)const=default;
+        HeldStages& value(){return it->second;}
+    };
+    Iterator find(uint32_t id){return {data.find(id)};}
+    Iterator end(){return {data.end()};}
+    HeldStages& operator[](uint32_t id){return data[id];}
+};
+namespace CityHouseBinding {
+    constexpr uint32_t Quest=10;constexpr uint16_t PurchaseStage=5,PlotPurchaseStage=6;
+    bool NativeEstateStage(uint16_t s){return s==PlotPurchaseStage;}
+    bool Find(uint32_t cell){return cell==100;}
+}
+namespace NativeHomePurchase {bool IsPlotQuest(uint32_t form){return form==20;}}
+namespace StoryTravel {bool EarlyFallback(uint32_t form,uint16_t stage){return form==30&&stage==5;}}
+namespace QuestRecovery {bool LocalPassageStage(uint32_t,uint16_t){return false;}}
+struct PaidHouse{bool FragmentDone{};};
+std::map<uint32_t,PaidHouse> s_paidHouses;
+int rewards=0,refresh=0;
+bool RefreshNativeStages(World&){assert(gameThread);++refresh;return true;}
+void RewardFragmentDone(uint32_t,uint16_t,uint32_t){assert(gameThread);++rewards;}
+bool InPlayerJournal(uint32_t){assert(gameThread);return true;}
+bool IsRepeatQuest(TESQuest*){assert(gameThread);return false;}
+std::string CaptureRepeatTargets(World&,TESQuest*){assert(gameThread);return {};}
+namespace spdlog{template<class...T>void info(const char*,T...){} template<class...T>void debug(const char*,T...){}}
+namespace fmt{template<class...T>std::string format(const char*,T...){return {};}}
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+struct QuestService{
+    World& m_world;HeldMap m_heldStages;
+    int prompts{};
+    void NotifyOverlayOfQuestUpdate(uint32_t){assert(gameThread);++prompts;}
+    bool IsNonSyncableQuest(TESQuest* quest){assert(gameThread);return quest->excluded;}
+    BSTEventResult OnEvent(const TESQuestStartStopEvent*,const EventDispatcher<TESQuestStartStopEvent>*);
+    BSTEventResult OnEvent(const TESQuestStageEvent*,const EventDispatcher<TESQuestStageEvent>*);
+    BSTEventResult OnEvent(const TESQuestStageItemDoneEvent*,const EventDispatcher<TESQuestStageItemDoneEvent>*);
+};
+""" + start + r"""
+int main(){
+    World w;QuestService service{w,{}};
+    TESQuest q{30},city{10},plot{20};
+    TESForm::forms={{30,&q},{10,&city},{20,&plot}};
+    TESQuestStartStopEvent begin{30,true,false};
+    TESQuestStageEvent stage{nullptr,30,5,false};
+    TESQuestStageItemDoneEvent fragment{10,5,false};
+    gameThread=false;
+    service.OnEvent(static_cast<const TESQuestStartStopEvent*>(nullptr),nullptr);
+    service.OnEvent(static_cast<const TESQuestStageEvent*>(nullptr),nullptr);
+    service.OnEvent(static_cast<const TESQuestStageItemDoneEvent*>(nullptr),nullptr);
+    w.transport.online=false;service.OnEvent(&begin,nullptr);service.OnEvent(&stage,nullptr);
+    assert(w.runner.jobs.empty());
+    w.transport.online=true;w.party.in=false;
+    service.OnEvent(&begin,nullptr);service.OnEvent(&stage,nullptr);
+    assert(!service.prompts&&w.transport.sent.empty());
+    gameThread=true;w.runner.Drain();assert(service.prompts==2);
+    gameThread=false;service.OnEvent(&begin,nullptr);w.party.in=true;
+    gameThread=true;w.runner.Drain();assert(service.prompts==2&&w.transport.sent.empty());
+    gameThread=false;overrideQuest=true;service.OnEvent(&stage,nullptr);
+    overrideQuest=false;begin.failed=true;service.OnEvent(&begin,nullptr);
+    assert(w.runner.jobs.empty());begin.failed=false;
+    service.OnEvent(&begin,nullptr);service.OnEvent(&stage,nullptr);
+    assert(w.transport.sent.empty());
+    gameThread=true;w.runner.Drain();
+    assert(w.transport.sent.size()==2&&w.transport.sent[0].Status==RequestQuestUpdate::Started);
+    assert(w.transport.sent[1].Status==RequestQuestUpdate::StageUpdate&&service.m_heldStages[30].PendingItems==Vector<uint16_t>{5});
+    // A restart between native observation and processing must discard
+    // both old stage packets and old fragment completion, including housing.
+    s_paidHouses[100]={};s_paidHouses[20]={};
+    gameThread=false;service.OnEvent(&stage,nullptr);service.OnEvent(&fragment,nullptr);
+    ++q.currentInstanceID;++city.currentInstanceID;
+    gameThread=true;w.runner.Drain();assert(w.transport.sent.size()==2&&!s_paidHouses[100].FragmentDone&&!rewards);
+    gameThread=false;service.OnEvent(&fragment,nullptr);
+    gameThread=true;w.runner.Drain();assert(s_paidHouses[100].FragmentDone&&rewards==1);
+    TESQuestStageItemDoneEvent done{20,6,false};
+    gameThread=false;service.OnEvent(&done,nullptr);++plot.currentInstanceID;
+    gameThread=true;w.runner.Drain();assert(!s_paidHouses[20].FragmentDone&&rewards==1);
+    gameThread=false;service.OnEvent(&done,nullptr);
+    gameThread=true;w.runner.Drain();assert(s_paidHouses[20].FragmentDone&&rewards==2);
+    // Old held-stage instance must not be released by a new fragment.
+    TESQuestStageItemDoneEvent travel{30,5,false};
+    gameThread=false;service.OnEvent(&travel,nullptr);
+    gameThread=true;w.runner.Drain();assert(service.m_heldStages[30].PendingItems.size()==1);
+    service.m_heldStages[30].Instance=q.currentInstanceID;
+    gameThread=false;service.OnEvent(&travel,nullptr);
+    gameThread=true;w.runner.Drain();assert(service.m_heldStages[30].PendingItems.empty());
+    // Simulate native lookup spanning a boundary: Queue sees a new epoch,
+    // but the explicit original ticket must prevent the old observation.
+    const auto before=w.transport.sent.size();const auto rewardBefore=rewards;
+    gameThread=false;TESForm::duringLookup=[&]{++w.runner.ticket;};
+    service.OnEvent(&stage,nullptr);
+    TESForm::duringLookup=[&]{++w.runner.ticket;};service.OnEvent(&fragment,nullptr);
+    gameThread=true;w.runner.Drain();
+    assert(w.transport.sent.size()==before&&rewards==rewardBefore);
+    w.loading=true;gameThread=false;service.OnEvent(&fragment,nullptr);service.OnEvent(&stage,nullptr);
+    assert(w.runner.jobs.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"quest_callbacks.cpp";cpp.write_text(code)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native quest callbacks: deferred prompt/send, override/offline, restart, city/plot fragment, held stage and epoch during lookup")

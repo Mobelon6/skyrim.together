@@ -1420,17 +1420,24 @@ void QuestService::OnPartyLeft(const PartyLeftEvent&) noexcept
 
 BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, const EventDispatcher<TESQuestStartStopEvent>*)
 {
-    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (!apEvent || m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden() ||
+        !runner.AllowsWorldTicket(ticket) || !m_world.GetTransport().IsOnline())
         return BSTEventResult::kOk;
 
     // The quest only failed to start here (e.g. a required alias didn't fill), others may be running it
     if (apEvent->started && apEvent->failed)
         return BSTEventResult::kOk;
 
-    if (!m_world.Get().GetPartyService().IsInParty())
+    if (!m_world.GetPartyService().IsInParty())
     {
         if (apEvent->started)
-            NotifyOverlayOfQuestUpdate(apEvent->formId);
+            runner.Queue([this,formId=apEvent->formId,ticket]{
+                if (m_world.GetRunner().AllowsWorldTicket(ticket) &&
+                    !m_world.GetPartyService().IsInParty())
+                    NotifyOverlayOfQuestUpdate(formId);
+            });
         return BSTEventResult::kOk;
     }
 
@@ -1438,33 +1445,16 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
     if (TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(apEvent->formId)))
     {
-        if (IsNonSyncableQuest(pQuest))
-            return BSTEventResult::kOk;
-     
-        if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
-        {
-            // Perhaps redundant, but necessary. We need the logging and
-            // the lambda coming up is queued and runs later
-            GameId Id;
-            auto& modSys = m_world.GetModSystem();
-            if (modSys.GetServerModId(pQuest->formID, Id))
+        runner.Queue(
+            [this, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type, instance=pQuest->currentInstanceID,ticket]()
             {
-                spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                             Id.LogFormat(),  pQuest->currentStage, pQuest->IsStopped() ? RequestQuestUpdate::Stopped : RequestQuestUpdate::Started,
-                             static_cast<std::underlying_type_t<TESQuest::Type>>(pQuest->type), 
-                             pQuest->formID, pQuest->fullName.value.AsAscii());
-            }
-        }
-        
-        m_world.GetRunner().Queue(
-            [this, formId = pQuest->formID, stageId = pQuest->currentStage, stopped = !apEvent->started, type = pQuest->type, instance=pQuest->currentInstanceID]()
-            {
-                if (m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
+                if (!m_world.GetRunner().AllowsWorldTicket(ticket) ||
+                    m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
                     !m_world.GetPartyService().IsInParty()) return;
                 // A start packet must not accidentally execute a paid plot stage.
                 if (CityHouseBinding::NativeEstateStage(stageId)&&NativeHomePurchase::IsPlotQuest(formId)) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
-                if (!quest || quest->currentInstanceID!=instance) return;
+                if (!quest || quest->currentInstanceID!=instance || IsNonSyncableQuest(quest)) return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -1489,50 +1479,39 @@ BSTEventResult QuestService::OnEvent(const TESQuestStartStopEvent* apEvent, cons
 
 BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const EventDispatcher<TESQuestStageEvent>*)
 {
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (!apEvent || m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden() ||
+        !runner.AllowsWorldTicket(ticket) || !m_world.GetTransport().IsOnline())
+        return BSTEventResult::kOk;
+
     // Paid plot purchase and native structural stages belong to the
     // observed native purchase/build route. Never execute fragments twice.
     if (CityHouseBinding::NativeEstateStage(apEvent->stageId)&&NativeHomePurchase::IsPlotQuest(apEvent->formId))
         return BSTEventResult::kOk;
-    if (m_world.IsLoadingSave() || ScopedQuestOverride::IsOverriden())
-        return BSTEventResult::kOk;
-
-    if (!m_world.Get().GetPartyService().IsInParty())
+    if (!m_world.GetPartyService().IsInParty())
     {
-        NotifyOverlayOfQuestUpdate(apEvent->formId);
+        runner.Queue([this,formId=apEvent->formId,ticket]{
+            if (m_world.GetRunner().AllowsWorldTicket(ticket) &&
+                !m_world.GetPartyService().IsInParty())
+                NotifyOverlayOfQuestUpdate(formId);
+        });
         return BSTEventResult::kOk;
     }
 
     spdlog::info("Quest stage event: {:X}, stage: {}", apEvent->formId, apEvent->stageId);
 
-    // there is no reason to even fetch the quest object, since the event provides everything already....
+    // Capture the instance at observation, not after a possible quest restart.
     if (TESQuest* pQuest = Cast<TESQuest>(TESForm::GetById(apEvent->formId)))
     {
-        if (IsNonSyncableQuest(pQuest))
-            return BSTEventResult::kOk;
-
-        if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
-        {
-            // Perhaps redundant, but necessary. We need the logging and
-            // the lambda coming up is queued and runs later
-            GameId Id;
-            auto& modSys = m_world.GetModSystem();
-            if (modSys.GetServerModId(pQuest->formID, Id))
+        runner.Queue(
+            [this, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, instance=pQuest->currentInstanceID,ticket]()
             {
-                spdlog::info(__FUNCTION__ ": queuing type none/misc quest gameId {:X} questStage {} questStatus {} questType {} formId {:X} name {}",
-                             Id.LogFormat(), pQuest->currentStage,
-                             RequestQuestUpdate::StageUpdate,
-                             static_cast<std::underlying_type_t<TESQuest::Type>>(pQuest->type),
-                             pQuest->formID, pQuest->fullName.value.AsAscii());
-            }
-        }
-
-        m_world.GetRunner().Queue(
-            [this, formId = apEvent->formId, stageId = apEvent->stageId, type = pQuest->type, instance=pQuest->currentInstanceID]()
-            {
-                if (m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
+                if (!m_world.GetRunner().AllowsWorldTicket(ticket) ||
+                    m_world.IsLoadingSave() || !m_world.GetTransport().IsOnline() ||
                     !m_world.GetPartyService().IsInParty()) return;
                 auto* quest=Cast<TESQuest>(TESForm::GetById(formId));
-                if (!quest || quest->currentInstanceID!=instance) return;
+                if (!quest || quest->currentInstanceID!=instance || IsNonSyncableQuest(quest)) return;
                 GameId Id;
                 auto& modSys = m_world.GetModSystem();
                 if (modSys.GetServerModId(formId, Id))
@@ -1549,7 +1528,6 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
                         RefreshNativeStages(m_world))
                     {
                         const auto count=quest->GetStageItemCount(stageId);
-                        const auto ticket=m_world.GetRunner().WorldTicket();
                         if (count)
                         {
                             auto& held=m_heldStages[formId];
@@ -1587,25 +1565,32 @@ BSTEventResult QuestService::OnEvent(const TESQuestStageEvent* apEvent, const Ev
 BSTEventResult QuestService::OnEvent(const TESQuestStageItemDoneEvent* apEvent, const EventDispatcher<TESQuestStageItemDoneEvent>*)
 {
     // Sent once the fragment of one of the stage's log entries has run, usually from a script thread
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (!apEvent || m_world.IsLoadingSave() || !runner.AllowsWorldTicket(ticket))
+        return BSTEventResult::kOk;
     auto* quest=Cast<TESQuest>(TESForm::GetById(apEvent->formId));
-    const auto instance=quest?quest->currentInstanceID:0;
-    const bool hasQuest=quest!=nullptr;
-    m_world.GetRunner().Queue(
-        [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance,hasQuest]()
+    if (!quest) return BSTEventResult::kOk;
+    const auto instance=quest->currentInstanceID;
+    runner.Queue(
+        [this, questFormId = apEvent->formId, stage = apEvent->stageId, instance,ticket]()
         {
-            if (hasQuest&&questFormId==CityHouseBinding::Quest&&stage==CityHouseBinding::PurchaseStage&&
+            if (!m_world.GetRunner().AllowsWorldTicket(ticket) || m_world.IsLoadingSave()) return;
+            auto* current=Cast<TESQuest>(TESForm::GetById(questFormId));
+            if (!current || current->currentInstanceID!=instance) return;
+            if (questFormId==CityHouseBinding::Quest&&stage==CityHouseBinding::PurchaseStage&&
                 RefreshNativeStages(m_world))
                 for (auto& [cell,paid]:s_paidHouses)
                     if (CityHouseBinding::Find(cell)) paid.FragmentDone=true;
-            if (hasQuest&&stage==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(questFormId)&&
+            if (stage==CityHouseBinding::PlotPurchaseStage&&NativeHomePurchase::IsPlotQuest(questFormId)&&
                 RefreshNativeStages(m_world))
                 if (auto it=s_paidHouses.find(questFormId);it!=s_paidHouses.end()) it->second.FragmentDone=true;
-            if (hasQuest) RewardFragmentDone(questFormId,stage,instance);
-            if(hasQuest)RuntimeDiagnostics::RecordLazy("quest_fragment_observed",[&]{return fmt::format(
+            RewardFragmentDone(questFormId,stage,instance);
+            RuntimeDiagnostics::RecordLazy("quest_fragment_observed",[&]{return fmt::format(
                 "form={} instance={} stage={}",questFormId,instance,stage);});
             auto it = m_heldStages.find(questFormId);
-            if (it == m_heldStages.end()||!hasQuest||it.value().Instance!=instance||
-                it.value().WorldTicket!=m_world.GetRunner().WorldTicket())
+            if (it == m_heldStages.end()||it.value().Instance!=instance||
+                it.value().WorldTicket!=ticket)
                 return;
 
             Vector<uint16_t>& pendingItems = it.value().PendingItems;
@@ -2260,7 +2245,8 @@ void QuestService::NotifyOverlayOfQuestUpdate(uint32_t aFormId) noexcept
     if (pQuest->type == TESQuest::Type::None || pQuest->type == TESQuest::Type::Miscellaneous)
         return;
 
-    m_world.GetOverlayService().GetOverlayApp()->ExecuteAsync("questUpdated");
+    if (auto* app=m_world.GetOverlayService().GetOverlayApp())
+        app->ExecuteAsync("questUpdated");
 }
 
 bool QuestService::StopQuest(uint32_t aformId)
