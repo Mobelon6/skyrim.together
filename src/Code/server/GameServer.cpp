@@ -30,6 +30,7 @@
 #include <Services/ObjectService.h>
 #include <Services/InventoryService.h>
 #include <Services/TradeService.h>
+#include <Services/OverlayService.h>
 #include <Messages/NotifyPlayerCellChanged.h>
 #include <GameplaySetting.h>
 #include <PairedSave.h>
@@ -939,6 +940,7 @@ void GameServer::OnDisconnection(const ConnectionId_t aConnectionId, EDisconnect
 
     if (pPlayer)
     {
+        m_pWorld->ctx().at<OverlayService>().ResetPlayerWorld(pPlayer->GetId());
         if (const auto& cell = pPlayer->GetCellComponent())
         {
             const auto oldCell = cell.Cell;
@@ -987,6 +989,7 @@ void GameServer::ResetPlayerWorld(Player& player,uint64_t token)
         EndDiagnosticTransfer(false);
     // Do not run PlayerLeaveEvent or authentication again: membership, admin
     // rights, player ID, mod mapping and the peer's game stay intact.
+    m_pWorld->ctx().at<OverlayService>().ResetPlayerWorld(player.GetId());
     m_pWorld->ctx().at<TradeService>().ResetPlayerWorld(player.GetId());
     m_pWorld->ctx().at<ObjectService>().ResetPlayerWorld(player);
     m_pWorld->ctx().at<InventoryService>().ResetPlayerWorld(player.GetId());

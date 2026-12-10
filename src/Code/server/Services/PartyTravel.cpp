@@ -125,13 +125,41 @@ void OverlayService::OnPartyTravel(const PacketEvent<PartyTravelRequest>& event)
     }
 }
 
+void OverlayService::ResetPlayerWorld(uint32_t playerId) noexcept
+{
+    // A trip belongs to the rider/passengers' current native worlds, not
+    // their persistent authenticated player IDs. Cancel before re-binding.
+    for (auto i=m_rides.begin();i!=m_rides.end();)
+    {
+        auto& ride=i->second;
+        if(i->first==playerId)
+        {
+            if(!ride.marker||ride.destination.Cell)
+            {
+                NotifyPartyTravel cancel;
+                cancel.Kind=CancelPassenger;
+                cancel.Rider=playerId;
+                cancel.Trip=ride.number;
+                for(const auto& [id,accepted]:ride.passengers)
+                    if(auto* guest=m_world.GetPlayerManager().GetById(id))
+                        guest->Send(cancel);
+            }
+            i=m_rides.erase(i);
+            continue;
+        }
+        ride.passengers.erase(playerId);
+        if(ride.passengers.empty()) i=m_rides.erase(i);
+        else ++i;
+    }
+}
+
 void OverlayService::UpdateRides(const UpdateEvent&) noexcept
 {
     for (auto i = m_rides.begin(); i != m_rides.end(); )
     {
         auto& ride = i->second;
         auto* rider = m_world.GetPlayerManager().GetById(i->first);
-        bool ended = Clock::now() >= ride.expires || !rider || rider->GetParty().JoinedPartyId != ride.party ||
+        bool ended = Clock::now() >= ride.expires || !rider || !rider->GetCharacter() || rider->GetParty().JoinedPartyId != ride.party ||
             !m_world.GetPartyService().IsPlayerLeader(rider);
         for (auto member = ride.passengers.begin(); member != ride.passengers.end(); )
         {

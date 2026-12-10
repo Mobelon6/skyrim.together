@@ -35,7 +35,8 @@ struct Cell{unsigned WorldSpaceId=1;};
 struct Player{
  unsigned id;Party party{{5}};Cell cell;std::vector<NotifyPartyTravel> events;
  auto& GetParty(){return party;} unsigned GetId(){return id;}
- auto GetCharacter(){return std::optional<unsigned>(id);}
+ bool bound=true;
+ auto GetCharacter(){return bound?std::optional<unsigned>(id):std::nullopt;}
  auto& GetCellComponent(){return cell;}std::string GetUsername(){return "Rider";}
  void Send(const NotifyPartyTravel& n){events.push_back(n);}
 };
@@ -52,6 +53,7 @@ template<class T>struct PacketEvent{Player*pPlayer;T Packet;};
 struct OverlayService{World& m_world;
 """
 header = (root/'server/Services/OverlayService.h').read_text()
+server += header[header.index('    void ResetPlayerWorld('):header.index('\nprotected:')]
 server += header[header.index('    struct Ride'):header.index('    entt::scoped_connection m_rideConnection')]
 server += r"""
 };
@@ -98,6 +100,30 @@ int main(){
  service.UpdateRides({});assert(service.m_rides.empty()&&yes.events.back().Kind==CancelPassenger);w.leader=1;
  act(rider,BoardCarriage,5);service.m_rides.at(1).expires={};
  act(yes,AcceptCarriage,5);service.UpdateRides({});assert(yes.events.back().Kind==CancelPassenger&&service.m_rides.empty());
+ // Reload of the leader cancels both accepted and invited passengers,
+ // before new character binding even if party and player IDs remain.
+ act(rider,BoardCarriage,20);act(yes,AcceptCarriage,20);act(rider,ArriveByCarriage,20,11000);
+ service.ResetPlayerWorld(1);assert(service.m_rides.empty());
+ assert(yes.events.back().Kind==CancelPassenger&&yes.events.back().Trip==20);
+ assert(no.events.back().Kind==CancelPassenger&&no.events.back().Trip==20);
+ auto y=yes.events.size(),n=no.events.size();
+ service.ResetPlayerWorld(1);service.UpdateRides({});act(yes,AcceptCarriage,20);
+ assert(yes.events.size()==y&&no.events.size()==n);
+ // An unannounced fast-travel arm has no prompt to cancel.
+ act(rider,OpenTravelMap,21);service.ResetPlayerWorld(1);
+ assert(service.m_rides.empty()&&yes.events.size()==y&&no.events.size()==n);
+ // A passenger reload must not cancel the unaffected passenger.
+ act(rider,BoardCarriage,22);act(yes,AcceptCarriage,22);act(no,AcceptCarriage,22);
+ service.ResetPlayerWorld(2);act(yes,AcceptCarriage,22);
+ y=yes.events.size();
+ act(rider,ArriveByCarriage,22,11000);service.UpdateRides({});
+ assert(service.m_rides.empty()&&yes.events.size()==y&&no.events.back().Kind==TransportPassenger&&no.events.back().Trip==22);
+ // No destination may be dispatched while the leader has no actor.
+ act(rider,BoardCarriage,23);act(yes,AcceptCarriage,23);act(rider,ArriveByCarriage,23,11000);
+ rider.bound=false;service.UpdateRides({});
+ assert(service.m_rides.empty()&&yes.events.back().Kind==CancelPassenger&&yes.events.back().Trip==23);
+ rider.bound=true;act(rider,BoardCarriage,24);assert(service.m_rides.count(1));
+ service.ResetPlayerWorld(2);service.ResetPlayerWorld(3);assert(service.m_rides.empty());
 }
 """
 client = r"""
@@ -206,6 +232,17 @@ int main(){
  s.m_mapExpires={};s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==CancelCarriage);
 }
 """
+# Reload and disconnect both cancel the transient trip before releasing actors.
+game=(root/'server/GameServer.cpp').read_text()
+for begin,end in [('void GameServer::OnDisconnection(', 'void GameServer::ReleasePlayerActors('),
+                  ('void GameServer::ResetPlayerWorld(', 'void GameServer::Send(')]:
+    route=game[game.index(begin):game.index(end,game.index(begin))]
+    assert route.index('at<OverlayService>().ResetPlayerWorld(')<route.index('ReleasePlayerActors(')
+    if 'NotifyWorldReload ready' in route:
+        assert route.index('at<OverlayService>().ResetPlayerWorld(')<route.index('NotifyWorldReload ready')
+chat=(root/'server/Services/OverlayService.cpp').read_text()
+chat=chat[chat.index('void OverlayService::HandleChatMessage('):chat.index('void OverlayService::OnPlayerDialogue(')]
+assert chat.index('if(!character)return;')<chat.index('GetScriptService().HandleChatMessage(*character')
 with tempfile.TemporaryDirectory() as td:
     for side, mocks, tests, path in [('server',server,server_cases,'server/Services/PartyTravel.cpp'),
                                      ('client',client,client_cases,'client/Services/Generic/PartyTravel.cpp')]:

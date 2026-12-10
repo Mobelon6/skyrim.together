@@ -23,6 +23,7 @@ class OverlayService
 {
 public:
     OverlayService(World& aWorld, entt::dispatcher& aDispatcher);
+    void ResetPlayerWorld(uint32_t playerId) noexcept;
 
 protected:
     /**
