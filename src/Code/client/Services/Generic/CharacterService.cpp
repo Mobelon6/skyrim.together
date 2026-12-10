@@ -911,7 +911,21 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
-    if (const auto entity=Utils::FindEntityByServerId(acMessage.ServerId); entity && m_world.any_of<LocalComponent>(*entity)) return;
+    // Reject obsolete snapshots before readiness checks or erasing an
+    // existing deferred spawn. Readiness is not evidence of a newer epoch.
+    if (const auto entity=Utils::FindEntityByServerId(acMessage.ServerId); entity)
+    {
+        if (m_world.any_of<LocalComponent>(*entity)) return;
+        if (const auto* remote=m_world.try_get<RemoteComponent>(*entity);
+            remote&&acMessage.OwnershipEpoch<remote->OwnershipEpoch) return;
+    }
+    if (const auto pending=m_pendingCellSpawns.find(acMessage.ServerId);
+        pending!=m_pendingCellSpawns.end()&&acMessage.OwnershipEpoch<pending->second.Request.OwnershipEpoch) return;
+    if (const auto grant=m_pendingOwnershipGrants.find(acMessage.ServerId);grant!=m_pendingOwnershipGrants.end())
+    {
+        if (acMessage.OwnershipEpoch<grant->second.Message.OwnershipEpoch) return;
+        if (acMessage.OwnershipEpoch>grant->second.Message.OwnershipEpoch) m_pendingOwnershipGrants.erase(grant);
+    }
     // Do not feed an excluded reference into movement, inventory, factions,
     // health, leveled-conform or ownership reconciliation.
     if (acMessage.FormId&&!acMessage.IsPlayer)
@@ -1364,6 +1378,27 @@ void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) c
     }
 }
 
+// Keep deferred and materializing replicas on the same handoff snapshot.
+// A transfer has no replay chain from the new simulator yet.
+static void ApplyHandoffToSpawn(CharacterSpawnRequest& spawn,const NotifyOwnershipTransfer& handoff) noexcept
+{
+    spawn.OwnershipEpoch=handoff.OwnershipEpoch;
+    spawn.FactionsContent=handoff.FactionsContent;
+    spawn.InitialActorValues=handoff.CurrentActorData.InitialActorValues;
+    spawn.InventoryContent=handoff.CurrentActorData.InitialInventory;
+    spawn.IsDead=handoff.CurrentActorData.IsDead;
+    spawn.IsWeaponDrawn=handoff.CurrentActorData.IsWeaponDrawn;
+    spawn.LeveledNpcPickId=handoff.LeveledNpcPickId;
+    spawn.LeveledGeneration=handoff.LeveledGeneration;
+    spawn.ActionsToReplay={};
+    if (handoff.FinalPosition)
+    {
+        spawn.CellId=handoff.FinalPosition->CellId;
+        spawn.WorldSpaceId=handoff.FinalPosition->WorldSpaceId;
+        spawn.Position=handoff.FinalPosition->Position;
+    }
+}
+
 void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMessage) noexcept
 {
     if (acMessage.OwnershipEpoch == 0)
@@ -1377,6 +1412,8 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         entity.reset();
 
     const uint32_t currentEpoch = entity ? OwnershipSystem::GetOwnershipEpoch(m_world, *entity) : 0;
+    if (const auto pending=m_pendingCellSpawns.find(acMessage.ServerId);
+        pending!=m_pendingCellSpawns.end()&&acMessage.OwnershipEpoch<pending->second.Request.OwnershipEpoch) return;
     if (const auto pending=m_pendingOwnershipGrants.find(acMessage.ServerId); pending!=m_pendingOwnershipGrants.end())
     {
         if (acMessage.OwnershipEpoch<=pending->second.Message.OwnershipEpoch) return;
@@ -1389,6 +1426,10 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         return;
     }
 
+    if (auto pending=m_pendingCellSpawns.find(acMessage.ServerId);
+        pending!=m_pendingCellSpawns.end()&&acMessage.OwnershipEpoch>pending->second.Request.OwnershipEpoch)
+        ApplyHandoffToSpawn(pending->second.Request,acMessage);
+
     const bool isLocalOwner = acMessage.OwnerPlayerId == m_transport.GetLocalPlayerId();
     if (isLocalOwner)
     {
@@ -1397,31 +1438,11 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         // Never run AI on a missing or unfinished 3D reference.
         if ((entity || m_pendingCellSpawns.count(acMessage.ServerId)) && m_pendingOwnershipGrants.size()<512)
         {
-            auto updateSpawn=[&](CharacterSpawnRequest& spawn)
-            {
-                spawn.OwnershipEpoch=acMessage.OwnershipEpoch;
-                spawn.FactionsContent=acMessage.FactionsContent;
-                spawn.InitialActorValues=acMessage.CurrentActorData.InitialActorValues;
-                spawn.InventoryContent=acMessage.CurrentActorData.InitialInventory;
-                spawn.IsDead=acMessage.CurrentActorData.IsDead;
-                spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
-                spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
-                spawn.LeveledGeneration=acMessage.LeveledGeneration;
-                spawn.ActionsToReplay={};
-                if (acMessage.FinalPosition)
-                {
-                    spawn.CellId=acMessage.FinalPosition->CellId;
-                    spawn.WorldSpaceId=acMessage.FinalPosition->WorldSpaceId;
-                    spawn.Position=acMessage.FinalPosition->Position;
-                }
-            };
-            if (auto pending=m_pendingCellSpawns.find(acMessage.ServerId);pending!=m_pendingCellSpawns.end())
-                updateSpawn(pending->second.Request);
             if (entity)
             {
                 if (auto* waiting=m_world.try_get<WaitingFor3D>(*entity))
                 {
-                    updateSpawn(waiting->SpawnRequest);
+                    ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage);
                     waiting->PendingEquipmentChanges.clear();
                 }
                 if (auto* remote=m_world.try_get<RemoteComponent>(*entity))
@@ -1445,33 +1466,13 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         DeclineOwnership(acMessage.ServerId,acMessage.OwnershipEpoch);
         return;
     }
-    if (!entity)
-    {
-        if (const auto pending=m_pendingCellSpawns.find(acMessage.ServerId); pending!=m_pendingCellSpawns.end())
-        {
-            auto& spawn=pending->second.Request;
-            if (acMessage.OwnershipEpoch>spawn.OwnershipEpoch)
-            {
-                spawn.OwnershipEpoch=acMessage.OwnershipEpoch;
-                spawn.FactionsContent=acMessage.FactionsContent;
-                spawn.InitialActorValues=acMessage.CurrentActorData.InitialActorValues;
-                spawn.InventoryContent=acMessage.CurrentActorData.InitialInventory;
-                spawn.IsDead=acMessage.CurrentActorData.IsDead;
-                spawn.IsWeaponDrawn=acMessage.CurrentActorData.IsWeaponDrawn;
-                spawn.LeveledNpcPickId=acMessage.LeveledNpcPickId;
-                spawn.LeveledGeneration=acMessage.LeveledGeneration;
-            }
-        }
-        return;
-    }
+    if (!entity) return;
     const entt::entity cEntity=*entity;
     const auto* pFormIdComponent=m_world.try_get<FormIdComponent>(cEntity);
     Actor* pActor=pFormIdComponent?Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)):nullptr;
-    if (auto* waiting=m_world.try_get<WaitingFor3D>(cEntity))
-    {
-        waiting->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
-        waiting->SpawnRequest.LeveledGeneration=acMessage.LeveledGeneration;
-    }
+    auto* waiting=m_world.try_get<WaitingFor3D>(cEntity);
+    const bool awaiting3D=waiting!=nullptr;
+    if (waiting) ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage);
     if (pFormIdComponent) RememberLeveledGeneration(pFormIdComponent->Id,acMessage.LeveledGeneration);
 
     if (pActor)
@@ -1489,7 +1490,9 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         // The new owner carries on from its own, older view of the actor and stamps snapshots with its own clock, so the
         // previous owner's snapshots and timing estimates would only drag the actor back. Start over from where it is now.
         const auto* pOldInterpolationComponent = m_world.try_get<InterpolationComponent>(cEntity);
-        const glm::vec3 cPosition = pActor ? pActor->position : (pOldInterpolationComponent ? pOldInterpolationComponent->Position : glm::vec3{});
+        const glm::vec3 cPosition = awaiting3D&&acMessage.FinalPosition?
+            static_cast<const glm::vec3&>(acMessage.FinalPosition->Position):
+            pActor ? pActor->position : (pOldInterpolationComponent ? pOldInterpolationComponent->Position : glm::vec3{});
         InterpolationSystem::Setup(m_world, cEntity).Position = cPosition;
 
         AnimationSystem::Setup(m_world, cEntity);
@@ -1503,7 +1506,8 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         pRemoteComponent->CombatMode=0;
         if (auto* old=m_world.try_get<InterpolationComponent>(cEntity))
         {
-            const auto position=old->Position;
+            const glm::vec3 position=acMessage.FinalPosition?
+                static_cast<const glm::vec3&>(acMessage.FinalPosition->Position):old->Position;
             InterpolationSystem::Setup(m_world,cEntity).Position=position;
         }
         AnimationSystem::Setup(m_world,cEntity);

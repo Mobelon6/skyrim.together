@@ -546,3 +546,61 @@ assert "std::clamp" in relay
 ui=(root.parent/"skyrim_ui/src/app/services/client.service.ts").read_text()
 assert "onSetPlayer3dLoaded(playerId: number, health?: number)" in ui
 print("PASS health HUD: invalid native data, finite display range, failed send, same-value new recipients and rebind; structural UI/relay checks")
+
+
+# QA-01 E: transfer the complete existing deferred spawn snapshot, retaining
+# identity/appearance and dropping only the previous owner's action chain.
+handoff=function(character,"static void ApplyHandoffToSpawn(")
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+struct CharacterSpawnRequest{
+ uint32_t ServerId{},FormId{},BaseId{},OwnershipEpoch{},FactionsContent{},InitialActorValues{},
+ InventoryContent{},LeveledNpcPickId{},LeveledGeneration{},CellId{},WorldSpaceId{},Position{};
+ bool IsDead{},IsWeaponDrawn{};
+ std::vector<int> ActionsToReplay;
+};
+struct NotifyOwnershipTransfer{
+ uint32_t OwnershipEpoch{},FactionsContent{},LeveledNpcPickId{},LeveledGeneration{};
+ struct {uint32_t InitialActorValues{},InitialInventory{};bool IsDead{},IsWeaponDrawn{};} CurrentActorData;
+ struct Location {uint32_t CellId{},WorldSpaceId{},Position{};};
+ std::optional<Location> FinalPosition;
+};
+""" + handoff + r"""
+int main(){
+ CharacterSpawnRequest spawn;
+ spawn.ServerId=1;spawn.FormId=2;spawn.BaseId=3;spawn.OwnershipEpoch=4;
+ spawn.CellId=5;spawn.WorldSpaceId=6;spawn.Position=7;spawn.ActionsToReplay={8,9};
+ NotifyOwnershipTransfer grant;
+ grant.OwnershipEpoch=5;grant.FactionsContent=10;grant.CurrentActorData={11,12,true,true};
+ grant.LeveledNpcPickId=13;grant.LeveledGeneration=14;
+ grant.FinalPosition=NotifyOwnershipTransfer::Location{15,16,17};
+ ApplyHandoffToSpawn(spawn,grant);
+ assert(spawn.ServerId==1&&spawn.FormId==2&&spawn.BaseId==3);
+ assert(spawn.OwnershipEpoch==5&&spawn.FactionsContent==10&&spawn.InitialActorValues==11&&spawn.InventoryContent==12);
+ assert(spawn.IsDead&&spawn.IsWeaponDrawn&&spawn.LeveledNpcPickId==13&&spawn.LeveledGeneration==14);
+ assert(spawn.CellId==15&&spawn.WorldSpaceId==16&&spawn.Position==17&&spawn.ActionsToReplay.empty());
+ grant.OwnershipEpoch=6;grant.CurrentActorData={18,19,false,false};grant.FinalPosition.reset();
+ spawn.ActionsToReplay={20};ApplyHandoffToSpawn(spawn,grant);
+ assert(spawn.OwnershipEpoch==6&&!spawn.IsDead&&!spawn.IsWeaponDrawn&&spawn.InventoryContent==19);
+ assert(spawn.CellId==15&&spawn.WorldSpaceId==16&&spawn.Position==17&&spawn.ActionsToReplay.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"handoff.cpp";src.write_text(code)
+    exe=Path(d)/"handoff"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+spawn=function(character,"void CharacterService::OnCharacterSpawn(")
+assert spawn.index("acMessage.OwnershipEpoch<remote->OwnershipEpoch") < spawn.index("ReplicaCell(")
+assert spawn.index("acMessage.OwnershipEpoch<pending->second.Request.OwnershipEpoch") < spawn.index("m_pendingCellSpawns.erase(")
+assert spawn.index("acMessage.OwnershipEpoch<grant->second.Message.OwnershipEpoch") < spawn.index("ReplicaCell(")
+assert "acMessage.OwnershipEpoch>grant->second.Message.OwnershipEpoch) m_pendingOwnershipGrants.erase(grant)" in spawn
+transfer=function(character,"void CharacterService::OnOwnershipTransfer(")
+assert transfer.index("acMessage.OwnershipEpoch<pending->second.Request.OwnershipEpoch") < transfer.index("m_pendingOwnershipGrants.erase(")
+assert transfer.index("ApplyHandoffToSpawn(pending->second.Request,acMessage)") < transfer.index("const bool isLocalOwner")
+assert transfer.count("ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage)")==2
+assert "awaiting3D&&acMessage.FinalPosition" in transfer
+print("PASS deferred NPC handoff snapshot; structural stale-epoch admission gates")
