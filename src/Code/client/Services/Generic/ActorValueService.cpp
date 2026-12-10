@@ -394,23 +394,29 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
     if (auto* waiting=m_world.try_get<WaitingFor3D>(*entity))
     {
         for (const auto& [key,value]:acMessage.Values)
-            if (std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+            if (key<ActorValueInfo::kActorValueCount && std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+            {
                 waiting->SpawnRequest.InitialActorValues.ActorValuesList[key]=value;
+                if (key==ActorValueInfo::kHealth) remote->LastHealth=value;
+            }
+        // NPCs receive these values when their current native base is ready,
+        // not during the disable/rebuild of an old leveled template.
+        if (!waiting->SpawnRequest.IsPlayer) return;
     }
     const auto* form=m_world.try_get<FormIdComponent>(*entity);
     auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
     for (const auto& [key,value]:acMessage.Values)
     {
-        if (!std::isfinite(value) || key==ActorValueInfo::kDragonSouls) continue;
+        if (key>=ActorValueInfo::kActorValueCount || !std::isfinite(value) || key==ActorValueInfo::kDragonSouls) continue;
         if (key==ActorValueInfo::kHealth)
         {
             remote->LastHealth=value;
-            if (actor && actor->GetNiNode() && actor->GetExtension() &&
+            if (actor && !actor->IsDeleted() && !actor->IsDisabled() && !actor->IsStillLoading() && actor->GetNiNode() && actor->GetExtension() &&
                 !actor->GetExtension()->IsPlayer() && !actor->IsDead() && value>0.f)
                 actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,key,value);
             continue; // only the explicit native life state can confirm death
         }
-        if (!actor || !actor->GetNiNode()) continue;
+        if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() || !actor->GetNiNode()) continue;
         if (key==ActorValueInfo::kStamina || key==ActorValueInfo::kMagicka)
             actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,key,value);
         else actor->SetActorValue(key,value);
@@ -419,24 +425,26 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 
 void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges& acMessage) const noexcept
 {
-    const auto entity = OwnershipSystem::AcceptRemoteUpdate(m_world, acMessage.Id, acMessage.OwnershipEpoch);
-    const auto* pFormIdComponent = entity ? m_world.try_get<FormIdComponent>(*entity) : nullptr;
-    if (!pFormIdComponent)
-        return;
-
-    Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id));
-
-    if (!pActor)
-        return;
-
-    for (const auto& [key, value] : acMessage.Values)
+    m_world.GetCharacterService().UpdatePendingActorMaxValues(acMessage);
+    const auto entity=Utils::FindEntityByServerId(acMessage.Id);
+    if (!entity || !acMessage.OwnershipEpoch || m_world.any_of<LocalComponent>(*entity)) return;
+    const auto* remote=m_world.try_get<RemoteComponent>(*entity);
+    // A scalar max update is not an authoritative handoff snapshot.
+    if (!remote || remote->OwnershipEpoch!=acMessage.OwnershipEpoch) return;
+    if (auto* waiting=m_world.try_get<WaitingFor3D>(*entity))
     {
-        if (key == ActorValueInfo::kDragonSouls)
-            continue;
-
-        spdlog::debug("Actor max value update, server ID: {:X}, key: {}, value: {}", acMessage.Id, key, value);
-
-        pActor->ForceActorValue(ActorValueOwner::ForceMode::PERMANENT, key, value);
+        for (const auto& [key,value]:acMessage.Values)
+            if (key<ActorValueInfo::kActorValueCount && std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+                waiting->SpawnRequest.InitialActorValues.ActorMaxValuesList[key]=value;
+        if (!waiting->SpawnRequest.IsPlayer) return;
+    }
+    const auto* form=m_world.try_get<FormIdComponent>(*entity);
+    auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+    if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() || !actor->GetNiNode()) return;
+    for (const auto& [key,value]:acMessage.Values)
+    {
+        if (key>=ActorValueInfo::kActorValueCount || !std::isfinite(value) || key==ActorValueInfo::kDragonSouls) continue;
+        actor->ForceActorValue(ActorValueOwner::ForceMode::PERMANENT,key,value);
     }
 }
 
@@ -449,6 +457,7 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
     if (!remote || remote->OwnershipEpoch!=acMessage.OwnershipEpoch) return;
     if (auto* waiting=m_world.try_get<WaitingFor3D>(*entity))
     {
+        remote->PendingDeath.reset();
         const bool changed=waiting->SpawnRequest.IsDead!=acMessage.IsDead;
         waiting->SpawnRequest.IsDead=acMessage.IsDead;
         if (changed || acMessage.IsDead)
@@ -463,26 +472,8 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         }
         return;
     }
+    remote->PendingDeath=RemoteComponent::DeferredDeath{acMessage.OwnershipEpoch,acMessage.IsDead};
     const auto* form=m_world.try_get<FormIdComponent>(*entity);
     auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
-    if (!actor || !actor->GetNiNode() || !actor->GetExtension() || actor->GetExtension()->IsPlayer()) return;
-    if (actor->IsDead()==acMessage.IsDead) return;
-    if (auto* animation=m_world.try_get<RemoteAnimationComponent>(*entity))
-    {
-        animation->TimePoints.clear();
-        animation->ReplayCount=0;
-        animation->ResetAnimationGraphForReplay=false;
-    }
-    if (acMessage.IsDead)
-    {
-        actor->Kill();
-        if(actor->IsDead())m_world.ctx().at<ObjectService>().RestorePendingCorpse(actor);
-    }
-    else
-    {
-        actor->RestoreRemoteLife();
-        if(!actor->IsDead())PendingInventorySave::Erase(actor->formID);
-        if (!actor->IsDead() && remote->LastHealth && *remote->LastHealth>0.f)
-            actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,*remote->LastHealth);
-    }
+    m_world.GetCharacterService().ApplyPendingReplicaDeath(*entity,actor);
 }

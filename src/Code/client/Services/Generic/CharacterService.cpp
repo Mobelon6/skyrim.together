@@ -86,6 +86,8 @@
 #include <Messages/NotifySubtitle.h>
 #include <Messages/NotifyActorTeleport.h>
 #include <Messages/NotifyActorValueChanges.h>
+#include <Messages/NotifyActorMaxValueChanges.h>
+#include <misc/ActorValueOwner.h>
 #include <Messages/NotifyDeathStateChange.h>
 #include <Forms/ActorValueInfo.h>
 #include <cmath>
@@ -1008,6 +1010,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         spdlog::info("Adopting ownership epoch {} for spawned actor {:X}, the transfer from epoch {} was missed", acMessage.OwnershipEpoch, acMessage.ServerId, remoteComponent.OwnershipEpoch);
         remoteComponent.OwnershipEpoch = acMessage.OwnershipEpoch;
         remoteComponent.LastHealth.reset();
+        remoteComponent.PendingDeath.reset();
         remoteComponent.HasLifeSample=false;
         remoteComponent.LastCombatTick=remoteComponent.LastCombatArrival=0;
         remoteComponent.CombatMode=0;
@@ -1457,6 +1460,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 {
                     remote->OwnershipEpoch=acMessage.OwnershipEpoch;
                     remote->LastHealth.reset();
+                    remote->PendingDeath.reset();
                     remote->HasLifeSample=false;
                     remote->LastCombatTick=remote->LastCombatArrival=0;
                     remote->CombatMode=0;
@@ -1509,6 +1513,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     {
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
         pRemoteComponent->LastHealth.reset();
+        pRemoteComponent->PendingDeath.reset();
         pRemoteComponent->HasLifeSample=false;
         pRemoteComponent->LastCombatTick=pRemoteComponent->LastCombatArrival=0;
         pRemoteComponent->CombatMode=0;
@@ -3324,6 +3329,8 @@ void CharacterService::RunRemoteUpdates() noexcept
             m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
+        if (replica.PendingDeath) ApplyPendingReplicaDeath(entity,pActor);
+
         // A confirmed native bleedout transition is independent of death and of
         // the transient action queue. Only correct the replica after 3D is ready.
         if (replica.HasLifeSample && (replica.BleedingOut!=replica.AppliedBleedout || replica.BleedingOut!=pActor->actorState.IsBleedingOut()) && !pActor->IsDead() && pActor->animationGraphHolder.IsReady())
@@ -3481,8 +3488,59 @@ void CharacterService::UpdatePendingActorValues(const NotifyActorValueChanges& m
     const auto it=m_pendingCellSpawns.find(message.Id);
     if (it==m_pendingCellSpawns.end() || !message.OwnershipEpoch || it->second.Request.OwnershipEpoch!=message.OwnershipEpoch) return;
     for (const auto& [key,value]:message.Values)
-        if (std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+        if (key<ActorValueInfo::kActorValueCount && std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
             it->second.Request.InitialActorValues.ActorValuesList[key]=value;
+}
+
+void CharacterService::UpdatePendingActorMaxValues(const NotifyActorMaxValueChanges& message) noexcept
+{
+    const auto it=m_pendingCellSpawns.find(message.Id);
+    if (it==m_pendingCellSpawns.end() || !message.OwnershipEpoch || it->second.Request.OwnershipEpoch!=message.OwnershipEpoch) return;
+    for (const auto& [key,value]:message.Values)
+        if (key<ActorValueInfo::kActorValueCount && std::isfinite(value) && key!=ActorValueInfo::kDragonSouls)
+            it->second.Request.InitialActorValues.ActorMaxValuesList[key]=value;
+}
+
+void CharacterService::ApplyPendingReplicaDeath(entt::entity entity,Actor* actor) noexcept
+{
+    auto* remote=m_world.try_get<RemoteComponent>(entity);
+    if (!remote || !remote->PendingDeath) return;
+    const auto pending=*remote->PendingDeath;
+    // A scalar update from another inherited handler can advance an epoch;
+    // never apply an old owner's pending life state to the new authority.
+    if (pending.Epoch!=remote->OwnershipEpoch || m_world.any_of<LocalComponent>(entity))
+    {
+        remote->PendingDeath.reset();
+        return;
+    }
+    if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() ||
+        !actor->GetNiNode() || !actor->GetExtension() ||
+        actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_pendingLeveledConforms.count(actor->formID) || m_world.any_of<WaitingFor3D>(entity)) return;
+    if (!actor->GetExtension()->IsRemote()) return;
+    const auto health=remote->LastHealth;
+    // Consume on a usable native actor; don't repeatedly force a native
+    // Kill/Resurrect if the engine rejects it (essential/scripted cases).
+    remote->PendingDeath.reset();
+    if (actor->GetExtension()->IsPlayer() || actor->IsDead()==pending.IsDead) return;
+    if (auto* animation=m_world.try_get<RemoteAnimationComponent>(entity))
+    {
+        animation->TimePoints.clear();
+        animation->ReplayCount=0;
+        animation->ResetAnimationGraphForReplay=false;
+    }
+    if (pending.IsDead)
+    {
+        actor->Kill();
+        if (actor->IsDead()) m_world.ctx().at<ObjectService>().RestorePendingCorpse(actor);
+    }
+    else
+    {
+        actor->RestoreRemoteLife();
+        if (!actor->IsDead()) PendingInventorySave::Erase(actor->formID);
+        if (!actor->IsDead() && health && *health>0.f)
+            actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,*health);
+    }
 }
 
 void CharacterService::UpdatePendingDeathState(const NotifyDeathStateChange& message) noexcept

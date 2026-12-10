@@ -20,6 +20,9 @@ struct RemoteComponent
     uint32_t CachedRefId;
     uint32_t OwnershipEpoch;
     std::optional<float> LastHealth{};
+    // Only a received life transition waiting for native 3D; never persisted.
+    struct DeferredDeath {uint32_t Epoch{};bool IsDead{};};
+    std::optional<DeferredDeath> PendingDeath{};
     // A failed native rebuild must not start again on every grant/snapshot.
     uint32_t FailedLeveledPick{};
     uint32_t GuardClaimEpoch{}; // once per epoch while the current priority is unchanged

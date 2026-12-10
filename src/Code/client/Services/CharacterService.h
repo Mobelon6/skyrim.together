@@ -27,6 +27,7 @@ struct NotifyFactionsChanges;
 struct NotifyRemoveCharacter;
 struct NotifyOwnershipTransfer;
 struct NotifyActorValueChanges;
+struct NotifyActorMaxValueChanges;
 struct NotifyDeathStateChange;
 struct SpellCastEvent;
 struct NotifySpellCast;
@@ -123,6 +124,8 @@ struct CharacterService
     bool CanRecoverCorpse(uint32_t form,uint32_t generation=0) const noexcept;
     bool KnownCorpseCycle(uint32_t form,uint32_t generation) const noexcept;
     void UpdatePendingActorValues(const NotifyActorValueChanges&) noexcept;
+    void UpdatePendingActorMaxValues(const NotifyActorMaxValueChanges&) noexcept;
+    void ApplyPendingReplicaDeath(entt::entity,Actor*) noexcept;
     void UpdatePendingDeathState(const NotifyDeathStateChange&) noexcept;
 
 private:

@@ -748,3 +748,159 @@ assert "RememberServerActorValues(*values,acMessage.AllActorValues)" in function
 assert "RememberServerActorValues(*values,grant.CurrentActorData.InitialActorValues)" in function(character,"bool CharacterService::TryAdoptOwnership(")
 assert "pWaitingFor3D->SpawnRequest=acMessage;" in function(character,"void CharacterService::OnCharacterSpawn(")
 print("PASS actor values and life publication: assignment baseline, fresh retry, independent max/current acceptance, invalid samples, native readiness, death stock and resurrection evidence")
+
+
+# QA-01 E: deferred replica life and max values, executing actual receive
+# handlers and native-ready consumer. One latest epoch-scoped life sample,
+# no retry of a native operation after it has actually been attempted.
+remote_values=(root/"Services/Generic/ActorValueService.cpp").read_text()
+pending_max=function(character,"void CharacterService::UpdatePendingActorMaxValues(")
+pending_current=function(character,"void CharacterService::UpdatePendingActorValues(")
+pending_death=function(character,"void CharacterService::UpdatePendingDeathState(")
+apply_death=function(character,"void CharacterService::ApplyPendingReplicaDeath(")
+receive_current=function(remote_values,"void ActorValueService::OnActorValueChanges(")
+receive_max=function(remote_values,"void ActorValueService::OnActorMaxValueChanges(")
+receive_death=function(remote_values,"void ActorValueService::OnDeathStateChange(")
+code=r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <type_traits>
+#include <vector>
+namespace entt{using entity=int;}
+struct ActorValueInfo {enum{kHealth=0,kDragonSouls=1,kStamina=2,kMagicka=3,kActorValueCount=4};};
+struct ActorValueOwner{enum class ForceMode{DAMAGE,PERMANENT};};
+struct ActorExtension{
+ enum class ReconciliationStage{None,WaitingForDisable,WaitingFor3D};
+ ReconciliationStage Reconciliation=ReconciliationStage::None;
+ bool remote=true,player{};
+ bool IsRemote(){return remote;}bool IsPlayer(){return player;}
+};
+struct Actor{
+ uint32_t formID=10;bool dead{},deleted{},disabled{},loading{},node=true,reject{};
+ unsigned kills{},restores{},forces{},sets{};
+ float current{},maximum{};
+ ActorExtension ext;
+ bool IsDeleted(){return deleted;}bool IsDisabled(){return disabled;}bool IsStillLoading(){return loading;}
+ bool GetNiNode(){return node;}ActorExtension* GetExtension(){return &ext;}
+ bool IsDead(){return dead;}
+ void Kill(){++kills;if(!reject)dead=true;}
+ void RestoreRemoteLife(){++restores;if(!reject)dead=false;}
+ void ForceActorValue(ActorValueOwner::ForceMode mode,uint32_t,float val){++forces;if(mode==ActorValueOwner::ForceMode::DAMAGE)current=val;else maximum=val;}
+ void SetActorValue(uint32_t,float){++sets;}
+};
+struct TESForm{static inline Actor* native{};static Actor* GetById(uint32_t){return native;}};
+template<class T>T* Cast(Actor* a){return a;}
+struct ActorValues{std::map<uint32_t,float> ActorValuesList,ActorMaxValuesList;};
+struct CharacterSpawnRequest{
+ uint32_t OwnershipEpoch=4;bool IsDead{},IsPlayer{};ActorValues InitialActorValues;
+ std::vector<int> ActionsToReplay;
+};
+struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;};
+struct FormIdComponent{uint32_t Id=10;};
+struct LocalComponent{};
+struct RemoteComponent{
+ uint32_t OwnershipEpoch=4;
+ std::optional<float> LastHealth;
+ struct DeferredDeath{uint32_t Epoch{};bool IsDead{};};
+ std::optional<DeferredDeath> PendingDeath;
+};
+struct RemoteAnimationComponent{
+ std::vector<int> TimePoints{1};unsigned ReplayCount=1;bool ResetAnimationGraphForReplay=true;
+};
+struct NotifyActorValueChanges{uint32_t Id=17,OwnershipEpoch=4;std::map<uint32_t,float> Values;};
+struct NotifyActorMaxValueChanges:NotifyActorValueChanges{};
+struct NotifyDeathStateChange{uint32_t Id=17,OwnershipEpoch=4;bool IsDead{};};
+namespace Utils{static bool entity=true;std::optional<int> FindEntityByServerId(uint32_t id){if(entity&&id==17)return 0;return {};}}
+namespace PendingInventorySave{static unsigned erased{};void Erase(uint32_t){++erased;}}
+struct ObjectService{unsigned restored{};void RestorePendingCorpse(Actor*){++restored;}};
+struct CharacterService;
+struct World{
+ bool waiting{},local{},remotePresent=true,formPresent=true;
+ RemoteComponent remote;FormIdComponent form;WaitingFor3D wait;RemoteAnimationComponent animation;
+ ObjectService objects;CharacterService* character{};
+ template<class T>T* try_get(int){
+  if constexpr(std::is_same_v<T,RemoteComponent>)return remotePresent?&remote:nullptr;
+  else if constexpr(std::is_same_v<T,FormIdComponent>)return formPresent?&form:nullptr;
+  else if constexpr(std::is_same_v<T,WaitingFor3D>)return waiting?&wait:nullptr;
+  else return &animation;
+ }
+ template<class T>bool any_of(int){if constexpr(std::is_same_v<T,LocalComponent>)return local;else return waiting;}
+ World& ctx(){return *this;}
+ template<class T>T& at(){return objects;}
+ CharacterService& GetCharacterService(){return *character;}
+};
+struct CharacterService{
+ World& m_world;
+ struct PendingCellSpawn{CharacterSpawnRequest Request;};
+ std::map<uint32_t,PendingCellSpawn> m_pendingCellSpawns;
+ std::map<uint32_t,int> m_pendingLeveledConforms;
+ explicit CharacterService(World& w):m_world(w){w.character=this;}
+ void UpdatePendingActorValues(const NotifyActorValueChanges&) noexcept;
+ void UpdatePendingActorMaxValues(const NotifyActorMaxValueChanges&) noexcept;
+ void UpdatePendingDeathState(const NotifyDeathStateChange&) noexcept;
+ void ApplyPendingReplicaDeath(entt::entity,Actor*) noexcept;
+};
+struct ActorValueService{World& m_world;
+ void OnActorValueChanges(const NotifyActorValueChanges&)const noexcept;
+ void OnActorMaxValueChanges(const NotifyActorMaxValueChanges&)const noexcept;
+ void OnDeathStateChange(const NotifyDeathStateChange&)const noexcept;
+};
+""" + pending_max + pending_current + pending_death + apply_death + receive_current + receive_max + receive_death + r"""
+int main(){
+ World world;CharacterService character(world);ActorValueService service{world};
+ Actor actor;TESForm::native=&actor;
+ NotifyActorMaxValueChanges maximum;maximum.Values={{0,120},{1,3},{99,8},{2,std::numeric_limits<float>::infinity()}};
+ NotifyActorValueChanges current;current.Values={{0,50},{1,4},{99,9}};
+ NotifyDeathStateChange life;life.IsDead=true;
+ auto& deferred=character.m_pendingCellSpawns[17].Request;
+ Utils::entity=false;
+ service.OnActorMaxValueChanges(maximum);service.OnActorValueChanges(current);service.OnDeathStateChange(life);
+ assert(deferred.InitialActorValues.ActorMaxValuesList.size()==1&&deferred.InitialActorValues.ActorMaxValuesList.at(0)==120);
+ assert(deferred.InitialActorValues.ActorValuesList.size()==1&&deferred.InitialActorValues.ActorValuesList.at(0)==50&&deferred.IsDead);
+ maximum.OwnershipEpoch=3;maximum.Values[0]=200;service.OnActorMaxValueChanges(maximum);
+ assert(deferred.InitialActorValues.ActorMaxValuesList.at(0)==120);
+ Utils::entity=true;character.m_pendingCellSpawns.clear();world.waiting=true;
+ maximum.OwnershipEpoch=4;service.OnActorMaxValueChanges(maximum);service.OnActorValueChanges(current);service.OnDeathStateChange(life);
+ assert(world.wait.SpawnRequest.InitialActorValues.ActorMaxValuesList.at(0)==200);
+ assert(world.wait.SpawnRequest.InitialActorValues.ActorValuesList.at(0)==50&&world.wait.SpawnRequest.IsDead);
+ assert(!actor.forces&&!actor.kills&&!world.remote.PendingDeath);
+ world.waiting=false;maximum.OwnershipEpoch=5;service.OnActorMaxValueChanges(maximum);
+ assert(world.remote.OwnershipEpoch==4&&!actor.forces);
+ maximum.OwnershipEpoch=4;service.OnActorMaxValueChanges(maximum);
+ assert(actor.forces==1&&actor.maximum==200);
+ actor.node=false;service.OnDeathStateChange(life);
+ assert(world.remote.PendingDeath&&world.remote.PendingDeath->IsDead&&!actor.kills);
+ actor.node=true;actor.loading=true;character.ApplyPendingReplicaDeath(0,&actor);
+ assert(world.remote.PendingDeath&&!actor.kills);
+ actor.loading=false;character.m_pendingLeveledConforms[10]=1;character.ApplyPendingReplicaDeath(0,&actor);
+ assert(world.remote.PendingDeath&&!actor.kills);
+ character.m_pendingLeveledConforms.clear();character.ApplyPendingReplicaDeath(0,&actor);
+ assert(actor.dead&&actor.kills==1&&world.objects.restored==1&&!world.remote.PendingDeath);
+ character.ApplyPendingReplicaDeath(0,&actor);assert(actor.kills==1);
+ actor.node=false;life.IsDead=false;service.OnDeathStateChange(life);
+ actor.node=true;character.ApplyPendingReplicaDeath(0,&actor);
+ assert(!actor.dead&&actor.restores==1&&PendingInventorySave::erased==1&&actor.current==50);
+ actor.node=false;life.IsDead=true;service.OnDeathStateChange(life);
+ life.IsDead=false;service.OnDeathStateChange(life);
+ actor.node=true;character.ApplyPendingReplicaDeath(0,&actor);assert(actor.kills==1&&!world.remote.PendingDeath);
+ actor.node=false;life.IsDead=true;service.OnDeathStateChange(life);
+ world.remote.OwnershipEpoch=5;actor.node=true;character.ApplyPendingReplicaDeath(0,&actor);
+ assert(actor.kills==1&&!world.remote.PendingDeath);
+ life.OwnershipEpoch=5;actor.reject=true;service.OnDeathStateChange(life);
+ assert(actor.kills==2&&!actor.dead&&!world.remote.PendingDeath);
+ character.ApplyPendingReplicaDeath(0,&actor);assert(actor.kills==2);
+ actor.reject=false;actor.ext.player=true;service.OnDeathStateChange(life);assert(actor.kills==2&&!world.remote.PendingDeath);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"replica_life.cpp";src.write_text(code)
+    exe=Path(d)/"replica_life"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert "if (replica.PendingDeath) ApplyPendingReplicaDeath(entity,pActor);" in function(character,"void CharacterService::RunRemoteUpdates(")
+assert character.count("PendingDeath.reset();")>=5
+print("PASS deferred replica life/max values: cell/3D readiness, exact epoch, invalid samples, latest transition, native rejection without repeated mutation")
