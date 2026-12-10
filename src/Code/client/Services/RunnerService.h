@@ -25,7 +25,10 @@ struct RunnerService
      */
     template <class T> void Trigger(T acEvent)
     {
-        const auto ticket=m_epoch.Ticket();
+        TriggerAt(m_epoch.Ticket(),std::move(acEvent));
+    }
+    template <class T> void TriggerAt(uint64_t ticket,T acEvent)
+    {
         if (!m_epoch.Allows(ticket)) return;
         m_runner.Add([event = std::move(acEvent), this, ticket]() {
             if (m_epoch.Allows(ticket)) m_dispatcher.trigger(std::move(event));

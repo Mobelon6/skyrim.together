@@ -1052,6 +1052,34 @@ bool TESObjectREFR::SendAnimationEvent(BSFixedString* apEventName) noexcept
     return animationGraphHolder.SendAnimationEvent(apEventName);
 }
 
+ActivateEvent::ActivateEvent(TESObjectREFR* apObject, Actor* apActivator, TESBoundObject* apObjectToGet,
+    int32_t aCount, bool aDefaultProcessing, uint8_t aUnk1,
+    TESObjectREFR::OpenState aPreActivationOpenState, bool aActivateFlag) noexcept
+    : ObjectId(apObject?apObject->formID:0), ObjectHandle(apObject?apObject->GetHandle().handle.iBits:0),
+      ActivatorId(apActivator?apActivator->formID:0), ActivatorHandle(apActivator?apActivator->GetHandle().handle.iBits:0),
+      ItemId(apObjectToGet?apObjectToGet->formID:0), Count(aCount), DefaultProcessing(aDefaultProcessing),
+      Unk1(aUnk1), PreActivationOpenState(aPreActivationOpenState), ActivateFlag(aActivateFlag)
+{
+}
+
+TESObjectREFR* ResolveActivationReference(uint32_t form,uint32_t handle) noexcept
+{
+    const auto* nullHandle=TESObjectREFR::GetNullHandle();
+    if (!form||!handle||!nullHandle||handle==*nullHandle) return nullptr;
+    auto* ref=TESObjectREFR::GetByHandle(handle);
+    return ref&&ref->formID==form&&!ref->IsDeleted()?ref:nullptr;
+}
+
+TESObjectREFR* ActivateEvent::ResolveObject() const noexcept
+{
+    return ResolveActivationReference(ObjectId,ObjectHandle);
+}
+
+Actor* ActivateEvent::ResolveActivator() const noexcept
+{
+    return Cast<Actor>(ResolveActivationReference(ActivatorId,ActivatorHandle));
+}
+
 bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, uint8_t aUnk1, TESBoundObject* apObjectToGet, int32_t aCount, char aDefaultProcessing)
 {
     Actor* pActivator = Cast<Actor>(apActivator);
@@ -1085,11 +1113,13 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         World::Exists() && !World::Get().IsLoadingSave() && World::Get().GetTransport().IsOnline() &&
         !LiveDropClient::DescribePickup(apThis).Token)
     {
+        auto& runner=World::Get().GetRunner();
+        const auto ticket=runner.WorldTicket();
         auto openState = TESObjectREFR::kNone;
         if (apThis->baseForm->formType == FormType::Door)
             openState = apThis->GetOpenState();
 
-        World::Get().GetRunner().Trigger(
+        runner.TriggerAt(ticket,
             ActivateEvent(apThis, pActivator, apObjectToGet, aCount, aDefaultProcessing, aUnk1, openState)
         );
     }

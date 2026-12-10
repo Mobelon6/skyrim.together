@@ -1453,11 +1453,19 @@ entt::entity ObjectService::CreateObjectEntity(uint32_t formId,uint32_t serverId
 
 void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 {
-    if (!acEvent.pObject||!acEvent.pObject->baseForm||!acEvent.pActivator||
-        NativeTrade::IsServiceContainer(acEvent.pObject)) return;
+    auto* object=acEvent.ResolveObject();
+    auto* activator=acEvent.ResolveActivator();
+    if (!object||!object->baseForm||!activator||NativeTrade::IsServiceContainer(object)) return;
     if (acEvent.ActivateFlag)
     {
-        acEvent.pObject->Activate(acEvent.pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
+        auto* item=acEvent.ItemId?Cast<TESBoundObject>(TESForm::GetById(acEvent.ItemId)):nullptr;
+        if (acEvent.ItemId&&!item) return;
+        object->Activate(activator,acEvent.Unk1,item,acEvent.Count,acEvent.DefaultProcessing);
+        // A native activation may consume the object or replace the world.
+        if (m_world.IsLoadingSave()||!m_transport.IsConnected()) return;
+        object=acEvent.ResolveObject();
+        activator=acEvent.ResolveActivator();
+        if (!object||!object->baseForm||!activator) return;
     }
 
     if (!m_transport.IsConnected())
@@ -1466,16 +1474,16 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     // Local script has already received the actual activation above.
     // Do not invoke the amulet-taking/collision trigger or remove its
     // required amulet through ordinary activation on a replica.
-    if (QuestService::IsLocalPassageActivation(acEvent.pObject)) return;
+    if (QuestService::IsLocalPassageActivation(object)) return;
 
     // An unavailable or transitioning door state does not establish a
     // safe native toggle on the other client. Keep ordinary activation local
     // in this case; no class-wide exclusion of doors or scripted objects.
-    if (acEvent.pObject->baseForm->formType==FormType::Door &&
+    if (object->baseForm->formType==FormType::Door &&
         acEvent.PreActivationOpenState!=TESObjectREFR::kOpen &&
         acEvent.PreActivationOpenState!=TESObjectREFR::kClosed) return;
 
-    if (Lock* pLock = acEvent.pObject->GetLock())
+    if (Lock* pLock = object->GetLock())
     {
         if (pLock->flags & 0xFF)
             return;
@@ -1483,16 +1491,16 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
     ActivateRequest request;
 
-    if (!m_world.GetModSystem().GetServerModId(acEvent.pObject->formID, request.Id))
+    if (!m_world.GetModSystem().GetServerModId(object->formID, request.Id))
     {
-        spdlog::error("Server form id not found for object form id {:X}", acEvent.pObject->formID);
+        spdlog::error("Server form id not found for object form id {:X}", object->formID);
         return;
     }
 
-    TESObjectCELL* pCell = acEvent.pObject->GetParentCellEx();
+    TESObjectCELL* pCell = object->GetParentCellEx();
     if (!pCell)
     {
-        spdlog::error("Activated object has no parent cell: {:X}", acEvent.pObject->formID);
+        spdlog::error("Activated object has no parent cell: {:X}", object->formID);
         return;
     }
 
@@ -1503,11 +1511,11 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     }
 
     auto view = m_world.view<FormIdComponent>();
-    const auto pEntity = std::find_if(std::begin(view), std::end(view), [id = acEvent.pActivator->formID, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == id; });
+    const auto pEntity = std::find_if(std::begin(view), std::end(view), [id = activator->formID, view](entt::entity entity) { return view.get<FormIdComponent>(entity).Id == id; });
 
     if (pEntity == std::end(view))
     {
-        // spdlog::error("Activator entity not found for form id {:X}", acEvent.pActivator->formID);
+        // spdlog::error("Activator entity not found for form id {:X}", activator->formID);
         return;
     }
 
