@@ -128,7 +128,9 @@ struct CharacterService
 private:
     void MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept;
 
-    void RequestServerAssignment(entt::entity aEntity) const noexcept;
+    enum class AssignmentAttempt { Ignored, Deferred, Sent };
+    AssignmentAttempt RequestServerAssignment(entt::entity aEntity,bool initial=false) const noexcept;
+    void RunDeferredAssignments() const noexcept;
     void CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
     void DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept;
     void DeclineOwnership(uint32_t aServerId, uint32_t aOwnershipEpoch) const noexcept;
@@ -167,6 +169,9 @@ private:
     mutable std::map<uint32_t, PendingCellSpawn> m_pendingCellSpawns;
     mutable std::map<uint32_t, PendingGrant> m_pendingOwnershipGrants;
     mutable std::map<uint32_t,uint64_t> m_replicaRequests;
+    // Only initial assignments that encountered a transient failure.
+    // ECS entity generation is retained; no borrowed native pointers.
+    mutable std::set<entt::entity> m_deferredAssignments;
     // Only actually observed incompatible initial life states of quest actors.
     // Local placed form -> current rejected server id (0 after removal).
     mutable std::map<uint32_t,uint32_t> m_localQuestActors;

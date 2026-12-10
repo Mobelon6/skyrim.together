@@ -126,7 +126,7 @@ print("PASS player observation lifecycle: offline, unassigned, reconnect, failed
 
 # Read the actual assignment route and discovery visitor; isolate only the
 # native fields needed to run their production null-handling code.
-assignment=function(character,"void CharacterService::RequestServerAssignment(")
+assignment=function(character,"CharacterService::AssignmentAttempt CharacterService::RequestServerAssignment(")
 discovery=(root/"Services/Generic/DiscoveryService.cpp").read_text()
 visitor=discovery[discovery.index("    const auto visitor = [this]"):discovery.index("    ProcessLists* const pProcessLists")]
 assert visitor.index("if (!apReference->GetParentCellEx()) return;")<visitor.index("m_forms.insert(formId)")
@@ -166,3 +166,89 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native tint serialization skips null entries; structural checks discovery/assignment")
+
+
+# Production deferred-assignment drain with modeled ECS/request results.
+ch=(root/"Services/CharacterService.h").read_text()
+enum=ch[ch.index("    enum class AssignmentAttempt"):ch.index("\n",ch.index("    enum class AssignmentAttempt"))]
+assert "if (!cell) return AssignmentAttempt::Deferred;" in assignment
+assert "if (!pActor||!pActor->baseForm||!pActor->GetExtension())\n        return AssignmentAttempt::Deferred;" in assignment
+assert "if (initial) CacheSystem::Setup(m_world,aEntity,pActor);" in assignment
+assert "return AssignmentAttempt::Sent;" in assignment
+assert assignment.rstrip().endswith("return AssignmentAttempt::Deferred;\n}")
+assert "m_deferredAssignments.clear();" in function(character,"void CharacterService::OnDisconnected(")
+assert "m_deferredAssignments.erase(cId);" in function(character,"void CharacterService::OnActorRemoved(")
+assert "ForgetUnresolvedActor(acEvent.FormId)" in function(character,"void CharacterService::OnActorAdded(")
+assert "m_deferredAssignments.insert(cEntity);" in function(character,"void CharacterService::OnAssignCharacter(")
+assert "cIsFullSnapshot&&!m_deferredAssignments.empty()" in function(character,"void CharacterService::RunLocalUpdates(")
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <type_traits>
+namespace entt{using entity=unsigned;}
+struct FormIdComponent{};
+struct RemoteComponent{};
+struct LocalComponent{};
+struct WaitingForAssignmentComponent{};
+struct World{
+    struct State{bool valid=true,form=true,remote=false,local=false,waiting=false;};
+    std::map<entt::entity,State> entities;
+    bool reset{};
+    bool IsWorldResetPending(){return reset;}
+    bool valid(entt::entity e){return entities.contains(e)&&entities.at(e).valid;}
+    template<class T>bool has(entt::entity e){
+        const auto& s=entities.at(e);
+        if constexpr(std::is_same_v<T,FormIdComponent>)return s.form;
+        if constexpr(std::is_same_v<T,RemoteComponent>)return s.remote;
+        if constexpr(std::is_same_v<T,LocalComponent>)return s.local;
+        if constexpr(std::is_same_v<T,WaitingForAssignmentComponent>)return s.waiting;
+        return false;
+    }
+    template<class... T>bool all_of(entt::entity e){return (has<T>(e)&&...);}
+    template<class... T>bool any_of(entt::entity e){return (has<T>(e)||...);}
+};
+struct Transport{bool online=true;bool IsOnline(){return online;}};
+struct CharacterService{
+    World& m_world;Transport& m_transport;
+""" + enum + r"""
+    mutable std::set<entt::entity> m_deferredAssignments;
+    mutable std::map<entt::entity,AssignmentAttempt> results;
+    mutable unsigned calls{};
+    AssignmentAttempt RequestServerAssignment(entt::entity e,bool initial)const{
+        assert(initial);++calls;
+        const auto r=results.at(e);
+        if(r==AssignmentAttempt::Sent)m_world.entities.at(e).waiting=true;
+        return r;
+    }
+    void RunDeferredAssignments()const noexcept;
+};
+"""
+code+=function(character,"void CharacterService::RunDeferredAssignments(")
+code+=r"""
+int main(){
+    using A=CharacterService::AssignmentAttempt;
+    World w;Transport t;CharacterService c{w,t};
+    for(unsigned e=1;e<=7;++e)w.entities[e]={};
+    w.entities[2].valid=false;
+    w.entities[3].form=false;
+    w.entities[4].remote=true;
+    w.entities[5].local=true;
+    w.entities[6].waiting=true;
+    c.m_deferredAssignments={1,2,3,4,5,6,7,8};
+    c.results={{1,A::Deferred},{7,A::Ignored}};
+    t.online=false;c.RunDeferredAssignments();assert(c.calls==0&&c.m_deferredAssignments.size()==8);
+    t.online=true;w.reset=true;c.RunDeferredAssignments();assert(c.calls==0);
+    w.reset=false;c.RunDeferredAssignments();assert(c.calls==2&&c.m_deferredAssignments==std::set<entt::entity>{1});
+    c.results[1]=A::Sent;c.RunDeferredAssignments();assert(c.calls==3&&c.m_deferredAssignments.empty()&&w.entities[1].waiting);
+    c.RunDeferredAssignments();assert(c.calls==3);
+    c.m_deferredAssignments.insert(1);c.RunDeferredAssignments();assert(c.calls==3&&c.m_deferredAssignments.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"assignment.cpp";src.write_text(code)
+    exe=Path(d)/"assignment"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-missing-field-initializers","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS deferred assignment drain: transient recovery, invalid/removed entity, already assigned, terminal failure, offline/reset")

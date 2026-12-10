@@ -29,6 +29,8 @@ struct DiscoveryService final : BSTEventSink<TESLoadGameEvent>, BSTEventSink<TES
 
     TP_NOCOPYMOVE(DiscoveryService);
     void ResetWorldTracking() noexcept;
+    // ActorAddedEvent consumer, after discovery: native lookup failed.
+    void ForgetUnresolvedActor(uint32_t form) noexcept {m_forms.erase(form);}
 
 protected:
     /**

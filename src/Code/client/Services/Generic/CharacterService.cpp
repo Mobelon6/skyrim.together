@@ -9,6 +9,7 @@
 #include <Services/PartyService.h>
 
 #include <Services/CharacterService.h>
+#include <Services/DiscoveryService.h>
 #include <Services/InventoryService.h>
 #include <Services/QuestService.h>
 #include <Services/TransportService.h>
@@ -493,7 +494,11 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 {
     Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId));
 
-    if (!pActor) return;
+    if (!pActor)
+    {
+        m_world.ctx().at<DiscoveryService>().ForgetUnresolvedActor(acEvent.FormId);
+        return;
+    }
     if (acEvent.FormId == 0x14)
     {
         pActor->GetExtension()->SetPlayer(true);
@@ -512,7 +517,6 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 
     if (it != std::end(view))
     {
-        Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId));
         pActor->GetExtension()->SetRemote(true);
 
         entity = *it;
@@ -540,6 +544,7 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
     }
 
     const auto cId = *entityIt;
+    m_deferredAssignments.erase(cId);
 
     auto& formIdComponent = view.get<FormIdComponent>(cId);
     CancelServerAssignment(*entityIt, formIdComponent.Id);
@@ -612,6 +617,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
     m_replicaRequests.clear();
+    m_deferredAssignments.clear();
     m_localQuestActors.clear();
     m_seenLeveled.clear();
     if (acDisconnectedEvent.WorldReplaced)
@@ -732,8 +738,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         if (acMessage.Owner)
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
 
-        spdlog::warn("Discarded assignment for actor {:X} because form {:X} is unavailable", acMessage.ServerId, formIdComponent->Id);
-        m_world.destroy(cEntity);
+        spdlog::warn("Deferred assignment for actor {:X} because form {:X} is unavailable", acMessage.ServerId, formIdComponent->Id);
+        // Keep the discovered entity but not the old assignment.
+        m_deferredAssignments.insert(cEntity);
         return;
     }
 
@@ -2292,6 +2299,8 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
     Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
     if (!pActor)
     {
+        if (!m_world.any_of<RemoteComponent,LocalComponent,WaitingForAssignmentComponent>(aEntity))
+            m_deferredAssignments.insert(aEntity);
         spdlog::warn(__FUNCTION__ ": actor for new entity not found, form id: {:X}", formIdComponent.Id);
         return;
     }
@@ -2318,9 +2327,24 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
     if (m_world.any_of<RemoteComponent, LocalComponent, WaitingForAssignmentComponent>(aEntity))
         return;
 
-    CacheSystem::Setup(World::Get(), aEntity, pActor);
+    if (RequestServerAssignment(aEntity,true)==AssignmentAttempt::Deferred)
+        m_deferredAssignments.insert(aEntity);
+    else
+        m_deferredAssignments.erase(aEntity);
+}
 
-    RequestServerAssignment(aEntity);
+void CharacterService::RunDeferredAssignments() const noexcept
+{
+    if (!m_transport.IsOnline()||m_world.IsWorldResetPending()) return;
+    for (auto it=m_deferredAssignments.begin();it!=m_deferredAssignments.end();)
+    {
+        const auto entity=*it;
+        if (!m_world.valid(entity)||!m_world.all_of<FormIdComponent>(entity)||
+            m_world.any_of<RemoteComponent,LocalComponent,WaitingForAssignmentComponent>(entity)||
+            RequestServerAssignment(entity,true)!=AssignmentAttempt::Deferred)
+            it=m_deferredAssignments.erase(it);
+        else ++it;
+    }
 }
 
 namespace
@@ -2343,23 +2367,29 @@ bool NativeResetReady(World& world,Actor* actor) noexcept
         id.ModId!=0xffffffffu&&mods.GetGameId(id)==pick->formID;
 }
 }
-void CharacterService::RequestServerAssignment(const entt::entity aEntity) const noexcept
+CharacterService::AssignmentAttempt CharacterService::RequestServerAssignment(const entt::entity aEntity,bool initial) const noexcept
 {
-    if (!m_transport.IsOnline())
-        return;
+    if (!m_transport.IsOnline()||m_world.IsWorldResetPending())
+        return AssignmentAttempt::Ignored;
 
     static uint32_t sCookieSeed = 0;
 
     const auto& formIdComponent = m_world.get<FormIdComponent>(aEntity);
-    if (m_localQuestActors.count(formIdComponent.Id)) return;
+    if (m_localQuestActors.count(formIdComponent.Id)) return AssignmentAttempt::Ignored;
 
     auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-    if (!pActor)
-        return;
+    if (!pActor||!pActor->baseForm||!pActor->GetExtension())
+        return AssignmentAttempt::Deferred;
+    if (pActor->IsDeleted()) return AssignmentAttempt::Ignored;
 
     TESNPC* pNpc = Cast<TESNPC>(pActor->baseForm);
     if (!pNpc)
-        return;
+        return AssignmentAttempt::Ignored;
+    const auto* cell=pActor->GetParentCellEx();
+    if (!cell) return AssignmentAttempt::Deferred;
+    auto* player=formIdComponent.Id==0x14?PlayerCharacter::Get():nullptr;
+    if(formIdComponent.Id==0x14&&player!=pActor)
+        return AssignmentAttempt::Deferred;
 
     AssignCharacterRequest message{};
 
@@ -2371,21 +2401,19 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     if (!m_world.GetModSystem().GetServerModId(formIdComponent.Id, message.ReferenceId))
     {
         spdlog::error("Server reference id not found for form id {:X}", formIdComponent.Id);
-        return;
+        return AssignmentAttempt::Ignored;
     }
 
-    const auto* cell=pActor->GetParentCellEx();
-    if (!cell) return;
     if (!m_world.GetModSystem().GetServerModId(cell->formID, message.CellId))
     {
         spdlog::error("Server cell id not found for cell id {:X}", cell->formID);
-        return;
+        return AssignmentAttempt::Ignored;
     }
 
     if (const auto pWorldSpace = pActor->GetWorldSpace())
     {
         if (!m_world.GetModSystem().GetServerModId(pWorldSpace->formID, message.WorldSpaceId))
-            return;
+            return AssignmentAttempt::Ignored;
     }
 
     message.Position = pActor->position;
@@ -2413,7 +2441,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     {
         auto& entries = message.FaceTints.Entries;
 
-        const auto& tints = PlayerCharacter::Get()->GetTints();
+        const auto& tints = player->GetTints();
 
         entries.reserve(tints.length);
 
@@ -2436,7 +2464,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         auto& questLog = message.QuestContent.Entries;
         auto& modSystem = m_world.GetModSystem();
 
-        for (const auto& objective : PlayerCharacter::Get()->objectives)
+        for (const auto& objective : player->objectives)
         {
             auto* pQuest = objective.instance?objective.instance->quest:nullptr;
             if (!pQuest)
@@ -2500,7 +2528,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         if (pNpc && !m_world.GetModSystem().GetServerModId(pNpc->formID, message.FormId))
         {
             spdlog::error("Server NPC form id not found for form id {:X}", pNpc->formID);
-            return;
+            return AssignmentAttempt::Ignored;
         }
     }
 
@@ -2512,6 +2540,7 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
 
     spdlog::info("Request id: {:X}, cookie: {:X}, entity: {:X}", formIdComponent.Id, sCookieSeed, to_integral(aEntity));
 
+    if (initial) CacheSystem::Setup(m_world,aEntity,pActor);
     if (m_transport.Send(message))
     {
         auto& waiting=m_world.emplace<WaitingForAssignmentComponent>(aEntity, sCookieSeed);
@@ -2520,7 +2549,9 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
             waiting.CorpseInventoryAtRequest=std::move(message.CurrentActorData.InitialInventory);
 
         sCookieSeed++;
+        return AssignmentAttempt::Sent;
     }
+    return AssignmentAttempt::Deferred;
 }
 
 void CharacterService::CancelServerAssignment(const entt::entity aEntity, const uint32_t aFormId) const noexcept
@@ -3157,6 +3188,7 @@ void CharacterService::RunLocalUpdates() const noexcept
 
     lastSnapshotTimePoint = now;
     const bool cIsFullSnapshot = ++snapshotCount % cLowPrioritySnapshotDivider == 0;
+    if (cIsFullSnapshot&&!m_deferredAssignments.empty()) RunDeferredAssignments();
 
     RequestActionEvents actionsMessage;
 
