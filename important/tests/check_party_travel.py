@@ -16,6 +16,8 @@ shared = r"""
 #include <string>
 #include <vector>
 #include <DiagnosticSession.h>
+#include <WorldTaskEpoch.h>
+#include <functional>
 namespace glm {
 struct vec3 { float x{}, y{}, z{}; };
 vec3 operator-(vec3 a, vec3 b){return {a.x-b.x,a.y-b.y,a.z-b.z};}
@@ -162,7 +164,20 @@ client += activation_header.replace('#pragma once','') + activation_source[begin
 client += r"""
 struct Party{bool joined=true;unsigned leader=7;bool IsInParty(){return joined;}bool IsLeader(){return joined&&leader==7;}unsigned GetLeaderPlayerId(){return leader;}};
 struct Mods{bool GetServerModId(unsigned id,unsigned&out){out=id;return id!=0;}};
-struct World{Party p;Mods m;auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return false;}};
+enum class BSTEventResult{kOk};
+struct TESFastTravelEndEvent{};
+template<class T>struct EventDispatcher{};
+struct Runner {
+ WorldTaskEpoch epoch;
+ std::vector<std::function<void()>> jobs;
+ uint64_t WorldTicket()const{return epoch.Ticket();}
+ bool AllowsWorldTicket(uint64_t t)const{return epoch.Allows(t);}
+ void Queue(std::function<void()> f){const auto t=epoch.Ticket();if(epoch.Allows(t))jobs.push_back([this,t,f=std::move(f)]{if(epoch.Allows(t))f();});}
+ void Drain(){auto batch=std::move(jobs);jobs.clear();for(auto& f:batch)f();}
+};
+struct World{Party p;Mods m;Runner runner;bool resetting{};
+ auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return resetting;}
+ bool IsWorldResetPending(){return resetting;}auto& GetRunner(){return runner;}};
 struct Transport{bool connected=true;std::vector<PartyTravelRequest> sent;
  bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}void Send(PartyTravelRequest p){sent.push_back(p);}};
 struct NotifyTeleport{unsigned CellId{},WorldSpaceId{};glm::vec3 Position{};};
@@ -177,6 +192,7 @@ struct OverlayService{World m_world;Transport m_transport;Overlay ui;OverlayClie
  void AnswerCarriage(unsigned,unsigned,bool)noexcept;void OnBoardCarriage(const ActivateEvent&)noexcept;
  void OnTravelNotice(const NotifyPartyTravel&)noexcept;void UpdateCarriage()noexcept;void ClearCarriage()noexcept;
  void CloseTravelPrompt()noexcept;void UpdateMapTravel()noexcept;void ConfirmMarkerTravel()noexcept;
+ BSTEventResult OnEvent(const TESFastTravelEndEvent*,const EventDispatcher<TESFastTravelEndEvent>*);
 """
 header = (root/'client/Services/OverlayService.h').read_text()
 client += header[header.index('    uint32_t m_tripCounter'):header.index('    entt::scoped_connection m_boardConnection')]
@@ -226,10 +242,23 @@ int main(){
  s.m_shareMap=false;UI::Get()->open=true;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count);
  s.m_shareMap=true;s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==OpenTravelMap);
  UI::Get()->open=false;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count+1);
- s.ConfirmMarkerTravel();player->position.x+=100;s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==ArriveByMarker);
+ TESFastTravelEndEvent event;
+ s.OnEvent(&event,nullptr);assert(!s.m_mapConfirmed);
+ s.m_world.runner.Drain();assert(s.m_mapConfirmed);
+ player->position.x+=100;s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==ArriveByMarker);
  s.UpdateMapTravel();assert(s.m_transport.sent.size()==count+2);
  UI::Get()->open=true;s.UpdateMapTravel();UI::Get()->open=false;s.UpdateMapTravel();
  s.m_mapExpires={};s.UpdateMapTravel();assert(s.m_transport.sent.back().Action==CancelCarriage);
+ // Actual native callback with an old trip or old world, not a direct confirm.
+ s.OnEvent(&event,nullptr);assert(s.m_world.runner.jobs.empty());
+ UI::Get()->open=true;s.UpdateMapTravel();
+ assert(s.m_mapTrip.load()!=0&&!s.m_mapConfirmed);
+ s.OnEvent(&event,nullptr);s.ClearCarriage();s.UpdateMapTravel();
+ assert(s.m_mapTrip.load()!=0);s.m_world.runner.Drain();assert(!s.m_mapConfirmed);
+ s.OnEvent(&event,nullptr);s.m_world.runner.epoch.Suspend();s.m_world.runner.epoch.Resume();
+ s.m_world.runner.Drain();assert(!s.m_mapConfirmed);
+ s.m_world.resetting=true;s.OnEvent(&event,nullptr);assert(s.m_world.runner.jobs.empty());
+ s.m_world.resetting=false;s.OnEvent(&event,nullptr);s.m_world.runner.Drain();assert(s.m_mapConfirmed);
 }
 """
 # Reload and disconnect both cancel the transient trip before releasing actors.
@@ -248,12 +277,7 @@ with tempfile.TemporaryDirectory() as td:
                                      ('client',client,client_cases,'client/Services/Generic/PartyTravel.cpp')]:
         source=(root/path).read_text()
         cpp=Path(td,side+'.cpp')
-        # Native dispatcher integration is compiled by the full game build;
-        # the simulated adapter calls ConfirmMarkerTravel directly.
-        if side == 'client':
-            begin=source.index('BSTEventResult OverlayService::OnEvent(')
-            end=source.index('void OverlayService::ConfirmMarkerTravel()',begin)
-            source=source[:begin]+source[end:]
+        # Execute the native callback body too; the dispatcher itself is modeled.
         cpp.write_text(shared+mocks+source[source.index('namespace\n{'):]+tests)
         exe=Path(td,side)
         subprocess.run(['g++','-std=c++20','-pthread','-Wall','-Werror','-I',str((root/'common').resolve()),str(cpp),'-o',str(exe)],check=True)

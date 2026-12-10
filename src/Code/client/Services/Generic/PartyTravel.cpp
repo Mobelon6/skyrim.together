@@ -235,18 +235,29 @@ void OverlayService::UpdateCarriage() noexcept
 BSTEventResult OverlayService::OnEvent(const TESFastTravelEndEvent*,const EventDispatcher<TESFastTravelEndEvent>*)
 {
     // Native fast-travel event, not displacement or merely closing the map.
-    if (!m_world.IsLoadingSave()&&m_transport.IsConnected())
-        m_world.GetRunner().Queue([]{if(World::Exists())World::Get().GetOverlayService().ConfirmMarkerTravel();});
+    // Capture the armed trip before enqueueing: an old completion must not
+    // confirm a subsequently opened map or a different loaded world.
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const auto trip=m_mapTrip.load(std::memory_order_acquire);
+    if (trip && !m_world.IsWorldResetPending() && m_transport.IsConnected() &&
+        runner.AllowsWorldTicket(ticket))
+        runner.Queue([this,ticket,trip]{
+            if (m_world.GetRunner().AllowsWorldTicket(ticket) &&
+                !m_world.IsWorldResetPending() && m_mapTrip.load(std::memory_order_acquire)==trip)
+                ConfirmMarkerTravel();
+        });
     return BSTEventResult::kOk;
 }
 
 void OverlayService::ConfirmMarkerTravel() noexcept
 {
     // Fired by Skyrim after genuine fast travel. Closing the map or loading a save is insufficient.
-    if (!m_world.IsLoadingSave()&&m_mapTrip&&m_shareMap&&m_world.GetPartyService().IsLeader()&&!m_boardedTrip&&!m_acceptedRide)
+    const auto trip=m_mapTrip.load(std::memory_order_acquire);
+    if (!m_world.IsWorldResetPending()&&trip&&m_shareMap&&m_world.GetPartyService().IsLeader()&&!m_boardedTrip&&!m_acceptedRide)
     {
         m_mapConfirmed = true;
-        RuntimeDiagnostics::RecordLazy("travel_fast_native_end",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(m_mapTrip);});
+        RuntimeDiagnostics::RecordLazy("travel_fast_native_end",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(trip);});
     }
 }
 

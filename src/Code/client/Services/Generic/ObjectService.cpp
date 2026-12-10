@@ -1696,10 +1696,17 @@ void ObjectService::OnNotifyScriptAnimation(const NotifyScriptAnimation& acMessa
 
 BSTEventResult ObjectService::OnEvent(const TESActivateEvent* event,const EventDispatcher<TESActivateEvent>*)
 {
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (m_world.IsWorldResetPending() || !runner.AllowsWorldTicket(ticket))
+        return BSTEventResult::kOk;
     const auto* ref=event?event->object:nullptr;
-    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
-        !ref->IsTemporary() && !m_world.IsLoadingSave()&&
-        (m_transport.IsOnline()||PendingInventorySave::Has(ref->formID)))
-        m_world.GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
+    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container && !ref->IsTemporary())
+    {
+        const auto form=ref->formID;
+        if (form && (m_transport.IsOnline()||PendingInventorySave::Has(form)) &&
+            !m_world.IsWorldResetPending())
+            runner.TriggerAt(ticket,NativeContainerObservedEvent{form});
+    }
     return BSTEventResult::kOk;
 }

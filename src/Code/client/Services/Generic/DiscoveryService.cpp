@@ -325,21 +325,30 @@ BSTEventResult DiscoveryService::OnEvent(const TESLoadGameEvent*, const EventDis
 
 BSTEventResult DiscoveryService::OnEvent(const TESResetEvent* event,const EventDispatcher<TESResetEvent>*)
 {
-    const auto ticket=m_world.GetRunner().WorldTicket();
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if (m_world.IsWorldResetPending() || !runner.AllowsWorldTicket(ticket))
+        return BSTEventResult::kOk;
     const auto* ref=event?event->Object:nullptr;
-    if (ref && !m_world.IsLoadingSave())
-    {
-        SavedInventoryEvidence::Forget(ref->formID);
-        PendingInventorySave::Erase(ref->formID); // real reset invalidates this exact local reference
-        LiveDropClient::ForgetNative(ref->formID);
-    }
-    if (!ref || ref->formID==0x14 || ref->formID>=0xff000000 ||
-        m_world.IsLoadingSave() || !m_world.GetRunner().AllowsWorldTicket(ticket)) return BSTEventResult::kOk;
-    if (ref->formType!=FormType::Character &&
-        (!ref->baseForm || ref->baseForm->formType!=FormType::Container)) return BSTEventResult::kOk;
+    if (!ref) return BSTEventResult::kOk;
+    const auto form=ref->formID;
+    if (!form) return BSTEventResult::kOk;
+    const bool tracked=form!=0x14 && form<0xff000000 &&
+        (ref->formType==FormType::Character ||
+            (ref->baseForm && ref->baseForm->formType==FormType::Container));
+
+    // The pending records may already describe the newly loaded ESS.
+    // Invalidate only an observation belonging to the live native world,
+    // including ordinary solo resets. Do not retain the event's reference.
+    if (m_world.IsWorldResetPending() || !runner.AllowsWorldTicket(ticket))
+        return BSTEventResult::kOk;
+    SavedInventoryEvidence::Forget(form);
+    PendingInventorySave::Erase(form); // actual reset in the live world
+    LiveDropClient::ForgetNative(form);
+    if (!tracked) return BSTEventResult::kOk;
     std::lock_guard lock(m_resetMutex);
-    if (!m_world.IsLoadingSave() && m_world.GetRunner().AllowsWorldTicket(ticket))
-        m_nativeResets.emplace_back(ref->formID,ticket);
+    if (!m_world.IsWorldResetPending() && runner.AllowsWorldTicket(ticket))
+        m_nativeResets.emplace_back(form,ticket);
     return BSTEventResult::kOk;
 }
 

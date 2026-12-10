@@ -9,6 +9,7 @@
 #include <Messages/NotifyPartyTravel.h>
 #include <Games/Events.h>
 #include <optional>
+#include <atomic>
 
 namespace TiltedPhoques
 {
@@ -105,7 +106,8 @@ private:
     void UpdateCarriage() noexcept;
     void UpdateMapTravel() noexcept;
     void CloseTravelPrompt() noexcept;
-    uint32_t m_tripCounter{}, m_boardedTrip{}, m_mapTrip{};
+    uint32_t m_tripCounter{}, m_boardedTrip{};
+    std::atomic<uint32_t> m_mapTrip{}; // native fast-travel callback snapshots only this identity
     bool m_shareNpc{true}, m_shareMap{true}, m_mapConfirmed{}, m_mapWasOpen{};
     std::chrono::steady_clock::time_point m_mapExpires{}, m_mapRefresh{};
     glm::vec3 m_mapOrigin{};

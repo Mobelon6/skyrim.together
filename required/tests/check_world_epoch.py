@@ -278,3 +278,96 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS CEF action dispatch: copied arguments, game-thread drain, stale world and suspended callbacks")
+
+
+# Production reset and native activation callbacks. Use the actual epoch
+# helper; co-save and native objects are deterministic stubs.
+discovery=(client/"Services/Generic/DiscoveryService.cpp").read_text()
+obj=(client/"Services/Generic/ObjectService.cpp").read_text()
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+#include <utility>
+#include <functional>
+#include <WorldTaskEpoch.h>
+enum class BSTEventResult{kOk};
+template<class T>struct EventDispatcher{};
+enum class FormType{Character,Container,Other};
+struct Base{FormType formType;};
+struct Ref{uint32_t formID;FormType formType;Base* baseForm;bool temporary{};
+ bool IsTemporary()const{return temporary;}};
+struct TESResetEvent{Ref* Object;};
+struct TESActivateEvent{Ref* object;};
+struct NativeContainerObservedEvent{uint32_t FormId;};
+namespace SavedInventoryEvidence{std::vector<uint32_t> erased;void Forget(uint32_t f){erased.push_back(f);}}
+namespace PendingInventorySave{
+ std::vector<uint32_t> erased;bool pending{};
+ std::function<void()> duringHas;
+ void Erase(uint32_t f){erased.push_back(f);}
+ bool Has(uint32_t){if(duringHas){auto fn=std::move(duringHas);duringHas={};fn();}return pending;}
+}
+namespace LiveDropClient{std::vector<uint32_t> erased;void ForgetNative(uint32_t f){erased.push_back(f);}}
+struct Runner{
+ WorldTaskEpoch epoch;std::vector<uint32_t> events;
+ uint64_t WorldTicket()const{return epoch.Ticket();}
+ bool AllowsWorldTicket(uint64_t t)const{return epoch.Allows(t);}
+ void TriggerAt(uint64_t ticket,NativeContainerObservedEvent e){if(epoch.Allows(ticket))events.push_back(e.FormId);}
+};
+struct World{Runner runner;bool pending{};unsigned checks{};
+ std::function<void()> onCheck;
+ Runner& GetRunner(){return runner;}
+ bool IsWorldResetPending(){++checks;if(onCheck)onCheck();return pending;}
+};
+struct Transport{bool online{};bool IsOnline(){return online;}};
+struct DiscoveryService{
+ World& m_world;std::mutex m_resetMutex;std::vector<std::pair<uint32_t,uint64_t>> m_nativeResets;
+ BSTEventResult OnEvent(const TESResetEvent*,const EventDispatcher<TESResetEvent>*);
+};
+struct ObjectService{
+ World& m_world;Transport m_transport;
+ BSTEventResult OnEvent(const TESActivateEvent*,const EventDispatcher<TESActivateEvent>*);
+};
+"""
+code+=extract(discovery,"BSTEventResult DiscoveryService::OnEvent(const TESResetEvent*")
+code+=extract(obj,"BSTEventResult ObjectService::OnEvent(const TESActivateEvent*")
+code+=r"""
+int main(){
+ World w;DiscoveryService d{w,{},{} };ObjectService o{w,{}};
+ Base container{FormType::Container};Ref ref{100,FormType::Other,&container};
+ TESResetEvent reset{&ref};TESActivateEvent act{&ref};
+ PendingInventorySave::pending=true;
+ d.OnEvent(nullptr,nullptr);o.OnEvent(nullptr,nullptr);
+ assert(PendingInventorySave::erased.empty()&&w.runner.events.empty());
+ // Solo active world: preserve ordinary native reset and pending restore observation.
+ o.OnEvent(&act,nullptr);assert(w.runner.events==std::vector<uint32_t>{100});
+ d.OnEvent(&reset,nullptr);
+ assert(PendingInventorySave::erased==std::vector<uint32_t>{100}&&d.m_nativeResets.size()==1);
+ assert(SavedInventoryEvidence::erased==PendingInventorySave::erased&&LiveDropClient::erased==PendingInventorySave::erased);
+ w.runner.epoch.Suspend();
+ d.OnEvent(&reset,nullptr);o.OnEvent(&act,nullptr);
+ assert(PendingInventorySave::erased.size()==1&&w.runner.events.size()==1);
+ w.runner.epoch.Resume();w.pending=true;
+ d.OnEvent(&reset,nullptr);o.OnEvent(&act,nullptr);
+ assert(PendingInventorySave::erased.size()==1&&w.runner.events.size()==1);
+ w.pending=false;
+ // A boundary during the observation cannot erase or emit against the new world.
+ const auto checks=w.checks;
+ w.onCheck=[&]{if(w.checks==checks+2)w.runner.epoch.Invalidate();};
+ d.OnEvent(&reset,nullptr);w.onCheck={};
+ assert(PendingInventorySave::erased.size()==1&&d.m_nativeResets.size()==1);
+ PendingInventorySave::duringHas=[&]{w.runner.epoch.Invalidate();};
+ o.OnEvent(&act,nullptr);assert(w.runner.events.size()==1);
+ ref.formID=0xff000001;d.OnEvent(&reset,nullptr);
+ assert(LiveDropClient::erased.back()==ref.formID&&d.m_nativeResets.size()==1);
+ ref.formID=0;d.OnEvent(&reset,nullptr);o.OnEvent(&act,nullptr);
+ assert(PendingInventorySave::erased.size()==2&&w.runner.events.size()==1);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"native_reset.cpp");src.write_text(code)
+    exe=Path(tmp,"native_reset")
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native reset and activation callbacks: solo, suspended, late reset, epoch change and dynamic reset")
