@@ -671,6 +671,16 @@ bool CanApplyCorpseSnapshot(World& world,const Inventory& inventory) noexcept
     }
     return true;
 }
+// The local component's construction samples the native actor now, but
+// the server still has its earlier assignment/handoff snapshot. Compare
+// known server values against the native result at the next ordinary poll.
+void RememberServerActorValues(ActorValuesComponent& component,const ActorValues& server) noexcept
+{
+    for (const auto& [id,value]:server.ActorValuesList)
+        component.CurrentActorValues.ActorValuesList[id]=value;
+    for (const auto& [id,value]:server.ActorMaxValuesList)
+        component.CurrentActorValues.ActorMaxValuesList[id]=value;
+}
 bool SameInventory(const Inventory& lhs,const Inventory& rhs) noexcept
 {
     return lhs.CurrentMagicEquipment==rhs.CurrentMagicEquipment &&
@@ -796,6 +806,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         auto& localComponent = m_world.emplace_or_replace<LocalComponent>(cEntity, acMessage.ServerId, acMessage.OwnershipEpoch);
         localComponent.IsDead = acMessage.IsDead;
         localComponent.IsWeaponDrawn = acMessage.IsWeaponDrawn;
+        if (auto* values=m_world.try_get<ActorValuesComponent>(cEntity))
+            RememberServerActorValues(*values,acMessage.AllActorValues);
         if(unreportedReset)
         {
             // The old request did not report this reset. Keep the actual
@@ -1007,14 +1019,10 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
         if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*remoteItor))
         {
-            pWaitingFor3D->SpawnRequest.CellId=acMessage.CellId;
-            pWaitingFor3D->SpawnRequest.WorldSpaceId=acMessage.WorldSpaceId;
-            pWaitingFor3D->SpawnRequest.FactionsContent=acMessage.FactionsContent;
-            pWaitingFor3D->SpawnRequest.InitialActorValues = acMessage.InitialActorValues;
-            pWaitingFor3D->SpawnRequest.IsDead = acMessage.IsDead;
-            pWaitingFor3D->SpawnRequest.OwnershipEpoch = acMessage.OwnershipEpoch;
-            pWaitingFor3D->SpawnRequest.LeveledNpcPickId=acMessage.LeveledNpcPickId;
-            pWaitingFor3D->SpawnRequest.LeveledGeneration=acMessage.LeveledGeneration;
+            // A newer epoch is a complete replacement snapshot. Do not mix
+            // the former owner's weapon state, position or replay variables
+            // into the native materialization of the new owner.
+            pWaitingFor3D->SpawnRequest=acMessage;
             if (const auto* form=m_world.try_get<FormIdComponent>(*remoteItor))
                 if (auto* actor=Cast<Actor>(TESForm::GetById(form->Id))) ApplyLeveledNpcPick(actor,acMessage.LeveledNpcPickId);
         }
@@ -1578,6 +1586,8 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     auto& local=m_world.emplace_or_replace<LocalComponent>(*entity,grant.ServerId,grant.OwnershipEpoch);
     local.IsDead=grant.CurrentActorData.IsDead;
     local.IsWeaponDrawn=grant.CurrentActorData.IsWeaponDrawn;
+    if (auto* values=m_world.try_get<ActorValuesComponent>(*entity))
+        RememberServerActorValues(*values,grant.CurrentActorData.InitialActorValues);
     actor->GetExtension()->SetRemote(false);
     // The local hire/command script may have evaluated its package while
     // this actor was still a replica. Let native AI select its own current

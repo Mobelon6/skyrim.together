@@ -122,7 +122,8 @@ void ActorValueService::BroadcastActorValues() noexcept
         auto* pForm = TESForm::GetById(formIdComponent.Id);
         auto* pActor = Cast<Actor>(pForm);
 
-        if (!pActor || pActor->GetExtension()->IsRemote()) continue;
+        if (!pActor || pActor->IsDeleted() || pActor->IsStillLoading() ||
+            !pActor->GetExtension() || pActor->GetExtension()->IsRemote()) continue;
 
         auto& localComponent = view.get<LocalComponent>(entity);
         auto& actorValuesComponent = view.get<ActorValuesComponent>(entity);
@@ -143,30 +144,24 @@ void ActorValueService::BroadcastActorValues() noexcept
             
             float newValue = pActor->GetActorValue(i);
             float oldValue = actorValuesComponent.CurrentActorValues.ActorValuesList[i];
-            if (newValue != oldValue)
-            {
+            if (std::isfinite(newValue) && newValue != oldValue)
                 requestValueChanges.Values.insert({i, newValue});
-                actorValuesComponent.CurrentActorValues.ActorValuesList[i] = newValue;
-            }
 
             float newMaxValue = pActor->GetActorPermanentValue(i);
             float oldMaxValue = actorValuesComponent.CurrentActorValues.ActorMaxValuesList[i];
-            if (newMaxValue != oldMaxValue)
-            {
+            if (std::isfinite(newMaxValue) && newMaxValue != oldMaxValue)
                 requestMaxValueChanges.Values.insert({i, newMaxValue});
-                actorValuesComponent.CurrentActorValues.ActorMaxValuesList[i] = newMaxValue;
-            }
         }
 
-        if (requestValueChanges.Values.size() > 0)
-        {
-            m_transport.Send(requestValueChanges);
-        }
+        // Only accepted transmissions advance the corresponding baseline.
+        // Retry failed absolute updates with fresh native data at the same cadence.
+        if (!requestValueChanges.Values.empty() && m_transport.Send(requestValueChanges))
+            for (const auto& [id,value]:requestValueChanges.Values)
+                actorValuesComponent.CurrentActorValues.ActorValuesList[id]=value;
 
-        if (requestMaxValueChanges.Values.size() > 0)
-        {
-            m_transport.Send(requestMaxValueChanges);
-        }
+        if (!requestMaxValueChanges.Values.empty() && m_transport.Send(requestMaxValueChanges))
+            for (const auto& [id,value]:requestMaxValueChanges.Values)
+                actorValuesComponent.CurrentActorValues.ActorMaxValuesList[id]=value;
     }
 }
 
@@ -300,15 +295,14 @@ void ActorValueService::RunDeathStateUpdates() noexcept
     {
         const auto& formIdComponent = localView.get<FormIdComponent>(entity);
         Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor || pActor->GetExtension()->IsRemote()) continue;
+        if (!pActor || pActor->IsDeleted() || pActor->IsStillLoading() ||
+            !pActor->GetExtension() || pActor->GetExtension()->IsRemote()) continue;
 
         auto& localComponent = localView.get<LocalComponent>(entity);
 
         bool isDead = pActor->IsDead();
         if (isDead != localComponent.IsDead)
         {
-            localComponent.IsDead = isDead;
-
             spdlog::info("Sending death state {} for local actor {:X}, server id: {:X}", isDead, pActor->formID, localComponent.Id);
 
             RequestDeathStateChange requestChange;
@@ -316,7 +310,12 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
             requestChange.IsDead = isDead;
 
-            if(m_transport.Send(requestChange)&&isDead&&!pActor->IsTemporary()&&
+            // Local resurrection invalidates the old corpse evidence even
+            // if the network is temporarily unable to accept the update.
+            if(!isDead&&PendingInventorySave::Has(pActor->formID))PendingInventorySave::Erase(pActor->formID);
+            if (!m_transport.Send(requestChange)) continue;
+            localComponent.IsDead=isDead;
+            if(isDead&&!pActor->IsTemporary()&&
                !pActor->GetExtension()->IsPlayer()&&!pActor->IsCommandedActor()&&!pActor->IsStillLoading())
             {
                 auto* cell=pActor->GetParentCellEx();
@@ -331,7 +330,6 @@ void ActorValueService::RunDeathStateUpdates() noexcept
                     m_transport.Send(snapshot);
                 }
             }
-            if(!isDead&&PendingInventorySave::Has(pActor->formID))PendingInventorySave::Erase(pActor->formID);
         }
     }
 }

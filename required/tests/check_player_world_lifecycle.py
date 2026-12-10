@@ -604,3 +604,147 @@ assert transfer.index("ApplyHandoffToSpawn(pending->second.Request,acMessage)") 
 assert transfer.count("ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage)")==2
 assert "awaiting3D&&acMessage.FinalPosition" in transfer
 print("PASS deferred NPC handoff snapshot; structural stale-epoch admission gates")
+
+
+# QA-01 E: actual absolute actor value and death-state publishers. The cache
+# represents the last accepted transmission, not a failed send or assignment-
+# time native sample. Native APIs/transport are modeled, not Skyrim runtime.
+actor_values=(root/"Services/Generic/ActorValueService.cpp").read_text()
+baseline=function(character,"void RememberServerActorValues(")
+broadcast=function(actor_values,"void ActorValueService::BroadcastActorValues(")
+death=function(actor_values,"void ActorValueService::RunDeathStateUpdates(")
+code=r"""
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <type_traits>
+#include <vector>
+using namespace std::chrono_literals;
+struct TestClock{
+ using time_point=std::chrono::steady_clock::time_point;
+ static inline time_point time=time_point{}+1s;
+ static time_point now(){return time;}
+};
+struct ActorValueInfo {enum {kHealth=0,kDragonSouls=1,kActorValueCount=3};};
+struct ActorValues{
+ std::map<uint32_t,float> ActorValuesList,ActorMaxValuesList;
+};
+struct ActorValuesComponent{ActorValues CurrentActorValues;};
+struct FormIdComponent{uint32_t Id=10;};
+struct LocalComponent{uint32_t Id=17,OwnershipEpoch=4;bool IsDead{};};
+struct Extension{
+ bool player{},remote{};
+ bool IsPlayer(){return player;}bool IsRemote(){return remote;}
+};
+struct Cell{bool IsAttached(){return true;}};
+struct Changes{bool entries=true;};
+struct Actor{
+ uint32_t formID=10;bool dead{},deleted{},loading{},temporary{},commanded{};
+ float v[3]{100,1,20},maxv[3]{100,1,20};
+ Extension extension;Cell cell;Changes changes;
+ Extension* GetExtension(){return &extension;}
+ bool IsDeleted(){return deleted;}bool IsStillLoading(){return loading;}
+ bool IsDead(){return dead;}bool IsTemporary(){return temporary;}
+ bool IsCommandedActor(){return commanded;}
+ Cell* GetParentCellEx(){return &cell;}Changes* GetContainerChanges(){return &changes;}
+ int GetActorInventory(){return 42;}
+ float GetActorValue(int i){return v[i];}
+ float GetActorPermanentValue(int i){return maxv[i];}
+};
+struct TESForm{static inline Actor* native{};static Actor* GetById(uint32_t){return native;}};
+template<class T>T* Cast(Actor* a){return a;}
+struct RequestActorValueChanges{uint32_t Id{},OwnershipEpoch{};std::map<uint32_t,float> Values;};
+struct RequestActorMaxValueChanges:RequestActorValueChanges{};
+struct RequestDeathStateChange{uint32_t Id{},OwnershipEpoch{};bool IsDead{};};
+struct RequestInventorySnapshot{uint32_t ServerId{},OwnershipEpoch{};bool HasNativeInventory{};int CurrentInventory{};};
+struct Transport{
+ bool online=true,valuesOK=true,maxOK=true,deathOK=true;
+ unsigned valueAttempts{},maxAttempts{},deathAttempts{},stocks{};
+ std::vector<RequestActorValueChanges> sent;
+ std::vector<RequestActorMaxValueChanges> sentMax;
+ std::vector<RequestDeathStateChange> sentDeath;
+ bool IsConnected(){return online;}
+ bool Send(RequestActorValueChanges r){++valueAttempts;if(!valuesOK)return false;sent.push_back(r);return true;}
+ bool Send(RequestActorMaxValueChanges r){++maxAttempts;if(!maxOK)return false;sentMax.push_back(r);return true;}
+ bool Send(RequestDeathStateChange r){++deathAttempts;if(!deathOK)return false;sentDeath.push_back(r);return true;}
+ bool Send(RequestInventorySnapshot r){assert(r.ServerId==17&&r.OwnershipEpoch==4&&r.HasNativeInventory&&r.CurrentInventory==42);++stocks;return true;}
+};
+namespace spdlog{template<class... Ts>void info(const char*,Ts...){}}
+namespace PendingInventorySave{
+ static bool pending{};static unsigned erased{};
+ bool Has(uint32_t){return pending;}
+ void Erase(uint32_t){pending=false;++erased;}
+}
+struct World{
+ FormIdComponent form;LocalComponent local;ActorValuesComponent values;
+ struct View{
+  World* world;std::vector<int> entities{0};
+  auto begin(){return entities.begin();}auto end(){return entities.end();}
+  template<class T>T& get(int){
+   if constexpr(std::is_same_v<T,FormIdComponent>)return world->form;
+   else if constexpr(std::is_same_v<T,LocalComponent>)return world->local;
+   else return world->values;
+  }
+ };
+ template<class... Ts>View view(){return View{this};}
+};
+struct ActorValueService{World m_world;Transport m_transport;
+ void BroadcastActorValues() noexcept;void RunDeathStateUpdates() noexcept;};
+""" + baseline + broadcast + death.replace("std::chrono::steady_clock","TestClock") + r"""
+int main(){
+ ActorValueService s;auto& t=s.m_transport;auto& component=s.m_world.values;
+ auto& cache=component.CurrentActorValues;
+ auto& local=s.m_world.local;
+ Actor actor;TESForm::native=&actor;
+ cache.ActorValuesList={{0,100},{1,1},{2,20}};
+ cache.ActorMaxValuesList=cache.ActorValuesList;
+ // Server knew older values at assignment; other locally sampled values remain.
+ ActorValues earlier;earlier.ActorValuesList={{0,80}};earlier.ActorMaxValuesList={{0,90}};
+ RememberServerActorValues(component,earlier);
+ assert(cache.ActorValuesList.at(0)==80&&cache.ActorValuesList.at(2)==20);
+ actor.deleted=true;s.BroadcastActorValues();actor.deleted=false;
+ actor.loading=true;s.BroadcastActorValues();actor.loading=false;
+ actor.extension.remote=true;s.BroadcastActorValues();actor.extension.remote=false;
+ assert(!t.valueAttempts&&!t.maxAttempts);
+ t.valuesOK=false;s.BroadcastActorValues();
+ assert(cache.ActorValuesList.at(0)==80&&cache.ActorMaxValuesList.at(0)==100);
+ assert(t.valueAttempts==1&&t.maxAttempts==1);
+ // Retry a fresh sample, not the previously rejected value.
+ actor.v[0]=95;actor.maxv[0]=110;t.valuesOK=true;t.maxOK=false;
+ s.BroadcastActorValues();
+ assert(cache.ActorValuesList.at(0)==95&&cache.ActorMaxValuesList.at(0)==100);
+ assert(t.sent.back().Values.at(0)==95&&t.sent.back().OwnershipEpoch==4);
+ t.maxOK=true;s.BroadcastActorValues();
+ assert(cache.ActorMaxValuesList.at(0)==110&&t.sentMax.back().Values.at(0)==110);
+ unsigned a=t.valueAttempts,b=t.maxAttempts;
+ actor.v[2]=std::numeric_limits<float>::quiet_NaN();
+ actor.maxv[2]=std::numeric_limits<float>::infinity();
+ actor.extension.player=true;actor.v[1]=5;actor.maxv[1]=5;
+ s.BroadcastActorValues();assert(t.valueAttempts==a&&t.maxAttempts==b);
+ actor.extension.player=false;actor.v[1]=1;actor.maxv[1]=1;
+ auto tick=[&]{TestClock::time+=250ms;s.RunDeathStateUpdates();};
+ actor.dead=true;actor.loading=true;tick();actor.loading=false;
+ assert(t.deathAttempts==0&&!local.IsDead);
+ t.deathOK=false;tick();assert(!local.IsDead&&t.deathAttempts==1&&!t.stocks);
+ s.RunDeathStateUpdates();assert(t.deathAttempts==1);
+ t.deathOK=true;tick();assert(local.IsDead&&t.sentDeath.back().IsDead&&t.stocks==1);
+ tick();assert(t.deathAttempts==2&&t.stocks==1);
+ actor.dead=false;PendingInventorySave::pending=true;t.deathOK=false;tick();
+ assert(local.IsDead&&PendingInventorySave::erased==1&&!PendingInventorySave::pending);
+ t.deathOK=true;tick();assert(!local.IsDead&&!t.sentDeath.back().IsDead&&t.stocks==1);
+ TESForm::native=nullptr;tick();
+ assert(t.deathAttempts==4);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"actor_values.cpp";src.write_text(code)
+    exe=Path(d)/"actor_values"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert "RememberServerActorValues(*values,acMessage.AllActorValues)" in function(character,"void CharacterService::OnAssignCharacter(")
+assert "RememberServerActorValues(*values,grant.CurrentActorData.InitialActorValues)" in function(character,"bool CharacterService::TryAdoptOwnership(")
+assert "pWaitingFor3D->SpawnRequest=acMessage;" in function(character,"void CharacterService::OnCharacterSpawn(")
+print("PASS actor values and life publication: assignment baseline, fresh retry, independent max/current acceptance, invalid samples, native readiness, death stock and resurrection evidence")
