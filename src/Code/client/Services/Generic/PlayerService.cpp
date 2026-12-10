@@ -70,6 +70,7 @@ void PlayerService::OnUpdate(const UpdateEvent&) noexcept
 
 void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
 {
+    ResetPlayerObservations();
     // TODO: SkyrimTogether.esm
     TESGlobal* pKillMove = Cast<TESGlobal>(TESForm::GetById(0x100F19));
     if(pKillMove)pKillMove->f = 0.f;
@@ -82,6 +83,7 @@ void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
 
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
+    ResetPlayerObservations();
     if (m_godmodeStart) PlayerCharacter::SetGodMode(false);
     if (!acEvent.WorldReplaced&&!acEvent.KeepSession)
     {
@@ -202,15 +204,9 @@ void PlayerService::OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) co
     m_transport.Send(request);
 }
 
-void PlayerService::OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const noexcept
+void PlayerService::OnPlayerLevelEvent(const PlayerLevelEvent&) noexcept
 {
-    if (!m_transport.IsConnected())
-        return;
-
-    PlayerLevelRequest request{};
-    request.NewLevel = PlayerCharacter::Get()->GetLevel();
-
-    m_transport.Send(request);
+    ReportLevel();
 }
 
 void PlayerService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
@@ -540,56 +536,56 @@ void PlayerService::RunDifficultyUpdates() const noexcept
     PlayerCharacter::Get()->SetDifficulty(m_serverDifficulty);
 }
 
-void PlayerService::RunLevelUpdates() const noexcept
+void PlayerService::ResetPlayerObservations() noexcept
 {
-    // The LevelUp hook is kinda weird, so ehh, just check periodically, doesn't really cost anything.
-
-    static std::chrono::steady_clock::time_point lastSendTimePoint;
-    constexpr auto cDelayBetweenUpdates = 1000ms;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastSendTimePoint < cDelayBetweenUpdates)
-        return;
-
-    lastSendTimePoint = now;
-
-    static uint16_t oldLevel = PlayerCharacter::Get()->GetLevel();
-
-    uint16_t newLevel = PlayerCharacter::Get()->GetLevel();
-    if (newLevel != oldLevel)
-    {
-        PlayerLevelRequest request{};
-        request.NewLevel = newLevel;
-
-        m_transport.Send(request);
-
-        oldLevel = newLevel;
-    }
+    m_reportedLevel.reset();
+    m_lastRaceFormId=0;
+    m_levelPoll=m_racePoll={};
 }
 
-void PlayerService::RunBeastFormDetection() const noexcept
+void PlayerService::ReportLevel() noexcept
 {
-    static uint32_t lastRaceFormID = 0;
-    static std::chrono::steady_clock::time_point lastSendTimePoint;
-    constexpr auto cDelayBetweenUpdates = 250ms;
+    if (!m_transport.IsConnected()||m_world.IsLoadingSave()) return;
+    auto* player=PlayerCharacter::Get();
+    if (!player) return;
+    const auto level=player->GetLevel();
+    if (m_reportedLevel&&*m_reportedLevel==level) return;
+    PlayerLevelRequest request{};
+    request.NewLevel=level;
+    if (m_transport.Send(request)) m_reportedLevel=level;
+}
 
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastSendTimePoint < cDelayBetweenUpdates)
-        return;
+void PlayerService::RunLevelUpdates() noexcept
+{
+    if (!m_transport.IsConnected()) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_levelPoll) return;
+    m_levelPoll=now+1000ms;
+    ReportLevel();
+}
 
-    lastSendTimePoint = now;
-
-    PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    if (!pPlayer->race)
-        return;
-
-    if (pPlayer->race->formID == lastRaceFormID)
-        return;
-
-    if (pPlayer->race->formID == 0x200283A || pPlayer->race->formID == 0xCDD84)
+void PlayerService::RunBeastFormDetection() noexcept
+{
+    if (!m_transport.IsConnected()||m_world.IsLoadingSave()) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_racePoll) return;
+    m_racePoll=now+250ms;
+    auto* player=PlayerCharacter::Get();
+    if (!player||!player->race) return;
+    const auto race=player->race->formID;
+    if (race==m_lastRaceFormId) return;
+    if (race==0x200283A||race==0xCDD84)
+    {
+        // A reloaded/authenticated player is not necessarily assigned yet.
+        // Leave the observation pending until the local actor is registered.
+        auto view=m_world.view<FormIdComponent,LocalComponent>();
+        const auto it=std::find_if(view.begin(),view.end(),[view](auto entity){
+            return view.get<FormIdComponent>(entity).Id==0x14;
+        });
+        if (it==view.end()) return;
         m_world.GetDispatcher().trigger(BeastFormChangeEvent());
-
-    lastRaceFormID = pPlayer->race->formID;
+    }
+    m_lastRaceFormId=race;
 }
 
 void PlayerService::ToggleDeathSystem(bool aSet) noexcept

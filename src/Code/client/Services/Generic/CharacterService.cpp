@@ -1695,11 +1695,13 @@ void CharacterService::OnNotifyRespawn(const NotifyRespawn& acMessage) const noe
     m_transport.Send(request);
 }
 
-void CharacterService::OnBeastFormChange(const BeastFormChangeEvent& acEvent) const noexcept
+void CharacterService::OnBeastFormChange(const BeastFormChangeEvent&) const noexcept
 {
-    auto view = m_world.view<FormIdComponent>();
+    if (!m_transport.IsOnline()||m_world.IsLoadingSave()) return;
+    auto view = m_world.view<FormIdComponent,LocalComponent>();
 
     const auto it = std::find_if(view.begin(), view.end(), [view](auto entity) { return view.get<FormIdComponent>(entity).Id == 0x14; });
+    if (it==view.end()) return;
 
     std::optional<uint32_t> serverIdRes = Utils::GetServerId(*it);
     if (!serverIdRes.has_value())

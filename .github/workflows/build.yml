@@ -52,6 +52,7 @@ jobs:
           python3 required/tests/check_native_function_return.py upstream
           python3 required/tests/check_dialogue_lifecycle.py upstream
           python3 required/tests/check_activation_lifetime.py upstream
+          python3 required/tests/check_player_world_lifecycle.py upstream
           python3 important/tests/check_party_travel.py upstream
           python3 required/tests/check_save_load_lifecycle.py upstream
       - name: Check asynchronous diagnostic recorder

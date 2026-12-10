@@ -41,7 +41,7 @@ protected:
     void OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) const noexcept;
     void OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept;
     void OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) const noexcept;
-    void OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) const noexcept;
+    void OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) noexcept;
     void OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept;
     void OnPartyLeftEvent(const PartyLeftEvent& acEvent) noexcept;
 
@@ -62,8 +62,10 @@ private:
      * @brief Make sure difficulty doesn't get changed while connected
      */
     void RunDifficultyUpdates() const noexcept;
-    void RunLevelUpdates() const noexcept;
-    void RunBeastFormDetection() const noexcept;
+    void RunLevelUpdates() noexcept;
+    void RunBeastFormDetection() noexcept;
+    void ReportLevel() noexcept;
+    void ResetPlayerObservations() noexcept;
 
     void ToggleDeathSystem(bool aSet) noexcept;
 
@@ -88,6 +90,10 @@ private:
 
     bool m_godmodeStart = false;
     std::chrono::steady_clock::time_point m_godmodeDeadline;
+
+    std::optional<uint16_t> m_reportedLevel;
+    uint32_t m_lastRaceFormId{};
+    std::chrono::steady_clock::time_point m_levelPoll{},m_racePoll{};
 
     uint32_t m_cachedMainSpellId = 0;
     uint32_t m_cachedSecondarySpellId = 0;
