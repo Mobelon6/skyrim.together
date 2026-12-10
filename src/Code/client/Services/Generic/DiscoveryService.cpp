@@ -90,63 +90,57 @@ void DiscoveryService::VisitCell(bool aForceTrigger) noexcept
 
 void DiscoveryService::VisitExteriorCell(bool aForceTrigger) noexcept
 {
-    const PlayerCharacter* pPlayer = PlayerCharacter::Get();
-    const auto pWorldSpace = pPlayer->GetWorldSpace();
-
-    m_interiorCellId = 0;
-
+    const auto* pPlayer = PlayerCharacter::Get();
+    auto* pWorldSpace = pPlayer ? pPlayer->GetWorldSpace() : nullptr;
     const TES* pTES = TES::Get();
+    if (!pWorldSpace || !pTES) return;
+
     const uint32_t worldSpaceId = pWorldSpace->formID;
     const GridCellCoords gameCurrentGrid(pTES->currentGridX, pTES->currentGridY);
     const GridCellCoords gameCenterGrid(pTES->centerGridX, pTES->centerGridY);
+    const bool newGrid = m_worldSpaceId != worldSpaceId || aForceTrigger;
+    const bool gridChanged = newGrid || gameCenterGrid != m_centerGrid;
+    const bool cellChanged = newGrid || gameCurrentGrid != m_currentGrid;
+    if (!gridChanged && !cellChanged) return;
 
-    if (m_worldSpaceId != worldSpaceId || aForceTrigger)
+    // Both announcements need the same actual current cell. Do not advance
+    // either cached observation when the native cell or mod mapping is absent.
+    auto* manager = ModManager::Get();
+    if (!manager) return;
+    auto* pCell = pPlayer->GetParentCellEx();
+    if (!pCell)
+        pCell = manager->GetCellFromCoordinates(gameCurrentGrid.X, gameCurrentGrid.Y, pWorldSpace, false);
+    if (!pCell) return;
+
+    CellChangeEvent cellChangeEvent{};
+    if (!m_world.GetModSystem().GetServerModId(worldSpaceId, cellChangeEvent.WorldSpaceId) ||
+        !m_world.GetModSystem().GetServerModId(pCell->formID, cellChangeEvent.CellId))
+        return;
+
+    if (gridChanged)
+        DetectGridCellChange(pWorldSpace, newGrid, cellChangeEvent.CellId, gameCenterGrid);
+
+    if (cellChanged)
     {
-        DetectGridCellChange(pWorldSpace, true);
-        // If the world space changes, then we want to send out a CellChangeEvent out too.
-        aForceTrigger = true;
-    }
-    else if (gameCenterGrid != m_centerGrid)
-    {
-        DetectGridCellChange(pWorldSpace, false);
-    }
-
-    if (gameCurrentGrid != m_currentGrid || aForceTrigger)
-    {
-        CellChangeEvent cellChangeEvent{};
-
-        if (!m_world.GetModSystem().GetServerModId(pWorldSpace->formID, cellChangeEvent.WorldSpaceId))
-        {
-            spdlog::error("Failed to find world space id for form id {:X}", pWorldSpace->formID);
-            return;
-        }
-
-        TESObjectCELL* pCell = pPlayer->GetParentCellEx();
-        if (!pCell)
-            pCell = ModManager::Get()->GetCellFromCoordinates(gameCurrentGrid.X, gameCurrentGrid.Y, pWorldSpace, false);
-
-        if (!m_world.GetModSystem().GetServerModId(pCell->formID, cellChangeEvent.CellId))
-        {
-            spdlog::error("Failed to find cell id for form id {:X}", pCell->formID);
-            return;
-        }
-
         cellChangeEvent.CurrentCoords = gameCurrentGrid;
-
         RuntimeDiagnostics::RecordLazy("native_cell_observed",[&]{return fmt::format(
             "cell={} cell_mod={} world={} world_mod={} forced={}",cellChangeEvent.CellId.BaseId,
-            cellChangeEvent.CellId.ModId,cellChangeEvent.WorldSpaceId.BaseId,cellChangeEvent.WorldSpaceId.ModId,aForceTrigger);});
+            cellChangeEvent.CellId.ModId,cellChangeEvent.WorldSpaceId.BaseId,cellChangeEvent.WorldSpaceId.ModId,newGrid);});
         m_dispatcher.trigger(cellChangeEvent);
-
         m_currentGrid = gameCurrentGrid;
     }
+    m_interiorCellId = 0;
 }
 
 void DiscoveryService::VisitInteriorCell(bool aForceTrigger) noexcept
 {
+    const auto* player = PlayerCharacter::Get();
+    const auto* cell = player ? player->GetParentCellEx() : nullptr;
+    if (!cell) return;
+
     ResetCachedCellData();
 
-    const uint32_t cellId = PlayerCharacter::Get()->GetParentCellEx()->formID;
+    const uint32_t cellId = cell->formID;
     if (m_interiorCellId != cellId || aForceTrigger)
     {
         CellChangeEvent cellChangeEvent{};
@@ -165,16 +159,16 @@ void DiscoveryService::VisitInteriorCell(bool aForceTrigger) noexcept
     }
 }
 
-void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNewCellGrid) noexcept
+void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNewCellGrid,
+    const GameId& aPlayerCell, const GridCellCoords& aCenterGrid) noexcept
 {
     GridCellChangeEvent changeEvent{};
 
     const uint32_t worldSpaceId = aWorldSpace->formID;
     changeEvent.WorldSpaceId = worldSpaceId;
 
-    const TES* pTES = TES::Get();
-    const int32_t startGridX = pTES->centerGridX - GridCellCoords::m_gridsToLoad / 2;
-    const int32_t startGridY = pTES->centerGridY - GridCellCoords::m_gridsToLoad / 2;
+    const int32_t startGridX = aCenterGrid.X - GridCellCoords::m_gridsToLoad / 2;
+    const int32_t startGridY = aCenterGrid.Y - GridCellCoords::m_gridsToLoad / 2;
 
     for (int32_t i = 0; i < GridCellCoords::m_gridsToLoad; ++i)
     {
@@ -206,17 +200,8 @@ void DiscoveryService::DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNe
         }
     }
 
-    TESObjectCELL* pCell = PlayerCharacter::Get()->GetParentCellEx();
-    if (!pCell)
-        pCell = ModManager::Get()->GetCellFromCoordinates(pTES->currentGridX, pTES->currentGridY, aWorldSpace, false);
-
-    if (!m_world.GetModSystem().GetServerModId(pCell->formID, changeEvent.PlayerCell))
-    {
-        spdlog::error("Failed to find cell id for form id {:X}", pCell->formID);
-        return;
-    }
-
-    changeEvent.CenterCoords = m_centerGrid = {pTES->centerGridX, pTES->centerGridY};
+    changeEvent.PlayerCell = aPlayerCell;
+    changeEvent.CenterCoords = m_centerGrid = aCenterGrid;
 
     m_dispatcher.trigger(changeEvent);
 
@@ -325,6 +310,10 @@ void DiscoveryService::OnConnected(const ConnectedEvent& acEvent) noexcept
         m_world.GetRunner().Trigger(errorEvent);
     }
 
+    // A forced announcement can fail while native cell data is still absent.
+    // Invalidate the cached observations so ordinary discovery retries it.
+    ResetCachedCellData();
+    m_interiorCellId = 0;
     VisitCell(true);
 }
 

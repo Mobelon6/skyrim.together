@@ -17,6 +17,7 @@ struct PreUpdateEvent;
 
 struct TESObjectREFR;
 struct TESWorldSpace;
+struct GameId;
 
 /**
  * Responsible for discovering loaded actors, dispatching cell changes,
@@ -45,7 +46,8 @@ protected:
      * @param aWorldSpace The world space that the grid cell is in.
      * @param aNewCellGrid True if the player just walked into the new world space.
      */
-    void DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNewCellGrid) noexcept;
+    void DetectGridCellChange(TESWorldSpace* aWorldSpace, bool aNewCellGrid,
+        const GameId& aPlayerCell, const GridCellCoords& aCenterGrid) noexcept;
     /**
      * @brief Dispatches (un)loaded actors.
      */

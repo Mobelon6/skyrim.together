@@ -252,3 +252,121 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-Wno-missing-field-initializers","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS deferred assignment drain: transient recovery, invalid/removed entity, already assigned, terminal failure, offline/reset")
+
+
+# Exercise production cell discovery against transient native lookup failures.
+# The same mapped player cell must reach both events; retry uses the normal scan.
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+#include <cstdlib>
+struct GameId {uint32_t BaseId{},ModId{};};
+struct GridCellCoords {
+    static constexpr int m_gridsToLoad=5;
+    int X{},Y{};
+    bool operator==(const GridCellCoords&)const=default;
+    void Reset(){X=Y=std::numeric_limits<int>::max();}
+    static bool IsCellInGridCell(GridCellCoords a,GridCellCoords b,bool){
+        return std::abs(a.X-b.X)<=2&&std::abs(a.Y-b.Y)<=2;
+    }
+};
+struct TESWorldSpace {uint32_t formID;};
+struct TESObjectCELL {uint32_t formID;};
+struct TES {
+    static inline TES* instance{};
+    int currentGridX{},currentGridY{},centerGridX{},centerGridY{};
+    static const TES* Get(){return instance;}
+};
+struct PlayerCharacter {
+    static inline PlayerCharacter* instance{};
+    TESWorldSpace* space{}; TESObjectCELL* cell{};
+    static const PlayerCharacter* Get(){return instance;}
+    TESWorldSpace* GetWorldSpace()const{return space;}
+    TESObjectCELL* GetParentCellEx()const{return cell;}
+};
+struct ModManager {
+    static inline ModManager* instance{};
+    TESObjectCELL* fallback{};
+    static ModManager* Get(){return instance;}
+    TESObjectCELL* GetCellFromCoordinates(int,int,TESWorldSpace*,bool){return fallback;}
+};
+struct CellChangeEvent{GameId CellId{},WorldSpaceId{};GridCellCoords CurrentCoords{};};
+struct GridCellChangeEvent{uint32_t WorldSpaceId{};GameId PlayerCell{};std::vector<GameId> Cells;GridCellCoords CenterCoords{};};
+struct Dispatcher{
+    std::vector<CellChangeEvent> cells;
+    std::vector<GridCellChangeEvent> grids;
+    void trigger(CellChangeEvent e){cells.push_back(e);}
+    void trigger(GridCellChangeEvent e){grids.push_back(e);}
+};
+struct ModSystem{
+    uint32_t unavailable{};
+    bool GetServerModId(uint32_t form,GameId& id){
+        if(form==unavailable)return false;
+        id={form,1};return true;
+    }
+};
+struct World{ModSystem mods;ModSystem& GetModSystem(){return mods;}};
+namespace spdlog {template<class...T>void error(const char*,T...){} template<class...T>void warn(const char*,T...){}}
+namespace fmt {template<class...T>std::string format(const char*,T...){return {};}}
+namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F f){f();}}
+struct DiscoveryService{
+    World& m_world;Dispatcher& m_dispatcher;
+    GridCellCoords m_centerGrid{},m_currentGrid{};
+    uint32_t m_worldSpaceId{},m_interiorCellId{};
+    void ResetCachedCellData() noexcept;
+    void VisitExteriorCell(bool) noexcept;
+    void VisitInteriorCell(bool) noexcept;
+    void DetectGridCellChange(TESWorldSpace*,bool,const GameId&,const GridCellCoords&) noexcept;
+};
+"""
+for name in ["VisitExteriorCell","VisitInteriorCell","DetectGridCellChange","ResetCachedCellData"]:
+    code+=function(discovery,"void DiscoveryService::"+name+"(")
+code+=r"""
+int main(){
+    World w;Dispatcher d;DiscoveryService s{w,d};
+    s.ResetCachedCellData();
+    TES tes;TESWorldSpace a{1},b{2};TESObjectCELL cell{100},other{101};
+    PlayerCharacter player;ModManager manager;
+    TES::instance=&tes;ModManager::instance=&manager;
+    s.VisitExteriorCell(true);s.VisitInteriorCell(true);
+    PlayerCharacter::instance=&player;player.space=&a;
+    s.VisitExteriorCell(true);
+    assert(d.cells.empty()&&d.grids.empty()&&!s.m_worldSpaceId);
+    TES::instance=nullptr;s.VisitExteriorCell(true);TES::instance=&tes;
+    ModManager::instance=nullptr;s.VisitExteriorCell(true);ModManager::instance=&manager;
+    manager.fallback=&cell;w.mods.unavailable=cell.formID;
+    s.VisitExteriorCell(false);assert(d.cells.empty()&&d.grids.empty()&&!s.m_worldSpaceId);
+    w.mods.unavailable=0;s.VisitExteriorCell(false);
+    assert(d.cells.size()==1&&d.grids.size()==1&&s.m_worldSpaceId==a.formID);
+    assert(d.cells.back().CellId.BaseId==100&&d.grids.back().PlayerCell.BaseId==100);
+    s.VisitExteriorCell(false);assert(d.cells.size()==1&&d.grids.size()==1);
+    // New world at identical coordinates: a failed lookup must not consume
+    // the forced announcement, and both events must be retried on readiness.
+    player.space=&b;manager.fallback=nullptr;
+    s.VisitExteriorCell(false);assert(s.m_worldSpaceId==a.formID&&d.cells.size()==1);
+    manager.fallback=&other;w.mods.unavailable=b.formID;
+    s.VisitExteriorCell(false);assert(s.m_worldSpaceId==a.formID&&d.grids.size()==1);
+    w.mods.unavailable=0;s.VisitExteriorCell(false);
+    assert(s.m_worldSpaceId==b.formID&&d.cells.size()==2&&d.grids.size()==2);
+    assert(d.cells.back().CellId.BaseId==101&&d.grids.back().PlayerCell.BaseId==101);
+    // Center shift only does not manufacture another enter-cell message.
+    ++tes.centerGridX;s.VisitExteriorCell(false);assert(d.cells.size()==2&&d.grids.size()==3);
+    player.space=nullptr;player.cell=nullptr;s.VisitInteriorCell(true);
+    assert(d.cells.size()==2);
+    player.cell=&cell;s.VisitInteriorCell(false);
+    assert(d.cells.size()==3&&s.m_interiorCellId==100&&!s.m_worldSpaceId);
+    s.VisitInteriorCell(false);assert(d.cells.size()==3);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"cell.cpp";src.write_text(code)
+    exe=Path(d)/"cell"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+connected=function(discovery,"void DiscoveryService::OnConnected(")
+assert connected.index("ResetCachedCellData();")<connected.index("VisitCell(true);")
+assert connected.index("m_interiorCellId = 0;")<connected.index("VisitCell(true);")
+print("PASS cell discovery: missing native cell/world/mapping, same-coordinate world transition, retry and interior")
