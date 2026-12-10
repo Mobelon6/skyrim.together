@@ -47,6 +47,7 @@ jobs:
           python3 required/tests/check_connection_lifecycle.py connect-upstream upstream
           python3 required/tests/check_world_epoch.py upstream
           python3 required/tests/check_quest_stage_guards.py upstream
+          python3 required/tests/check_drop_retirement.py upstream
           python3 important/tests/check_party_travel.py upstream
           python3 required/tests/check_save_load_lifecycle.py upstream
       - name: Check asynchronous diagnostic recorder

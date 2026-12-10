@@ -94,7 +94,7 @@ struct World{
     static inline bool exists=true;
     PapyrusService registry;
 };
-struct TESObjectREFR{enum OpenState{kNone,kOpen,kClosed};OpenState GetOpenState()noexcept;};
+struct TESObjectREFR{enum OpenState:uint8_t{kNone,kOpen,kOpening,kClosed,kClosing};OpenState GetOpenState()noexcept;};
 template<class Return,class Type>struct PapyrusFunction{
     explicit PapyrusFunction(PapyrusBinding b):address(b.Address){}
     Return operator()(Type*)const{return *static_cast<const Return*>(address);}
@@ -108,7 +108,7 @@ int main(){
  GameVM vm;GameVM::current=&vm;vm.virtualMachine=&vm;
  assert(ref.GetOpenState()==TESObjectREFR::kNone);
  assert(world.Suspend());
- TESObjectREFR::OpenState open=TESObjectREFR::kOpen,closed=TESObjectREFR::kClosed;
+ int32_t open=TESObjectREFR::kOpen,closed=TESObjectREFR::kClosed,invalid=257;
  std::thread registerAtTitle([&]{papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&open});});
  registerAtTitle.join();
  // Binding is available even though ordinary world tasks are still suspended.
@@ -120,6 +120,8 @@ int main(){
  assert(ref.GetOpenState()==TESObjectREFR::kOpen);
  papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&closed});
  assert(ref.GetOpenState()==TESObjectREFR::kClosed);
+ papyrus.HandlePapyrusFunctionEvent({"GetOpenState","ObjectReference",&invalid});
+ assert(ref.GetOpenState()==TESObjectREFR::kNone); // do not narrow 257 to kOpen
  vm.virtualMachine=nullptr;assert(ref.GetOpenState()==TESObjectREFR::kNone);
  GameVM::current=nullptr;assert(ref.GetOpenState()==TESObjectREFR::kNone);
  World::exists=false;assert(ref.GetOpenState()==TESObjectREFR::kNone);

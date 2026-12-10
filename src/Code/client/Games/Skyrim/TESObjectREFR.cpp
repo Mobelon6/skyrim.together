@@ -467,8 +467,11 @@ TESObjectREFR::OpenState TESObjectREFR::GetOpenState() noexcept
     if(!vm||!vm->virtualMachine)return kNone;
     const auto address=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","GetOpenState");
     if(!address)return kNone;
-    PapyrusFunction<OpenState,ObjectReference> getOpenState(address);
-    return getOpenState(this);
+    // Papyrus GetOpenState returns int, whereas STR's wire enum is uint8_t.
+    PapyrusFunction<int32_t,ObjectReference> getOpenState(address);
+    const auto state=getOpenState(this);
+    if(state<kNone||state>kClosing)return kNone;
+    return static_cast<OpenState>(state);
 }
 
 ExtraContainerChanges::Data* TESObjectREFR::GetContainerChanges() const noexcept

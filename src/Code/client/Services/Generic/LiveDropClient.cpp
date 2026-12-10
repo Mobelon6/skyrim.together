@@ -96,11 +96,24 @@ using Clock=std::chrono::steady_clock;
 uint64_t moving{};
 Clock::time_point nextMotion{},settleUntil{},nextPending{};
 
+bool MatchesIdentity(TESObjectREFR* ref,const Stack& s) noexcept
+{
+    return ref&&ref->IsTemporary()&&ref->formID==s.Form&&
+        ref->baseForm&&ref->baseForm->formID==s.Base;
+}
 TESObjectREFR* Resolve(const Stack& s) noexcept
 {
     auto* ref=s.Handle?TESObjectREFR::GetByHandle(s.Handle):nullptr;
-    return ref&&ref->IsTemporary()&&!ref->IsDeleted()&&ref->formID==s.Form&&
-        ref->baseForm&&ref->baseForm->formID==s.Base?ref:nullptr;
+    return MatchesIdentity(ref,s)&&!ref->IsDeleted()?ref:nullptr;
+}
+TESObjectREFR* ResolveRetirement(const Stack& s) noexcept
+{
+    auto* ref=s.Handle?TESObjectREFR::GetByHandle(s.Handle):nullptr;
+    if(MatchesIdentity(ref,s))return ref;
+    // Never use a FormID-only match to mutate a live reference. A deleted
+    // exact form is useful only as confirmation of an already observed result.
+    ref=Cast<TESObjectREFR>(TESForm::GetById(s.Form));
+    return MatchesIdentity(ref,s)&&ref->IsDeleted()?ref:nullptr;
 }
 uint32_t Count(TESObjectREFR* ref) noexcept
 {
@@ -135,7 +148,7 @@ bool SamePhysicalName(TESObjectREFR* ref,const Inventory::Entry& item) noexcept
 bool MatchesBinding(TESObjectREFR* ref,const DropBinding& d) noexcept
 {
     auto* cell=ref?ref->GetParentCellEx():nullptr;
-    return ref&&ref->IsTemporary()&&!ref->IsDeleted()&&!ref->IsDisabled()&&
+    return ref&&ref->IsTemporary()&&!ref->IsDeleted()&&(!ref->IsDisabled()||d.Target==0)&&
         !ref->IsStillLoading()&&ref->formID==d.Form&&ref->baseForm&&ref->baseForm->formID==d.Base&&
         cell&&cell->IsAttached()&&cell->formID==d.Cell&&!Protected(ref)&&Count(ref)==d.Count;
 }
@@ -274,6 +287,28 @@ namespace
 {
 enum class Applied { Done, Unavailable, Conflict };
 
+bool RetireNative(const Stack& s,TESObjectREFR* ref) noexcept
+{
+    if(ref->IsDeleted())return true;
+    const auto binding=World::Get().ctx().at<PapyrusService>().Get("ObjectReference","Delete");
+    const auto* vm=GameVM::Get();
+    if(!binding||!vm||!vm->virtualMachine)return false;
+    if(!ref->IsDisabled())
+    {
+        // Pickup has no fade to await. Use STR's existing native disable
+        // virtual instead of a latent Papyrus callback with stack ID zero.
+        ref->DisableImpl();
+        ref=ResolveRetirement(s);
+        if(!ref)return false;
+        if(ref->IsDeleted())return true;
+        if(!ref->IsDisabled())return false;
+    }
+    PapyrusFunction<void,TESObjectREFR> deleteRef(binding);
+    deleteRef(ref);
+    ref=ResolveRetirement(s);
+    return ref&&ref->IsDeleted();
+}
+
 Applied Retire(uint64_t token,uint32_t remaining) noexcept
 {
     Stack s;
@@ -283,31 +318,36 @@ Applied Retire(uint64_t token,uint32_t remaining) noexcept
         if (it==stacks.end()||remaining>=it->second.Count) return Applied::Done;
         s=it->second;
     }
-    auto* ref=Resolve(s);
-    // A reference can be temporarily unavailable while its cell is detached.
-    // Keep the latest known count, never substitute another form/handle.
-    auto* cell=ref?ref->GetParentCellEx():nullptr;
-    if (!ref||!cell||!cell->IsAttached()) return Applied::Unavailable;
-    if (Protected(ref)) return Applied::Conflict;
-    const auto actual=Count(ref);
-    if (actual!=s.Count&&actual!=remaining) return Applied::Conflict;
-    ScopedInventoryOverride scope;
-    if (actual!=remaining)
+    auto* ref=remaining?Resolve(s):ResolveRetirement(s);
+    if(!ref)return Applied::Unavailable;
+    if(!ref->IsDeleted())
     {
-        if (!remaining) {ref->Disable();ref->Delete();}
-        else
+        // A reference can be temporarily unavailable while its cell is detached.
+        // Keep the latest known count, never substitute another form/handle.
+        auto* cell=ref->GetParentCellEx();
+        if (!cell||!cell->IsAttached()||ref->IsStillLoading()) return Applied::Unavailable;
+        if (Protected(ref)) return Applied::Conflict;
+        const auto actual=Count(ref);
+        if (actual!=s.Count&&actual!=remaining) return Applied::Conflict;
+        ScopedInventoryOverride scope;
+        if (!remaining)
+        {
+            // Missing bindings, an unconfirmed native result or a detached
+            // reference must not erase the saved identity/target as success.
+            if(!RetireNative(s,ref))return Applied::Unavailable;
+        }
+        else if (actual!=remaining)
         {
             auto* extra=ref->GetExtraDataList();
             if (!extra||remaining>INT16_MAX) return Applied::Conflict;
-            BSWriteLockGuard lock(extra->lock);
-            ScopedExtraDataOverride suppress;
-            auto* raw=extra->GetByType(ExtraDataType::Count);
-            if (!raw||static_cast<ExtraCount*>(raw)->count!=static_cast<int16_t>(s.Count))
-                return Applied::Conflict;
-            static_cast<ExtraCount*>(raw)->count=static_cast<int16_t>(remaining);
-        }
-        if (remaining)
-        {
+            {
+                BSWriteLockGuard lock(extra->lock);
+                ScopedExtraDataOverride suppress;
+                auto* raw=extra->GetByType(ExtraDataType::Count);
+                if (!raw||static_cast<ExtraCount*>(raw)->count!=static_cast<int16_t>(s.Count))
+                    return Applied::Conflict;
+                static_cast<ExtraCount*>(raw)->count=static_cast<int16_t>(remaining);
+            }
             // REFR item extra data change flag (CommonLibSSE-NG
             // TESObjectREFR::ChangeFlags::kItemExtraData). Mark after
             // releasing the extra-data lock so Skyrim can serialize it.
@@ -319,7 +359,10 @@ Applied Retire(uint64_t token,uint32_t remaining) noexcept
     std::scoped_lock lock(guard);
     if (auto it=stacks.find(token);it!=stacks.end()&&it->second.Handle==s.Handle&&
         it->second.Form==s.Form&&it->second.Count==s.Count)
-    {it->second.Count=remaining;it->second.Wire.Remaining=remaining;UpdateBindingCount(s.Form,token,remaining);}
+    {
+        it->second.Count=remaining;it->second.Wire.Remaining=remaining;UpdateBindingCount(s.Form,token,remaining);
+        if(!remaining)restoredReports.erase(token);
+    }
     return Applied::Done;
 }
 
@@ -493,6 +536,12 @@ bool RestoreCandidate(World& world,uint32_t cell,uint32_t form,uint64_t token,bo
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(form));
     auto* parent=ref?ref->GetParentCellEx():nullptr;
     if(!ref||ref->IsStillLoading()||!parent||!parent->IsAttached())return false;
+    if(d.Target==0&&ref->IsDeleted()&&ref->IsTemporary()&&ref->formID==d.Form&&
+        ref->baseForm&&ref->baseForm->formID==d.Base&&parent->formID==d.Cell)
+    {
+        EraseBinding(d.Form,d.Token);
+        return true;
+    }
     if(!MatchesBinding(ref,d))return true;
     const auto handle=ref->GetHandle().handle.iBits;
     if(!handle)return false;
