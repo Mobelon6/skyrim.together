@@ -1114,13 +1114,18 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
     }
 
     const auto* pExTarget = apThis->GetExtension();
+    if (!pExTarget)
+        return TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
     if (pExTarget->IsRemote())
-    {
-        return 0;
-    }
+        return nullptr;
 
-    World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, aRegenValue));
-    return TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
+    const auto formId=apThis->formID;
+    const bool player=pExTarget->IsLocalPlayer();
+    const auto result=TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
+    // NPC regeneration is an owner sample, not a delta to relay if
+    // ownership changes before the queued event is consumed.
+    World::Get().GetRunner().Trigger(HealthChangeEvent(formId,player?aRegenValue:0.f,!player));
+    return result;
 }
 
 void TP_MAKE_THISCALL(HookAddInventoryItem, Actor, TESBoundObject* apItem, ExtraDataList* apExtraData, int32_t aCount, TESObjectREFR* apOldOwner)

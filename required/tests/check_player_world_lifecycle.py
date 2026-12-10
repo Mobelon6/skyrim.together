@@ -1116,3 +1116,81 @@ assert "if (!rebuilding && pActor->IsDead() != acMessage.IsDead)" in spawn
 adopt=function(character,"bool CharacterService::TryAdoptOwnership(")
 assert adopt.index("m_pendingLeveledConforms.count(actor->formID)") < adopt.index("if (!actor->IsTemporary() && grant.LeveledNpcPickId)")
 print("PASS native handoff snapshot: deferred state and faction writes, newest replacement, ordinary ready route and existing player path")
+
+
+# QA-01 E: real native projectile wrapper and hook. Failed native launch
+# must neither dereference an invalid handle nor announce a phantom shot.
+projectile=(root/"Games/Skyrim/Projectiles/Projectile.cpp").read_text()
+launch=function(projectile,"BSPointerHandle<Projectile>* Projectile::Launch(")
+hook=function(projectile,"BSPointerHandle<Projectile>* TP_MAKE_THISCALL(HookLaunch,")
+hook=hook.replace("TP_MAKE_THISCALL(HookLaunch, BSPointerHandle<Projectile>, Projectile::LaunchData& arData)","HookLaunch(BSPointerHandle<Projectile>* apThis, Projectile::LaunchData& arData)")
+code=r"""
+#include <cassert>
+#include <cstdint>
+namespace spdlog{template<class... Ts>void error(const char*,Ts...){}}
+struct TESForm{virtual ~TESForm()=default;uint32_t formID=1;};
+struct TESObjectREFR:TESForm{
+ static inline TESObjectREFR* resolved{};
+ static TESObjectREFR* GetByHandle(uint32_t id){return id?resolved:nullptr;}
+};
+template<class T>T* Cast(TESForm* p){return dynamic_cast<T*>(p);}
+template<class T>struct BSPointerHandle{struct{uint32_t iBits{};}handle;};
+struct ActorExtension{bool remote{};bool IsRemote(){return remote;}};
+struct Actor:TESObjectREFR{ActorExtension ext;bool hasExt=true;ActorExtension* GetExtension(){return hasExt?&ext:nullptr;}};
+namespace MagicSystem{enum CastingType{CONCENTRATION};}
+struct SpellItem:TESForm{int eCastingType=-1;};
+struct Projectile:TESObjectREFR{
+ struct LaunchData{
+  int Origin{};TESForm* pProjectileBase{};TESObjectREFR* pShooter{};
+  TESForm *pFromWeapon{},*pFromAmmo{},*pParentCell{},*pSpell{};
+  float fZAngle{},fXAngle{},fYAngle{},fPower{},fScale{};
+  int eCastingSource{},iArea{};
+  bool bUnkBool1{},bAlwaysHit{},bNoDamageOutsideCombat{},bAutoAim{},bUnkBool2{},bDeferInitialization{},bForceConeOfFire{};
+ };
+ float fPower{};
+ static BSPointerHandle<Projectile>* Launch(BSPointerHandle<Projectile>*,LaunchData&) noexcept;
+};
+struct ProjectileLaunchedEvent{
+ int Origin{};uint32_t ProjectileBaseID{},ShooterID{},WeaponID{},AmmoID{},ParentCellID{},SpellID{};
+ float ZAngle{},XAngle{},YAngle{},Power{},Scale{};int CastingSource{},Area{};
+ bool UnkBool1{},AlwaysHit{},NoDamageOutsideCombat{},AutoAim{},UnkBool2{},DeferInitialization{},ForceConeOfFire{};
+};
+struct Runner{unsigned count{};ProjectileLaunchedEvent last;void Trigger(ProjectileLaunchedEvent event){++count;last=event;}};
+struct World{Runner runner;static World& Get(){static World w;return w;}Runner& GetRunner(){return runner;}};
+static BSPointerHandle<Projectile>* returned{};
+static unsigned calls{};
+static auto RealLaunch=[](BSPointerHandle<Projectile>*,Projectile::LaunchData&){++calls;return returned;};
+namespace TiltedPhoques{template<class F,class... Args>auto ThisCall(F f,Args&&... args){return f(static_cast<Args&&>(args)...);}}
+""" + launch + hook + r"""
+int main(){
+ Projectile projectile;TESObjectREFR unrelated;Actor actor;
+ BSPointerHandle<Projectile> handle;
+ Projectile::LaunchData data;data.pShooter=&actor;data.fPower=3;
+ auto& runner=World::Get().runner;
+ assert(!HookLaunch(&handle,data)&&!runner.count);
+ returned=&handle;assert(HookLaunch(&handle,data)==&handle&&!runner.count);
+ handle.handle.iBits=5;assert(HookLaunch(&handle,data)==&handle&&!runner.count);
+ TESObjectREFR::resolved=&unrelated;assert(HookLaunch(&handle,data)==&handle&&!runner.count);
+ TESObjectREFR::resolved=&projectile;projectile.fPower=8;
+ assert(HookLaunch(&handle,data)==&handle&&runner.count==1&&runner.last.Power==8);
+ actor.ext.remote=true;unsigned before=calls;
+ assert(HookLaunch(&handle,data)==&handle&&handle.handle.iBits==0&&calls==before&&runner.count==1);
+ actor.ext.remote=false;handle.handle.iBits=5;
+ assert(Projectile::Launch(&handle,data)==&handle&&projectile.fPower==3);
+ returned=nullptr;assert(!Projectile::Launch(&handle,data));
+ returned=&handle;handle.handle.iBits=0;assert(!Projectile::Launch(&handle,data));
+ handle.handle.iBits=5;TESObjectREFR::resolved=nullptr;assert(!Projectile::Launch(&handle,data));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"projectile_native.cpp";src.write_text(code)
+    exe=Path(d)/"projectile_native"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+combat=(root/"Services/Generic/CombatService.cpp").read_text()
+receive=function(combat,"void CombatService::OnNotifyProjectileLaunch(")
+assert receive.index("ReadyProjectileShooter(shooter)") < receive.index("Projectile::Launch(&result")
+assert receive.index("!launchData.pProjectileBase") < receive.index("Projectile::Launch(&result")
+assert receive.index("std::isfinite(acMessage.OriginX)") < receive.index("Projectile::Launch(&result")
+assert "player?aRegenValue:0.f,!player" in (root/"Games/Skyrim/Actor.cpp").read_text()
+print("PASS projectile native failure: missing result/handle/object, valid launch power, suppressed remote replay; structural receiver readiness and owner regeneration checks")

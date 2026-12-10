@@ -194,8 +194,9 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     if (const auto* pLocal = m_world.try_get<LocalComponent>(*hitteeIt))
     {
         Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.HitteeId));
-        if (pActor && pActor->GetExtension()->IsRemote()) return; // native rebuild of a newly assigned simulator
-        if (pActor && pActor->GetExtension() && !pActor->GetExtension()->IsPlayer())
+        if (!pActor || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsStillLoading() ||
+            !pActor->GetExtension() || pActor->GetExtension()->IsRemote()) return;
+        if (!pActor->GetExtension()->IsPlayer())
         {
             PublishNpcLife(*pActor,pLocal->Id,pLocal->OwnershipEpoch);
             return;
@@ -354,7 +355,10 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     if (!entity || !acMessage.OwnershipEpoch || OwnershipSystem::GetOwnershipEpoch(m_world,*entity)!=acMessage.OwnershipEpoch ||
         !std::isfinite(acMessage.DeltaHealth)) return;
     auto* actor=Utils::GetByServerId<Actor>(acMessage.Id);
-    if (!actor || !actor->GetNiNode() || !actor->GetExtension()) return;
+    if (!actor || actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() ||
+        !actor->GetNiNode() || !actor->GetExtension() ||
+        actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_world.any_of<WaitingFor3D>(*entity)) return;
     const auto* extension=actor->GetExtension();
     const float current=actor->GetActorValue(ActorValueInfo::kHealth);
     if (!std::isfinite(current)) return;
