@@ -84,7 +84,7 @@ void flagLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESGlobal* self,float
 }
 void flagShort(TESGlobal* self,float n) {assert(self);self->f=n;}
 void publishHome(const char* type,const char* method,void* fn,bool isLong) {
-    World::Get().service.HandlePapyrusFunctionRegisterEvent(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
+    World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
 }
 int callOne(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+1; }
 int callTwo(const ObjectReference* self, int n) { assert(self); return n+2; }

@@ -131,9 +131,14 @@ bool ApplyKnownDecoration(const CityHouseBinding::Decoration& d)
     if (ReadDecor(d)!=NativeHomePurchase::State::Unowned) return false;
     const auto refs=GetDecorRefs(d);
     if (!refs.Marker||(d.OldMarker&&!refs.Old)) return false;
-    if (d.Hide) refs.Marker->Disable(); else refs.Marker->Enable();
-    if (refs.Old&&!refs.Old->IsDisabled()) refs.Old->Disable();
-    return true;
+    // Marker-only fallback has no script stack or fade to await. Use the
+    // existing engine operations, then confirm the actual marker states.
+    if (d.Hide) refs.Marker->DisableImpl(); else refs.Marker->EnableImpl();
+    const auto changed=GetDecorRefs(d);
+    if (!changed.Marker||changed.Marker->IsDisabled()!=d.Hide||
+        (d.OldMarker&&!changed.Old)) return false;
+    if (changed.Old&&!changed.Old->IsDisabled()) changed.Old->DisableImpl();
+    return ReadDecor(d)==NativeHomePurchase::State::Owned;
 }
 TESQuest* HouseQuest()
 {return Cast<TESQuest>(TESForm::GetById(CityHouseBinding::Quest));}
@@ -774,6 +779,20 @@ bool HomeFrameIs(RewardFrame* frame,const char* script,const char* method,uint32
     const auto* actualScript=frame->Function->GetObjectTypeName().AsAscii();
     const auto* actualMethod=frame->Function->GetName().AsAscii();
     return actualScript&&actualMethod&&!_stricmp(actualScript,script)&&!_stricmp(actualMethod,method);
+}
+bool ObserveLumberUpdate(const void* function,void* argument,BSScript::IVirtualMachine* vm)
+{
+    if (!function||function!=s_stewardSetValueNative.load(std::memory_order_acquire)||
+        !argument||!vm||!World::Exists()||World::Get().IsLoadingSave()) return false;
+    auto* stack=*static_cast<RewardStack**>(argument);
+    auto* frame=stack?stack->Top:nullptr;
+    auto* caller=frame?frame->Previous:nullptr;
+    if (!HomeFrameIs(caller,"BYOHHouseBuildingScript","UpdateLogCount",0)||
+        frame->Parent!=caller->Parent) return false;
+    auto* mods=ModManager::Get();
+    auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
+    auto* master=dlc&&dlc->IsLoaded()?Cast<TESQuest>(TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster))):nullptr;
+    return master&&HomeForm(vm,caller->Self,kQuestType)==master;
 }
 // Resolve the actual installed original native recipe/list/holding
 // container. No new FormID catalog, ambient master rewrite or ingredients.
@@ -1783,6 +1802,9 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     auto build=ObserveBuildPiece(apThis,stackArgument);
     if (!build.Plot) build=ObserveStructure(apThis,stackArgument);
     if (!build.Plot) build=ObserveRemodel(apThis,stackArgument);
+    // The original native call may advance/pop the current VM frame. Keep
+    // only the proven observation, never inspect that frame after the call.
+    const bool lumberChanged=ObserveLumberUpdate(apThis,stackArgument,vm);
     BSScript::CallResult result;
     {
         // Exact native furnishing token only; its paired result travels
@@ -1799,19 +1821,8 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
         // Ownership/stage alone can precede the original starter grant.
         NativeHomePurchase::PendingWaivers.fetch_and(~OperationBit(s_plotStarter),std::memory_order_acq_rel);
     }
-    if (apThis==s_stewardSetValueNative.load(std::memory_order_acquire)&&stackArgument&&
-        result==BSScript::CallResult::kCompleted)
-    {
-        auto* stack=*static_cast<RewardStack**>(stackArgument);
-        auto* frame=stack?stack->Top:nullptr;
-        auto* caller=frame?frame->Previous:nullptr;
-        auto* mods=ModManager::Get();
-        auto* dlc=mods?mods->GetByName("HearthFires.esm"):nullptr;
-        if (frame&&caller&&frame->Parent==caller->Parent&&dlc&&dlc->IsLoaded()&&
-            HomeFrameIs(caller,"BYOHHouseBuildingScript","UpdateLogCount",0)&&
-            HomeForm(vm,caller->Self,kQuestType)==TESForm::GetById(dlc->GetFormId(CityHouseBinding::StewardMaster)))
-            NativeHomePurchase::LumberChanged();
-    }
+    if (lumberChanged&&result==BSScript::CallResult::kCompleted)
+        NativeHomePurchase::LumberChanged();
     if (piece.Piece.Plot&&result==BSScript::CallResult::kCompleted)
     {
         auto* chest=Cast<TESObjectREFR>(TESForm::GetById(piece.Chest));
