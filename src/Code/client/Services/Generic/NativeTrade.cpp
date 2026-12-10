@@ -1163,7 +1163,29 @@ void AdvanceAccess() noexcept
 // If a late live claim arrives while the original chest was already
 // open, close that exact menu once. Neither inventory is ever touched.
 // An automatic rental is exempt even when the point is shared by renters.
-void ObserveMenuIndicator() noexcept
+// The common-storage indicator and the toggle describe the same native
+// point during one UpdateHud call. Share its eligibility and refusal
+// reason within that call only. Real input/mutations revalidate normally.
+struct MenuEligibility
+{
+    TESObjectREFR* CheckedPoint{};
+    const char* Reason{};
+    bool Eligible{};
+
+    bool Check(TESObjectREFR* point,const char** reason=nullptr) noexcept
+    {
+        if (!point) return false;
+        if (CheckedPoint!=point)
+        {
+            CheckedPoint=point;
+            Eligible=World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point,&Reason);
+        }
+        if (reason) *reason=Reason;
+        return Eligible;
+    }
+};
+
+void ObserveMenuIndicator(MenuEligibility& eligibility) noexcept
 {
     indicatorMode.store(Hidden);
     auto* ui=UI::Get();
@@ -1203,7 +1225,7 @@ void ObserveMenuIndicator() noexcept
     }
     closingOccupied=0;
     if (personal) indicatorMode.store(Personal);
-    else if (World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point))
+    else if (eligibility.Check(point))
         indicatorMode.store(Common);
 }
 void Toggle(uint64_t expected) noexcept
@@ -1414,7 +1436,8 @@ void UpdateHud() noexcept
     else AnnounceSaved();
     AdvanceAccess();
     AdvanceSwitch();
-    ObserveMenuIndicator();
+    MenuEligibility eligibility;
+    ObserveMenuIndicator(eligibility);
     if (switching.Phase!=SwitchPhase::Idle)
     {hudFrame.store(0);return;}
     // Observe personal menu closure even when no ContainerMenu is open.
@@ -1425,7 +1448,7 @@ void UpdateHud() noexcept
     if(point)
     {
         if(Occupied(point->formID))reason="claimed_by_peer";
-        else if(World::Get().ctx().at<ObjectService>().CanAssignPersonalStorage(point,&reason))
+        else if(eligibility.Check(point,&reason))
         {
             if(!Storage())reason="personal_storage_unavailable";
             else if(!GuardHud())reason="container_input_hook_unavailable";

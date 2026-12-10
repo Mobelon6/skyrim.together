@@ -100,12 +100,12 @@ Set<const TESObjectREFR*> GetPlayerStashContainers() noexcept
     return containers;
 }
 
-bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectREFR*>& acPlayerStashContainers) noexcept
+static bool IsSharedObjectCandidate(const TESObjectREFR* apObject) noexcept
 {
     if (!apObject)
         return false;
 
-    if (NativeTrade::IsServiceContainer(apObject) || acPlayerStashContainers.contains(apObject) ||
+    if (NativeTrade::IsServiceContainer(apObject) ||
         NativeHomePurchase::IsConstructionHoldingContainer(apObject))
         return false;
 
@@ -119,6 +119,24 @@ bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectRE
     default:
         return true;
     }
+}
+
+bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectREFR*>& acPlayerStashContainers) noexcept
+{
+    return IsSharedObjectCandidate(apObject) && !acPlayerStashContainers.contains(apObject);
+}
+
+// For one target, do not build a temporary set of every jail/stolen-goods
+// container. Compare the same native faction references directly; keep
+// the set overload for batch cell observations. No cached ownership.
+bool ShouldSyncObject(const TESObjectREFR* apObject) noexcept
+{
+    if (!IsSharedObjectCandidate(apObject)) return false;
+    if (const auto* manager=ModManager::Get())
+        for (const auto* faction:manager->factions)
+            if (faction && (faction->crimeData.playerInventoryContainer==apObject ||
+                faction->crimeData.stolenGoodsContainer==apObject)) return false;
+    return true;
 }
 
 namespace
@@ -193,7 +211,7 @@ bool ObjectService::CanAssignPersonalStorage(TESObjectREFR* ref,const char** rea
     if (!ref->baseForm||ref->baseForm->formType!=FormType::Container||
         ref->IsTemporary()||ref->IsDeleted()||ref->IsDisabled()||ref->IsStillLoading()||
         !ref->GetNiNode()) return refuse("reference_not_ready_or_not_container");
-    if (!ShouldSyncObject(ref,GetPlayerStashContainers())||
+    if (!ShouldSyncObject(ref)||
         (ref->GetExtraDataList()&&ref->GetExtraDataList()->HasQuestObjectAlias()))
         return refuse("protected_or_service_container");
     if (auto* lock=ref->GetLock();lock&&lock->IsLocked()) return refuse("locked");
@@ -799,7 +817,7 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref,bool observedVendor) 
     if (ref)
         if (const auto reset=m_nativeResets.find(ref->formID);reset!=m_nativeResets.end()) return {};
     const bool nativeVendor=ref && (observedVendor||CurrentVendorContainer()==ref);
-    if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers())) return {};
+    if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref)) return {};
     GameId id{};
     if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
     return id;
@@ -965,7 +983,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     if (vendorForm!=m_vendorForm) m_vendorReady=false;
     m_vendorForm=vendorForm;
     GameId view{};
-    if(online&&vendor&&ShouldSyncObject(vendor,GetPlayerStashContainers()))
+    if(online&&vendor&&ShouldSyncObject(vendor))
         m_world.GetModSystem().GetServerModId(vendorForm,view);
     // Only the currently open stock identity is advertised. This lets a
     // native reset avoid replacing the stock while a peer uses the same
@@ -1034,7 +1052,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         GameId id{};
         if (resetting)
         {
-            if (!ref || !IsReadyContainer(ref,observedVendor) || !ShouldSyncObject(ref,GetPlayerStashContainers()) ||
+            if (!ref || !IsReadyContainer(ref,observedVendor) || !ShouldSyncObject(ref) ||
                 !m_world.GetModSystem().GetServerModId(form,id)) continue;
         }
         else id=SharedContainerId(ref,observedVendor);
@@ -1174,7 +1192,7 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
     const bool nativeVendor=data.VendorInventory && ref && CurrentVendorContainer()==ref;
     if (!data.HasInventory || !data.InventoryGeneration || !IsReadyContainer(ref,nativeVendor) ||
         PendingInventorySave::Conflicted(ref->formID) ||
-        !ShouldSyncObject(ref,GetPlayerStashContainers())) return false;
+        !ShouldSyncObject(ref)) return false;
     auto& mods=m_world.GetModSystem();
     auto* cell=ref->GetParentCellEx();
     if (mods.GetGameId(data.CellId)!=cell->formID) return false;
@@ -1195,7 +1213,7 @@ bool ObjectService::RestorePendingInventory(TESObjectREFR* ref,const ObjectData*
 {
     if(m_world.IsLoadingSave()||!ref||!PendingInventorySave::Has(ref->formID))return false;
     const bool nativeVendor=CurrentVendorContainer()==ref;
-    if(!IsReadyContainer(ref,nativeVendor)||!ShouldSyncObject(ref,GetPlayerStashContainers()))return false;
+    if(!IsReadyContainer(ref,nativeVendor)||!ShouldSyncObject(ref))return false;
     auto* cell=ref->GetParentCellEx();
     auto& mods=m_world.GetModSystem();
     const auto apply=[&]() noexcept

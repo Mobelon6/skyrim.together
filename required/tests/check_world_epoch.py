@@ -371,3 +371,90 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror","-I",str(common),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native reset and activation callbacks: solo, suspended, late reset, epoch change and dynamic reset")
+
+
+# QA-01 C: execute the production single-target and batch stash filters
+# and the per-frame common-indicator/toggle eligibility observation.
+# All original protection decisions must agree; no cross-frame cache.
+obj=(client/"Services/Generic/ObjectService.cpp").read_text()
+personal=(client/"Services/Generic/NativeTrade.cpp").read_text()
+filters=obj[obj.index("Set<const TESObjectREFR*> GetPlayerStashContainers()"):obj.index("namespace\n{\n// AE 1.6.1170: ExtraOwnership")]
+eligibility=personal[personal.index("struct MenuEligibility"):personal.index("void ObserveMenuIndicator(")]
+indicator=personal[personal.index("void ObserveMenuIndicator("):personal.index("void Toggle(")]
+update=personal[personal.index("void UpdateHud() noexcept"):personal.index("uint32_t HudMode() noexcept")]
+toggle=personal[personal.index("void Toggle("):personal.index("void AdvanceSwitch()")]
+assert "MenuEligibility eligibility;" in update
+assert "ObserveMenuIndicator(eligibility)" in update and "eligibility.Check(point,&reason)" in update
+assert "eligibility.Check(point)" in indicator
+assert "CanAssignPersonalStorage(point)" in toggle
+assert "ShouldSyncObject(ref,GetPlayerStashContainers())" not in obj
+assert "ShouldSyncObject(vendor,GetPlayerStashContainers())" not in obj
+fixture=r"""
+#include <cassert>
+#include <cstdint>
+#include <set>
+#include <vector>
+#include <cstring>
+template<class T>using Set=std::set<T>;
+struct TESObjectREFR {uint32_t formID;bool service{},holding{},allowed{true};};
+struct TESFaction {
+ struct {const TESObjectREFR* playerInventoryContainer{};const TESObjectREFR* stolenGoodsContainer{};} crimeData;
+};
+struct ModManager {
+ static inline ModManager* current{};
+ std::vector<TESFaction*> factions;
+ static ModManager* Get(){return current;}
+};
+namespace NativeTrade{bool IsServiceContainer(const TESObjectREFR* ref){return ref&&ref->service;}}
+namespace NativeHomePurchase{bool IsConstructionHoldingContainer(const TESObjectREFR* ref){return ref&&ref->holding;}}
+struct ObjectService{
+ unsigned checks{};
+ bool CanAssignPersonalStorage(TESObjectREFR* point,const char** reason){
+  ++checks;*reason=point->allowed?"eligible":"off_limits";return point->allowed;
+ }
+};
+struct World{
+ ObjectService objects;
+ static World& Get(){static World w;return w;}
+ World& ctx(){return *this;}
+ template<class T>T& at(){return objects;}
+};
+""" + filters + eligibility + r"""
+int main(){
+ TESObjectREFR common{1},jail{2},stolen{3},quest1{0x39CF1},quest2{0x3EF03},service{4,true},holding{5,false,true};
+ TESFaction first{{&jail,&stolen}},second{{nullptr,&jail}};
+ ModManager manager;manager.factions={nullptr,&first,&second};
+ ModManager::current=&manager;
+ auto batch=GetPlayerStashContainers();
+ const TESObjectREFR* all[]={nullptr,&common,&jail,&stolen,&quest1,&quest2,&service,&holding};
+ for(auto* point:all)assert(ShouldSyncObject(point)==ShouldSyncObject(point,batch));
+ assert(ShouldSyncObject(&common));
+ for(auto* point:all)if(point!=&common)assert(!ShouldSyncObject(point));
+ // Actual native changes, not a process or cross-frame snapshot.
+ first.crimeData.playerInventoryContainer=&common;
+ assert(!ShouldSyncObject(&common));
+ ModManager::current=nullptr;
+ assert(ShouldSyncObject(&common)&&!ShouldSyncObject(&service)&&!ShouldSyncObject(&quest1));
+
+ auto& objects=World::Get().objects;
+ const char* reason=nullptr;
+ MenuEligibility frame;
+ assert(frame.Check(&common));assert(frame.Check(&common,&reason));
+ assert(objects.checks==1&&std::strcmp(reason,"eligible")==0);
+ stolen.allowed=false;
+ assert(!frame.Check(&stolen));assert(!frame.Check(&stolen,&reason));
+ assert(objects.checks==2&&std::strcmp(reason,"off_limits")==0);
+ // A new frame reads fresh native eligibility even at the same point.
+ stolen.allowed=true;
+ MenuEligibility next;
+ assert(next.Check(&stolen,&reason)&&objects.checks==3);
+ assert(std::strcmp(reason,"eligible")==0);
+ assert(!next.Check(nullptr)&&objects.checks==3);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"menu_work.cpp");src.write_text(fixture)
+    exe=Path(tmp,"menu_work")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS single-target stash filters match batch rules; HUD eligibility evaluated once per point/frame, next frame fresh")
