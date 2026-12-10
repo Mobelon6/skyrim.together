@@ -904,3 +904,116 @@ with tempfile.TemporaryDirectory() as d:
 assert "if (replica.PendingDeath) ApplyPendingReplicaDeath(entity,pActor);" in function(character,"void CharacterService::RunRemoteUpdates(")
 assert character.count("PendingDeath.reset();")>=5
 print("PASS deferred replica life/max values: cell/3D readiness, exact epoch, invalid samples, latest transition, native rejection without repeated mutation")
+
+
+# QA-01 E: real remote cast/interrupt handlers. A missing native actor or
+# caster is not a valid native entry; stale equipped magic is not the event.
+magic=(root/"Services/Generic/MagicService.cpp").read_text()
+cast_ready=function(magic,"bool ReadyRemoteCaster(")
+cast_spell=function(magic,"void MagicService::OnNotifySpellCast(")
+interrupt=function(magic,"void MagicService::OnNotifyInterruptCast(")
+code=r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <type_traits>
+#include <vector>
+namespace spdlog{template<class... Ts>void warn(const char*,Ts...){}template<class... Ts>void debug(const char*,Ts...){}template<class... Ts>void error(const char*,Ts...){}}
+namespace MagicSystem{enum CastingSource{LEFT_HAND,RIGHT_HAND,VOICE,OTHER};}
+struct TESForm{
+ virtual ~TESForm()=default;
+ uint32_t formID{};
+ static inline TESForm* actor{},*spell{},*target{};
+ static TESForm* GetById(uint32_t id){return id==10?actor:id==20?spell:id==30?target:nullptr;}
+};
+template<class T> T* Cast(const TESForm* a){return dynamic_cast<T*>(const_cast<TESForm*>(a));}
+struct TESObjectREFR:TESForm{};
+struct MagicItem:TESForm{bool summon{};bool HasSummonEffect(){return summon;}};
+struct MagicCaster{
+ unsigned casts{},interrupts{},dualWrites{};bool dual{};
+ MagicItem* spell{};TESObjectREFR* target{};
+ void SetDualCasting(bool value){++dualWrites;dual=value;}
+ void CastSpellImmediate(MagicItem* item,bool,TESObjectREFR* ref,float,bool,float){++casts;spell=item;target=ref;}
+ void InterruptCast(){++interrupts;}
+};
+struct ActorExtension{enum class ReconciliationStage{None,WaitingForDisable,WaitingFor3D};
+ ReconciliationStage Reconciliation=ReconciliationStage::None;
+ bool remote=true;bool IsRemote(){return remote;}
+};
+struct Actor:TESObjectREFR{
+ bool deleted{},disabled{},loading{},node=true,dead{},extension=true;
+ unsigned generates{};
+ ActorExtension ext;
+ MagicCaster* casters[4]{};
+ MagicItem* magicItems[4]{};
+ bool IsDeleted(){return deleted;}bool IsDisabled(){return disabled;}bool IsStillLoading(){return loading;}
+ bool GetNiNode(){return node;}bool IsDead(){return dead;}
+ ActorExtension* GetExtension(){return extension?&ext:nullptr;}
+ void GenerateMagicCasters(){++generates;}
+ MagicCaster* GetMagicCaster(MagicSystem::CastingSource source){return casters[source];}
+};
+struct FormIdComponent{uint32_t Id=10;};
+struct RemoteComponent{uint32_t Id=1;};
+struct LocalComponent{};
+struct WaitingFor3D{};
+struct GameId{uint32_t ModId{},BaseId{};};
+struct NotifySpellCast{uint32_t CasterId=1,CastingSource=1,DesiredTarget=0;bool IsDualCasting=true;GameId SpellFormId{1,20};};
+struct NotifyInterruptCast{uint32_t CasterId=1,CastingSource=1;};
+struct ScopedSpellCastOverride{ScopedSpellCastOverride(){}~ScopedSpellCastOverride(){}};
+namespace Utils{std::optional<uint32_t> GetServerId(int e){return e==0?1u:2u;}}
+struct World{
+ bool waiting{},local{};
+ FormIdComponent forms[2]{{10},{30}};RemoteComponent remote;
+ struct Mods{uint32_t GetGameId(GameId id){return id.BaseId;}} mods;
+ Mods& GetModSystem(){return mods;}
+ struct View{
+  World* world;std::vector<int> entities;
+  auto begin()const{return entities.begin();}auto end()const{return entities.end();}
+  template<class T>T& get(int e)const{if constexpr(std::is_same_v<T,RemoteComponent>)return world->remote;else return world->forms[e];}
+ };
+ template<class... Ts>View view(){return View{this,sizeof...(Ts)==2?std::vector<int>{0}:std::vector<int>{0,1}};}
+ template<class... Ts>bool any_of(int){return waiting||local;}
+};
+struct MagicService{World& m_world;
+ void OnNotifySpellCast(const NotifySpellCast&) const noexcept;
+ void OnNotifyInterruptCast(const NotifyInterruptCast&) const noexcept;};
+""" + cast_ready + cast_spell + interrupt + r"""
+int main(){
+ World world;MagicService service{world};NotifySpellCast cast;NotifyInterruptCast stop;
+ Actor actor;MagicCaster right,left;MagicItem actual,stale;
+ TESObjectREFR target;TESForm::spell=&actual;TESForm::target=&target;
+ auto both=[&]{service.OnNotifySpellCast(cast);service.OnNotifyInterruptCast(stop);};
+ both();assert(!right.casts&&!right.interrupts);
+ TESForm::actor=&actor;actor.casters[1]=&right;actor.magicItems[1]=&stale;
+ cast.CastingSource=stop.CastingSource=4;both();assert(!actor.generates);
+ cast.CastingSource=stop.CastingSource=1;
+ actor.loading=true;both();actor.loading=false;
+ actor.deleted=true;both();actor.deleted=false;
+ actor.disabled=true;both();actor.disabled=false;
+ actor.node=false;both();actor.node=true;
+ actor.dead=true;both();actor.dead=false;
+ actor.extension=false;both();actor.extension=true;
+ actor.ext.remote=false;both();actor.ext.remote=true;
+ actor.ext.Reconciliation=ActorExtension::ReconciliationStage::WaitingForDisable;both();
+ actor.ext.Reconciliation=ActorExtension::ReconciliationStage::None;
+ world.waiting=true;both();world.waiting=false;
+ world.local=true;both();world.local=false;
+ assert(!actor.generates&&!right.casts&&!right.interrupts);
+ cast.DesiredTarget=2;both();
+ assert(right.casts==1&&right.interrupts==1&&right.spell==&actual&&right.target==&target);
+ actor.casters[0]=&left;both();assert(left.dualWrites==1&&left.dual&&right.casts==2);
+ actual.summon=true;service.OnNotifySpellCast(cast);assert(right.casts==2&&left.dualWrites==1);
+ actual.summon=false;cast.SpellFormId.BaseId=999;service.OnNotifySpellCast(cast);assert(right.casts==2);
+ cast.SpellFormId.BaseId=20;actor.casters[1]=nullptr;both();assert(right.casts==2&&right.interrupts==2);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"remote_cast.cpp";src.write_text(code)
+    exe=Path(d)/"remote_cast"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert "if (!pActor || pActor->IsDeleted()) return;" in function(magic,"void MagicService::OnNotifyAddTarget(")
+assert "if (!data.pEffectItem) return;" in function(magic,"void MagicService::UpdateRevealOtherPlayersEffect(")
+print("PASS remote magic: actual cast/interrupt entry, missing or rebuilding native actors, invalid source, missing left/source caster, transmitted spell identity and no remote summon")

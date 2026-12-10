@@ -32,6 +32,18 @@
 
 #include <Games/TES.h>
 
+namespace
+{
+bool ReadyRemoteCaster(Actor* actor) noexcept
+{
+    return actor && !actor->IsDeleted() && !actor->IsDisabled() &&
+        !actor->IsStillLoading() && actor->GetNiNode() && actor->GetExtension() &&
+        actor->GetExtension()->IsRemote() &&
+        actor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None &&
+        !actor->IsDead();
+}
+}
+
 MagicService::MagicService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
     : m_world(aWorld)
     , m_dispatcher(aDispatcher)
@@ -145,6 +157,8 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
 {
     using CS = MagicSystem::CastingSource;
 
+    if (acMessage.CastingSource >= 4) return;
+
     auto remoteView = m_world.view<RemoteComponent, FormIdComponent>();
     const auto remoteIt = std::find_if(std::begin(remoteView), std::end(remoteView), [remoteView, Id = acMessage.CasterId](auto entity) { return remoteView.get<RemoteComponent>(entity).Id == Id; });
 
@@ -158,45 +172,13 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
     TESForm* pForm = TESForm::GetById(formIdComponent.Id);
     Actor* pActor = Cast<Actor>(pForm);
 
-    pActor->GenerateMagicCasters();
+    if (!ReadyRemoteCaster(pActor) || m_world.any_of<WaitingFor3D,LocalComponent>(*remoteIt)) return;
 
-    // Only left hand casters need dual casting (?)
-    pActor->casters[CS::LEFT_HAND]->SetDualCasting(acMessage.IsDualCasting);
-
-    if (acMessage.CastingSource >= 4)
-    {
-        spdlog::warn("{}: could not find casting source {}", __FUNCTION__, acMessage.CastingSource);
-        return;
-    }
-
-    MagicItem* pSpell = nullptr;
-
-    pSpell = pActor->magicItems[acMessage.CastingSource];
-
-    if (!pSpell)
-    {
-        const uint32_t cSpellFormId = World::Get().GetModSystem().GetGameId(acMessage.SpellFormId);
-        if (cSpellFormId == 0)
-        {
-            spdlog::error("Could not find spell form id for GameId base {:X}, mod {:X}", acMessage.SpellFormId.BaseId, acMessage.SpellFormId.ModId);
-            return;
-        }
-
-        TESForm* pSpellForm = TESForm::GetById(cSpellFormId);
-        if (!pSpellForm)
-        {
-            spdlog::error("Cannot find spell form, id: {:X}.", cSpellFormId);
-            return;
-        }
-
-        pSpell = Cast<MagicItem>(pSpellForm);
-    }
-
-    if (!pSpell)
-    {
-        spdlog::error("Could not find spell.");
-        return;
-    }
+    // Equipment replication may lag behind a cast. The transmitted spell,
+    // not whatever remains equipped on the replica, identifies this event.
+    const uint32_t cSpellFormId = m_world.GetModSystem().GetGameId(acMessage.SpellFormId);
+    MagicItem* pSpell = cSpellFormId?Cast<MagicItem>(TESForm::GetById(cSpellFormId)):nullptr;
+    if (!pSpell) return;
 
     // Never replay a summon locally, whatever the sender decided: the creature arrives as a
     // replicated actor from its owner.
@@ -232,6 +214,7 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
 
     ScopedSpellCastOverride _;
 
+    pActor->GenerateMagicCasters();
     MagicCaster* pCaster = pActor->GetMagicCaster(static_cast<CS>(acMessage.CastingSource));
     if (!pCaster)
     {
@@ -239,6 +222,9 @@ void MagicService::OnNotifySpellCast(const NotifySpellCast& acMessage) const noe
         return;
     }
 
+    // The left caster can be absent, even when another source is usable.
+    // Preserve STR's left-hand dual-cast setting when it exists.
+    if (auto* left=pActor->casters[CS::LEFT_HAND]) left->SetDualCasting(acMessage.IsDualCasting);
     pCaster->CastSpellImmediate(pSpell, false, pDesiredTarget, 1.0f, false, 0.0f);
 
     spdlog::debug("Successfully casted remote spell");
@@ -292,6 +278,7 @@ void MagicService::OnNotifyInterruptCast(const NotifyInterruptCast& acMessage) c
 
     const TESForm* pForm = TESForm::GetById(formIdComponent.Id);
     Actor* pActor = Cast<Actor>(pForm);
+    if (!ReadyRemoteCaster(pActor) || m_world.any_of<WaitingFor3D,LocalComponent>(*remoteIt)) return;
 
     pActor->GenerateMagicCasters();
 
@@ -446,16 +433,20 @@ void MagicService::OnNotifyAddTarget(const NotifyAddTarget& acMessage) noexcept
     data.eCastingSource = MagicSystem::CastingSource::CASTING_SOURCE_COUNT;
     data.bDualCast = acMessage.IsDualCasting;
 
-    if (pEffect->IsWerewolfEffect())
-        pActor->GetExtension()->GraphDescriptorHash = AnimationGraphDescriptor_WerewolfBehavior::m_key;
-
-    if (pEffect->IsVampireLordEffect())
-        pActor->GetExtension()->GraphDescriptorHash = AnimationGraphDescriptor_VampireLordBehavior::m_key;
+    if (pActor->IsDeleted() || (pCaster && pCaster->IsDeleted())) return;
+    if (auto* extension=pActor->GetExtension())
+    {
+        if (pEffect->IsWerewolfEffect())
+            extension->GraphDescriptorHash = AnimationGraphDescriptor_WerewolfBehavior::m_key;
+        if (pEffect->IsVampireLordEffect())
+            extension->GraphDescriptorHash = AnimationGraphDescriptor_VampireLordBehavior::m_key;
+    }
 
     // This hack is here because slow time seems to be twice as slow when cast by an npc
     if (pEffect->IsSlowEffect())
         pActor = PlayerCharacter::Get();
 
+    if (!pActor || pActor->IsDeleted()) return;
     pActor->magicTarget.AddTarget(data, acMessage.ApplyHealPerkBonus, acMessage.ApplyStaminaPerkBonus);
     spdlog::debug("Applied remote magic effect");
 }
@@ -546,8 +537,8 @@ void MagicService::ApplyQueuedEffects() noexcept
         AddTargetEvent target = m_queuedEffects.front().Target();
         Actor* pCaster = Cast<Actor>(TESForm::GetById(target.CasterID));
         Actor* pTarget = Cast<Actor>(TESForm::GetById(target.TargetID));
-        auto pTargetName = !pTarget ? "" : pTarget->baseForm->GetName();
-        auto pCasterName = !pCaster ? "" : pCaster->baseForm->GetName();
+        auto pTargetName = (!pTarget || !pTarget->baseForm) ? "" : pTarget->baseForm->GetName();
+        auto pCasterName = (!pCaster || !pCaster->baseForm) ? "" : pCaster->baseForm->GetName();
 
         // Check for and skip expired (timed out) events, that Actor isn't likely to exist anymore.
         if (m_queuedEffects.front().Expired())
@@ -610,8 +601,8 @@ void MagicService::ApplyQueuedEffects() noexcept
         NotifyAddTarget target = m_queuedRemoteEffects.front().Target();
         Actor* pTarget = Utils::GetByServerId<Actor>(target.TargetId); 
         Actor* pCaster = Utils::GetByServerId<Actor>(target.CasterId); 
-        auto pTargetName = !pTarget ? "" : pTarget->baseForm->GetName();
-        auto pCasterName = !pCaster ? "" : pCaster->baseForm->GetName(); 
+        auto pTargetName = (!pTarget || !pTarget->baseForm) ? "" : pTarget->baseForm->GetName();
+        auto pCasterName = (!pCaster || !pCaster->baseForm) ? "" : pCaster->baseForm->GetName(); 
 
         if (m_queuedRemoteEffects.front().Expired())
             MagicQueue::Spdlog("{}: removing expired NotifyAddTarget event from queue: caster {}({:X}), spell {:X}, effect {:X}, target {}({:X})",
@@ -693,6 +684,7 @@ void MagicService::UpdateRevealOtherPlayersEffect(bool aForceTrigger) noexcept
     MagicTarget::AddTargetData data{};
     data.pSpell = pSpell;
     data.pEffectItem = pSpell->GetEffect((pSkyrimTogether->standardId << 24) | 0x1824);
+    if (!data.pEffectItem) return;
     data.fMagnitude = 1.f;
     data.fUnkFloat1 = 1.f;
     data.eCastingSource = MagicSystem::CastingSource::CASTING_SOURCE_COUNT;
@@ -705,7 +697,7 @@ void MagicService::UpdateRevealOtherPlayersEffect(bool aForceTrigger) noexcept
             continue;
 
         auto* pRemotePlayer = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pRemotePlayer)
+        if (!ReadyRemoteCaster(pRemotePlayer))
             continue;
 
         pRemotePlayer->magicTarget.AddTarget(data, false, false);
