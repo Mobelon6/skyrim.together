@@ -420,7 +420,11 @@ PapyrusBinding HomeNativeBinding(const char* type,const char* method) noexcept
 {
     // Home adapters may also be reached while no playable world exists.
     if(!World::Exists())return {};
-    return World::Get().ctx().at<PapyrusService>().Get(type,method);
+    auto binding=PapyrusService::Get(type,method);
+    // Keep the previous admission of these separate home adapters. Their
+    // actual signatures need per-function native evidence, not the STR
+    // generic wrapper's long contract.
+    return binding.LongSignature<=1?binding:PapyrusBinding{};
 }
 bool SetStewardFlag(TESGlobal* flag,float expected,float value)
 {
@@ -2969,9 +2973,11 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
     // multiplayer world. The world runner deliberately rejects work at title,
     // during load and across disconnect; it must never discard registration.
     // Publish before the original registration makes the callback callable.
-    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress&&apFunction->usesLongSignature<=1)
+    // Publish the engine-owned address regardless of the unverified byte.
+    // The legacy home adapters retain their separate admission above.
+    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress)
     {
-        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress,apFunction->usesLongSignature==1);
+        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress,apFunction->usesLongSignature);
         PapyrusService::PublishBinding(event);
     }
     TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);

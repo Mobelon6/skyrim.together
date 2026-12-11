@@ -10,7 +10,9 @@ struct PapyrusFunctionRegisterEvent;
 struct PapyrusBinding
 {
     const void* Address{};
-    bool LongSignature{};
+    // Raw byte reported by the legacy native descriptor, not a proven ABI.
+    // The STR member wrapper must never dispatch on this value.
+    uint8_t LongSignature{};
 
     explicit operator bool() const noexcept { return Address != nullptr; }
 };
@@ -48,8 +50,10 @@ template <class Return, class Type, class... Args> struct PapyrusFunction
 {
     using TFunction = Return(__fastcall*)(BSScript::IVirtualMachine*, uint32_t, const Type*, Args...);
 
-    using ShortFunction = Return(__fastcall*)(const Type*, Args...);
-
+    // Preserve STR's engine member callback contract. The SKSE template
+    // flag is not an authoritative description of Bethesda callbacks.
+    // Crash 2026-12-12: Actor::IsInCombat was registered with a zero byte,
+    // yet dereferenced the actor passed in R8, not RCX.
     explicit PapyrusFunction(PapyrusBinding binding) : m_binding(binding) {}
 
     explicit operator bool() const noexcept { return static_cast<bool>(m_binding); }
@@ -59,9 +63,7 @@ template <class Return, class Type, class... Args> struct PapyrusFunction
         auto* vm = GameVM::Get();
         if (!m_binding || !vm || !vm->virtualMachine || !apThis)
             return Return();
-        if (m_binding.LongSignature)
-            return reinterpret_cast<TFunction>(m_binding.Address)(vm->virtualMachine, 0, apThis, std::forward<Args>(args)...);
-        return reinterpret_cast<ShortFunction>(m_binding.Address)(apThis, std::forward<Args>(args)...);
+        return reinterpret_cast<TFunction>(m_binding.Address)(vm->virtualMachine, 0, apThis, std::forward<Args>(args)...);
     }
 
 private:

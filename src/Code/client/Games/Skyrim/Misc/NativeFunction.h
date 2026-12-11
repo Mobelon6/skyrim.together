@@ -11,7 +11,7 @@ struct NativeFunction
     BSFixedString typeName;
     uint8_t pad20[0x50 - 0x20];
     void* functionAddress;
-    uint8_t usesLongSignature; // Bethesda native callback ABI (SE/AE)
+    uint8_t usesLongSignature; // legacy observed byte; NOT an authoritative Bethesda callback ABI
 };
 static_assert(offsetof(NativeFunction,usesLongSignature)==0x58);
 

@@ -17,6 +17,10 @@ assert "s_trophyLinkedLong" not in home and "s_stewardSetValueLong" not in home
 assert "PapyrusService::PublishBinding(event);" in hook
 registration = hook[:hook.index("\nnamespace\n{")]
 assert "World::Get()" not in registration and "runner.Trigger" not in registration
+actor = (client / "Games/Skyrim/Actor.cpp").read_text(encoding="utf-8")
+combat = actor[actor.index("bool Actor::IsInCombat("):actor.index("\nActor* Actor::GetCombatTarget()")]
+assert "apFunction->functionAddress,apFunction->usesLongSignature);" in registration
+assert "apFunction->functionAddress&&apFunction->usesLongSignature<=1)\n    {\n        PapyrusFunctionRegisterEvent" not in registration
 
 with tempfile.TemporaryDirectory() as directory:
     tmp = pathlib.Path(directory)
@@ -74,7 +78,8 @@ struct TESForm {};
 struct TESObjectREFR {};
 struct TESGlobal {float f{};};
 struct ObjectReference : TESObjectREFR {};
-''' + home_binding + "\n" + trophy_link + "\n" + steward_flag + r'''
+struct Actor {bool IsInCombat(bool ifUnavailable=false) const noexcept;};
+''' + combat + "\n" + home_binding + "\n" + trophy_link + "\n" + steward_flag + r'''
 TESObjectREFR longRef, shortRef;
 TESObjectREFR* homeLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESObjectREFR* self,TESForm*) {
     assert(vm && stack==0 && self); return &longRef;
@@ -87,13 +92,33 @@ void flagShort(TESGlobal* self,float n) {assert(self);self->f=n;}
 void publishHome(const char* type,const char* method,void* fn,bool isLong) {
     PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
 }
-int callOne(BSScript::IVirtualMachine*, uint32_t, const ObjectReference*, int n) { return n+1; }
-int callTwo(const ObjectReference* self, int n) { assert(self); return n+2; }
+const ObjectReference* expectedRef{};
+const Actor* expectedActor{};
+bool nativeCombat{};
+unsigned combatCalls{};
+bool combatCallback(BSScript::IVirtualMachine* vm,uint32_t stack,const Actor* self) {
+    // The real crash passed the player in RCX and left R8 null. A
+    // registered zero descriptor byte MUST NOT select the short call.
+    assert(GameVM::current && vm==GameVM::current->virtualMachine && stack==0 && self==expectedActor);
+    ++combatCalls;
+    return nativeCombat;
+}
+int callOne(BSScript::IVirtualMachine* vm,uint32_t stack,const ObjectReference* self,int n) {
+    assert(vm==GameVM::current->virtualMachine && stack==0 && self==expectedRef);
+    return n+1;
+}
+int callTwo(BSScript::IVirtualMachine* vm,uint32_t stack,const ObjectReference* self,int n) {
+    assert(vm==GameVM::current->virtualMachine && stack==0 && self==expectedRef);
+    return n+2;
+}
 int read(ObjectReference* ref) {
     PAPYRUS_FUNCTION(ObjectReference, Fixture, int, int);
     return s_pFixture(ref, 40);
 }
-bool noArgs(const ObjectReference* self) { return self != nullptr; }
+bool noArgs(BSScript::IVirtualMachine* vm,uint32_t stack,const ObjectReference* self) {
+    assert(vm==GameVM::current->virtualMachine && stack==0 && self==expectedRef);
+    return true;
+}
 bool readNoArgs(ObjectReference* ref) {
     PAPYRUS_FUNCTION(ObjectReference, NoArgs, bool);
     return s_pNoArgs(ref);
@@ -102,19 +127,33 @@ void publish(void* pointer, bool longSignature=true) {
     PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer, longSignature));
 }
 int main() {
-    ObjectReference object;
+    ObjectReference object;expectedRef=&object;
+    Actor actor;expectedActor=&actor;
     BSScript::IVirtualMachine ivm;
     GameVM vm{&ivm};
     GameVM::current = &vm;
     // Engine hooks can register before BeginMain has constructed World.
     World::exists=false;
     assert(!readNoArgs(&object));
+    assert(!actor.IsInCombat(false)&&actor.IsInCombat(true)&&combatCalls==0);
     std::thread early([] {
+        PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+            "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback),0));
         PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
             "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs), false));
         publish(reinterpret_cast<void*>(&callOne));
     });
     early.join();
+    nativeCombat=true;
+    assert(actor.IsInCombat(false)&&combatCalls==1);
+    nativeCombat=false;
+    assert(!actor.IsInCombat(true)&&combatCalls==2);
+    // The byte may also contain a value outside the assumed boolean
+    // range. Preserve the engine address and the established long ABI.
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+        "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback),255));
+    nativeCombat=true;
+    assert(actor.IsInCombat(false)&&combatCalls==3);
     assert(readNoArgs(&object));
     assert(read(&object) == 41);
     // Construction and destruction of a world service cannot replace the map.
@@ -130,9 +169,11 @@ int main() {
     assert(read(&object) == 42);
     GameVM::current = nullptr;
     assert(read(&object) == 0);
+    assert(!actor.IsInCombat(false)&&actor.IsInCombat(true)&&combatCalls==3);
     GameVM::current = &vm;
     vm.virtualMachine = nullptr;
     assert(read(&object) == 0);
+    assert(!actor.IsInCombat(false)&&actor.IsInCombat(true)&&combatCalls==3);
     vm.virtualMachine = &ivm;
     PapyrusFunction<void, ObjectReference> missing({});
     missing(&object);
@@ -170,6 +211,14 @@ int main() {
     assert(!SetStewardFlag(&flag,2.f,3.f) && flag.f==2.f);
     World::exists=true;
     assert(SetStewardFlag(&flag,2.f,3.f));
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+        "GetLinkedRef","ObjectReference",reinterpret_cast<void*>(&homeShort),255));
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+        "SetValue","GlobalVariable",reinterpret_cast<void*>(&flagShort),255));
+    assert(!TrophyLink(&ivm,&object,nullptr));
+    assert(!SetStewardFlag(&flag,3.f,4.f)&&flag.f==3.f);
+    publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeShort),false);
+    publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagShort),false);
     std::thread homeWriter([] {
         for(int i=0;i<2000;++i) {
             publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeLong),true);
@@ -191,4 +240,4 @@ int main() {
                     str(client / "Services/Generic/PapyrusService.cpp"), str(tmp / "fixture.cpp"),
                     "-o", str(tmp / "fixture")], check=True)
     subprocess.run([str(tmp / "fixture")], check=True)
-print("Papyrus registry: pre-World registration, service lifetime, missing/retry, re-registration, VM guards, and concurrency passed")
+print("Papyrus registry: production Actor::IsInCombat, fixed STR member ABI with misleading descriptor byte, pre-World registration, retry, VM guards, and concurrency passed")
