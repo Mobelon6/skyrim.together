@@ -1,4 +1,5 @@
 #include <Services/PartyService.h>
+#include <Services/PairedSaveClient.h>
 
 #include <Services/TransportService.h>
 
@@ -122,6 +123,8 @@ void PartyService::OnPartyInfo(const NotifyPartyInfo& acPartyInfo) noexcept
         spdlog::debug("[PartyService]: Got party info update");
         m_isLeader = acPartyInfo.IsLeader;
         m_leaderPlayerId = acPartyInfo.LeaderPlayerId;
+        if(m_partyMembers!=acPartyInfo.PlayerIds)
+            PairedSaveClient::PartyChanged();
         m_partyMembers = acPartyInfo.PlayerIds;
 
         // STR already uses the vanilla WE global to select the simulator.
@@ -157,6 +160,8 @@ void PartyService::OnPartyJoined(const NotifyPartyJoined& acPartyJoined) noexcep
 {
     spdlog::debug("[PartyService]: Joined party. LeaderId: {}, IsLeader: {}", acPartyJoined.LeaderPlayerId, acPartyJoined.IsLeader);
 
+    if(!m_inParty||m_partyMembers!=acPartyJoined.PlayerIds)
+        PairedSaveClient::PartyChanged();
     m_inParty = true;
     m_isLeader = acPartyJoined.IsLeader;
     m_leaderPlayerId = acPartyJoined.LeaderPlayerId;
@@ -176,6 +181,7 @@ void PartyService::OnPartyLeft(const NotifyPartyLeft& acPartyLeft) noexcept
 
 void PartyService::DestroyParty() noexcept
 {
+    PairedSaveClient::PartyChanged();
     m_inParty = false;
     m_isLeader = false;
     m_leaderPlayerId = -1;

@@ -33,6 +33,15 @@ bool Reply(uint64_t token,PairedSave::Phase phase,bool success)
 }
 }
 
+void PairedSaveClient::PartyChanged() noexcept
+{
+    const bool hostPending=pendingQuick||activeInitiator;
+    const bool partial=active&&stage==PairedSave::Write;
+    active=pendingQuick=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;
+    if(hostPending)Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+    else if(partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
+}
+
 void PairedSaveClient::Reset() noexcept
 {lastToken=active=pendingQuick=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;NativeSave::ResetEvidence();}
 

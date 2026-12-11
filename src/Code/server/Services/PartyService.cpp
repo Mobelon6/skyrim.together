@@ -268,6 +268,8 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
                 party.QuestStages.clear();
                 party.SelectedQuickInitiator=0;
                 party.NativeQuestRuns.clear();
+                if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+                party.Save={};party.NextSave=0;
                 party.Members.push_back(acEvent.pPlayer);
                 acEvent.pPlayer->GetParty().JoinedPartyId = *playerPartyComponent.JoinedPartyId;
 
@@ -374,6 +376,8 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         party.QuestStages.clear();
         party.SelectedQuickInitiator=0;
         party.NativeQuestRuns.clear();
+        if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
+        party.Save={};party.NextSave=0;
         party.Members.push_back(pSelf);
         selfPartyComponent.JoinedPartyId = partyId;
 

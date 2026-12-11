@@ -371,3 +371,144 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS packet gate rechecked after decode; stale gameplay rejected and connection dictionary preserved")
+
+# QA-01 G: execute the real paired-save client, with deterministic game
+# state, native results and queued work. Verify party changes invalidate
+# pending writes without erasing independently confirmed local save evidence.
+paired=(root/"Services/Generic/PairedSaveClient.cpp").read_text()
+party=(root/"Services/Generic/PartyService.cpp").read_text()
+server_party=(root.parent/"server/Services/PartyService.cpp").read_text()
+paired_code=r"""
+#include <cassert>
+#include <cstdint>
+#include <chrono>
+#include <algorithm>
+#include <vector>
+#include <functional>
+#include <string>
+#include <utility>
+#include <PairedSave.h>
+namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
+namespace fmt {template<class... A>std::string format(const char*,A...){return {};}}
+struct NotifyPairedSave{uint64_t Token{};uint8_t Phase{};bool Quick{};uint32_t Initiator{};};
+struct RequestPairedSave{uint64_t Token{};uint8_t Phase{};bool Success{};};
+namespace Utils{std::vector<std::string> messages;void ShowHudMessage(const char* text){messages.emplace_back(text);}}
+namespace NativeSave{
+ uint64_t evidence{};
+ unsigned writes{},rotations{},resets{};
+ bool ready=true;
+ bool HasQuick(uint64_t t){return t&&t==evidence;}
+ bool QuickReady(){return ready;}
+ bool Ready(){return ready;}
+ bool WriteQuick(uint64_t t){++writes;evidence=t;return ready;}
+ bool WritePeriodic(uint64_t){++writes;return ready;}
+ void RotateQuick(uint64_t t){assert(HasQuick(t));++rotations;}
+ void RotatePeriodic(uint64_t){++rotations;}
+ void ResetEvidence(){++resets;evidence=0;}
+}
+struct Transport{
+ bool online=true;
+ uint32_t id=1;
+ std::vector<RequestPairedSave> replies;
+ bool IsOnline()const{return online;}
+ uint32_t GetLocalPlayerId()const{return id;}
+ bool Send(const RequestPairedSave& msg){replies.push_back(msg);return true;}
+};
+struct Party{
+ bool joined=true;
+ std::vector<uint32_t> members{1,2};
+ bool IsInParty()const{return joined;}
+ const auto& GetPartyMembers()const{return members;}
+};
+struct Settings{bool PairQuickSaves=true,CanStartPairedQuick=true;};
+struct Runner{
+ std::vector<std::function<void()>> queued;
+ void Queue(std::function<void()> fn){queued.push_back(std::move(fn));}
+ void Drain(){auto work=std::move(queued);queued.clear();for(auto& f:work)f();}
+};
+struct World{
+ bool loading{};
+ Transport transport;
+ Party party;
+ Settings settings;
+ Runner runner;
+ static World& Get(){static World w;return w;}
+ static bool Exists(){return true;}
+ bool IsLoadingSave()const{return loading;}
+ Transport& GetTransport(){return transport;}
+ Party& GetPartyService(){return party;}
+ const Settings& GetServerSettings()const{return settings;}
+ Runner& GetRunner(){return runner;}
+};
+namespace PairedSaveClient{
+ void Reset()noexcept;void PartyChanged()noexcept;
+ uint64_t NextQuickToken()noexcept;
+ bool RequestQuick(uint64_t)noexcept;
+ void OnMessage(const NotifyPairedSave&)noexcept;
+}
+"""
+paired_code+="\n".join(l for l in paired.splitlines() if not l.startswith("#include"))+"\n"
+paired_code+=r"""
+int main(){
+ using namespace PairedSave;
+ auto& w=World::Get();
+ auto notice=[](uint64_t t,Phase p,bool q=false,uint32_t i=0){
+  PairedSaveClient::OnMessage({t,p,q,i});
+ };
+ PairedSaveClient::Reset();
+ auto& r=w.transport.replies;
+ NativeSave::evidence=100;
+ assert(PairedSaveClient::RequestQuick(100)&&r.back().Phase==QuickStart);
+ notice(100,Prepare,true,1);assert(r.back().Success&&r.back().Phase==Prepare);
+ notice(100,Write,true,1);w.runner.Drain();
+ assert(r.back().Success&&r.back().Phase==Write&&NativeSave::writes==0);
+ notice(100,Complete,true,1);w.runner.Drain();assert(NativeSave::rotations==1);
+ // Membership update before the pending write drains. Even if the
+ // roster becomes a duo again, it cannot revive the old round.
+ notice(101,Prepare);notice(101,Write);
+ PairedSaveClient::PartyChanged();w.party.members={1,2,3};
+ w.party.members={1,3};PairedSaveClient::PartyChanged();
+ w.runner.Drain();assert(!NativeSave::writes&&NativeSave::evidence==100);
+ auto count=r.size();notice(101,Prepare);notice(101,Write);w.runner.Drain();assert(r.size()==count);
+ // A quick request sent but not yet prepared is cancelled locally.
+ NativeSave::evidence=102;
+ assert(PairedSaveClient::RequestQuick(102));
+ PairedSaveClient::PartyChanged();assert(NativeSave::evidence==102);
+ // A subsequent real round works normally and retains the initiator's file.
+ assert(PairedSaveClient::RequestQuick(103)==false);
+ NativeSave::evidence=103;assert(PairedSaveClient::RequestQuick(103));
+ notice(103,Prepare,true,1);notice(103,Write,true,1);w.runner.Drain();
+ notice(103,Partial,true,1);w.runner.Drain();assert(NativeSave::rotations==1&&NativeSave::evidence==103);
+ // Another actual successful periodic round works after cancellation.
+ notice(104,Prepare);notice(104,Write);w.runner.Drain();assert(NativeSave::writes==1);
+ notice(104,Complete);w.runner.Drain();assert(NativeSave::rotations==2);
+ auto resets=NativeSave::resets;PairedSaveClient::Reset();
+ assert(NativeSave::resets==resets+1&&!NativeSave::evidence);
+ // Existing server Round result/deadline/duplicate contracts.
+ Round round;round.Start(200,1,3,1000);
+ assert(round.Reply(200,1,Prepare,true,1001)==Idle);
+ assert(round.Reply(200,1,Prepare,true,1002)==Idle);
+ assert(round.Reply(200,3,Prepare,true,1002)==Write);
+ assert(round.Reply(200,1,Write,true,1003)==Idle);
+ assert(round.Reply(200,3,Write,false,1004)==Partial);
+ round.Start(201,1,3,1000,true);
+ assert(round.Expired(5999)==Idle&&round.Expired(6000)==Cancelled);
+ assert(round.Reply(201,1,Prepare,false,6000)==Idle);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"paired_save.cpp";path.write_text(paired_code)
+    exe=Path(tmp)/"paired_save"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+# Admission at the actual roster mutation points, not leader changes.
+for signature in ("void PartyService::OnPartyInfo(","void PartyService::OnPartyJoined(","void PartyService::DestroyParty("):
+    assert "PairedSaveClient::PartyChanged()" in function(signature,party)
+for signature,mutation in (("void PartyService::OnPlayerJoin(","party.Members.push_back(acEvent.pPlayer)"),
+                           ("void PartyService::OnPartyAcceptInvite(","party.Members.push_back(pSelf)"),
+                           ("void PartyService::RemovePlayerFromParty(","members.erase(")):
+    route=function(signature,server_party)
+    assert route.index("SendPairedSave(party,")<route.index(mutation)
+    assert route.index("party.Save={};party.NextSave=0;")<route.index(mutation)
+print("PASS paired save native write/rotation, partial result, stale roster work, local evidence and server round expiry")
