@@ -10,7 +10,8 @@ struct RequestGameplaySetting final:ClientMessage
     void DeserializeRaw(Buffer::Reader& r) noexcept override
     {
         ClientMessage::DeserializeRaw(r);uint64_t k{},v{};
-        r.ReadBits(k,32);r.ReadBits(v,32);Key=static_cast<uint32_t>(k);Value=static_cast<uint32_t>(v);
+        if(!r.ReadBits(k,32)||!r.ReadBits(v,32)){Key=Value=0;return;}
+        Key=static_cast<uint32_t>(k);Value=static_cast<uint32_t>(v);
     }
     bool operator==(const RequestGameplaySetting& rhs) const noexcept {return Key==rhs.Key&&Value==rhs.Value;}
 };

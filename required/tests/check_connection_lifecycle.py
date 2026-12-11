@@ -120,3 +120,117 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(Path(sys.argv[2],"Code/common").resolve()),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS cancelled DNS completion, duplicate request, submission failure, stale connection status, unauthenticated disconnect and authenticated tracking invalidation")
+
+# QA-01 G: execute actual Extract and control codecs with a modeled bit reader.
+import re
+encoding=Path(sys.argv[2])/"Code/encoding"
+messages=encoding/"Messages"
+opcodes=(encoding/"Opcodes.h").read_text()
+factory_code=""
+for direction in ("Client","Server"):
+    enum=re.search(r"enum "+direction+r"Opcode\s*:[^{]+\{(.*?)\}",opcodes,re.S).group(1)
+    expected=set(re.findall(r"\bk\w+\b",enum))-{f"k{direction}OpcodeMax"}
+    header=(messages/f"{direction}MessageFactory.h").read_text()
+    types=re.search(r"CreateMessageVisitor<(.*?)>;",header,re.S).group(1)
+    actual=[re.search(r"\bOpcode\s*=\s*(k\w+)",(messages/(name.strip()+".h")).read_text()).group(1) for name in types.split(",")]
+    assert len(actual)==len(set(actual)) and set(actual)==expected,(direction,set(actual)^expected)
+    factory=(messages/f"{direction}MessageFactory.cpp").read_text()
+    factory_code+=factory[factory.index(f"UniquePtr<{direction}Message> {direction}MessageFactory::Extract("):]+"\n"
+scalar_names=("RequestGameplaySetting","RequestPairedSave","NotifyPairedSave","RequestWorldReload","NotifyWorldReload","RequestDiagnosticCapture","NotifyDiagnosticCapture")
+scalar_code="\n".join("\n".join(l for l in (messages/(name+".h")).read_text().splitlines() if not l.startswith("#")) for name in scalar_names)
+fixture=r"""
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+#include <utility>
+template<class T>using UniquePtr=std::unique_ptr<T>;
+namespace TiltedPhoques {
+struct Buffer{
+ struct Writer{
+  std::vector<bool> bits;
+  void WriteBits(uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)bits.push_back((v>>i)&1);}
+ };
+ struct Reader{
+  const std::vector<bool>& bits;size_t limit{},pos{};
+  bool ReadBits(uint64_t& v,unsigned n){
+   v=0;
+   for(unsigned i=0;i<n;++i){
+    if(pos>=limit)return false;
+    v|=uint64_t(bits[pos++])<<i;
+   }
+   return true;
+  }
+ };
+};
+}
+using TiltedPhoques::Buffer;
+""" + opcodes.replace("#pragma once","") + r"""
+struct ClientMessage{
+ ClientOpcode opcode;
+ explicit ClientMessage(ClientOpcode op):opcode(op){}
+ virtual ~ClientMessage()=default;
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+struct ServerMessage{
+ ServerOpcode opcode;
+ explicit ServerMessage(ServerOpcode op):opcode(op){}
+ virtual ~ServerMessage()=default;
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+struct ClientMessageFactory{UniquePtr<ClientMessage> Extract(Buffer::Reader&)const noexcept;};
+struct ServerMessageFactory{UniquePtr<ServerMessage> Extract(Buffer::Reader&)const noexcept;};
+std::function<UniquePtr<ClientMessage>(Buffer::Reader&)> s_clientMessageExtractor[kClientOpcodeMax];
+std::function<UniquePtr<ServerMessage>(Buffer::Reader&)> s_serverMessageExtractor[kServerOpcodeMax];
+""" + factory_code + scalar_code + r"""
+template<class M,class Check>void exercise(M msg,Check check){
+ Buffer::Writer w;msg.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};M result=msg;
+  result.DeserializeRaw(r);assert(check(result,false));
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};M result;
+ result.DeserializeRaw(r);assert(check(result,true));
+}
+int main(){
+ unsigned clientCalls=0,serverCalls=0;
+ s_clientMessageExtractor[0]=[&](Buffer::Reader&){++clientCalls;return std::make_unique<ClientMessage>(kAuthenticationRequest);};
+ s_serverMessageExtractor[0]=[&](Buffer::Reader&){++serverCalls;return std::make_unique<ServerMessage>(kAuthenticationResponse);};
+ for(unsigned op:{0u,1u,255u}){
+  Buffer::Writer w;w.WriteBits(op,8);
+  for(unsigned n=0;n<8;++n){
+   Buffer::Reader c{w.bits,n},s{w.bits,n};
+   assert(!ClientMessageFactory{}.Extract(c)&&!ServerMessageFactory{}.Extract(s));
+  }
+  Buffer::Reader c{w.bits,8},s{w.bits,8};
+  assert(bool(ClientMessageFactory{}.Extract(c))==(op==0));
+  assert(bool(ServerMessageFactory{}.Extract(s))==(op==0));
+ }
+ assert(clientCalls==1&&serverCalls==1);
+ RequestGameplaySetting setting;setting.Key=7;setting.Value=20;
+ exercise(setting,[](auto m,bool ok){return ok?m.Key==7&&m.Value==20:!m.Key&&!m.Value;});
+ setting.Value=0;exercise(setting,[](auto m,bool ok){return ok?m.Key==7&&!m.Value:!m.Key&&!m.Value;});
+ RequestPairedSave req;req.Token=123;req.Phase=2;req.Success=true;
+ exercise(req,[](auto m,bool ok){return ok?m.Token==123&&m.Phase==2&&m.Success:!m.Token&&!m.Phase&&!m.Success;});
+ NotifyPairedSave ack;ack.Token=123;ack.Phase=3;ack.Quick=true;ack.Initiator=7;
+ exercise(ack,[](auto m,bool ok){return ok?m.Token==123&&m.Phase==3&&m.Quick&&m.Initiator==7:!m.Token&&!m.Phase&&!m.Quick&&!m.Initiator;});
+ RequestWorldReload reload;reload.Token=123;
+ exercise(reload,[](auto m,bool ok){return m.Token==(ok?123u:0u);});
+ NotifyWorldReload done;done.Token=123;
+ exercise(done,[](auto m,bool ok){return m.Token==(ok?123u:0u);});
+ RequestDiagnosticCapture capture;capture.Local=456;capture.Enabled=true;
+ exercise(capture,[](auto m,bool ok){return ok?m.Local==456&&m.Enabled:!m.Local&&!m.Enabled;});
+ NotifyDiagnosticCapture link;link.Local=456;link.Server=789;link.Player=7;
+ exercise(link,[](auto m,bool ok){return ok?m.Local==456&&m.Server==789&&m.Player==7:!m.Local&&!m.Server&&!m.Player;});
+ link.Server=0;exercise(link,[](auto m,bool ok){return ok?m.Local==456&&!m.Server&&m.Player==7:!m.Local&&!m.Server&&!m.Player;});
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"control_protocol.cpp");src.write_text(fixture)
+    exe=Path(tmp,"control_protocol")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS opcode coverage, empty/partial/out-of-range/unregistered opcode and complete vs partial control payloads")

@@ -11,5 +11,5 @@ struct NotifyDiagnosticCapture final:ServerMessage
     void SerializeRaw(Buffer::Writer& w) const noexcept override
     {w.WriteBits(Local,64);w.WriteBits(Server,64);w.WriteBits(Player,32);}
     void DeserializeRaw(Buffer::Reader& r) noexcept override
-    {ServerMessage::DeserializeRaw(r);r.ReadBits(Local,64);r.ReadBits(Server,64);uint64_t player{};r.ReadBits(player,32);Player=static_cast<uint32_t>(player);}
+    {ServerMessage::DeserializeRaw(r);uint64_t player{};if(!r.ReadBits(Local,64)||!r.ReadBits(Server,64)||!r.ReadBits(player,32)){Local=Server=0;Player=0;return;}Player=static_cast<uint32_t>(player);}
 };

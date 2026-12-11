@@ -8,5 +8,5 @@ struct RequestWorldReload final:ClientMessage
     uint64_t Token{};
     void SerializeRaw(Buffer::Writer& w) const noexcept override {w.WriteBits(Token,64);}
     void DeserializeRaw(Buffer::Reader& r) noexcept override
-    {ClientMessage::DeserializeRaw(r);r.ReadBits(Token,64);}
+    {ClientMessage::DeserializeRaw(r);if(!r.ReadBits(Token,64))Token=0;}
 };
