@@ -1,6 +1,7 @@
 #pragma once
 #include <Structs/Inventory.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 
@@ -28,6 +29,22 @@ inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t receiv
     // of our own candidate. Preserve the disputed native inventory.
     return knownInventory&&senderFirst&&oldGeneration&&
         oldGeneration<std::numeric_limits<uint32_t>::max()&&received==oldGeneration+1;
+}
+
+// A read is not a known shared stock when a common row cannot be
+// represented. A known empty snapshot (zero rows) is still valid. Local
+// quest originals are excluded by the native shared mutation path.
+inline bool KnownSharedStock(const Inventory& inventory) noexcept
+{
+    return std::all_of(inventory.Entries.begin(),inventory.Entries.end(),[](const auto& entry){
+        return entry.IsQuestItem || (entry.BaseId && entry.BaseId.ModId!=0xffffffffu &&
+            entry.Count>0 && entry.HasUsableNameData() && !entry.IsWorn() &&
+            std::isfinite(entry.ExtraCharge) && entry.ExtraCharge>=0.f &&
+            std::isfinite(entry.ExtraHealth) && entry.ExtraHealth>=0.f &&
+            entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5 &&
+            (!entry.ExtraPoisonId || entry.ExtraPoisonId.ModId!=0xffffffffu) &&
+            (entry.ExtraEnchantId.ModId!=0xffffffffu || entry.HasResolvedEnchantEffects()));
+    });
 }
 
 // Only the shared remainder; never a veto or player-inventory correction.

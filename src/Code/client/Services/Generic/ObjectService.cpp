@@ -503,7 +503,9 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeV
     if (!IsReadyContainer(ref,nativeVendor)) return false;
     auto* changes=ref->GetContainerChanges();
     if (!changes || !changes->entries) return false; // unknown, not an empty inventory
-    inventory=ref->GetInventory();
+    auto observed=ref->GetInventory();
+    if (!KnownSharedStock(observed)) return false;
+    inventory=std::move(observed);
     return true;
 }
 

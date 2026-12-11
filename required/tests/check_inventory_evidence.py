@@ -92,3 +92,62 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(root/"common"),str(p/"test.cpp"),"-o",str(p/"test")],check=True)
     subprocess.run([str(p/"test")],check=True)
 print("PASS inventory evidence net reconciliation and actual base-container count")
+
+
+# QA-01 F: execute the actual native read admission and shared stock
+# predicate. Native inventory construction and reference readiness are modeled.
+object_source=(root/"client/Services/Generic/ObjectService.cpp").read_text()
+stock_header=(root/"common/SharedContainerDelta.h").read_text()
+server_object=(root/"server/Services/ObjectService.cpp").read_text()
+read_stock=object_source[object_source.index("bool ReadContainerInventory("):object_source.index("// Unknown extra data")]
+stock_predicate=stock_header[stock_header.index("inline bool KnownSharedStock("):stock_header.index("// Only the shared remainder")]
+stock_test=r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
+struct GameId{uint32_t ModId{},BaseId{};explicit operator bool()const{return BaseId!=0;}};
+struct Inventory{
+ struct Entry{
+  GameId BaseId{},ExtraPoisonId{},ExtraEnchantId{};int Count{},ExtraSoulLevel{};
+  float ExtraCharge{},ExtraHealth{};bool IsQuestItem{},worn{},nameKnown=true,effectsKnown{};
+  bool IsWorn()const{return worn;}bool HasUsableNameData()const{return nameKnown;}
+  bool HasResolvedEnchantEffects()const{return effectsKnown;}
+ };
+ std::vector<Entry> Entries;
+};
+struct Changes{void* entries{};};
+struct TESObjectREFR{
+ Changes changes;bool ready=true,hasChanges=true;Inventory value;
+ Changes* GetContainerChanges(){return hasChanges?&changes:nullptr;}
+ Inventory GetInventory(){return value;}
+};
+bool IsReadyContainer(TESObjectREFR* r,bool){return r&&r->ready;}
+"""+stock_predicate+read_stock+r"""
+int main(){
+ TESObjectREFR ref;Inventory result;
+ Inventory::Entry row;row.BaseId={1,123};row.Count=3;
+ result.Entries={row};
+ assert(!ReadContainerInventory(&ref,result)&&result.Entries.size()==1);
+ ref.changes.entries=&ref;
+ assert(ReadContainerInventory(&ref,result)&&result.Entries.empty());
+ ref.value.Entries={row};assert(ReadContainerInventory(&ref,result)&&result.Entries[0].Count==3);
+ ref.value.Entries[0].BaseId={};
+ assert(!ReadContainerInventory(&ref,result)&&result.Entries[0].BaseId.BaseId==123);
+ ref.value.Entries[0]=row;ref.value.Entries[0].Count=-2;
+ assert(!ReadContainerInventory(&ref,result)&&result.Entries[0].Count==3);
+ ref.value.Entries[0]=row;ref.value.Entries[0].nameKnown=false;
+ assert(!ReadContainerInventory(&ref,result));
+ ref.value.Entries.clear();assert(ReadContainerInventory(&ref,result)&&result.Entries.empty());
+}
+"""
+assert server_object.index("if (!KnownSharedStock(object.CurrentInventory))")<server_object.index("current.InventoryGeneration=1;")
+assert "if (unresolvedSaved)" in server_object and "result.HasInventory=false;" in server_object
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"stock_admission.cpp";cpp.write_text(stock_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS shared stock admission: unknown native data stays unknown; known empty remains valid")

@@ -1656,6 +1656,33 @@ TEST_CASE("STM destructive reconciliation requires all original stacks and addit
     plain.Count=1;actual.Entries.push_back(plain);
     REQUIRE(SharedCreditConfirmed(actual,credited)); // native split stacks
 }
+TEST_CASE("STM shared stock admission distinguishes known empty from invalid rows","[stm.world]")
+{
+    Inventory stock{};
+    REQUIRE(KnownSharedStock(stock));
+    Inventory::Entry row{};row.BaseId=GameId(1,0x1234);row.Count=2;
+    stock.Entries={row};
+    REQUIRE(KnownSharedStock(stock));
+    stock.Entries[0].BaseId={};
+    REQUIRE_FALSE(KnownSharedStock(stock)); // unmapped light plugin form
+    stock.Entries[0]=row;stock.Entries[0].BaseId=GameId(0xffffffffu,1);
+    REQUIRE_FALSE(KnownSharedStock(stock)); // local temporary base
+    stock.Entries[0]=row;stock.Entries[0].Count=-1;
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    stock.Entries[0]=row;stock.Entries[0].ExtraNameUnresolved=true;
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    stock.Entries[0]=row;stock.Entries[0].ExtraEnchantId=GameId(0xffffffffu,1);
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    Inventory::EffectItem effect{};effect.EffectId=GameId(1,0x4321);
+    stock.Entries[0].EnchantData.Effects.push_back(effect);
+    REQUIRE(KnownSharedStock(stock));
+    stock.Entries[0]=row;stock.Entries[0].ExtraCharge=std::numeric_limits<float>::infinity();
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    stock.Entries[0]=row;stock.Entries[0].ExtraWorn=true;
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    stock.Entries[0].IsQuestItem=true;
+    REQUIRE(KnownSharedStock(stock)); // preserve local native originals
+}
 TEST_CASE("STM D-12 saved conflict keeps maximum counts and different instances","[stm.world]")
 {
     Inventory a{},b{};

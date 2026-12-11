@@ -259,7 +259,11 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
         bool firstInventory=false,changedSaved=false,unresolvedSaved=false;
         if (object.HasInventory && object.Id.ModId!=0xffffffffu)
         {
-            if (!current.InventoryGeneration)
+            // An unrepresentable first or reset candidate is unknown,
+            // not permission to establish/replace a shared generation.
+            if (!KnownSharedStock(object.CurrentInventory))
+                unresolvedSaved=true;
+            else if (!current.InventoryGeneration)
             {
                 current.InventoryGeneration=1;
                 inventory=object.CurrentInventory;
@@ -327,7 +331,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
         if (unresolvedSaved)
         {
             // Unknown is not empty. Keep the candidate's actual native state;
-            // do not send the conflicting baseline as a destructive answer.
+            // do not send the conflicting/invalid baseline as a destructive answer.
             result.HasInventory=false;
             result.InventoryGeneration=0;
             result.CurrentInventory={};
