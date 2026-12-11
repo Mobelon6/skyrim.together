@@ -463,6 +463,9 @@ int main(){
  notice(100,Write,true,1);w.runner.Drain();
  assert(r.back().Success&&r.back().Phase==Write&&NativeSave::writes==0);
  notice(100,Complete,true,1);w.runner.Drain();assert(NativeSave::rotations==1);
+ // A completed round must not be reported as failed on a later roster change.
+ auto messages=Utils::messages.size();PairedSaveClient::PartyChanged();
+ assert(Utils::messages.size()==messages);
  // Membership update before the pending write drains. Even if the
  // roster becomes a duo again, it cannot revive the old round.
  notice(101,Prepare);notice(101,Write);
@@ -512,3 +515,91 @@ for signature,mutation in (("void PartyService::OnPlayerJoin(","party.Members.pu
     assert route.index("SendPairedSave(party,")<route.index(mutation)
     assert route.index("party.Save={};party.NextSave=0;")<route.index(mutation)
 print("PASS paired save native write/rotation, partial result, stale roster work, local evidence and server round expiry")
+
+# QA-01 G: run the production rotation against real temporary files.
+# Model only native path/owner/readiness and SKSE companion requirements.
+rotation_code=r"""
+#include <SavePool.h>
+#include <algorithm>
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+#include <utility>
+#include <strings.h>
+namespace fs=std::filesystem;
+int _stricmp(const char* a,const char* b){return strcasecmp(a,b);}
+namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
+namespace fmt {template<class... A>std::string format(const char*,A...){return {};}}
+namespace spdlog {template<class... A>void warn(const char*,A...){}}
+struct WrittenSave {uint64_t Token{};fs::path Ess;std::string Owner;};
+WrittenSave proof;
+WrittenSave& Evidence(SavePool::Kind){return proof;}
+fs::path dir;
+const std::string owner="00000001_0_41";
+namespace NativeSave {bool Ready(){return true;}}
+int SaveManager(){return 0;}
+struct PlayerCharacter {static int Get(){return 0;}};
+std::string SaveOwner(int,int){return owner;}
+fs::path NativeSavePath(const std::string& name){return dir/name;}
+uint32_t PoolLimit(SavePool::Kind){return 2;}
+"""
+for signature in ('std::filesystem::path Companion(', 'void RotateNamed('):
+    if signature.startswith('void'):
+        rotation_code+=r"""
+bool ConfirmedFiles(const fs::path& path){
+ return fs::is_regular_file(path)&&fs::file_size(path)>0&&
+        fs::is_regular_file(Companion(path))&&fs::file_size(Companion(path))>0;
+}
+"""
+    rotation_code+=function(signature,engine)
+rotation_code+=r"""
+fs::path add(unsigned number,uint64_t token,bool complete=true,
+             std::string character=owner){
+ auto path=dir/("Save"+std::to_string(number)+"_"+character+
+    "_STMQuick-"+std::to_string(token)+"_000000_20261211194730_1_1.ess");
+ std::ofstream(path)<<"ESS";
+ if(complete)std::ofstream(Companion(path))<<"SKSE";
+ return path;
+}
+void reset(const fs::path& root,const char* name){dir=root/name;fs::create_directory(dir);}
+int main(int argc,char** argv){
+ assert(argc==2);using SavePool::Kind;
+ reset(argv[1],"local-order");
+ auto first=add(1,900),second=add(2,100),fresh=add(3,200);
+ auto foreign=add(4,300,true,"00000002_0_42");
+ auto manual=dir/"Save5_manual.ess";std::ofstream(manual)<<"manual";
+ proof={200,fresh,owner};RotateNamed(200,Kind::Quick);
+ assert(!fs::exists(first)&&!fs::exists(Companion(first)));
+ assert(ConfirmedFiles(second)&&ConfirmedFiles(fresh)&&ConfirmedFiles(foreign)&&fs::exists(manual));
+ reset(argv[1],"incomplete");
+ first=add(1,101);auto incomplete=add(2,102,false);fresh=add(3,103);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&fs::exists(incomplete)&&ConfirmedFiles(fresh));
+ reset(argv[1],"ambiguous-number");
+ first=add(1,101);second=add(1,102);fresh=add(2,103);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(second)&&ConfirmedFiles(fresh));
+ reset(argv[1],"ambiguous-token");
+ first=add(1,101);second=add(2,101);fresh=add(3,103);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(second)&&ConfirmedFiles(fresh));
+ reset(argv[1],"newer-local");
+ first=add(1,101);fresh=add(2,103);second=add(3,102);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(second)&&ConfirmedFiles(fresh));
+ reset(argv[1],"missing-proof");
+ first=add(1,101);second=add(2,102);fresh=add(3,103,false);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(second)&&fs::exists(fresh));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"rotation.cpp";path.write_text(rotation_code)
+    exe=Path(tmp)/"rotation"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe),tmp],check=True)
+print("PASS production save rotation: local write order, incomplete files, ambiguous identity and missing proof")

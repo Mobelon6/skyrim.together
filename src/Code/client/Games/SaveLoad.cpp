@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <vector>
+#include <unordered_set>
 #include <algorithm>
 #include <PlayerCharacter.h>
 #include <Forms/TESNPC.h>
@@ -525,27 +526,37 @@ void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
         if(NativeSavePath(proof.Ess.filename().string())!=proof.Ess)return;
         const auto fresh=SavePool::Parse(proof.Ess.stem().string(),owner,kind);
         if(!fresh||fresh->Token!=token)return;
-        struct Candidate {uint64_t Token;std::filesystem::path Ess;};
+        struct Candidate {SavePool::Entry Entry;std::filesystem::path Ess;};
         std::vector<Candidate> pool;
+        std::unordered_set<uint64_t> tokens;
         for(const auto& item:std::filesystem::directory_iterator(dir))
         {
             const auto& path=item.path();
             if(_stricmp(path.extension().string().c_str(),".ess"))continue;
             const auto entry=SavePool::Parse(path.stem().string(),owner,kind);
             if(!entry)continue;
-            // Do not prune an ambiguous pool or files newer than the
-            // confirmed pair (e.g. after a clock correction).
-            if(entry->Token>token||NativeSavePath(path.filename().string())!=path)return;
-            pool.push_back({entry->Token,path});
+            // Save numbers represent local write order; remote round tokens
+            // are identities, not a local chronological sequence.
+            if(entry->Number>fresh->Number||NativeSavePath(path.filename().string())!=path||
+                !tokens.insert(entry->Token).second)return;
+            pool.push_back({*entry,path});
         }
-        std::sort(pool.begin(),pool.end(),[](const auto& a,const auto& b){return a.Token<b.Token;});
+        std::sort(pool.begin(),pool.end(),[](const auto& a,const auto& b){return a.Entry.Number<b.Entry.Number;});
         if(pool.empty()||pool.back().Ess!=proof.Ess)return;
-        for(size_t i=1;i<pool.size();++i)if(pool[i-1].Token==pool[i].Token)return;
+        for(size_t i=1;i<pool.size();++i)if(pool[i-1].Entry.Number==pool[i].Entry.Number)return;
+        // An incomplete save is neither a usable slot nor permission to
+        // delete another usable save. Leave its files untouched.
+        pool.erase(std::remove_if(pool.begin(),pool.end(),[](const auto& item){
+            return !ConfirmedFiles(item.Ess);
+        }),pool.end());
+        if(pool.empty()||pool.back().Ess!=proof.Ess)return;
         const auto budget=SavePool::RemovalBudget(pool.size(),limit);
         for(size_t i=0;i<budget;++i)
         {
             const auto& old=pool[i];
-            if(old.Token>=token||!ConfirmedFiles(proof.Ess)||!ConfirmedFiles(old.Ess))break;
+            if(old.Entry.Number>=fresh->Number||
+                NativeSavePath(old.Ess.filename().string())!=old.Ess||
+                !ConfirmedFiles(proof.Ess)||!ConfirmedFiles(old.Ess))break;
             const auto companion=Companion(old.Ess);
             const bool hadCompanion=std::filesystem::exists(companion);
             std::error_code ec;
@@ -554,11 +565,11 @@ void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
             // file, manual/vanilla saves or unrelated extensions.
             const bool removed=std::filesystem::remove(old.Ess,ec)&&!ec;
             RuntimeDiagnostics::RecordLazy("save_rotation_ess",[&]{return fmt::format(
-                "token={} old_token={} kind={} removed={}",token,old.Token,static_cast<unsigned>(kind),removed);});
+                "token={} old_token={} kind={} removed={}",token,old.Entry.Token,static_cast<unsigned>(kind),removed);});
             if(!removed)break;
             const bool companionRemoved=hadCompanion&&std::filesystem::remove(companion,ec)&&!ec;
             RuntimeDiagnostics::RecordLazy("save_rotation_companion",[&]{return fmt::format(
-                "token={} old_token={} existed={} removed={}",token,old.Token,hadCompanion,companionRemoved);});
+                "token={} old_token={} existed={} removed={}",token,old.Entry.Token,hadCompanion,companionRemoved);});
             if(hadCompanion&&!companionRemoved)
             {
                 spdlog::warn("STM save pool: old companion retained after ESS deletion: {}",companion.string());

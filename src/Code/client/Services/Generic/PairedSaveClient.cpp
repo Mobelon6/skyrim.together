@@ -35,7 +35,7 @@ bool Reply(uint64_t token,PairedSave::Phase phase,bool success)
 
 void PairedSaveClient::PartyChanged() noexcept
 {
-    const bool hostPending=pendingQuick||activeInitiator;
+    const bool hostPending=pendingQuick||(active&&activeInitiator);
     const bool partial=active&&stage==PairedSave::Write;
     active=pendingQuick=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;
     if(hostPending)Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
@@ -98,7 +98,7 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
     }
     else if(msg.Phase==PairedSave::Complete||msg.Phase==PairedSave::Partial||msg.Phase==PairedSave::Cancelled)
     {
-        active=0;stage=PairedSave::Idle;
+        active=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;
         if(msg.Token==pendingQuick)pendingQuick=0;
         if(msg.Phase==PairedSave::Complete)
         {
