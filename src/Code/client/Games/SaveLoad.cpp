@@ -497,12 +497,21 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         if(std::filesystem::exists(cosave)||!NativeSave::Ready())return false;
         // Invoke the original engine save with the same full-save arguments
         // used by SKSE. Its refusal is respected; SKSE's call-site remains.
+        using CoSaveStamp=uint64_t(*)();
+        const auto adapter=GetModuleHandleW(L"STMCoSave.dll");
+        const auto stamp=adapter?reinterpret_cast<CoSaveStamp>(
+            GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
+        const auto before=stamp?stamp():0;
         const bool ok=ObserveSave(manager,2,0,name.c_str());
-        // A successful request alone is not proof of an ESS. The unique
-        // target was absent before the call; confirm an actual nonempty file.
-        const bool confirmed=ok&&ConfirmedFiles(path);
+        // A nonempty companion does not prove that the STM records were
+        // written. Require fresh successful callback evidence if supported.
+        // Older/absent optional adapters retain the existing file check.
+        const auto after=stamp?stamp():0;
+        const bool adapterConfirmed=!stamp||(after!=before&&(after&1u)!=0);
+        const bool confirmed=ok&&adapterConfirmed&&ConfirmedFiles(path);
         RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
-            "token={} kind={} accepted={} files_confirmed={}",token,static_cast<unsigned>(kind),ok,confirmed);});
+            "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",
+            token,static_cast<unsigned>(kind),ok,confirmed,adapterConfirmed);});
         if(!confirmed)return false;
         evidence={token,path,owner};
         return true;

@@ -603,3 +603,97 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe),tmp],check=True)
 print("PASS production save rotation: local write order, incomplete files, ambiguous identity and missing proof")
+
+# QA-01 G: actual SKSE adapter callback implementation with the native
+# serialization ABI modeled in-process. No Skyrim or Win32 runtime claimed.
+cosave_code=r"""
+#include <cassert>
+#include <stdexcept>
+#include <Bridge.cpp>
+struct TestRecord{U type,version;Bytes bytes;bool shortRead{};};
+std::vector<TestRecord> records;
+size_t nextRecord{};
+bool writeFail{},writeThrow{};
+bool writeRecord(U type,U version,const void* ptr,U length){
+    if(writeThrow)throw std::runtime_error("modeled SKSE stream failure");
+    if(writeFail)return false;
+    const auto* p=static_cast<const uint8_t*>(ptr);
+    records.push_back({type,version,Bytes(p,p+length),false});
+    return true;
+}
+bool next(U* type,U* version,U* length){
+    if(nextRecord==records.size())return false;
+    const auto& r=records[nextRecord++];
+    *type=r.type;*version=r.version;*length=static_cast<U>(r.bytes.size());
+    return true;
+}
+U readRecord(void* out,U length){
+    const auto& r=records[nextRecord-1];
+    if(r.shortRead)return length-1;
+    assert(length==r.bytes.size());std::memcpy(out,r.bytes.data(),length);return length;
+}
+bool resolve(U in,U* out){
+    if(in==0x02000001)return false;
+    *out=in>=0xff000000u?in:in+0x01000000u;return true;
+}
+Bytes emptyStock(U form,U cell,U flags){
+    Bytes bytes;Append(bytes,Header{form,cell,0,flags});return bytes;
+}
+int main(){
+    Serialization api{};
+    api.WriteRecord=writeRecord;api.GetNextRecordInfo=next;
+    api.ReadRecordData=readRecord;api.ResolveFormId=resolve;
+    Revert(&api);assert(!STMCoSaveAny());
+    const auto stock=emptyStock(0x01000010,0x01000020,ExactCycle);
+    assert(STMCoSavePut(stock.data(),static_cast<U>(stock.size())));
+    const DropBinding drop{42,0xff000010,0x01000030,0x01000020,2};
+    assert(STMCoSaveDropPut(&drop));
+    const auto initial=STMCoSaveWriteStamp();
+    Save(&api);auto stamp=STMCoSaveWriteStamp();
+    assert(stamp!=initial&&(stamp&1)&&records.size()==2);
+    auto saved=records;
+    writeFail=true;Save(&api);
+    auto failure=STMCoSaveWriteStamp();
+    assert(failure!=stamp&&!(failure&1)&&STMCoSaveAny()&&STMCoSaveDropSeen(42));
+    writeFail=false;writeThrow=true;
+    // SKSE's actual caller catches exceptions. This callback must not
+    // terminate through a noexcept boundary and must retain pending data.
+    try{Save(&api);assert(false);}catch(const std::runtime_error&){}
+    assert(STMCoSaveWriteStamp()!=failure&&!(STMCoSaveWriteStamp()&1));
+    assert(STMCoSaveAny()&&STMCoSaveDropSeen(42));
+    writeThrow=false;records=saved;
+    Revert(&api);assert(!STMCoSaveAny()&&!STMCoSaveDropSeen(42));
+    // The full record, remapped form and cell, restored rather than exact
+    // cycle; known empty remains a real pending record.
+    nextRecord=0;Load(&api);
+    assert(!STMCoSaveRead(0x01000010,nullptr,0));
+    assert(STMCoSaveRead(0x02000010,nullptr,0)==sizeof(Header));
+    assert(STMCoSaveFlags(0x02000010)==Restored);
+    DropBinding restored{};assert(STMCoSaveDropRead(drop.Form,&restored));
+    assert(restored.Token==42&&restored.Base==0x02000030&&restored.Cell==0x02000020);
+    // Unsupported, unresolved and short reads cannot publish empty stock
+    // or inherit pending data from a previous ESS.
+    records.clear();
+    records.push_back({Record,Version+1,stock,false});
+    records.push_back({Record,Version,emptyStock(0x02000001,0x01000020,0),false});
+    records.push_back({Record,Version,stock,true});
+    nextRecord=0;Load(&api);
+    assert(!STMCoSaveAny()&&!STMCoSaveDropSeen(42));
+    records=saved;nextRecord=0;Load(&api);assert(STMCoSaveAny());
+    records.clear();nextRecord=0;Load(&api);
+    assert(!STMCoSaveAny()&&!STMCoSaveDropSeen(42));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"cosave.cpp";path.write_text(cosave_code)
+    (Path(tmp)/"Windows.h").write_text("#pragma once\n#define __declspec(x)\ninline void OutputDebugStringA(const char*){}\n")
+    exe=Path(tmp)/"cosave"
+    subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
+                    "-I",tmp,"-I",str((root.parent/"common").resolve()),
+                    "-I",str((root.parent/"stm_cosave").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+named=function("bool WriteNamed(",engine)
+assert named.index("const auto before=stamp?stamp():0")<named.index("ObserveSave(manager")
+assert named.index("ObserveSave(manager")<named.index("const auto after=stamp?stamp():0")
+assert "ok&&adapterConfirmed&&ConfirmedFiles(path)" in named
+print("PASS production SKSE callbacks: write failure/exception evidence, remap, revert, empty/missing/version/short records")

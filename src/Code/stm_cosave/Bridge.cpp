@@ -49,6 +49,9 @@ std::unordered_map<U,DropBinding> drops;
 constexpr U DropRecord=0x44524F50;
 constexpr size_t MaxDrops=65536;
 size_t total{};
+// Volatile callback evidence, not saved state. Low bit is successful write;
+// other bits identify the actual callback invocation.
+uint64_t saveStamp{};
 void Warn(const char* message) noexcept {OutputDebugStringA(message);}
 bool Put(Bytes bytes)
 {
@@ -73,14 +76,20 @@ void Revert(Serialization*) noexcept
 {
     std::lock_guard lock(mutex);pending.clear();drops.clear();total=0;
 }
-void Save(Serialization* s) noexcept
+// SKSE 2.2.8 catches exceptions from save callbacks itself. Do not mark
+// this callback noexcept: a file write exception must not terminate Skyrim.
+void Save(Serialization* s)
 {
     std::lock_guard lock(mutex);
+    saveStamp=(saveStamp&~uint64_t{1})+2;
+    bool complete=true;
     for(const auto& [id,bytes]:pending)
         if(!s->WriteRecord(Record,Version,bytes.data(),static_cast<U>(bytes.size())))
-            Warn("STMCoSave: pending inventory write failed\n");
+        {complete=false;Warn("STMCoSave: pending inventory write failed\n");}
     for(const auto& [form,d]:drops)
-        if(!s->WriteRecord(DropRecord,Version,&d,sizeof(d)))Warn("STMCoSave: drop binding write failed\n");
+        if(!s->WriteRecord(DropRecord,Version,&d,sizeof(d)))
+        {complete=false;Warn("STMCoSave: drop binding write failed\n");}
+    if(complete)saveStamp|=1;
 }
 void Load(Serialization* s) noexcept
 {
@@ -129,6 +138,10 @@ __declspec(dllexport) bool SKSEPlugin_Load(const SKSEInterface* skse)
     s->SetSaveCallback(handle,Save);
     s->SetLoadCallback(handle,Load);
     return true;
+}
+__declspec(dllexport) uint64_t STMCoSaveWriteStamp() noexcept
+{
+    std::lock_guard lock(mutex);return saveStamp;
 }
 __declspec(dllexport) bool STMCoSaveDropPut(const DropBinding* d) noexcept
 {
