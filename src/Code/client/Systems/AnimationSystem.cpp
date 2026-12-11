@@ -24,11 +24,13 @@
 void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationComponent& aAnimationComponent, const uint64_t aTick) noexcept
 {
     auto& actions = aAnimationComponent.TimePoints;
-    if (!apActor) return;
+    if (!apActor || apActor->IsDeleted() || apActor->IsDisabled() || apActor->IsStillLoading() ||
+        !apActor->GetExtension()) return;
     if (apActor->GetExtension()->IsRemote() && ((!apActor->GetExtension()->IsPlayer() && apActor->IsDead()) || apActor->actorState.IsBleedingOut()))
     {
         actions.clear();
         aAnimationComponent.ReplayCount=0;
+        aAnimationComponent.ResetAnimationGraphForReplay=false;
         return; // native death owns the body, not a queued living action
     }
 
@@ -41,11 +43,6 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
             // Animation graph not ready, keep the action in queue and try again later
             return;
         }
-        if (aAnimationComponent.ReplayCount > 0 && aAnimationComponent.ResetAnimationGraphForReplay)
-        {
-            apActor->animationGraphHolder.RevertAnimationGraphManager();
-            aAnimationComponent.ResetAnimationGraphForReplay = false;
-        }
 
         const auto& first = *it;
 
@@ -54,6 +51,23 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 
         const auto pAction = Cast<BGSAction>(TESForm::GetById(actionId));
         const auto pTarget = Cast<TESObjectREFR>(TESForm::GetById(targetId));
+        auto* mediator=ActorMediator::Get();
+        if (!mediator) return;
+        // A native action event has a concrete BGSAction. Never install
+        // flags or replay a missing action; consume it rather than retry.
+        if (!pAction)
+        {
+            if (aAnimationComponent.ReplayCount>0) --aAnimationComponent.ReplayCount;
+            if (!aAnimationComponent.ReplayCount) aAnimationComponent.ResetAnimationGraphForReplay=false;
+            actions.pop_front();
+            return;
+        }
+        if (aAnimationComponent.ReplayCount > 0 && aAnimationComponent.ResetAnimationGraphForReplay)
+        {
+            apActor->animationGraphHolder.RevertAnimationGraphManager();
+            aAnimationComponent.ResetAnimationGraphForReplay = false;
+        }
+
 
         // Life bits belong to native life transitions, never to old action history.
         constexpr uint32_t lifeMask=0xFu<<21;
@@ -71,7 +85,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         actionData.idleForm = Cast<TESIdleForm>(TESForm::GetById(first.IdleId));
         actionData.someFlag = ((first.Type & 0x4) != 0) ? 1 : 0;
 
-        const auto result = ActorMediator::Get()->ForceAction(&actionData);
+        mediator->ForceAction(&actionData);
 
         if (aAnimationComponent.ReplayCount > 0)
             aAnimationComponent.ReplayCount--;

@@ -1491,6 +1491,12 @@ void CharacterService::ProcessFactionsChanges() const noexcept
                 continue;
 
             auto& message = messages[pPlayer];
+            // NotifyFactionsChanges rejects counts >= 0x400.
+            if (message.Changes.size()==0x3ff)
+            {
+                pPlayer->Send(message);
+                message.Changes.clear();
+            }
             auto& change = message.Changes[World::ToInteger(entity)];
 
             change = characterComponent.FactionsContent;

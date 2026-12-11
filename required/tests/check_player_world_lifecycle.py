@@ -1194,3 +1194,118 @@ assert receive.index("!launchData.pProjectileBase") < receive.index("Projectile:
 assert receive.index("std::isfinite(acMessage.OriginX)") < receive.index("Projectile::Launch(&result")
 assert "player?aRegenValue:0.f,!player" in (root/"Games/Skyrim/Actor.cpp").read_text()
 print("PASS projectile native failure: missing result/handle/object, valid launch power, suppressed remote replay; structural receiver readiness and owner regeneration checks")
+
+
+# QA-01 E: real faction receive/send methods. Missing form does not
+# end a batch; the existing spawn snapshot carries factions during 3D wait.
+receive_factions=function(character,"void CharacterService::OnFactionsChanges(")
+send_factions=function(character,"void CharacterService::RunFactionsUpdates(").replace("std::chrono::steady_clock::now()","Clock::now()")
+apply_factions=function(character,"void CharacterService::ApplyFactionSnapshot(")
+code=r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <vector>
+using namespace std::chrono_literals;
+namespace entt{using entity=unsigned;}
+struct Clock{static inline std::chrono::steady_clock::time_point tick{};static auto now(){return tick;}};
+struct Factions{int rank{};bool operator==(const Factions&)const=default;};
+struct ActorExtension{enum class ReconciliationStage{None,WaitingForDisable,WaitingFor3D};
+ ReconciliationStage Reconciliation=ReconciliationStage::None;bool remote=true;bool IsRemote(){return remote;}};
+struct Actor{
+ uint32_t formID{};bool deleted{},disabled{},loading{},node=true;
+ unsigned writes{};Factions factions;ActorExtension ext;
+ bool IsDeleted()const{return deleted;}bool IsDisabled()const{return disabled;}bool IsStillLoading()const{return loading;}
+ bool GetNiNode(){return node;}ActorExtension* GetExtension(){return &ext;}
+ Factions GetFactions()const{return factions;}
+ void SetFactions(Factions f){factions=f;++writes;}
+};
+struct TESForm{static inline std::map<uint32_t,Actor*> actors;static Actor* GetById(uint32_t id){auto it=actors.find(id);return it==actors.end()?nullptr:it->second;}};
+template<class T>T* Cast(Actor* p){return p;}
+template<class T>const T* Cast(const Actor* p){return p;}
+struct RemoteComponent{unsigned FailedLeveledPick{};};
+struct LocalComponent{uint32_t Id{};};
+struct FormIdComponent{uint32_t Id{};};
+struct CacheComponent{Factions FactionsContent;};
+struct CharacterSpawnRequest{bool IsPlayer{};Factions FactionsContent;};
+struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;};
+struct NotifyFactionsChanges{std::map<uint32_t,Factions> Changes;};
+struct RequestFactionsChanges{std::map<uint32_t,Factions> Changes;};
+struct Entry{bool local{},waiting{},remote=true,form=true,cache=true;RemoteComponent replica;FormIdComponent id;LocalComponent owned;CacheComponent cached;WaitingFor3D wait;};
+namespace Utils{static std::map<uint32_t,unsigned> known;std::optional<unsigned> FindEntityByServerId(uint32_t id){auto it=known.find(id);if(it!=known.end())return it->second;return {};}}
+struct World{
+ std::map<unsigned,Entry> entries;
+ template<class T>T* try_get(unsigned id){auto& e=entries.at(id);
+  if constexpr(std::is_same_v<T,RemoteComponent>)return e.remote?&e.replica:nullptr;
+  else if constexpr(std::is_same_v<T,FormIdComponent>)return e.form?&e.id:nullptr;
+  else if constexpr(std::is_same_v<T,CacheComponent>)return e.cache?&e.cached:nullptr;
+  else return e.waiting?&e.wait:nullptr;
+ }
+ template<class T>bool any_of(unsigned id){static_assert(std::is_same_v<T,LocalComponent>);return entries.at(id).local;}
+ struct View{World* world;std::vector<unsigned> ids;auto begin()const{return ids.begin();}auto end()const{return ids.end();}
+  template<class T>T& get(unsigned id){auto& e=world->entries.at(id);
+   if constexpr(std::is_same_v<T,LocalComponent>)return e.owned;
+   else if constexpr(std::is_same_v<T,CacheComponent>)return e.cached;
+   else return e.id;
+  }
+ };
+ template<class... Ts>View view(){View v{this,{}};for(auto& [id,e]:entries)if(e.local&&e.cache&&e.form)v.ids.push_back(id);return v;}
+};
+struct Transport{
+ bool sendOk=true;std::vector<RequestFactionsChanges> attempts;
+ bool Send(const RequestFactionsChanges& msg){attempts.push_back(msg);return sendOk;}
+};
+struct CharacterService{
+ World& m_world;Transport& m_transport;
+ struct PendingCellSpawn{CharacterSpawnRequest Request;};
+ mutable std::map<uint32_t,PendingCellSpawn> m_pendingCellSpawns;
+ std::map<uint32_t,int> m_pendingLeveledConforms;
+ void OnFactionsChanges(const NotifyFactionsChanges&)const noexcept;
+ void ApplyFactionSnapshot(entt::entity,Actor*,const Factions&)const noexcept;
+ void RunFactionsUpdates()const noexcept;
+};
+""" + receive_factions + send_factions + apply_factions + r"""
+int main(){
+ World world;Transport transport;CharacterService service{world,transport,{},{}};
+ Actor ready,building;ready.formID=12;building.formID=13;
+ TESForm::actors={{12,&ready},{13,&building}};
+ for(unsigned id=1;id<=4;++id){world.entries[id].id.Id=10+id;Utils::known[id]=id;}
+ world.entries[3].waiting=true;world.entries[3].cache=false;
+ building.ext.Reconciliation=ActorExtension::ReconciliationStage::WaitingForDisable;
+ world.entries[4].local=true;world.entries[4].remote=false;
+ service.m_pendingCellSpawns[5]={};
+ NotifyFactionsChanges incoming{{{1,{1}},{2,{2}},{3,{3}},{4,{4}},{5,{5}}}};
+ service.OnFactionsChanges(incoming);
+ assert(ready.writes==1&&ready.factions.rank==2);
+ assert(building.writes==0&&world.entries[3].wait.SpawnRequest.FactionsContent.rank==3);
+ assert(world.entries[4].cached.FactionsContent.rank==0);
+ assert(service.m_pendingCellSpawns[5].Request.FactionsContent.rank==5);
+ world.entries.clear();TESForm::actors.clear();std::vector<Actor> actors(260);
+ for(unsigned i=0;i<actors.size();++i){
+  auto& e=world.entries[i];e.local=true;e.owned.Id=i+100;e.id.Id=i+1000;
+  actors[i].factions.rank=7;TESForm::actors[e.id.Id]=&actors[i];
+ }
+ transport.sendOk=false;Clock::tick+=3s;service.RunFactionsUpdates();
+ assert(transport.attempts.size()==2&&transport.attempts[0].Changes.size()==255&&transport.attempts[1].Changes.size()==5);
+ for(auto& [id,e]:world.entries)assert(e.cached.FactionsContent.rank==0);
+ transport.sendOk=true;Clock::tick+=3s;service.RunFactionsUpdates();
+ assert(transport.attempts.size()==4);
+ for(auto& [id,e]:world.entries)assert(e.cached.FactionsContent.rank==7);
+ Clock::tick+=3s;service.RunFactionsUpdates();assert(transport.attempts.size()==4);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"factions.cpp";src.write_text(code)
+    exe=Path(d)/"factions"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+animation=(root/"Systems/AnimationSystem.cpp").read_text()
+replay=function(animation,"void AnimationSystem::Update(")
+assert replay.index("if (!pAction)") < replay.index("apActor->actorState.flags1 =")
+assert replay.index("if (!mediator) return;") < replay.index("mediator->ForceAction")
+assert "aAnimationComponent.ResetAnimationGraphForReplay=false;" in replay
+print("PASS factions: actual receive/send paths, pending conform, 255-entry batches, failed send and unchanged state; animation native guards")

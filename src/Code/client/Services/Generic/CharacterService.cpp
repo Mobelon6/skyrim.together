@@ -1372,25 +1372,25 @@ void CharacterService::OnActionEvent(const ActionEvent& acActionEvent) const noe
 
 void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) const noexcept
 {
-    auto view = m_world.view<RemoteComponent, FormIdComponent, CacheComponent>();
-
     for (const auto& [id, factions] : acEvent.Changes)
     {
-        const auto itor = std::find_if(std::begin(view), std::end(view), [id = id, view](entt::entity entity) { return view.get<RemoteComponent>(entity).Id == id; });
+        if (auto pending=m_pendingCellSpawns.find(id); pending!=m_pendingCellSpawns.end())
+            pending->second.Request.FactionsContent=factions;
 
-        if (itor != std::end(view))
-        {
-            auto& formIdComponent = view.get<FormIdComponent>(*itor);
+        const auto entity=Utils::FindEntityByServerId(id);
+        if (!entity || m_world.any_of<LocalComponent>(*entity)) continue;
+        const auto* replica=m_world.try_get<RemoteComponent>(*entity);
+        if (!replica || replica->FailedLeveledPick) continue;
 
-            auto* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-            if (!pActor)
-                return;
-
-            auto& cacheComponent = view.get<CacheComponent>(*itor);
-            cacheComponent.FactionsContent = factions;
-
-            pActor->SetFactions(cacheComponent.FactionsContent);
-        }
+        const auto* form=m_world.try_get<FormIdComponent>(*entity);
+        auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+        // A missing form is not a reason to drop the remaining batch.
+        // ApplyFactionSnapshot still updates an existing native-ready snapshot.
+        if (actor && (actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() ||
+            !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
+            actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+            m_pendingLeveledConforms.count(actor->formID))) actor=nullptr;
+        ApplyFactionSnapshot(*entity,actor,factions);
     }
 }
 
@@ -3422,6 +3422,8 @@ void CharacterService::RunRemoteUpdates() noexcept
             !waitingFor3D.SpawnRequest.IsPlayerSummon&&waitingFor3D.SpawnRequest.IsDead;
         if(!placedCorpse)pActor->SetActorInventory(waitingFor3D.SpawnRequest.InventoryContent);
         pActor->SetFactions(waitingFor3D.SpawnRequest.FactionsContent);
+        if (auto* cache=m_world.try_get<CacheComponent>(entity))
+            cache->FactionsContent=waitingFor3D.SpawnRequest.FactionsContent;
 
         const auto& inventoryEntries = waitingFor3D.SpawnRequest.InventoryContent.Entries;
         for (const auto& change : waitingFor3D.PendingEquipmentChanges)
@@ -3487,6 +3489,18 @@ void CharacterService::RunFactionsUpdates() const noexcept
     lastSendTimePoint = now;
 
     RequestFactionsChanges message;
+    // The existing request encodes its actor count in eight bits.
+    // Commit cache changes only for a batch accepted by the transport.
+    std::vector<std::pair<CacheComponent*,uint32_t>> changed;
+    const auto flush=[&]()
+    {
+        if (message.Changes.empty()) return;
+        if (m_transport.Send(message))
+            for (const auto& [cache,id]:changed)
+                cache->FactionsContent=message.Changes.at(id);
+        message.Changes.clear();
+        changed.clear();
+    };
 
     auto factionedActors = m_world.view<LocalComponent, CacheComponent, FormIdComponent>();
     for (auto entity : factionedActors)
@@ -3498,7 +3512,7 @@ void CharacterService::RunFactionsUpdates() const noexcept
         if (m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
         const auto* pForm = TESForm::GetById(formIdComponent.Id);
         const auto* pActor = Cast<Actor>(pForm);
-        if (!pActor)
+        if (!pActor || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsStillLoading())
             continue;
 
         // Check if cached factions and current factions are identical
@@ -3507,14 +3521,12 @@ void CharacterService::RunFactionsUpdates() const noexcept
         if (cacheComponent.FactionsContent == factions)
             continue;
 
-        cacheComponent.FactionsContent = factions;
-
-        // If not send the current factions and replace the cached factions
-        message.Changes[localComponent.Id] = factions;
+        if (message.Changes.size()==255) flush();
+        message.Changes[localComponent.Id] = std::move(factions);
+        changed.emplace_back(&cacheComponent,localComponent.Id);
     }
 
-    if (!message.Changes.empty())
-        m_transport.Send(message);
+    flush();
 }
 
 void CharacterService::UpdatePendingActorValues(const NotifyActorValueChanges& message) noexcept

@@ -576,7 +576,7 @@ Factions Actor::GetFactions() const noexcept
         {
             Faction faction;
 
-            modSystem.GetServerModId(factions[i].faction->formID, faction.Id);
+            if (!factions[i].faction || !modSystem.GetServerModId(factions[i].faction->formID, faction.Id)) continue;
             faction.Rank = factions[i].rank;
 
             result.NpcFactions.push_back(faction);
@@ -590,7 +590,7 @@ Factions Actor::GetFactions() const noexcept
         {
             Faction faction;
 
-            modSystem.GetServerModId(pChanges->entries[i].faction->formID, faction.Id);
+            if (!pChanges->entries[i].faction || !modSystem.GetServerModId(pChanges->entries[i].faction->formID, faction.Id)) continue;
             faction.Rank = pChanges->entries[i].rank;
 
             result.ExtraFactions.push_back(faction);
