@@ -1861,8 +1861,11 @@ void CharacterService::OnNotifyMount(const NotifyMount& acMessage) const noexcep
     auto& riderFormIdComponent = remoteView.get<FormIdComponent>(*riderIt);
     TESForm* pRiderForm = TESForm::GetById(riderFormIdComponent.Id);
     Actor* pRider = Cast<Actor>(pRiderForm);
-    if (!pRider)
-        return;
+    if (!pRider || pRider->IsDeleted() || pRider->IsDisabled() || pRider->IsStillLoading() ||
+        pRider->IsDead() || !pRider->GetNiNode() || !pRider->currentProcess ||
+        !pRider->GetExtension() || !pRider->GetExtension()->IsRemote() ||
+        pRider->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_world.any_of<WaitingFor3D,LocalComponent>(*riderIt) || m_pendingLeveledConforms.count(pRider->formID)) return;
 
     const auto mountIt = std::find_if(std::begin(remoteView), std::end(remoteView), [remoteView, Id = acMessage.MountId](auto entity) { return remoteView.get<RemoteComponent>(entity).Id == Id; });
     if (mountIt == std::end(remoteView))
@@ -1873,8 +1876,11 @@ void CharacterService::OnNotifyMount(const NotifyMount& acMessage) const noexcep
 
     const auto& mountFormIdComponent = remoteView.get<FormIdComponent>(*mountIt);
     Actor* pMount = Cast<Actor>(TESForm::GetById(mountFormIdComponent.Id));
-    if (!pMount)
-        return;
+    if (!pMount || pMount==pRider || pMount->IsDeleted() || pMount->IsDisabled() ||
+        pMount->IsStillLoading() || pMount->IsDead() || !pMount->GetNiNode() || !pMount->currentProcess ||
+        !pMount->GetExtension() || !pMount->GetExtension()->IsRemote() ||
+        pMount->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_world.any_of<WaitingFor3D,LocalComponent>(*mountIt) || m_pendingLeveledConforms.count(pMount->formID)) return;
 
     pRider->InitiateMountPackage(pMount);
 }
@@ -1924,11 +1930,18 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
         return;
     }
 
-    if (!acMessage.OwnershipEpoch || remoteView.get<RemoteComponent>(*remoteIt).OwnershipEpoch!=acMessage.OwnershipEpoch) return;
+    const auto& replica=remoteView.get<RemoteComponent>(*remoteIt);
+    if (!acMessage.OwnershipEpoch || replica.OwnershipEpoch!=acMessage.OwnershipEpoch ||
+        replica.FailedLeveledPick || m_world.any_of<WaitingFor3D,LocalComponent>(*remoteIt)) return;
     auto formIdComponent = remoteView.get<FormIdComponent>(*remoteIt);
 
     const TESForm* pForm = TESForm::GetById(formIdComponent.Id);
     Actor* pActor = Cast<Actor>(pForm);
+    if (!pActor || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsStillLoading() ||
+        !pActor->GetNiNode() || !pActor->currentProcess || pActor->IsDead() ||
+        !pActor->GetExtension() || !pActor->GetExtension()->IsRemote() ||
+        pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        m_pendingLeveledConforms.count(pActor->formID)) return;
 
     const uint32_t cPackageFormId = World::Get().GetModSystem().GetGameId(acMessage.PackageId);
     const TESForm* pPackageForm = TESForm::GetById(cPackageFormId);
@@ -1939,6 +1952,7 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
     }
 
     TESPackage* pPackage = Cast<TESPackage>(pPackageForm);
+    if (!pPackage) return;
 
     // A package ID alone does not carry the original crime target.
     // Replaying it could start a local warning/arrest for the other
@@ -1948,8 +1962,8 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
     // A follow package carries no resolved native target on the wire.
     // In particular a PlayerRef package can bind to the wrong player
     // on a replica of a connected or detached foreign follower.
-    if(type==1&&pActor&&IsForeignFollower(pActor->formID))return;
-    if (pActor && pActor->GetNiNode() && pPackage && !pActor->IsDead()) pActor->SetPackage(pPackage);
+    if(type==1&&IsForeignFollower(pActor->formID))return;
+    pActor->SetPackage(pPackage);
 }
 
 void CharacterService::OnAddExperienceEvent(const AddExperienceEvent& acEvent) noexcept

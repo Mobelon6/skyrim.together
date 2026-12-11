@@ -1192,7 +1192,7 @@ receive=function(combat,"void CombatService::OnNotifyProjectileLaunch(")
 assert receive.index("ReadyProjectileShooter(shooter)") < receive.index("Projectile::Launch(&result")
 assert receive.index("!launchData.pProjectileBase") < receive.index("Projectile::Launch(&result")
 assert receive.index("std::isfinite(acMessage.OriginX)") < receive.index("Projectile::Launch(&result")
-assert "player?aRegenValue:0.f,!player" in (root/"Games/Skyrim/Actor.cpp").read_text()
+assert "HealthChangeEvent(formId,0.f,true)" in function((root/"Games/Skyrim/Actor.cpp").read_text(),"void* TP_MAKE_THISCALL(HookRegenAttributes")
 print("PASS projectile native failure: missing result/handle/object, valid launch power, suppressed remote replay; structural receiver readiness and owner regeneration checks")
 
 
@@ -1309,3 +1309,72 @@ assert replay.index("if (!pAction)") < replay.index("apActor->actorState.flags1 
 assert replay.index("if (!mediator) return;") < replay.index("mediator->ForceAction")
 assert "aAnimationComponent.ResetAnimationGraphForReplay=false;" in replay
 print("PASS factions: actual receive/send paths, pending conform, 255-entry batches, failed send and unchanged state; animation native guards")
+
+
+# QA-01 E: real native damage and regeneration hook. Native cancellation
+# or health clamping must not turn a prediction into a real remote delta.
+actor_code=(root/"Games/Skyrim/Actor.cpp").read_text()
+damage=function(actor_code,"bool TP_MAKE_THISCALL(HookDamageActor,").replace("TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bool aKillMove)","HookDamageActor(Actor* apThis,float aDamage,Actor* apHitter,bool aKillMove)")
+regen=function(actor_code,"void* TP_MAKE_THISCALL(HookRegenAttributes,").replace("TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)","HookRegenAttributes(Actor* apThis,int aId,float aRegenValue)")
+code=r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+struct ActorExtension{bool player{},remote{};bool IsLocalPlayer()const{return player&&!remote;}bool IsRemotePlayer()const{return player&&remote;}bool IsLocal()const{return !remote;}bool IsRemote()const{return remote;}};
+namespace ActorValueInfo{constexpr int kHealth=24;}
+struct Actor{
+ uint32_t formID=10;bool hasExt=true,essential{};float hp=100;
+ ActorExtension ext;
+ struct State{bool down{};bool IsBleedingOut(){return down;}} actorState;
+ ActorExtension* GetExtension(){return hasExt?&ext:nullptr;}
+ float GetActorValue(int){return hp;}bool IsEssential(){return essential;}
+};
+struct HitEvent{uint32_t a,b;};
+struct HealthChangeEvent{uint32_t id;float delta;bool sample=false,keepAlive=false;};
+struct Runner{std::vector<HealthChangeEvent> events;void Trigger(HitEvent){}void Trigger(HealthChangeEvent e){events.push_back(e);}};
+struct World{struct Settings{bool PvpEnabled=false;}settings;Runner runner;
+ static World& Get(){static World w;return w;}Runner& GetRunner(){return runner;}Settings& GetServerSettings(){return settings;}};
+namespace GameplayFormulas{float CalculateRealDamage(Actor*,float d,bool){return d;}}
+namespace CharacterService{bool brawl=false;bool IsNativeBrawlOpponent(uint32_t){return brawl;}}
+static float actualDamage=0,actualRegen=0;
+static unsigned damageCalls{},regenCalls{};
+static bool nativeResult=true;
+static auto RealDamageActor=[](Actor* a,float,Actor*,bool){++damageCalls;a->hp-=actualDamage;return nativeResult;};
+static auto RealRegenAttributes=[](Actor* a,int,float)->void*{++regenCalls;a->hp+=actualRegen;return a;};
+namespace TiltedPhoques{template<class F,class... Args>auto ThisCall(F f,Args&&... args){return f(static_cast<Args&&>(args)...);}}
+""" + damage + regen + r"""
+int main(){
+ Actor victim,hitter;victim.ext.player=true;
+ auto& events=World::Get().runner.events;
+ actualDamage=0;assert(HookDamageActor(&victim,50,&hitter,false)&&events.empty());
+ actualDamage=4;assert(HookDamageActor(&victim,50,&hitter,false));
+ assert(events.size()==1&&events.back().delta==-4&&!events.back().sample);
+ hitter.ext={true,true};auto count=damageCalls;
+ assert(!HookDamageActor(&victim,50,&hitter,false)&&damageCalls==count);
+ hitter.ext={true,false};victim.ext={false,true};victim.hp=100;
+ actualDamage=0;HookDamageActor(&victim,50,&hitter,false);assert(events.size()==1);
+ actualDamage=5;HookDamageActor(&victim,50,&hitter,false);assert(events.back().delta==-5&&events.size()==2);
+ count=damageCalls;assert(!HookDamageActor(&victim,200,&hitter,false)&&damageCalls==count&&events.back().delta==-200);
+ victim.ext.remote=false;actualDamage=8;HookDamageActor(&victim,50,&hitter,false);assert(events.back().sample&&events.back().delta==0);
+ victim.ext.player=true;actualRegen=0;auto num=events.size();
+ HookRegenAttributes(&victim,24,10);assert(events.size()==num);
+ actualRegen=2;HookRegenAttributes(&victim,24,10);assert(events.back().delta==2&&!events.back().sample);
+ victim.ext.player=false;HookRegenAttributes(&victim,24,10);assert(events.back().sample&&events.back().delta==0);
+ victim.ext.remote=true;count=regenCalls;assert(!HookRegenAttributes(&victim,24,10)&&regenCalls==count);
+ victim.hasExt=false;num=events.size();count=damageCalls;HookDamageActor(&victim,50,&hitter,false);assert(damageCalls==count+1&&events.size()==num);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"native_damage.cpp";src.write_text(code)
+    exe=Path(d)/"native_damage"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+package=function(character,"void CharacterService::OnNotifyNewPackage(")
+assert package.index("m_pendingLeveledConforms.count")<package.index("pActor->SetPackage")
+assert package.index("GuardReaction::IsCrimeInterrupt")<package.index("pActor->SetPackage")
+assert package.index("IsForeignFollower")<package.index("pActor->SetPackage")
+mount=function(character,"void CharacterService::OnNotifyMount(")
+assert mount.count("m_pendingLeveledConforms.count")==2
+assert mount.index("pMount==pRider")<mount.index("pRider->InitiateMountPackage")
+print("PASS native damage: actual HP change, cancelled hit, PvP suppression, owner sample, projected lethal remote hit, capped regeneration; package/mount admission")

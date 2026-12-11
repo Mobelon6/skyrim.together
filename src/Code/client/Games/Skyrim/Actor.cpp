@@ -1013,6 +1013,10 @@ static TDamageActor* RealDamageActor = nullptr;
 // TODO: this is flawed, since it does not account for invulnerable actors
 bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bool aKillMove)
 {
+    const auto* pExHittee = apThis->GetExtension();
+    if (!pExHittee)
+        return TiltedPhoques::ThisCall(RealDamageActor,apThis,aDamage,apHitter,aKillMove);
+    const auto* pExHitter=apHitter?apHitter->GetExtension():nullptr;
     if (apHitter)
         World::Get().GetRunner().Trigger(HitEvent(apHitter->formID, apThis->formID));
 
@@ -1021,24 +1025,29 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
     float currentHealth = apThis->GetActorValue(ActorValueInfo::kHealth);
     bool wouldKill = (currentHealth - realDamage) <= 0.f;
 
-    const auto* pExHittee = apThis->GetExtension();
     if (pExHittee->IsLocalPlayer())
     {
         if (!World::Get().GetServerSettings().PvpEnabled)
         {
-            if (apHitter && apHitter->GetExtension()->IsRemotePlayer())
+            if (pExHitter && pExHitter->IsRemotePlayer())
                 return false;
         }
 
-        World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID, -realDamage));
-        return TiltedPhoques::ThisCall(RealDamageActor, apThis, aDamage, apHitter, aKillMove);
+        const auto formId=apThis->formID;
+        const bool result=TiltedPhoques::ThisCall(RealDamageActor,apThis,aDamage,apHitter,aKillMove);
+        // The native engine may cancel or clamp a hit (essential/downed,
+        // invulnerability, perks). Relay only the health actually lost.
+        const float delta=apThis->GetActorValue(ActorValueInfo::kHealth)-currentHealth;
+        if (std::isfinite(delta) && delta<0.f)
+            World::Get().GetRunner().Trigger(HealthChangeEvent(formId,delta));
+        return result;
     }
     else if (pExHittee->IsRemotePlayer())
     {
         return wouldKill;
     }
 
-    if (apHitter && apHitter->GetExtension()->IsRemotePlayer())
+    if (pExHitter && pExHitter->IsRemotePlayer())
         return false; // The striking client reports its own hit, not the replay.
     if (pExHittee->IsLocal())
     {
@@ -1047,7 +1056,7 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         World::Get().GetRunner().Trigger(HealthChangeEvent(formId,0.f,true));
         return result;
     }
-    if (apHitter && apHitter->GetExtension()->IsLocalPlayer())
+    if (pExHitter && pExHitter->IsLocalPlayer())
     {
         const bool nativeBrawl=CharacterService::IsNativeBrawlOpponent(apThis->formID);
         // A projected lethal hit on a remote copy cannot determine its death.
@@ -1063,8 +1072,11 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         const bool result=TiltedPhoques::ThisCall(RealDamageActor,apThis,aDamage,apHitter,aKillMove);
         const float after=apThis->GetActorValue(ActorValueInfo::kHealth);
         const bool keepAlive=apThis->actorState.IsBleedingOut() || apThis->IsEssential() || (!result && after>0.f);
-        const float delta=keepAlive?std::min(0.f,after-currentHealth):-realDamage;
-        World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,delta,false,keepAlive));
+        // This branch actually executed the native hit. Its observed
+        // health loss, not the pre-hit prediction, is the owner's delta.
+        const float delta=after-currentHealth;
+        if (std::isfinite(delta) && delta<0.f)
+            World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,delta,false,keepAlive));
         return result;
     }
     return false;
@@ -1121,10 +1133,17 @@ void* TP_MAKE_THISCALL(HookRegenAttributes, Actor, int aId, float aRegenValue)
 
     const auto formId=apThis->formID;
     const bool player=pExTarget->IsLocalPlayer();
+    const float before=player?apThis->GetActorValue(ActorValueInfo::kHealth):0.f;
     const auto result=TiltedPhoques::ThisCall(RealRegenAttributes, apThis, aId, aRegenValue);
-    // NPC regeneration is an owner sample, not a delta to relay if
-    // ownership changes before the queued event is consumed.
-    World::Get().GetRunner().Trigger(HealthChangeEvent(formId,player?aRegenValue:0.f,!player));
+    // NPC regeneration is an owner sample. For the player, native
+    // regeneration at the health cap must not increase the peer's HP.
+    if (!player) World::Get().GetRunner().Trigger(HealthChangeEvent(formId,0.f,true));
+    else
+    {
+        const float delta=apThis->GetActorValue(ActorValueInfo::kHealth)-before;
+        if (std::isfinite(delta) && delta>0.f)
+            World::Get().GetRunner().Trigger(HealthChangeEvent(formId,delta));
+    }
     return result;
 }
 
@@ -1478,7 +1497,7 @@ uint64_t TP_MAKE_THISCALL(HookProcessResponse, void, DialogueItem* apVoice, Acto
 
 bool TP_MAKE_THISCALL(HookInitiateMountPackage, Actor, Actor* apMount)
 {
-    if (apMount && apThis->GetExtension()->IsLocal())
+    if (apMount && apThis->GetExtension() && apThis->GetExtension()->IsLocal())
         World::Get().GetRunner().Trigger(MountEvent(apThis->formID, apMount->formID));
 
     return TiltedPhoques::ThisCall(RealInitiateMountPackage, apThis, apMount);
