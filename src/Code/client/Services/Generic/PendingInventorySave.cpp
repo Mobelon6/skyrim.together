@@ -241,7 +241,9 @@ bool PendingInventorySave::Read(ModSystem& mods,uint32_t form,uint32_t cell,bool
            ((h.Flags&Vendor)!=0&&!vendor)||((h.Flags&Conflict)&&!conflict)||
            ((h.Flags&Corpse)!=0)!=corpse||(corpse&&savedPick!=pick))return false;
         if(conflict)*conflict=(h.Flags&Conflict)!=0;
-        exactCycle=(h.Flags&ExactCycle)!=0&&(h.Flags&Conflict)==0;
+        // A detached or loaded snapshot has no current-session authority,
+        // including records from older optional adapters.
+        exactCycle=(h.Flags&ExactCycle)!=0&&(h.Flags&(Conflict|STMCoSave::Restored))==0;
         return true;
     }
     catch(...) {return false;}

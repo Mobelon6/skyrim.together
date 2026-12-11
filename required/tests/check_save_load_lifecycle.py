@@ -648,6 +648,13 @@ int main(){
     assert(STMCoSavePut(stock.data(),static_cast<U>(stock.size())));
     const DropBinding drop{42,0xff000010,0x01000030,0x01000020,2};
     assert(STMCoSaveDropPut(&drop));
+    // A disconnected session must not retain exact replacement authority.
+    STMCoSaveDetach();
+    assert(STMCoSaveFlags(0x01000010)==Restored);
+    assert(STMCoSaveAny()&&STMCoSaveDropSeen(42));
+    // A later positively observed live cycle can publish exact data again.
+    assert(STMCoSavePut(stock.data(),static_cast<U>(stock.size())));
+    assert(STMCoSaveFlags(0x01000010)==ExactCycle);
     const auto initial=STMCoSaveWriteStamp();
     Save(&api);auto stamp=STMCoSaveWriteStamp();
     assert(stamp!=initial&&(stamp&1)&&records.size()==2);
@@ -692,8 +699,107 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I",tmp,"-I",str((root.parent/"common").resolve()),
                     "-I",str((root.parent/"stm_cosave").resolve()),str(path),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+# Compile the full named-save function, including timestamp construction
+# and adapter export lookup, rather than only asserting source order.
 named=function("bool WriteNamed(",engine)
-assert named.index("const auto before=stamp?stamp():0")<named.index("ObserveSave(manager")
-assert named.index("ObserveSave(manager")<named.index("const auto after=stamp?stamp():0")
-assert "ok&&adapterConfirmed&&ConfirmedFiles(path)" in named
+named_code=r"""
+#include <SavePool.h>
+#include <cassert>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <ctime>
+#include <charconv>
+#include <string>
+#include <strings.h>
+namespace fs=std::filesystem;
+int _stricmp(const char* a,const char* b){return strcasecmp(a,b);}
+int gmtime_s(std::tm* out,const std::time_t* in){return gmtime_r(in,out)?0:1;}
+struct WrittenSave{uint64_t Token{};fs::path Ess;std::string Owner;};
+WrittenSave proof;
+WrittenSave& Evidence(SavePool::Kind){return proof;}
+fs::path dir;
+const std::string owner="00000001_0_41";
+struct PlayerCharacter {
+ static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}
+ unsigned GetLevel(){return 1;}
+};
+int* SaveManager(){static int m;return &m;}
+std::string SaveOwner(int*,PlayerCharacter*){return owner;}
+namespace NativeSave {bool Ready(){return true;}}
+fs::path NativeSavePath(const std::string& name){return dir/name;}
+bool ConfirmedFiles(const fs::path& ess){
+ auto co=ess;co.replace_extension(".skse");
+ return fs::is_regular_file(ess)&&fs::file_size(ess)>0&&
+        fs::is_regular_file(co)&&fs::file_size(co)>0;
+}
+namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
+namespace fmt {
+ std::string format(const char*,uint32_t number,const std::string& own,std::string_view marker,
+                    uint64_t token,const char* stamp,unsigned level){
+   return "Save"+std::to_string(number)+"_"+own+"_"+std::string(marker)+std::to_string(token)+
+     "_000000_"+stamp+"_"+std::to_string(level)+"_1";
+ }
+ template<class... A>std::string format(const char*,A...){return {};}
+}
+bool exportPresent=true,callback=true,success=true,accepted=true;
+uint64_t writeEvidence{};
+uint64_t AdapterStamp(){return writeEvidence;}
+void* GetModuleHandleW(const wchar_t*){return exportPresent?&exportPresent:nullptr;}
+auto GetProcAddress(void*,const char*){return &AdapterStamp;}
+bool ObserveSave(int*,int,uint32_t,const char* name){
+ auto ess=dir/(std::string(name)+".ess");auto co=ess;co.replace_extension(".skse");
+ std::ofstream(ess)<<"ESS";std::ofstream(co)<<"SKSE";
+ if(callback)writeEvidence=(writeEvidence&~uint64_t{1})+2+(success?1:0);
+ return accepted;
+}
+"""
+named_code+=named
+named_code+=r"""
+int main(int argc,char** argv){
+ assert(argc==2);dir=argv[1];using SavePool::Kind;
+ assert(WriteNamed(1000,Kind::Quick)&&proof.Token==1000);
+ auto first=proof.Ess;assert(ConfirmedFiles(first));
+ success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token);
+ assert(ConfirmedFiles(first));
+ success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token);
+ callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token);
+ accepted=true;exportPresent=false;callback=false;
+ assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(proof.Ess));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"named_save.cpp";path.write_text(named_code)
+    exe=Path(tmp)/"named_save"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe),tmp],check=True)
+# Exercise the exact client admission expression for old optional adapters.
+pending_source=(root/"Services/Generic/PendingInventorySave.cpp").read_text()
+read_pending=function("bool PendingInventorySave::Read(",pending_source)
+flag_expression=read_pending.split("exactCycle=",1)[1].split(";",1)[0]
+flags_code=r"""
+#include <STMCoSaveFormat.h>
+#include <cassert>
+using namespace STMCoSave;
+bool Exact(uint32_t flags){
+ Header h{};h.Flags=flags;return """
+flags_code+=flag_expression+";\n}\n"
+flags_code+=r"""
+int main(){
+ assert(Exact(ExactCycle));
+ assert(!Exact(ExactCycle|Restored));
+ assert(!Exact(ExactCycle|Conflict));
+ assert(!Exact(Restored));
+ assert(!Exact(0));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"pending_flags.cpp";path.write_text(flags_code)
+    exe=Path(tmp)/"pending_flags"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",
+                    "-I",str((root.parent/"common").resolve()),str(path),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS production named save and detached snapshot admission; write evidence and optional adapter fallback")
 print("PASS production SKSE callbacks: write failure/exception evidence, remap, revert, empty/missing/version/short records")

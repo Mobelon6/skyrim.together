@@ -499,15 +499,15 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         // used by SKSE. Its refusal is respected; SKSE's call-site remains.
         using CoSaveStamp=uint64_t(*)();
         const auto adapter=GetModuleHandleW(L"STMCoSave.dll");
-        const auto stamp=adapter?reinterpret_cast<CoSaveStamp>(
+        const auto writeStamp=adapter?reinterpret_cast<CoSaveStamp>(
             GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
-        const auto before=stamp?stamp():0;
+        const auto before=writeStamp?writeStamp():0;
         const bool ok=ObserveSave(manager,2,0,name.c_str());
         // A nonempty companion does not prove that the STM records were
         // written. Require fresh successful callback evidence if supported.
         // Older/absent optional adapters retain the existing file check.
-        const auto after=stamp?stamp():0;
-        const bool adapterConfirmed=!stamp||(after!=before&&(after&1u)!=0);
+        const auto after=writeStamp?writeStamp():0;
+        const bool adapterConfirmed=!writeStamp||(after!=before&&(after&1u)!=0);
         const bool confirmed=ok&&adapterConfirmed&&ConfirmedFiles(path);
         RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
             "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",

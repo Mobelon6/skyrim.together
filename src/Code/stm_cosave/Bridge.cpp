@@ -195,7 +195,7 @@ __declspec(dllexport) void STMCoSaveDetach() noexcept
     std::lock_guard lock(mutex);
     for(auto& [id,bytes]:pending)
     {
-        Header h{};size_t pos=0;Read(bytes,pos,h);h.Flags|=Restored;Replace(bytes,0,h);
+        Header h{};size_t pos=0;Read(bytes,pos,h);h.Flags=(h.Flags|Restored)&~ExactCycle;Replace(bytes,0,h);
     }
 }
 __declspec(dllexport) bool STMCoSaveAny() noexcept
