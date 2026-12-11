@@ -383,3 +383,67 @@ assert "MapPlacedObjectId(mods,ref->formID,data.Id)" in object_source
 assert "MapPlacedObjectId(mods,cell->formID,data.CellId)" in object_source
 assert "MapPlacedObjectId(mods,space->formID,data.WorldSpaceId)" in object_source
 print("PASS placed stock and trade identities: round-trip mapping before assignment, escrow or native credit")
+
+
+# QA-01 F: execute the actual native signed-count reducer used by common
+# snapshots and exact trade/escrow readback; no engine calls in the fixture.
+native_reducer=native_ref[native_ref.index("void AppendNativeInventoryCount("):native_ref.index("\n}\n\nInventory TESObjectREFR::GetInventory()",native_ref.index("void AppendNativeInventoryCount("))]
+reducer_test=r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <utility>
+#include <vector>
+struct Inventory {
+ struct Entry{
+  uint32_t BaseId{};int32_t Count{};unsigned variant{};bool quest{},known=true;
+  bool ContainsExtraData()const{return variant||quest||!known;}
+  bool CanBeMerged(const Entry& rhs)const{return known&&rhs.known&&BaseId==rhs.BaseId&&variant==rhs.variant&&quest==rhs.quest;}
+ };
+ std::vector<Entry> Entries;
+ template<class F> void RemoveByFilter(F f){std::erase_if(Entries,f);}
+};
+"""+native_reducer+r"""
+int main(){
+ Inventory stock,changes;
+ Inventory::Entry plain{123,2},second{123,3},other{7,9},delta{123,-4};
+ stock.Entries={plain,second,other};changes.Entries={delta};
+ MergeNativeInventoryChanges(stock,changes);
+ assert(stock.Entries.size()==2&&stock.Entries[0].BaseId==7&&stock.Entries[1].Count==1);
+ stock.Entries={plain,second};changes.Entries={{123,-5}};
+ MergeNativeInventoryChanges(stock,changes);assert(stock.Entries.empty());
+ // A native modified stack consumes the plain base portion, not the
+ // same number again from the modified instance.
+ stock.Entries={plain,second};changes.Entries={{123,3,1},{123,-4}};
+ MergeNativeInventoryChanges(stock,changes);
+ assert(stock.Entries.size()==2&&stock.Entries[0].variant==1&&stock.Entries[0].Count==3&&stock.Entries[1].Count==1);
+ stock.Entries={plain,second};changes.Entries={{123,-6}};
+ MergeNativeInventoryChanges(stock,changes);assert(stock.Entries.size()==1&&stock.Entries[0].Count==-1);
+ stock={};changes={};
+ const auto big=std::numeric_limits<int32_t>::max();
+ AppendNativeInventoryCount(stock,plain,int64_t(big)+3);
+ assert(stock.Entries.size()==2&&stock.Entries[0].Count==big&&stock.Entries[1].Count==3);
+ changes.Entries={{123,-big},{123,-2}};
+ MergeNativeInventoryChanges(stock,changes);assert(stock.Entries.size()==1&&stock.Entries[0].Count==1);
+ stock={};changes.Entries={{123,big,1},{123,10,1}};
+ MergeNativeInventoryChanges(stock,changes);
+ assert(stock.Entries.size()==2&&stock.Entries[0].Count==big&&stock.Entries[1].Count==10);
+ stock={};changes.Entries={{123,-big},{123,-big}};
+ MergeNativeInventoryChanges(stock,changes);
+ assert(stock.Entries.size()==2&&int64_t(stock.Entries[0].Count)+stock.Entries[1].Count==-2LL*big);
+ stock.Entries={{123,4}};changes.Entries={{0,2},{0,3},{123,1,1,true}};
+ MergeNativeInventoryChanges(stock,changes);assert(stock.Entries.size()==4); // unknown and quest remain distinct
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"native_inventory_reducer.cpp";cpp.write_text(reducer_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+reader=native_ref[native_ref.index("Inventory TESObjectREFR::GetInventory(std::function"):native_ref.index("Inventory TESObjectREFR::GetArmor()")]
+assert "int64_t remainder = pGameEntry->count;" in reader
+assert "AppendNativeInventoryCount(inventory,entry,pGameEntry->count)" in reader
+assert "remainder -= innerEntry.Count;" in reader
+assert "MergeNativeInventoryChanges(inventory,extraInventory);" in reader
+print("PASS native inventory reducer: duplicate base rows, signed change, split quantities, distinct extra/quest/unknown rows")

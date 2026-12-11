@@ -1,4 +1,6 @@
 #include <optional>
+#include <limits>
+#include <algorithm>
 #include <Services/QuestRewardClient.h>
 #include <Services/QuestOriginal.h>
 #include <QuestInventory.h>
@@ -770,6 +772,60 @@ ExtraDataList* TESObjectREFR::GetExtraDataFromItem(const Inventory::Entry& arEnt
     return pExtraDataList;
 }
 
+namespace
+{
+// Base entries are unsigned; native change rows are signed. Keep the
+// arithmetic wide and split only at the existing wire count boundary.
+void AppendNativeInventoryCount(Inventory& inventory,const Inventory::Entry& prototype,int64_t count)
+{
+    while(count)
+    {
+        const auto chunk=static_cast<int32_t>(std::clamp<int64_t>(count,
+            std::numeric_limits<int32_t>::min(),std::numeric_limits<int32_t>::max()));
+        auto entry=prototype;
+        entry.Count=chunk;
+        inventory.Entries.push_back(std::move(entry));
+        count-=chunk;
+    }
+}
+
+void MergeNativeInventoryChanges(Inventory& inventory,Inventory& changes)
+{
+    for(auto it=changes.Entries.begin();it!=changes.Entries.end();++it)
+    {
+        if(!it->Count)continue;
+        int64_t total=it->Count;
+        if(it->BaseId)
+        {
+            for(auto other=it+1;other!=changes.Entries.end();++other)
+            {
+                if(other->Count&&other->CanBeMerged(*it))
+                {
+                    total+=other->Count;
+                    other->Count=0;
+                }
+            }
+            // One base form can occur more than once in TESContainer.
+            // A single signed change is relative to the WHOLE plain
+            // base stock, not just its first row.
+            if(!it->ContainsExtraData())
+                for(auto& base:inventory.Entries)
+                {
+                    if(base.Count&&base.CanBeMerged(*it))
+                    {
+                        total+=base.Count;
+                        base.Count=0;
+                    }
+                }
+        }
+        // Unresolved identity/metadata stays separate; an impossible
+        // negative remainder stays visible to known-stock admission.
+        AppendNativeInventoryCount(inventory,*it,total);
+    }
+    inventory.RemoveByFilter([](const auto& entry){return entry.Count==0;});
+}
+}
+
 Inventory TESObjectREFR::GetInventory() const noexcept
 {
     return GetInventory([](TESForm& aForm) { return true; });
@@ -796,9 +852,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
 
             Inventory::Entry entry;
             MapNativeInventoryForm(modSystem,pGameEntry->form->formID,entry.BaseId);
-            entry.Count = pGameEntry->count;
-
-            inventory.Entries.push_back(std::move(entry));
+            AppendNativeInventoryCount(inventory,entry,pGameEntry->count);
         }
     }
 
@@ -817,7 +871,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
 
         Inventory::Entry entry{};
         MapNativeInventoryForm(modSystem,pGameEntry->form->formID,entry.BaseId);
-        entry.Count = pGameEntry->count;
+        int64_t remainder = pGameEntry->count;
 
         if (pGameEntry->dataList)
         for (ExtraDataList* pExtraDataList : *pGameEntry->dataList)
@@ -831,57 +885,15 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
 
             GetItemFromExtraData(innerEntry, pExtraDataList);
 
-            entry.Count -= innerEntry.Count;
+            remainder -= innerEntry.Count;
 
             extraInventory.Entries.push_back(std::move(innerEntry));
         }
 
-        if (entry.Count != 0)
-            extraInventory.Entries.push_back(std::move(entry));
+        AppendNativeInventoryCount(extraInventory,entry,remainder);
     }
 
-    spdlog::debug("ExtraInventory count: {}", extraInventory.Entries.size());
-
-    Inventory minimizedExtraInventory{};
-
-    for (auto& entry : extraInventory.Entries)
-    {
-        auto duplicate = std::find_if(minimizedExtraInventory.Entries.begin(), minimizedExtraInventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return entry.BaseId && newEntry.CanBeMerged(entry); });
-
-        if (duplicate == std::end(minimizedExtraInventory.Entries))
-        {
-            minimizedExtraInventory.Entries.push_back(entry);
-            continue;
-        }
-
-        duplicate->Count += entry.Count;
-    }
-
-    spdlog::debug("MinExtraInventory count: {}", minimizedExtraInventory.Entries.size());
-
-    for (auto& entry : minimizedExtraInventory.Entries)
-    {
-        if (entry.ContainsExtraData())
-            continue;
-
-        auto duplicate = std::find_if(inventory.Entries.begin(), inventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return entry.BaseId && newEntry.CanBeMerged(entry); });
-
-        if (duplicate == std::end(inventory.Entries))
-            continue;
-
-        entry.Count += duplicate->Count;
-        duplicate->Count = 0;
-    }
-
-    spdlog::debug("MinExtraInventory count after: {}", minimizedExtraInventory.Entries.size());
-
-    inventory.Entries.insert(inventory.Entries.end(), minimizedExtraInventory.Entries.begin(), minimizedExtraInventory.Entries.end());
-
-    spdlog::debug("Inventory count before: {}", inventory.Entries.size());
-
-    inventory.RemoveByFilter([](const auto& entry) { return entry.Count == 0; });
-
-    spdlog::debug("Inventory count after: {}", inventory.Entries.size());
+    MergeNativeInventoryChanges(inventory,extraInventory);
 
     return inventory;
 }
