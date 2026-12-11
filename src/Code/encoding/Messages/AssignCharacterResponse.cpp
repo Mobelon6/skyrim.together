@@ -30,7 +30,7 @@ void AssignCharacterResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     WorldSpaceId.Deserialize(aReader);
     if (!AllActorValues.Deserialize(aReader)) return InvalidateDecode();
     if (!CurrentInventory.Deserialize(aReader)) return InvalidateDecode();
-    ActionsToReplay.Deserialize(aReader);
+    if (!ActionsToReplay.Deserialize(aReader)) return InvalidateDecode();
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     Owner = Serialization::ReadBool(aReader);
     IsDead = Serialization::ReadBool(aReader);

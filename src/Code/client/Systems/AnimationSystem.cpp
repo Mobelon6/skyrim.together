@@ -129,7 +129,9 @@ void AnimationSystem::AddAction(RemoteAnimationComponent& aAnimationComponent, c
     TiltedPhoques::ViewBuffer buffer((uint8_t*)acActionDiff.data(), acActionDiff.size());
     Buffer::Reader reader(&buffer);
 
-    lastProcessedAction.ApplyDifferential(reader);
+    auto nextAction=lastProcessedAction;
+    if (!nextAction.ApplyDifferential(reader)) return;
+    lastProcessedAction=std::move(nextAction);
 
     aAnimationComponent.TimePoints.push_back(lastProcessedAction);
 }

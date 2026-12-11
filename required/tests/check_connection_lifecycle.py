@@ -416,3 +416,121 @@ for direction in ("Client","Server"):
 print("PASS inventory checked decode: signed delta, every truncated prefix, true empty snapshot, oversized count and invalid varint")
 
 print("PASS vendor request checked GameId and actor values current/max complete decoding")
+
+# QA-01 G: production animation, action, replay and movement codecs.
+# Only the quantized coordinate representation and cache/reader are modeled.
+anim_fixture=inventory_fixture[:inventory_fixture.index("struct MagicEquipment{")]
+anim_fixture=anim_fixture.replace("#include <cassert>","#include <cassert>\n#include <sstream>\n#include <iostream>\n#include <bit>")
+anim_fixture+=r"""
+using TiltedPhoques::String;
+using TiltedPhoques::Vector;
+struct StringCache{
+ static StringCache& Get(){static StringCache cache;return cache;}
+ std::optional<uint32_t> operator[](const String& s)const{
+  if(s=="cached")return 0;
+  return {};
+ }
+ std::optional<const String> operator[](uint32_t id)const{
+  if(id==0)return String("cached");
+  return {};
+ }
+ void AddWanted(const String&){}
+};
+namespace glm{struct vec3{};}
+struct Vector3_NetQuantize{
+ uint64_t value{};
+ Vector3_NetQuantize& operator=(const glm::vec3&){value=0;return *this;}
+ bool operator==(const Vector3_NetQuantize&)const=default;
+ void Serialize(Buffer::Writer& w)const{w.WriteBits(value,64);}
+ void Unpack(uint64_t v){value=v;}
+};
+struct Rotator2_NetQuantize{
+ uint32_t value{};
+ bool operator==(const Rotator2_NetQuantize&)const=default;
+ void Serialize(Buffer::Writer& w)const{w.WriteBits(value,32);}
+ void Unpack(uint32_t v){value=v;}
+};
+struct ClientMessage{
+ ClientOpcode opcode;
+ bool valid=true;
+ explicit ClientMessage(ClientOpcode op):opcode(op){}
+ virtual ~ClientMessage()=default;
+ ClientOpcode GetOpcode()const{return opcode;}
+ void InvalidateDecode(){valid=false;}
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+struct ServerMessage{
+ ServerOpcode opcode;
+ bool valid=true;
+ explicit ServerMessage(ServerOpcode op):opcode(op){}
+ virtual ~ServerMessage()=default;
+ ServerOpcode GetOpcode()const{return opcode;}
+ void InvalidateDecode(){valid=false;}
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+""" + stripped(encoding/"Structs/WireRead.h") + "\n"
+for name in ("AnimationVariables","CachedString","ActionEvent","ActionReplayChain","Tints","Movement"):
+    anim_fixture+=stripped(encoding/"Structs"/(name+".h"))+"\n"+stripped(encoding/"Structs"/(name+".cpp"))+"\n"
+for name in ("RequestActionEvents","NotifyActionEvents","ClientReferencesMoveRequest","ServerReferencesMoveRequest","ScriptAnimationRequest","NotifyScriptAnimation"):
+    anim_fixture+=stripped(messages/(name+".h"))+"\n"+stripped(messages/(name+".cpp"))+"\n"
+anim_fixture+=r"""
+template<class M>void packet(const M& m){
+ Buffer::Writer w;m.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};M result{};result.DeserializeRaw(r);assert(!result.valid);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};M result{};result.DeserializeRaw(r);
+ assert(result.valid&&result==m);
+}
+int main(){
+ AnimationVariables prior;prior.Booleans={false,true};prior.Integers={7,8};prior.Floats={1.f,2.f};
+ auto wanted=prior;wanted.Booleans[0]=true;wanted.Integers[1]=99;wanted.Floats[0]=3.5f;
+ Buffer::Writer w;wanted.GenerateDiff(prior,w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};auto copy=prior;assert(!copy.ApplyDiff(r)&&copy==prior);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};auto copy=prior;assert(copy.ApplyDiff(r)&&copy==wanted);
+ // Huge count or a short change table must fail before vector allocation.
+ for(uint32_t n:{9u,0xffffffffu}){
+  Buffer::Writer bad;Serialization::WriteVarInt(bad,n);
+  Serialization::WriteVarInt(bad,0);Serialization::WriteVarInt(bad,0);
+  Serialization::WriteString(bad,String(1,'x'));
+  Buffer::Reader br{bad.bits,bad.bits.size()};copy=prior;assert(!copy.ApplyDiff(br)&&copy==prior);
+ }
+ CachedString cached;cached=String("cached");Buffer::Writer cw;cached.Serialize(cw);
+ Buffer::Reader cr{cw.bits,cw.bits.size()};CachedString c;assert(c.Deserialize(cr)&&c==cached);
+ Buffer::Writer missing;missing.WriteBits(1,1);Serialization::WriteVarInt(missing,999);
+ Buffer::Reader mr{missing.bits,missing.bits.size()};assert(!c.Deserialize(mr)&&c==cached);
+ ActionEvent action;action.Tick=123;action.ActionId=5;action.TargetId=6;action.IdleId=7;
+ action.State1=1;action.State2=2;action.Type=3;action.EventName=String("cached");
+ action.TargetEventName=String("literal");action.Variables=wanted;
+ RequestActionEvents req;req.Actions[42]={action};req.Epochs[42]=7;packet(req);
+ NotifyActionEvents note;note.Actions=req.Actions;note.Epochs=req.Epochs;packet(note);
+ Buffer::Writer big;Serialization::WriteVarInt(big,1);Serialization::WriteVarInt(big,42);
+ Serialization::WriteVarInt(big,7);Serialization::WriteVarInt(big,0xffffffffu);
+ Buffer::Reader bigr{big.bits,big.bits.size()};RequestActionEvents rejected;rejected.DeserializeRaw(bigr);assert(!rejected.valid);
+ ActionReplayChain chain;chain.ResetAnimationGraph=true;chain.Actions={action};
+ Buffer::Writer rw;chain.Serialize(rw);
+ for(size_t n=0;n<rw.bits.size();++n){Buffer::Reader rr{rw.bits,n};ActionReplayChain result;assert(!result.Deserialize(rr));}
+ Buffer::Reader rr{rw.bits,rw.bits.size()};ActionReplayChain replay;assert(replay.Deserialize(rr)&&replay==chain);
+ Movement move;move.OwnershipEpoch=7;move.CellId={123,1};move.WorldSpaceId={55,0};
+ move.Position.value=37;move.Rotation.value=11;move.Variables=wanted;move.Direction=2.5f;
+ move.CombatMode=2;move.BleedingOut=true;move.NativeFollower=true;move.HasLookAt=true;move.LookOffset.value=99;
+ ClientReferencesMoveRequest movement;movement.Tick=123;movement.Updates[42]=move;packet(movement);
+ ServerReferencesMoveRequest movement2;movement2.Tick=movement.Tick;movement2.Updates=movement.Updates;packet(movement2);
+ ScriptAnimationRequest script;script.FormID=42;script.Animation=String("cached");script.EventName=String("literal");packet(script);
+ NotifyScriptAnimation script2;script2.FormID=script.FormID;script2.Animation=script.Animation;script2.EventName=script.EventName;packet(script2);
+ Tints tint;Tints::Entry entry{};entry.Type=1;entry.Color=0x123456;entry.Alpha=.5f;entry.Name=String("cached");tint.Entries.push_back(entry);
+ Buffer::Writer tw;tint.Serialize(tw);
+ for(size_t n=0;n<tw.bits.size();++n){Buffer::Reader tr{tw.bits,n};Tints result;assert(!result.Deserialize(tr));}
+ Buffer::Reader tr{tw.bits,tw.bits.size()};Tints decoded;assert(decoded.Deserialize(tr)&&decoded==tint);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"animation_wire.cpp");src.write_text(anim_fixture)
+    exe=Path(tmp,"animation_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS animation/action/replay/movement/script/tint checked decoding, exact differential and truncated/oversized payload")

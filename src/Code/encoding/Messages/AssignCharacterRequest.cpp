@@ -47,10 +47,10 @@ void AssignCharacterRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     FactionsContent.Deserialize(aReader);
 
     LatestAction = ActionEvent{};
-    LatestAction.ApplyDifferential(aReader);
+    if (!LatestAction.ApplyDifferential(aReader)) return InvalidateDecode();
 
     QuestContent.Deserialize(aReader);
-    FaceTints.Deserialize(aReader);
+    if (!FaceTints.Deserialize(aReader)) return InvalidateDecode();
 
     IsDragon = Serialization::ReadBool(aReader);
     IsMount = Serialization::ReadBool(aReader);

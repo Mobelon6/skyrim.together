@@ -44,10 +44,10 @@ bool CharacterData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
     FactionsContent.Deserialize(aReader);
 
     LatestAction = ActionEvent{};
-    LatestAction.ApplyDifferential(aReader);
+    if (!LatestAction.ApplyDifferential(aReader)) return false;
 
     QuestContent.Deserialize(aReader);
-    FaceTints.Deserialize(aReader);
+    if (!FaceTints.Deserialize(aReader)) return false;
     if (!AllActorValues.Deserialize(aReader)) return false;
 
     IsDead = Serialization::ReadBool(aReader);

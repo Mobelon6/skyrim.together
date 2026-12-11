@@ -1,4 +1,6 @@
 #include <Structs/Movement.h>
+#include <bit>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
@@ -33,30 +35,25 @@ void Movement::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
         LookOffset.Serialize(aWriter);
 }
 
-void Movement::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool Movement::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    const auto epoch = Serialization::ReadVarInt(aReader);
-    OwnershipEpoch = epoch <= 0xffffffffull ? static_cast<uint32_t>(epoch) : 0;
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    Position.Deserialize(aReader);
-    Rotation.Deserialize(aReader);
-    Variables = AnimationVariables{};
-    Variables.ApplyDiff(aReader);
-
-    uint64_t tmp = 0;
-    aReader.ReadBits(tmp, 32);
-    uint32_t tmp32 = tmp & 0xFFFFFFFF;
-    Direction = *reinterpret_cast<float*>(&tmp32);
-
-    aReader.ReadBits(tmp,2);
-    CombatMode=static_cast<uint8_t>(tmp&3);
-    BleedingOut=Serialization::ReadBool(aReader);
-    NativeBrawl=Serialization::ReadBool(aReader);
-    NativeFollower=Serialization::ReadBool(aReader);
-    NativeGuard=Serialization::ReadBool(aReader);
-    HasLookAt = Serialization::ReadBool(aReader);
-    LookOffset = glm::vec3{};
+    using namespace WireRead;
+    uint64_t position{};
+    uint32_t rotation{},direction{};
+    if (!UInt32(aReader,OwnershipEpoch)||!Id(aReader,CellId)||!Id(aReader,WorldSpaceId)||
+        !Bits(aReader,position,64)||!Bits(aReader,rotation,32)) return false;
+    Position.Unpack(position);Rotation.Unpack(rotation);
+    Variables=AnimationVariables{};
+    if (!Variables.ApplyDiff(aReader)||!Bits(aReader,direction,32)||
+        !Bits(aReader,CombatMode,2)||!Bits(aReader,BleedingOut,1)||
+        !Bits(aReader,NativeBrawl,1)||!Bits(aReader,NativeFollower,1)||
+        !Bits(aReader,NativeGuard,1)||!Bits(aReader,HasLookAt,1)) return false;
+    Direction=std::bit_cast<float>(direction);
+    LookOffset=glm::vec3{};
     if (HasLookAt)
-        LookOffset.Deserialize(aReader);
+    {
+        if (!Bits(aReader,position,64)) return false;
+        LookOffset.Unpack(position);
+    }
+    return true;
 }

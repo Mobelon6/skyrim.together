@@ -1,4 +1,5 @@
 #include <Messages/RequestActionEvents.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void RequestActionEvents::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -20,19 +21,22 @@ void RequestActionEvents::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) c
 void RequestActionEvents::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-
-    const auto count = Serialization::ReadVarInt(aReader);
-
-    for (auto i = 0u; i < count; ++i)
+    using namespace WireRead;
+    uint32_t count{};
+    if (!UInt32(aReader,count)) return InvalidateDecode();
+    Actions.clear();Epochs.clear();
+    for (uint32_t i=0;i<count;++i)
     {
-        const uint32_t cServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-        const auto epoch = Serialization::ReadVarInt(aReader);
-        if (epoch && epoch <= 0xffffffffull) Epochs[cServerId] = static_cast<uint32_t>(epoch);
-        auto& actions = Actions[cServerId];
-
-        actions.resize(Serialization::ReadVarInt(aReader));
-
-        for (auto& action : actions)
-            action.ApplyDifferential(aReader);
+        uint32_t id{},epoch{},actionCount{};
+        if (!UInt32(aReader,id)||!UInt32(aReader,epoch)||!UInt32(aReader,actionCount)||
+            Actions.find(id)!=Actions.end()) return InvalidateDecode();
+        auto& actions=Actions[id];
+        if (epoch) Epochs[id]=epoch;
+        for (uint32_t j=0;j<actionCount;++j)
+        {
+            ActionEvent action{};
+            if (!action.ApplyDifferential(aReader)) return InvalidateDecode();
+            actions.push_back(std::move(action));
+        }
     }
 }
