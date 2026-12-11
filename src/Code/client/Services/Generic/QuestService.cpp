@@ -320,7 +320,7 @@ bool HasRewardKeyword(TESForm* item)
 }
 bool CleanReward(PlayerCharacter& player,TESBoundObject* item)
 {
-    if (!item||player.GetItemCountInInventory(item)!=1) return false;
+    if (!item||item->IsDeleted()||player.GetItemCountInInventory(item)!=1) return false;
     if (const auto* base=player.GetContainer())
     {
         if (base->count&&!base->entries) return false;
@@ -332,10 +332,14 @@ bool CleanReward(PlayerCharacter& player,TESBoundObject* item)
     }
     const auto* changes=player.GetContainerChanges();
     if (!changes||!changes->entries) return false;
+    bool found=false;
     for (auto* e:*changes->entries)
     {
         if (!e||!e->form||e->form!=item) continue;
-        if (e->IsQuestObject()) return false;
+        // A base-form count alone is not proof of the particular native
+        // reward stack. Missing or multiple matching entries are unknown.
+        if (found||e->IsQuestObject()) return false;
+        found=true;
         if (!e->dataList) continue;
         for (auto* list:*e->dataList)
         {
@@ -348,7 +352,7 @@ bool CleanReward(PlayerCharacter& player,TESBoundObject* item)
             if (special) return false;
         }
     }
-    return true;
+    return found;
 }
 bool RewardVersionMatches(uint32_t item,uint64_t version)
 {
@@ -411,6 +415,7 @@ bool ValidCopy(World& world,const RewardCopy& copy)
     auto* item=Cast<TESBoundObject>(TESForm::GetById(copy.Item));
     const auto done=s_rewardDone.find({copy.Context.Quest,copy.Context.Stage});
     return player&&quest&&item&&done!=s_rewardDone.end()&&done->second.Instance==copy.Context.Instance&&
+        RewardClock::now()<done->second.Deadline&&
         quest->currentInstanceID==copy.Context.Instance&&quest->IsStageReached(copy.Context.Stage)&&
         (quest->flags&TESQuest::RunOnce)&&!(quest->flags&TESQuest::AllowRepeatStages)&&
         (quest->flags&TESQuest::Completed)&&!(quest->flags&TESQuest::Failed)&&
@@ -596,7 +601,10 @@ void AnswerQuestReward(uint32_t token,uint32_t player) noexcept
     if (!RefreshRewardPair(world)||!token||s_rewardPrompt.Token!=token) return;
     const auto key=s_rewardPrompt.Copy;
     const auto it=s_rewardCopies.find(key);
+    const auto ticket=s_rewardTickets.find({std::get<0>(key),std::get<1>(key)});
     if ((player!=s_rewardOwn&&player!=s_rewardPeer)||it==s_rewardCopies.end()||
+        ticket==s_rewardTickets.end()||ticket->second.Token!=token||
+        ticket->second.Source!=s_rewardOwn||RewardClock::now()>=ticket->second.Deadline||
         !ValidCopy(world,it->second)||it->second.ReportedToken!=token)
     {
         HideRewardPrompt(world);

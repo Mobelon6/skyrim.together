@@ -592,8 +592,14 @@ void PartyService::ResetPlayerWorld(Player& player) noexcept
     party->Save={};party->NextSave=0;
     auto& runs=party->NativeQuestRuns;
     runs.erase(std::remove_if(runs.begin(),runs.end(),[&](const auto& run){return run.PlayerId==player.GetId();}),runs.end());
-    // Completed shared stages, rewards and live lumber balance are not
-    // invalidated by one player's ESS. Old local reports need a new ticket.
+    // A reward round is only pending evidence about two native copies.
+    // After an ESS reload it must not authorize removal on the other
+    // client. Keep actual inventory and observed shared stages untouched.
+    std::erase_if(party->RewardStages,[&](const auto& reward){
+        return reward.Source==player.GetId()||reward.Peer==player.GetId();
+    });
+    // Completed shared stages and live lumber balance survive a reload.
+    // Old local reports need a new ticket.
     if(auto* report=party->Lumber.Find(player.GetId()))
     {report->Ticket=0;report->Sequence=0;report->Count.reset();}
 }

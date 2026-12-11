@@ -415,3 +415,94 @@ receive=extract_function(source,"void QuestService::OnQuestUpdate(")
 assert receive.index("!IsNativeStageDefined(pQuest,aUpdate.Stage)")<receive.index("pQuest->EnsureQuestStarted(started,false)")
 assert receive.index("TESQuest::State::WaitingPromotion")<receive.index("pQuest->EnsureQuestStarted(started,false)")
 print("PASS repeat run identity after stop/restart, fresh target evidence, native stage definition and central scope reset")
+
+
+# QA-01 E: real native reward stack proof and server ESS reset. Missing
+# change data or two matching records must never authorize a deletion.
+clean=extract_function(source,"bool CleanReward(")
+party=(client.parent/"server/Services/PartyService.cpp").read_text()
+reset=extract_function(party,"void PartyService::ResetPlayerWorld(")
+code=r"""
+#include <cassert>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+#include <optional>
+enum class ExtraDataType{Count,Other};
+struct TESBoundObject{bool deleted{};bool IsDeleted()const{return deleted;}};
+struct BaseEntry{TESBoundObject* form{};void* data{};};
+struct Container{uint32_t count{};BaseEntry** entries{};};
+struct Extra{ExtraDataType type;Extra* next{};ExtraDataType GetType(){return type;}};
+struct Lock{void LockForRead(){}void UnlockRead(){}};
+struct ExtraList{Lock lock;Extra* data{};};
+struct ChangeEntry{
+ TESBoundObject* form{};bool quest{};std::vector<ExtraList*>* dataList{};
+ bool IsQuestObject(){return quest;}
+};
+struct Changes{std::vector<ChangeEntry*>* entries{};};
+struct PlayerCharacter{
+ int count=1;Container* base{};Changes* changes{};
+ int GetItemCountInInventory(TESBoundObject*){return count;}
+ Container* GetContainer(){return base;}Changes* GetContainerChanges(){return changes;}
+};
+""" + clean + r"""
+struct Player{uint32_t id;uint32_t GetId()const{return id;}};
+namespace PairedSave{enum{Write,Partial,Cancelled};}
+struct PartyService{
+ struct Party{
+  struct SaveState{int Token{},Stage{};}Save;
+  int NextSave=7;
+  struct Run{uint32_t PlayerId;};std::vector<Run> NativeQuestRuns;
+  struct Reward{uint32_t Source,Peer;};std::vector<Reward> RewardStages;
+  std::vector<int> QuestStages{10,20};
+  struct LumberState{
+   struct Report{int Ticket=1,Sequence=1;std::optional<int> Count=20;}report;
+   Report* Find(uint32_t){return &report;}
+  }Lumber;
+ }party;
+ Party* GetPlayerParty(Player*){return &party;}
+ void ResetPlayerWorld(Player&)noexcept;
+};
+void SendPairedSave(PartyService::Party&,int){}
+""" + reset + r"""
+int main(){
+ TESBoundObject item,other;
+ PlayerCharacter player;
+ std::vector<ChangeEntry*> entries;
+ Changes changes{&entries};player.changes=&changes;
+ assert(!CleanReward(player,&item));
+ ChangeEntry unrelated{&other};entries.push_back(&unrelated);
+ assert(!CleanReward(player,&item));
+ ChangeEntry reward{&item};entries.push_back(&reward);
+ assert(CleanReward(player,&item));
+ ChangeEntry ambiguous{&item};entries.push_back(&ambiguous);
+ assert(!CleanReward(player,&item));entries.pop_back();
+ reward.quest=true;assert(!CleanReward(player,&item));reward.quest=false;
+ Extra extra{ExtraDataType::Other};ExtraList list{{},&extra};
+ std::vector<ExtraList*> data{&list};reward.dataList=&data;
+ assert(!CleanReward(player,&item));
+ extra.type=ExtraDataType::Count;assert(CleanReward(player,&item));
+ player.count=2;assert(!CleanReward(player,&item));player.count=1;
+ item.deleted=true;assert(!CleanReward(player,&item));
+ PartyService service;Player one{1};
+ service.party.NativeQuestRuns={{1},{2}};
+ service.party.RewardStages={{1,2},{2,1},{3,4}};
+ service.party.Save.Token=1;service.party.Save.Stage=PairedSave::Write;
+ service.ResetPlayerWorld(one);
+ assert(service.party.RewardStages.size()==1&&service.party.RewardStages[0].Source==3);
+ assert(service.party.NativeQuestRuns.size()==1&&service.party.NativeQuestRuns[0].PlayerId==2);
+ assert((service.party.QuestStages==std::vector<int>{10,20}));
+ assert(!service.party.Save.Token&&!service.party.NextSave);
+ assert(!service.party.Lumber.report.Ticket&&!service.party.Lumber.report.Count);
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"reward_copy.cpp";cpp.write_text(code)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+valid=extract_function(source,"bool ValidCopy(")
+assert "RewardClock::now()<done->second.Deadline" in valid
+answer=extract_function(source,"void AnswerQuestReward(")
+assert answer.index("RewardClock::now()>=ticket->second.Deadline")<answer.index("RequestQuestUpdate::RewardChoose")
+print("PASS unique reward: positive stack evidence, missing/ambiguous/special stack refusal, ESS reset cancels pending reward rounds, shared stages preserved")
