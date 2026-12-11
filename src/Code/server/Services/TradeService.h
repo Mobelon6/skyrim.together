@@ -32,7 +32,7 @@ private:
     void OnUpdate(const UpdateEvent&) noexcept;
     bool Near(Player*,Player*) noexcept;
     uint32_t Find(uint32_t player) const noexcept;
-    void Send(uint32_t player,TradeWire::Event event) noexcept;
+    bool Send(uint32_t player,TradeWire::Event event) noexcept;
     void Publish(uint32_t id,Session&,uint32_t ackPlayer=0,uint32_t ack=0) noexcept;
     void NextGrant(uint32_t id,Session&) noexcept;
     void Finish(uint32_t id) noexcept;

@@ -47,12 +47,13 @@ uint32_t TradeService::Find(uint32_t player) const noexcept
         if (s.Players[0]==player || s.Players[1]==player) return id;
     return 0;
 }
-void TradeService::Send(uint32_t player,TradeWire::Event event) noexcept
+bool TradeService::Send(uint32_t player,TradeWire::Event event) noexcept
 {
     if (auto* p=m_world.GetPlayerManager().GetById(player))
     {
-        NotifyTrade message{};message.Trade=std::move(event);p->Send(message);
+        NotifyTrade message{};message.Trade=std::move(event);return p->Send(message);
     }
+    return false;
 }
 void TradeService::Publish(uint32_t id,Session& s,uint32_t ackPlayer,uint32_t ack) noexcept
 {
@@ -60,11 +61,17 @@ void TradeService::Publish(uint32_t id,Session& s,uint32_t ackPlayer,uint32_t ac
     for (const auto& inventory:s.Contributions)
         for (const auto& item:inventory.Entries) ApplySharedContainerDelta(message.Contents,item);
     for (const auto player:s.Players)
-        if (auto* p=m_world.GetPlayerManager().GetById(player))
+    {
+        auto* p=m_world.GetPlayerManager().GetById(player);
+        message.Trade.Nonce=player==ackPlayer?ack:0;
+        if(!p || !p->Send(message))
         {
-            message.Trade.Nonce=player==ackPlayer?ack:0;
-            p->Send(message);
+            // A concurrent deposit can overlap an outstanding receipt.
+            if(s.Grant)s.Closing=true;
+            else Finish(id);
+            return;
         }
+    }
 }
 void TradeService::Finish(uint32_t id) noexcept
 {
@@ -89,7 +96,8 @@ void TradeService::NextGrant(uint32_t id,Session& s) noexcept
     s.Grant=m_nextGrant;
     s.Deadline=std::chrono::steady_clock::now()+10s;
     const auto& part=s.Pending.front();
-    Send(s.Recipient,{TradeWire::Grant,id,part.Owner,s.Grant,part.Item});
+    if(!Send(s.Recipient,{TradeWire::Grant,id,part.Owner,s.Grant,part.Item}))
+    {Finish(id);return;}
     RuntimeDiagnostics::RecordLazy("trade_grant_dispatched",[&]{return fmt::format(
         "session={} player={} owner={} grant={} base={} mod={} count={}",id,s.Recipient,part.Owner,s.Grant,
         part.Item.BaseId.BaseId,part.Item.BaseId.ModId,part.Item.Count);});
@@ -126,14 +134,16 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         {
             s.Open=true;
             // Nonce is role on RescueOpen only: helper=0, patient=1.
-            Send(e.Peer,{RescueOpen,m_nextSession,who,1});
-            Send(who,{RescueOpen,m_nextSession,e.Peer,0});
+            if(!Send(e.Peer,{RescueOpen,m_nextSession,who,1}) ||
+               !Send(who,{RescueOpen,m_nextSession,e.Peer,0}))
+            {Finish(m_nextSession);Send(who,{Close,0});return;}
             Publish(m_nextSession,s);
         }
         else
         {
-            Send(who,{Invited,m_nextSession,e.Peer});
-            Send(e.Peer,{Offer,m_nextSession,who});
+            if(!Send(who,{Invited,m_nextSession,e.Peer}) ||
+               !Send(e.Peer,{Offer,m_nextSession,who}))
+            {Finish(m_nextSession);Send(who,{Close,0});return;}
         }
         return;
     }
@@ -156,8 +166,8 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
     if (e.Op==Accept && !s.Open && index==1)
     {
         s.Open=true;
-        Send(who,{Open,existing,other});
-        Send(other,{Open,existing,who});
+        if(!Send(who,{Open,existing,other}) || !Send(other,{Open,existing,who}))
+        {Finish(existing);return;}
         Publish(existing,s);
         return;
     }
@@ -180,7 +190,8 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         if (part.Owner!=who)
         {
             item.Count=-item.Count;
-            Send(part.Owner,{Debit,existing,who,e.Nonce,item});
+            if(!Send(part.Owner,{Debit,existing,who,e.Nonce,item}))
+            {Finish(existing);return;}
         }
         // No repeated native grant on partial or uncertain delivery.
         if (e.Item.Count!=part.Item.Count || s.Closing) {Finish(existing);return;}

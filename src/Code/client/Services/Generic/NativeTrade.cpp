@@ -152,7 +152,7 @@ struct ActiveTrade
 {
     uint32_t Session{},Peer{},NextRequest{},PendingNonce{},LastGrant{},LastDebit{};
     bool Incoming{},Opening{},Open{},MenuSeen{},RequestPending{},Healing{},Patient{},Closing{},AwaitingResult{};
-    Clock::time_point Deadline{};
+    Clock::time_point Deadline{},RetryClose{};
     Inventory Stock{};
 };
 ActiveTrade trade{}; // game thread only; no saved history
@@ -192,14 +192,25 @@ bool Send(Event event)
         request.Trade.Item.BaseId.ModId,request.Trade.Item.Count,sent);});
     return sent;
 }
+void QueueClose(Clock::time_point now)
+{
+    // Only retry a close that never entered the transport queue.
+    // Never replay grants, receipts or native inventory mutations.
+    trade.RetryClose=Send({Close,trade.Session})?Clock::time_point{}:now+1s;
+}
 void Finish(bool notify)
 {
     if (notify && trade.Session && World::Exists() && World::Get().GetTransport().IsOnline() &&
-        !trade.Closing && Send({Close,trade.Session}))
+        !trade.Closing)
     {
         // Keep the active session long enough to receive a confirmed debit.
         // Do not block normal play or saves; the menu closes immediately.
-        trade.Closing=true;trade.Deadline=Clock::now()+12s;Hide();return;
+        const auto now=Clock::now();
+        trade.Closing=true;
+        trade.Deadline=now+12s;
+        QueueClose(now);
+        Hide();
+        return;
     }
     if(notify && trade.Closing)return;
     Hide();
@@ -912,6 +923,7 @@ void Update(World& world) noexcept
         else if(trade.Closing)
         {
             if(now>=trade.Deadline)Finish(false);
+            else if(trade.RetryClose!=Clock::time_point{} && now>=trade.RetryClose)QueueClose(now);
         }
         else if(!player || player->IsDead() ||
             (!trade.Patient && player->actorState.IsBleedingOut()) ||
