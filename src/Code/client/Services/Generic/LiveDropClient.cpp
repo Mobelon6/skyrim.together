@@ -20,6 +20,7 @@
 #include <ExtraData/ExtraCount.h>
 #include <Games/Overrides.h>
 #include <STMCoSaveFormat.h>
+#include <SharedContainerDelta.h>
 #include <Windows.h>
 #include <random>
 #include <climits>
@@ -138,12 +139,22 @@ bool Protected(TESObjectREFR* ref) noexcept
     auto* extra=ref?ref->GetExtraDataList():nullptr;
     return extra&&extra->HasQuestObjectAlias();
 }
-bool SamePhysicalName(TESObjectREFR* ref,const Inventory::Entry& item) noexcept
+bool SamePhysicalItem(TESObjectREFR* ref,const Inventory::Entry& item) noexcept
 {
-    if (!ref||!item.HasUsableNameData()) return false;
+    if(!ref||!ref->baseForm||item.IsQuestItem||!ComparableSharedItem(item,true))return false;
+    // The physical reference, not the requested backpack row, is the
+    // postcondition. Seed its actual base identity before reading extras
+    // (dynamic enchantment reconstruction needs the native base type).
+    auto& mods=World::Get().GetModSystem();
     Inventory::Entry actual{};
-    if (auto* extra=ref->GetExtraDataList()) TESObjectREFR::GetItemFromExtraData(actual,extra);
-    return actual.HasUsableNameData()&&actual.ExtraName==item.ExtraName;
+    if(!mods.GetServerModId(ref->baseForm->formID,actual.BaseId)||!actual.BaseId||
+       mods.GetGameId(actual.BaseId)!=ref->baseForm->formID)return false;
+    if(auto* extra=ref->GetExtraDataList())TESObjectREFR::GetItemFromExtraData(actual,extra);
+    if(actual.IsQuestItem||!ComparableSharedItem(actual,true))return false;
+    // Worn is equipment state on the actor, not a physical drop property.
+    actual.ExtraWorn=item.ExtraWorn;
+    actual.ExtraWornLeft=item.ExtraWornLeft;
+    return actual.CanBeMerged(item);
 }
 bool MatchesBinding(TESObjectREFR* ref,const DropBinding& d) noexcept
 {
@@ -185,7 +196,7 @@ LiveDropWire ObserveLocal(uint32_t handle,uint32_t base,uint32_t requested,Inven
             World::Get().IsLoadingSave()||!requested||item.IsQuestItem) return {};
         auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
         if (!ref||!ref->IsTemporary()||ref->IsDeleted()||!ref->baseForm||
-            ref->baseForm->formID!=base||Protected(ref)||!SamePhysicalName(ref,item)) return {};
+            ref->baseForm->formID!=base||Protected(ref)||!SamePhysicalItem(ref,item)) return {};
         const auto count=Count(ref);
         if (!count||count>requested||count>INT16_MAX) return {};
         auto& world=World::Get();
@@ -272,7 +283,7 @@ bool BindRemote(const LiveDropWire& wire,uint32_t handle,uint32_t base,uint32_t 
     {
         auto* ref=handle?TESObjectREFR::GetByHandle(handle):nullptr;
         if (!wire.ValidPlacement()||!count||!ref||!ref->IsTemporary()||ref->IsDeleted()||
-            !ref->baseForm||ref->baseForm->formID!=base||Count(ref)!=count||Protected(ref)||!SamePhysicalName(ref,item)) return false;
+            !ref->baseForm||ref->baseForm->formID!=base||Count(ref)!=count||Protected(ref)||!SamePhysicalItem(ref,item)) return false;
         // Real native dropped references remain eligible for ordinary saves.
         std::scoped_lock lock(guard);
         if(stacks.size()>=65536||!stacks.emplace(wire.Token,Stack{wire,handle,ref->formID,base,count}).second)return false;

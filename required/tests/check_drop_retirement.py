@@ -228,3 +228,75 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS restored drop reports skip idle actor scan, retry on existing cadence and preserve native/ownership checks")
+
+
+# QA-01 F: execute the real physical item postcondition with native
+# metadata observation modeled. This deliberately does not assert ABI.
+physical=source[source.index("bool SamePhysicalItem("):source.index("bool MatchesBinding(")]
+physical_test=r"""
+#include <cassert>
+#include <cstdint>
+#include <string>
+struct GameId{
+ uint32_t BaseId{},ModId{};
+ explicit operator bool()const{return BaseId||ModId;}
+ bool operator==(const GameId&)const=default;
+};
+struct Inventory{
+ struct Entry{
+  GameId BaseId{};
+  bool IsQuestItem{},ExtraWorn{},ExtraWornLeft{},known=true;
+  int32_t Count{};float ExtraHealth{},ExtraCharge{};bool chargePresent{};
+  int enchant{},poison{},soul{};
+  std::string name;
+  bool CanBeMerged(const Entry& rhs)const{
+   return known&&rhs.known&&BaseId==rhs.BaseId&&IsQuestItem==rhs.IsQuestItem&&
+       ExtraWorn==rhs.ExtraWorn&&ExtraWornLeft==rhs.ExtraWornLeft&&
+       ExtraHealth==rhs.ExtraHealth&&ExtraCharge==rhs.ExtraCharge&&chargePresent==rhs.chargePresent&&
+       enchant==rhs.enchant&&poison==rhs.poison&&soul==rhs.soul&&name==rhs.name;
+  }
+ };
+};
+bool ComparableSharedItem(const Inventory::Entry& e,bool corpse){return e.BaseId&&e.known&&(corpse||(!e.ExtraWorn&&!e.ExtraWornLeft));}
+struct Mods{
+ bool GetServerModId(uint32_t form,GameId& id){id={form&0xffffffu,0};return form!=0;}
+ uint32_t GetGameId(const GameId& id){return id.BaseId;}
+};
+struct World{Mods mods;static World& Get(){static World w;return w;}Mods& GetModSystem(){return mods;}};
+struct Base{uint32_t formID=7;};
+struct TESObjectREFR{
+ Base* baseForm{};Inventory::Entry* extra{};
+ Inventory::Entry* GetExtraDataList(){return extra;}
+ static void GetItemFromExtraData(Inventory::Entry& e,Inventory::Entry* raw){
+  assert(e.BaseId); // production reader must be given the native base
+  const auto id=e.BaseId;e=*raw;e.BaseId=e.known?id:GameId{};
+ }
+};
+"""+physical+r"""
+int main(){
+ Base base;TESObjectREFR ref{&base};
+ Inventory::Entry expected{};expected.BaseId={7,0};expected.Count=-3;
+ assert(SamePhysicalItem(&ref,expected));
+ expected.ExtraHealth=1.5f;assert(!SamePhysicalItem(&ref,expected));
+ auto actual=expected;actual.Count=3;ref.extra=&actual;
+ assert(SamePhysicalItem(&ref,expected));
+ expected.ExtraWorn=true;assert(SamePhysicalItem(&ref,expected)); // only actor worn state ignored
+ actual.ExtraHealth=1.f;assert(!SamePhysicalItem(&ref,expected));actual.ExtraHealth=expected.ExtraHealth;
+ actual.poison=1;assert(!SamePhysicalItem(&ref,expected));actual.poison=0;
+ actual.enchant=1;assert(!SamePhysicalItem(&ref,expected));actual.enchant=0;
+ actual.soul=1;assert(!SamePhysicalItem(&ref,expected));actual.soul=0;
+ actual.chargePresent=true;assert(!SamePhysicalItem(&ref,expected));actual.chargePresent=false;
+ actual.name="other";assert(!SamePhysicalItem(&ref,expected));actual.name.clear();
+ actual.known=false;assert(!SamePhysicalItem(&ref,expected));actual.known=true;
+ actual.IsQuestItem=true;assert(!SamePhysicalItem(&ref,expected));actual.IsQuestItem=false;
+ base.formID=0x02000007;assert(!SamePhysicalItem(&ref,expected));
+ base.formID=7;expected.BaseId={8,0};assert(!SamePhysicalItem(&ref,expected));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    cpp=Path(tmp,"physical.cpp");cpp.write_text(physical_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert source.count("!SamePhysicalItem(ref,item)")==2
+print("PASS drop identity postcondition: mapped native base and represented extras, no count/worn conflation")

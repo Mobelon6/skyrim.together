@@ -205,8 +205,9 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     bool publishDrop=false;
     if (bEnableItemDrops&&ownPlayer&&ground.Token&&!message.Item.IsQuestItem)
     {
-        if (message.Drop&&message.Item.Count<0&&ground.ValidPlacement()&&sameSpace(ground)&&
-            ground.Cell==location.Cell&&!ground.PreviousRemaining&&
+        if (message.Drop&&message.Item.Count<0&&ComparableSharedItem(message.Item,true)&&
+            ground.ValidPlacement()&&sameSpace(ground)&&ground.Cell==location.Cell&&
+            !ground.PreviousRemaining&&ground.Remaining<=32767&&
             ground.Remaining==static_cast<uint32_t>(-message.Item.Count))
         {
             if (m_liveDrops.contains(ground.Token)) return;
