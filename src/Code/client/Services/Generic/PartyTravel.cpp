@@ -83,8 +83,9 @@ void OverlayService::OnBoardCarriage(const ActivateEvent& event) noexcept
     PartyTravelRequest board;
     board.Action = BoardCarriage;
     board.Trip = m_boardedTrip;
-    m_transport.Send(board);
-    RuntimeDiagnostics::RecordLazy("travel_board_requested",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(board.Trip);});
+    const bool sent=m_transport.Send(board);
+    if (!sent) m_boardedTrip=0;
+    RuntimeDiagnostics::RecordLazy("travel_board_requested",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(board.Trip)+" sent="+std::to_string(sent);});
 }
 
 void OverlayService::CloseTravelPrompt() noexcept
@@ -113,11 +114,11 @@ void OverlayService::AnswerCarriage(uint32_t rider, uint32_t trip, bool yes) noe
     response.Action = yes ? AcceptCarriage : DeclineCarriage;
     response.Rider = rider;
     response.Trip = trip;
-    m_transport.Send(response);
-    RuntimeDiagnostics::RecordLazy("travel_answer_requested",[&]{return "player="+std::to_string(m_transport.GetLocalPlayerId())+" rider="+std::to_string(rider)+" trip="+std::to_string(trip)+" accepted="+std::to_string(yes);});
+    const bool sent=m_transport.Send(response);
+    RuntimeDiagnostics::RecordLazy("travel_answer_requested",[&]{return "player="+std::to_string(m_transport.GetLocalPlayerId())+" rider="+std::to_string(rider)+" trip="+std::to_string(trip)+" accepted="+std::to_string(yes)+" sent="+std::to_string(sent);});
     CloseTravelPrompt();
-    m_acceptedRide = yes;
-    if (!yes)
+    m_acceptedRide = yes && sent;
+    if (!m_acceptedRide)
         m_offer.reset();
 }
 

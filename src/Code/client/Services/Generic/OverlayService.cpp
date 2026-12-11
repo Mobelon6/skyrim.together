@@ -10,6 +10,7 @@
 #include <VersionDb.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <Messages/RequestDiagnosticCapture.h>
 #include <Messages/NotifyDiagnosticCapture.h>
 #include <Services/NativePersonalStorage.h>
@@ -657,17 +658,33 @@ void OverlayService::OnPlayerCellChanged(const NotifyPlayerCellChanged& acMessag
 
 void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
 {
+    auto* player=PlayerCharacter::Get();
+    if (!player||m_world.IsLoadingSave()||m_world.IsWorldResetPending())
+        return;
+    const auto& position=acMessage.Position;
+    if ((!acMessage.CellId&&!acMessage.WorldSpaceId)||
+        !std::isfinite(position.x)||!std::isfinite(position.y)||!std::isfinite(position.z))
+    {
+        SendSystemMessage("Не удалось переместиться к напарнику.");
+        return;
+    }
     auto& modSystem = m_world.GetModSystem();
 
-    const uint32_t cellId = modSystem.GetGameId(acMessage.CellId);
-    TESObjectCELL* pCell = Cast<TESObjectCELL>(TESForm::GetById(cellId));
+    const uint32_t cellId = acMessage.CellId ? modSystem.GetGameId(acMessage.CellId) : 0;
+    TESObjectCELL* pCell = cellId ? Cast<TESObjectCELL>(TESForm::GetById(cellId)) : nullptr;
     if (!pCell)
     {
-        const uint32_t worldSpaceId = modSystem.GetGameId(acMessage.WorldSpaceId);
-        TESWorldSpace* pWorldSpace = Cast<TESWorldSpace>(TESForm::GetById(worldSpaceId));
-        if (pWorldSpace)
+        const uint32_t worldSpaceId = acMessage.WorldSpaceId ? modSystem.GetGameId(acMessage.WorldSpaceId) : 0;
+        TESWorldSpace* pWorldSpace = worldSpaceId ? Cast<TESWorldSpace>(TESForm::GetById(worldSpaceId)) : nullptr;
+        // The pinned GridCellCoords helper casts floor(x/4096) to int32_t.
+        // Do not invoke it or the native cell loader on unrepresentable values.
+        const auto gridFits=[](float value) {
+            const double grid=std::floor(static_cast<double>(value)/4096.0);
+            return grid>=std::numeric_limits<int32_t>::min()&&grid<=std::numeric_limits<int32_t>::max();
+        };
+        if (pWorldSpace&&gridFits(position.x)&&gridFits(position.y))
         {
-            GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(acMessage.Position);
+            GridCellCoords coordinates = GridCellCoords::CalculateGridCellCoords(position);
             pCell = pWorldSpace->LoadCell(coordinates.X, coordinates.Y);
         }
 
@@ -682,7 +699,7 @@ void OverlayService::OnNotifyTeleport(const NotifyTeleport& acMessage) noexcept
     RuntimeDiagnostics::RecordLazy("travel_native_move_requested",[&]{return fmt::format(
         "player={} cell={} cell_mod={} world={} world_mod={} resolved_form={}",m_transport.GetLocalPlayerId(),
         acMessage.CellId.BaseId,acMessage.CellId.ModId,acMessage.WorldSpaceId.BaseId,acMessage.WorldSpaceId.ModId,pCell->formID);});
-    PlayerCharacter::Get()->MoveTo(pCell, acMessage.Position);
+    player->MoveTo(pCell, position);
 }
 
 void OverlayService::OnNotifyPlayerHealthUpdate(const NotifyPlayerHealthUpdate& acMessage) noexcept

@@ -178,8 +178,8 @@ struct Runner {
 struct World{Party p;Mods m;Runner runner;bool resetting{};
  auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return resetting;}
  bool IsWorldResetPending(){return resetting;}auto& GetRunner(){return runner;}};
-struct Transport{bool connected=true;std::vector<PartyTravelRequest> sent;
- bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}void Send(PartyTravelRequest p){sent.push_back(p);}};
+struct Transport{bool connected=true,sendOK=true;std::vector<PartyTravelRequest> sent;
+ bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}bool Send(PartyTravelRequest p){if(!sendOK)return false;sent.push_back(p);return true;}};
 struct NotifyTeleport{unsigned CellId{},WorldSpaceId{};glm::vec3 Position{};};
 struct CefListValue{static auto Create(){return std::make_shared<CefListValue>();}
  void SetInt(int,unsigned){}void SetString(int,const char*){}};
@@ -217,6 +217,8 @@ int main(){
  TESObjectREFR::refs[2]=&seat;seat.deleted=true;s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());seat.deleted=false;
  TESObjectREFR::refs.erase(4);s.OnBoardCarriage(board);assert(s.m_transport.sent.empty());
  TESObjectREFR::refs[4]=player;
+ s.m_transport.sendOK=false;s.OnBoardCarriage(board);assert(!s.m_boardedTrip&&s.m_transport.sent.empty());
+ s.m_transport.sendOK=true;
  s.OnBoardCarriage(board);s.OnBoardCarriage(board);assert(s.m_transport.sent.size()==1);
  s.UpdateCarriage();assert(s.m_transport.sent.size()==1);
  player->position.x=9000;s.UpdateCarriage();assert(s.m_transport.sent.size()==1);
@@ -237,6 +239,12 @@ int main(){
  s.UpdateCarriage();assert(s.m_transport.sent.back().Action==DeclineCarriage);
  s.client.active=true;notice.Trip++;s.OnTravelNotice(notice);s.UpdateCarriage();s.AnswerCarriage(9,23,false);assert(s.client.active);
  notice.Trip++;s.client.active=false;s.OnTravelNotice(notice);s.UpdateCarriage();s.ClearCarriage();assert(!s.client.active&&!s.m_offer);
+ // A rejected transport send must not arm a ride or consume a later destination.
+ notice.Trip++;notice.Kind=InvitePassenger;s.OnTravelNotice(notice);s.UpdateCarriage();
+ s.m_transport.sendOK=false;s.AnswerCarriage(9,notice.Trip,true);
+ assert(!s.m_offer&&!s.m_acceptedRide);
+ notice.Kind=TransportPassenger;s.OnTravelNotice(notice);s.UpdateCarriage();assert(s.jumps.size()==1);
+ s.m_transport.sendOK=true;
  s.m_world.p.leader=7;
  s.m_shareNpc=false;size_t count=s.m_transport.sent.size();s.OnBoardCarriage(activation(&seat,player));assert(s.m_transport.sent.size()==count);
  s.m_shareMap=false;UI::Get()->open=true;s.UpdateMapTravel();assert(s.m_transport.sent.size()==count);
@@ -365,3 +373,89 @@ join=extract_calendar(server_calendar,"void CalendarService::OnPlayerJoin(")
 assert join.index("RestClock::Valid(incoming")<join.index("RestClock::HoursBetween(")
 assert "GetTimeInDays() >" not in join
 print("PASS calendar: latest deferred snapshot, invalid native date, initial local calendar, rest deferral and validated server join")
+
+
+# QA-01 E: real direct teleport server/client handlers. Native lookup,
+# grid loading and movement are simulated; no Skyrim ABI claim.
+teleport_server=(root/'server/Services/OverlayService.cpp').read_text()
+teleport_client=(root/'client/Services/Generic/OverlayService.cpp').read_text()
+teleport_mocks=r"""
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <vector>
+#include <string>
+struct GameId{uint32_t BaseId{},ModId{};operator bool()const{return BaseId||ModId;}};
+struct Pos{float x{},y{},z{};};
+struct NotifyTeleport{GameId CellId{},WorldSpaceId{};Pos Position{};};
+struct TeleportRequest{unsigned PlayerId{};};
+struct CellData{GameId Cell{},WorldSpaceId{};};
+struct MovementComponent{Pos Position{};};
+struct Player{bool bound=true;CellData cell;std::vector<NotifyTeleport> sent;
+ auto GetCharacter(){return bound?std::optional<unsigned>(1):std::nullopt;}
+ auto& GetCellComponent(){return cell;}void Send(const NotifyTeleport& p){sent.push_back(p);}};
+template<class T>struct PacketEvent{Player* pPlayer;T Packet;};
+struct TESForm{unsigned formID{};static inline TESForm* cell{};static inline TESForm* space{};
+ static TESForm* GetById(unsigned id){return id==1?cell:id==2?space:nullptr;}virtual ~TESForm()=default;};
+template<class T>T* Cast(TESForm* p){return dynamic_cast<T*>(p);}
+struct TESObjectCELL:TESForm{};
+struct TESWorldSpace:TESForm{int loads{};TESObjectCELL* result{};
+ TESObjectCELL* LoadCell(int32_t,int32_t){++loads;return result;}};
+struct GridCellCoords{int32_t X{},Y{};static GridCellCoords CalculateGridCellCoords(const Pos& p){
+ return {static_cast<int32_t>(std::floor(p.x/4096.f)),static_cast<int32_t>(std::floor(p.y/4096.f))};}};
+struct PlayerCharacter{static inline PlayerCharacter* current{};int moves{};
+ static auto Get(){return current;}void MoveTo(TESObjectCELL*,const Pos&){++moves;}};
+struct Mods{unsigned lookups{};unsigned GetGameId(GameId id){++lookups;return id.BaseId;}};
+struct Transport{unsigned GetLocalPlayerId(){return 1;}};
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+namespace fmt{template<class...T>int format(const char*,T...){return 0;}}
+namespace spdlog{void error(const char*){}}
+struct OverlayService;
+struct World{Player* target{};MovementComponent* movement{};Mods mods;bool loading{},resetting{};
+ OverlayService* overlay{};World& GetPlayerManager(){return *this;}Player* GetById(unsigned){return target;}
+ template<class T>T* try_get(unsigned){return movement;}Mods& GetModSystem(){return mods;}
+ bool IsLoadingSave(){return loading;}bool IsWorldResetPending(){return resetting;}
+ OverlayService& GetOverlayService(){return *overlay;}};
+struct OverlayService{World& m_world;Transport m_transport;int errors{};
+ void SendSystemMessage(const char*){++errors;}
+ void OnTeleport(const PacketEvent<TeleportRequest>&)const noexcept;
+ void OnNotifyTeleport(const NotifyTeleport&)noexcept;};
+"""
+teleport_code=teleport_mocks+extract_calendar(teleport_server,"void OverlayService::OnTeleport(")+extract_calendar(teleport_client,"void OverlayService::OnNotifyTeleport(")+r"""
+int main(){
+ World world;OverlayService service{world,{}};world.overlay=&service;
+ Player sender,target;world.target=&target;
+ MovementComponent movement{{8,9,10}};target.cell.Cell={1,0};
+ auto request=[&](){service.OnTeleport({&sender,{2}});return sender.sent.back();};
+ target.bound=false;auto denied=request();assert(!denied.CellId&&!denied.WorldSpaceId);
+ target.bound=true;denied=request();assert(!denied.CellId);
+ world.movement=&movement;auto valid=request();assert(valid.CellId.BaseId==1&&valid.Position.x==8);
+ movement.Position.x=std::numeric_limits<float>::quiet_NaN();denied=request();assert(!denied.CellId);
+ movement.Position.x=8;world.target=nullptr;denied=request();assert(!denied.CellId);
+ world.target=&target;target.cell.Cell={};target.cell.WorldSpaceId={};denied=request();assert(!denied.CellId&&!denied.WorldSpaceId);
+ target.cell.WorldSpaceId={2,0};auto exterior=request();assert(exterior.WorldSpaceId.BaseId==2);
+ TESObjectCELL cell;cell.formID=1;TESForm::cell=&cell;
+ TESWorldSpace space;space.result=&cell;TESForm::space=&space;
+ PlayerCharacter player;
+ service.OnNotifyTeleport(valid);assert(!world.mods.lookups);
+ PlayerCharacter::current=&player;
+ world.loading=true;service.OnNotifyTeleport(valid);world.loading=false;
+ world.resetting=true;service.OnNotifyTeleport(valid);world.resetting=false;
+ assert(!player.moves&&!world.mods.lookups);
+ service.OnNotifyTeleport(denied);assert(service.errors==1&&!world.mods.lookups);
+ auto bad=valid;bad.Position.z=std::numeric_limits<float>::infinity();
+ service.OnNotifyTeleport(bad);assert(service.errors==2&&!world.mods.lookups);
+ bad=exterior;bad.Position.x=std::numeric_limits<float>::max();
+ service.OnNotifyTeleport(bad);assert(service.errors==3&&!space.loads&&!player.moves);
+ service.OnNotifyTeleport(valid);assert(player.moves==1&&!space.loads);
+ service.OnNotifyTeleport(exterior);assert(player.moves==2&&space.loads==1);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"teleport_admission.cpp";src.write_text(teleport_code)
+    exe=src.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-fsanitize=float-cast-overflow",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS direct teleport: missing binding, invalid destination, native world readiness, interior/exterior movement")

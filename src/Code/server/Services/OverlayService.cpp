@@ -85,21 +85,24 @@ void OverlayService::OnPlayerDialogue(const PacketEvent<PlayerDialogueRequest>& 
 void OverlayService::OnTeleport(const PacketEvent<TeleportRequest>& acMessage) const noexcept
 {
     Player* pTargetPlayer = m_world.GetPlayerManager().GetById(acMessage.Packet.PlayerId);
-    if (!pTargetPlayer)
-        return;
-
     NotifyTeleport response{};
-
-    auto character = pTargetPlayer->GetCharacter();
-    if (character)
+    // Empty IDs are an explicit refusal, not a native destination. Preserve
+    // feedback via the existing reply when a peer is absent or not bound.
+    if (pTargetPlayer)
     {
-        const auto* pMovementComponent = m_world.try_get<MovementComponent>(*character);
-        if (pMovementComponent)
+        auto character = pTargetPlayer->GetCharacter();
+        if (character)
         {
+            const auto* pMovementComponent = m_world.try_get<MovementComponent>(*character);
             const auto& cellComponent = pTargetPlayer->GetCellComponent();
-            response.CellId = cellComponent.Cell;
-            response.Position = pMovementComponent->Position;
-            response.WorldSpaceId = cellComponent.WorldSpaceId;
+            if (pMovementComponent&&(cellComponent.Cell||cellComponent.WorldSpaceId)&&
+                std::isfinite(pMovementComponent->Position.x)&&std::isfinite(pMovementComponent->Position.y)&&
+                std::isfinite(pMovementComponent->Position.z))
+            {
+                response.CellId = cellComponent.Cell;
+                response.Position = pMovementComponent->Position;
+                response.WorldSpaceId = cellComponent.WorldSpaceId;
+            }
         }
     }
 
