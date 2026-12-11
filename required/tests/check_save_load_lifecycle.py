@@ -546,15 +546,12 @@ std::string SaveOwner(int,int){return owner;}
 fs::path NativeSavePath(const std::string& name){return dir/name;}
 uint32_t PoolLimit(SavePool::Kind){return 2;}
 """
-for signature in ('std::filesystem::path Companion(', 'void RotateNamed('):
-    if signature.startswith('void'):
-        rotation_code+=r"""
-bool ConfirmedFiles(const fs::path& path){
- return fs::is_regular_file(path)&&fs::file_size(path)>0&&
-        fs::is_regular_file(Companion(path))&&fs::file_size(Companion(path))>0;
-}
-"""
-    rotation_code+=function(signature,engine)
+file_checks=r"""
+#include <unordered_set>
+bool OrdinaryFile(const fs::path& p){return fs::is_regular_file(p)&&fs::file_size(p)>0;}
+bool IsScriptExtenderLoaded(){return true;}
+""" + engine[engine.index('std::filesystem::path Companion('):engine.index('uint32_t PoolLimit(')]
+rotation_code+=file_checks+function('void RotateNamed(',engine)
 rotation_code+=r"""
 fs::path add(unsigned number,uint64_t token,bool complete=true,
              std::string character=owner){
@@ -578,6 +575,11 @@ int main(int argc,char** argv){
  first=add(1,101);auto incomplete=add(2,102,false);fresh=add(3,103);
  proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
  assert(ConfirmedFiles(first)&&fs::exists(incomplete)&&ConfirmedFiles(fresh));
+ reset(argv[1],"rejected");
+ first=add(1,101);second=add(2,102);fresh=add(3,103);
+ rejectedNamedSaves.insert(second);
+ proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
+ assert(ConfirmedFiles(first)&&CompleteFiles(second)&&!ConfirmedFiles(second)&&ConfirmedFiles(fresh));
  reset(argv[1],"ambiguous-number");
  first=add(1,101);second=add(1,102);fresh=add(2,103);
  proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
@@ -728,11 +730,7 @@ int* SaveManager(){static int m;return &m;}
 std::string SaveOwner(int*,PlayerCharacter*){return owner;}
 namespace NativeSave {bool Ready(){return true;}}
 fs::path NativeSavePath(const std::string& name){return dir/name;}
-bool ConfirmedFiles(const fs::path& ess){
- auto co=ess;co.replace_extension(".skse");
- return fs::is_regular_file(ess)&&fs::file_size(ess)>0&&
-        fs::is_regular_file(co)&&fs::file_size(co)>0;
-}
+""" + file_checks + r"""
 namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
 namespace fmt {
  std::string format(const char*,uint32_t number,const std::string& own,std::string_view marker,
@@ -768,6 +766,15 @@ int main(int argc,char** argv){
  auto first=proof.Ess;assert(ConfirmedFiles(first));
  success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token&&nativeCalls==2);
  assert(ConfirmedFiles(first));
+ SavePool::LatestQuick latest;
+ for(const auto& item:fs::directory_iterator(dir)){
+   auto path=item.path();
+   if(path.extension()!=".ess")continue;
+   auto entry=SavePool::Parse(path.stem().string(),owner,Kind::Quick);
+   if(entry && ConfirmedFiles(path))latest.Consider(*entry);
+ }
+ assert(latest.Ready() && latest.Number==1);
+ assert(rejectedNamedSaves.size()==1&&CompleteFiles(*rejectedNamedSaves.begin()));
  success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token&&nativeCalls==3);
  callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token&&nativeCalls==4);
  accepted=true;exportPresent=false;callback=false;

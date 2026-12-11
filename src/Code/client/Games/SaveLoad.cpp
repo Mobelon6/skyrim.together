@@ -277,7 +277,10 @@ bool OrdinaryFile(const std::filesystem::path& path)
 }
 std::filesystem::path Companion(std::filesystem::path path)
 {path.replace_extension(".skse");return path;}
-bool ConfirmedFiles(const std::filesystem::path& ess)
+// Game-thread only. A failed adapter callback can leave two nonempty
+// files. Keep this evidence across world changes, scoped to the full path.
+std::unordered_set<std::filesystem::path> rejectedNamedSaves;
+bool CompleteFiles(const std::filesystem::path& ess)
 {
     if(!OrdinaryFile(ess))return false;
     const auto companion=Companion(ess);
@@ -285,6 +288,10 @@ bool ConfirmedFiles(const std::filesystem::path& ess)
     // replace an old save if the expected companion is absent/unreadable.
     if(IsScriptExtenderLoaded()||std::filesystem::exists(companion))return OrdinaryFile(companion);
     return true;
+}
+bool ConfirmedFiles(const std::filesystem::path& ess)
+{
+    return !rejectedNamedSaves.count(ess)&&CompleteFiles(ess);
 }
 uint32_t PoolLimit(SavePool::Kind kind)
 {
@@ -509,13 +516,17 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         const auto writeStamp=adapter?reinterpret_cast<CoSaveStamp>(
             GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
         const auto before=writeStamp?writeStamp():0;
+        // Exclude the pending path even during a reentrant native callback.
+        rejectedNamedSaves.insert(path);
         const bool ok=ObserveSave(manager,2,0,name.c_str());
         // A nonempty companion does not prove that the STM records were
         // written. Require fresh successful callback evidence if supported.
         // Older/absent optional adapters retain the existing file check.
         const auto after=writeStamp?writeStamp():0;
         const bool adapterConfirmed=!writeStamp||(after!=before&&(after&1u)!=0);
-        const bool confirmed=ok&&adapterConfirmed&&ConfirmedFiles(path);
+        const bool confirmed=ok&&adapterConfirmed&&CompleteFiles(path);
+        if(confirmed||(!std::filesystem::exists(path)&&!std::filesystem::exists(cosave)))
+            rejectedNamedSaves.erase(path);
         RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
             "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",
             token,static_cast<unsigned>(kind),ok,confirmed,adapterConfirmed);});
