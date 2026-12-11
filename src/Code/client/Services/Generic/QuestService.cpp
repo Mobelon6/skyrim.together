@@ -147,6 +147,13 @@ static String CaptureRepeatTargets(World& world,TESQuest* quest)
     return result.c_str();
 }
 
+static bool IsNativeStageDefined(TESQuest* quest,uint16_t stage) noexcept
+{
+    for (auto* entry:quest->stages)
+        if (entry&&entry->stageIndex==stage) return true;
+    return false;
+}
+
 static bool IsRepeatQuest(const TESQuest* quest)
 {
     return !(quest->flags & TESQuest::RunOnce);
@@ -675,6 +682,7 @@ bool RefreshNativeStages(World& world)
     if (ticket!=s_stageWorldTicket||own!=s_stageOwn||peer!=s_stagePeer)
     {
         ClearNativeStages();
+        world.ctx().at<QuestService>().ClearHeldStages();
         s_stageWorldTicket=ticket; s_stageOwn=own; s_stagePeer=peer;
     }
     const bool valid=own&&peer&&world.GetRunner().AllowsWorldTicket(ticket);
@@ -1338,11 +1346,7 @@ void QuestService::ObserveStoryTravel(uint32_t form,uint32_t instance,uint16_t s
     runner.Queue([form,instance,stage,ticket]{
         auto& world=World::Get();
         auto& self=world.ctx().at<QuestService>();
-        const auto own=s_stageOwn,peer=s_stagePeer;
-        const auto oldTicket=s_stageWorldTicket;
         if (!world.GetRunner().AllowsWorldTicket(ticket)||!RefreshNativeStages(world)) return;
-        if (own!=s_stageOwn||peer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
-            self.m_heldStages.clear();
         auto* quest=Cast<TESQuest>(TESForm::GetById(form));
         // Current native stage is only useful while still the same stage
         // and instance. Ambiguous multi-entry/repeat runs stay native.
@@ -1381,11 +1385,7 @@ void QuestService::OnConnected(const ConnectedEvent&) noexcept
 void QuestService::OnUpdate(const UpdateEvent&) noexcept
 {
     PumpRewards(m_world);
-    const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
-    const auto oldTicket=s_stageWorldTicket;
     if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
-    if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
-        m_heldStages.clear();
     PumpLumber(m_world);
     PumpHomeState(m_world);
     PumpCityPurchases(m_world);
@@ -2143,11 +2143,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     // reward handling, EnsureQuestStarted or the ordinary Started route.
     if (aUpdate.Status==NotifyQuestUpdate::QuestStateReport)
     {
-        const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
-        const auto oldTicket=s_stageWorldTicket;
         if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
-        if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
-            m_heldStages.clear();
         if (!aUpdate.Id||!aUpdate.JournalQuest||
             !QuestRecovery::ValidReport(aUpdate.Stage,aUpdate.Targets.c_str(),
                 aUpdate.Repeat,aUpdate.LocalStage,aUpdate.RewardCandidate)) return;
@@ -2167,11 +2163,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
     if (ReceiveReward(m_world,aUpdate)) return;
-    const auto oldOwn=s_stageOwn,oldPeer=s_stagePeer;
-    const auto oldTicket=s_stageWorldTicket;
     if (!RefreshNativeStages(m_world)) {m_heldStages.clear();return;}
-    if (oldOwn!=s_stageOwn||oldPeer!=s_stagePeer||oldTicket!=s_stageWorldTicket)
-        m_heldStages.clear();
     ModSystem& modSystem = World::Get().GetModSystem();
     uint32_t formId = modSystem.GetGameId(aUpdate.Id);
     if (CityHouseBinding::NativeEstateStage(aUpdate.Stage)&&NativeHomePurchase::IsPlotQuest(formId)) return;
@@ -2182,7 +2174,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         return;
     }
 
-    if (!m_world.GetPartyService().IsInParty() || IsNonSyncableQuest(pQuest)) return;
+    if (!m_world.GetPartyService().IsInParty() || IsNonSyncableQuest(pQuest) ||
+        static_cast<uint8_t>(pQuest->type)!=aUpdate.ClientQuestType) return;
     if (aUpdate.Repeat!=IsRepeatQuest(pQuest)) return;
     if (aUpdate.Repeat && (aUpdate.Status!=NotifyQuestUpdate::StageUpdate ||
         pQuest->IsStopped() || (pQuest->flags&(TESQuest::Completed|TESQuest::Failed)) ||
@@ -2194,6 +2187,8 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     if (aUpdate.Status==NotifyQuestUpdate::Stopped||
         (pQuest->flags&(TESQuest::Completed|TESQuest::Failed))) return;
     if (aUpdate.Status!=NotifyQuestUpdate::Started&&aUpdate.Status!=NotifyQuestUpdate::StageUpdate) return;
+    if (!(aUpdate.Status==NotifyQuestUpdate::Started&&aUpdate.Stage==0) &&
+        !IsNativeStageDefined(pQuest,aUpdate.Stage)) return;
 
     ScopedQuestOverride _;
     // The original amulet trigger and vision end are local native
@@ -2202,10 +2197,11 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     if (pQuest->IsStopped())
     {
         if (pQuest->alreadyRun||aUpdate.Repeat||
+            pQuest->getState()==TESQuest::State::WaitingPromotion||
             QuestRecovery::RequiresLocalPassage(formId,aUpdate.Stage)) return;
         bool started=false;
         pQuest->EnsureQuestStarted(started,false);
-        if (!started||pQuest->IsStopped()) return;
+        if (!started||pQuest->IsStopped()||(pQuest->flags&(TESQuest::Completed|TESQuest::Failed))) return;
     }
     if (aUpdate.Status==NotifyQuestUpdate::Started) pQuest->SetActive(true);
     if (pQuest->IsStageReached(aUpdate.Stage)) return;

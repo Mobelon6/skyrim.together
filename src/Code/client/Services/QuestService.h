@@ -57,6 +57,9 @@ public:
     static bool StopQuest(uint32_t aformId);
     // Called by the original native Papyrus movement observation.
     static void ObserveStoryTravel(uint32_t quest,uint32_t instance,uint16_t stage) noexcept;
+    // Shared stage scope can change in a native home/event handler before
+    // the regular quest update. Invalidate the old queue at that boundary.
+    void ClearHeldStages() noexcept { m_heldStages.clear(); }
 
     struct HeldStages
     {

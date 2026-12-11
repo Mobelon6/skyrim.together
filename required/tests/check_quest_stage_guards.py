@@ -359,3 +359,59 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(client.parent/"common"),str(cpp),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS production lumber pump: idle and blocked delta skip native lookup, dirty/unknown/notice/retry remain active")
+
+
+# QA-01 E: real repeat-run invalidation retains the peer's actual native
+# instance without allowing the old matching evidence to authorize a stage.
+server=(client.parent/"server/Services/QuestService.cpp").read_text()
+def extract_function(src,name):
+    start=src.index(name);i=src.index("{",start);end=i+1;depth=1
+    while depth:
+        depth+=(src[end]=="{")-(src[end]=="}");end+=1
+    return src[start:end]
+invalidate=extract_function(server,"void InvalidateRepeatRun(")
+defined=extract_function(source,"static bool IsNativeStageDefined(")
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include <QuestRecovery.h>
+template<class T>using Vector=std::vector<T>;
+struct GameId{uint32_t id{};bool operator==(const GameId&)const=default;};
+struct PartyService{struct Party{struct NativeQuestRun{
+ GameId Quest;uint32_t PlayerId,Instance;std::string Targets;
+};};};
+struct TESQuest{struct Stage{uint16_t stageIndex;};Vector<Stage*> stages;};
+""" + invalidate + defined + r"""
+int main(){
+ using Run=PartyService::Party::NativeQuestRun;
+ Vector<Run> runs{{{1},10,4,"targetA"},{{1},20,7,"targetA"},{{2},20,9,"targetB"}};
+ InvalidateRepeatRun(runs,GameId{1},10);
+ assert(runs.size()==2&&runs[0].PlayerId==20&&runs[0].Instance==7&&runs[0].Targets.empty());
+ assert(runs[1].Quest.id==2&&runs[1].Targets=="targetB");
+ runs.push_back({{1},10,5,"targetA"});
+ assert(!QuestRecovery::MatchingRepeatTargets(runs[0].Targets,runs.back().Targets));
+ assert(QuestRecovery::RefreshRepeatTargets(runs[0].Instance,7,"targetA"));
+ assert(!QuestRecovery::RefreshRepeatTargets(runs[0].Instance,6,"targetA"));
+ runs[0].Targets="targetA";
+ assert(QuestRecovery::MatchingRepeatTargets(runs[0].Targets,runs.back().Targets));
+ TESQuest::Stage stage{40};TESQuest quest{{nullptr,&stage}};
+ assert(IsNativeStageDefined(&quest,40)&&!IsNativeStageDefined(&quest,60));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"quest_repeat.cpp";cpp.write_text(code)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(client.parent/"common"),str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+server_receive=extract_function(server,"void QuestService::OnQuestChanges(")
+assert server_receive.count("InvalidateRepeatRun(runs,message.Id,pPlayer->GetId());")==2
+assert "own->Instance==message.Instance" in server_receive
+scope=extract_function(source,"bool RefreshNativeStages(World& world)")
+assert scope.index("ClearHeldStages();")<scope.index("s_stageWorldTicket=ticket;")
+receive=extract_function(source,"void QuestService::OnQuestUpdate(")
+assert receive.index("!IsNativeStageDefined(pQuest,aUpdate.Stage)")<receive.index("pQuest->EnsureQuestStarted(started,false)")
+assert receive.index("TESQuest::State::WaitingPromotion")<receive.index("pQuest->EnsureQuestStarted(started,false)")
+print("PASS repeat run identity after stop/restart, fresh target evidence, native stage definition and central scope reset")

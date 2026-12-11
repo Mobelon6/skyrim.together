@@ -19,6 +19,19 @@ Console::Setting bEnableMiscQuestSync{"Gameplay:bEnableMiscQuestSync", "(Experim
 
 }
 
+namespace
+{
+// End only the observed local run. A peer's native instance remains
+// registered, but its old matching evidence must be observed again.
+void InvalidateRepeatRun(Vector<PartyService::Party::NativeQuestRun>& runs,
+    const GameId& quest,uint32_t player) noexcept
+{
+    std::erase_if(runs,[&](const auto& run){return run.Quest==quest&&run.PlayerId==player;});
+    for (auto& run:runs)
+        if (run.Quest==quest) run.Targets.clear();
+}
+}
+
 QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
     : m_world(aWorld)
 {
@@ -272,7 +285,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
         if (message.Status==RequestQuestUpdate::Stopped)
         {
             if (own!=runs.end() && own->Instance==message.Instance)
-                std::erase_if(runs,[&](const auto& r){return r.Quest==message.Id;});
+                InvalidateRepeatRun(runs,message.Id,pPlayer->GetId());
             return;
         }
         if (message.Status==RequestQuestUpdate::Started)
@@ -286,7 +299,7 @@ void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessa
                     return;
                 }
                 // A restart is not the previous pair, even for equal targets.
-                std::erase_if(runs,[&](const auto& r){return r.Quest==message.Id;});
+                InvalidateRepeatRun(runs,message.Id,pPlayer->GetId());
             }
             // Keep the native run identity even before aliases resolve.
             runs.push_back({message.Id,pPlayer->GetId(),message.Instance,message.Targets});
