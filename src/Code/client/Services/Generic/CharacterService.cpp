@@ -3047,7 +3047,9 @@ void CharacterService::RunNativeBrawlUpdates() noexcept
     if (s_nativeBrawlOpponent.exchange(form,std::memory_order_acq_rel)!=form)
         m_brawlClaimId=m_brawlClaimEpoch=0;
     if (!opponent || opponent->IsDeleted() || opponent->IsDead() || opponent->IsDisabled() ||
-        !opponent->GetNiNode() || opponent->IsStillLoading() || !m_world.GetPartyService().IsInParty()) return;
+        !opponent->GetNiNode() || opponent->IsStillLoading() || !opponent->GetExtension() ||
+        opponent->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        !m_world.GetPartyService().IsInParty()) return;
     for (auto entity:m_world.view<FormIdComponent,RemoteComponent>())
     {
         if (m_world.get<FormIdComponent>(entity).Id!=form) continue;
@@ -3210,7 +3212,9 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
     }
     if (!follower || IsForeignFollower(form) || follower->IsTemporary() || follower->IsDeleted() ||
         follower->IsDead() || follower->IsDisabled() || !follower->GetNiNode() ||
-        follower->IsStillLoading() || !m_world.GetPartyService().IsInParty()) return;
+        follower->IsStillLoading() || !follower->GetExtension() ||
+        follower->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+        !m_world.GetPartyService().IsInParty()) return;
     for (auto entity:m_world.view<FormIdComponent,RemoteComponent>())
     {
         if (m_world.get<FormIdComponent>(entity).Id!=form) continue;
@@ -3273,7 +3277,10 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto& formIdComponent = animatedLocalView.get<FormIdComponent>(entity);
 
         auto* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor || m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
+        if (!pActor || pActor->IsDeleted() || pActor->IsDisabled() || pActor->IsStillLoading() ||
+            !pActor->GetExtension() || pActor->GetExtension()->IsRemote() ||
+            pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+            m_pendingLeveledConforms.find(formIdComponent.Id)!=m_pendingLeveledConforms.end()) continue;
         if (const auto seen=m_seenLeveled.find(formIdComponent.Id);seen!=m_seenLeveled.end() && seen->second.Reset && !seen->second.AttemptedWhileLocal &&
             NativeResetReady(m_world,pActor))
         {
@@ -3358,9 +3365,12 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor = Cast<Actor>(pForm);
         }
 
-        const bool rebuilding=pActor && (m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None);
+        const bool ready=pActor && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsStillLoading() &&
+            pActor->GetNiNode() && pActor->GetExtension() && pActor->GetExtension()->IsRemote() &&
+            m_pendingLeveledConforms.count(pActor->formID)==0 &&
+            pActor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None;
         const auto& remote=interpolatedEntities.get<RemoteComponent>(entity);
-        InterpolationSystem::Update(pActor && !rebuilding && pActor->GetNiNode() && !pActor->IsStillLoading()?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick);
+        InterpolationSystem::Update(ready?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick);
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
@@ -3373,7 +3383,9 @@ void CharacterService::RunRemoteUpdates() noexcept
 
         auto* pForm = TESForm::GetById(formIdComponent.Id);
         auto* pActor = Cast<Actor>(pForm);
-        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || m_world.any_of<WaitingFor3D>(entity) ||
+        if (!pActor || pActor->IsDeleted() || pActor->IsDisabled() || !pActor->GetExtension() ||
+            !pActor->GetExtension()->IsRemote() || !pActor->GetNiNode() || pActor->IsStillLoading() ||
+            m_world.any_of<WaitingFor3D>(entity) ||
             m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
@@ -3421,7 +3433,8 @@ void CharacterService::RunRemoteUpdates() noexcept
         auto& waitingFor3D = waitingView.get<WaitingFor3D>(entity);
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor || !pActor->GetNiNode() || pActor->IsStillLoading() || pActor->IsDisabled() ||
+        if (!pActor || pActor->IsDeleted() || !pActor->GetExtension() || !pActor->GetNiNode() ||
+            pActor->IsStillLoading() || pActor->IsDisabled() ||
             m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 

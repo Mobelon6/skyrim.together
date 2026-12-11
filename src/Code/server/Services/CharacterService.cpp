@@ -56,6 +56,25 @@ namespace
 Console::Setting bEnableXpSync{"Gameplay:bEnableXpSync", "Syncs combat XP within the party", false};
 }
 
+namespace
+{
+// Keep the relay consistent with the server's actual ownership arbitration.
+// A historical point may feed interpolation, but cannot renew a priority.
+void NormalizeNativePriorities(OwnerComponent& owner,Movement& movement,
+    bool historical,bool livingNpc,bool placed,bool confirmedFollower) noexcept
+{
+    if (!historical)
+    {
+        owner.NativeBrawl=livingNpc&&movement.NativeBrawl;
+        owner.NativeFollower=livingNpc&&confirmedFollower&&movement.NativeFollower;
+        owner.NativeGuard=livingNpc&&placed&&movement.NativeGuard&&!owner.NativeBrawl&&!owner.NativeFollower;
+    }
+    movement.NativeBrawl=owner.NativeBrawl;
+    movement.NativeFollower=owner.NativeFollower;
+    movement.NativeGuard=owner.NativeGuard;
+}
+}
+
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher) noexcept
     : m_world(aWorld)
     , m_updateConnection(aDispatcher.sink<UpdateEvent>().connect<&CharacterService::OnUpdate>(this))
@@ -604,17 +623,16 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             continue;
 
         const auto previousLocation = cellIdComponent;
+        const bool livingNpc=!characterComponent.IsDead()&&!characterComponent.IsPlayer()&&
+            !characterComponent.IsMount()&&!characterComponent.IsPlayerSummon();
+        // Only a current sample needs a follower-right lookup.
+        const auto* form=historical?nullptr:m_world.try_get<FormIdComponent>(*itor);
+        const auto right=form&&movement.NativeFollower?m_followerRights.find(form->Id.LogFormat()):m_followerRights.end();
+        NormalizeNativePriorities(owner,movement,historical,livingNpc,
+            form&&form->Id&&form->Id.ModId!=0xffffffffu,
+            right!=m_followerRights.end()&&right->second.Confirmed&&right->second.Owner==acMessage.pPlayer->GetId());
         if (!historical)
         {
-            // No separate lock timeout: the current simulator's latest
-            // native state ends the priority as soon as the brawl stops.
-            owner.NativeBrawl=movement.NativeBrawl && !characterComponent.IsPlayer() && !characterComponent.IsPlayerSummon();
-            const auto* form=m_world.try_get<FormIdComponent>(*itor);
-            const auto right=form?m_followerRights.find(form->Id.LogFormat()):m_followerRights.end();
-            owner.NativeFollower=movement.NativeFollower && right!=m_followerRights.end() && right->second.Confirmed && right->second.Owner==acMessage.pPlayer->GetId();
-            owner.NativeGuard=movement.NativeGuard&&!owner.NativeBrawl&&!owner.NativeFollower&&
-                form&&form->Id&&form->Id.ModId!=0xffffffffu&&!characterComponent.IsDead()&&
-                !characterComponent.IsPlayer()&&!characterComponent.IsMount()&&!characterComponent.IsPlayerSummon();
             movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
             movementComponent.LastMovementTick = message.Tick;
             movementComponent.Tick = message.Tick;
@@ -936,7 +954,8 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
     for (auto entity:view)
     {
         const auto& actor=view.get<CharacterComponent>(entity);
-        if (view.get<FormIdComponent>(entity).Id!=req.Npc || actor.IsPlayer() || actor.IsPlayerSummon()) continue;
+        if (view.get<FormIdComponent>(entity).Id!=req.Npc || actor.IsPlayer() || actor.IsPlayerSummon() ||
+            actor.IsMount() || actor.IsDead()) continue;
         nearby=view.get<CellIdComponent>(entity).IsInRange(player->GetCellComponent(),actor.IsDragon());
         break;
     }
@@ -1283,6 +1302,9 @@ bool CharacterService::CanClaimOwnership(Player* apPlayer, const entt::entity aE
 
     if (characterComponent.IsMount() || characterComponent.IsPlayer() || characterComponent.IsPlayerSummon())
         return reject("the actor cannot be claimed");
+    if (characterComponent.IsDead() && (aReason==OwnershipTransferReason::NativeBrawl ||
+        aReason==OwnershipTransferReason::NativeFollower || aReason==OwnershipTransferReason::NativeGuard))
+        return reject("no living actor for a native interaction");
     const auto& form=view.get<FormIdComponent>(*it).Id;
     if (aReason==OwnershipTransferReason::NativeGuard&&
         (!form||form.ModId==0xffffffffu||characterComponent.IsDead()))

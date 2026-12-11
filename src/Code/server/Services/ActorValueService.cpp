@@ -132,6 +132,13 @@ void ActorValueService::OnDeathStateChange(const PacketEvent<RequestDeathStateCh
         }
     }
     characterComponent.SetDead(message.IsDead);
+    if (message.IsDead && !characterComponent.IsPlayer())
+    {
+        // Release simulation priority, not the native follower alias/right.
+        // A dead reference cannot be in a live brawl or guard interaction.
+        auto& owner=characterView.get<OwnerComponent>(*it);
+        owner.NativeBrawl=owner.NativeFollower=owner.NativeGuard=false;
+    }
     spdlog::debug("Updating death state {:x}:{}", message.Id, message.IsDead);
 
     NotifyDeathStateChange notify;
