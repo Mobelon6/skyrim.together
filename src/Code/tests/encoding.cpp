@@ -1676,6 +1676,17 @@ TEST_CASE("STM shared stock admission distinguishes known empty from invalid row
     Inventory::EffectItem effect{};effect.EffectId=GameId(1,0x4321);
     stock.Entries[0].EnchantData.Effects.push_back(effect);
     REQUIRE(KnownSharedStock(stock));
+    auto& nativeEffect=stock.Entries[0].EnchantData.Effects[0];
+    nativeEffect.Magnitude=std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    nativeEffect=effect;nativeEffect.RawCost=std::numeric_limits<float>::infinity();
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    nativeEffect=effect;nativeEffect.EffectId=GameId(0xffffffffu,1);
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    nativeEffect=effect;nativeEffect.EffectId={};
+    REQUIRE_FALSE(KnownSharedStock(stock));
+    nativeEffect=effect;
+    REQUIRE(KnownSharedStock(stock));
     stock.Entries[0]=row;stock.Entries[0].ExtraCharge=std::numeric_limits<float>::infinity();
     REQUIRE_FALSE(KnownSharedStock(stock));
     stock.Entries[0]=row;stock.Entries[0].ExtraWorn=true;

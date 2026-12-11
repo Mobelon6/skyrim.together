@@ -46,9 +46,9 @@ struct Stack{struct {uint32_t Remaining=3;} Wire;uint32_t Handle=1,Form=0xff0000
 struct DropBinding{uint32_t Form=0xff000001,Base=7,Cell=9,Count=3,Target=UINT32_MAX;};
 namespace STMCoSave{constexpr uint32_t NoDropTarget=UINT32_MAX;}
 bool putWorks=true;
-unsigned puts{};
+unsigned bindingPutCalls{};
 DropBinding persisted{};
-bool PutBinding(const DropBinding* d){++puts;if(!putWorks)return false;persisted=*d;return true;}
+bool PutBinding(const DropBinding* d){++bindingPutCalls;if(!putWorks)return false;persisted=*d;return true;}
 template<class T>T API(const char*){return &PutBinding;}
 struct PapyrusService { bool available{};bool Get(const char*,const char*){return available;} };
 struct World { PapyrusService service;static World& Get(){static World w;return w;}World& ctx(){return *this;}template<class T>T& at(){return service;} };
@@ -106,17 +106,17 @@ int main(){
     assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Unavailable&&d.Count==3&&d.Target==2);
     putWorks=true;
     assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Matched&&d.Count==2&&d.Target==UINT32_MAX);
-    assert(persisted.Count==2&&persisted.Target==UINT32_MAX&&r.extra.entry.count==2&&puts==2);
+    assert(persisted.Count==2&&persisted.Target==UINT32_MAX&&r.extra.entry.count==2&&bindingPutCalls==2);
     d.Count=3;d.Target=1;
-    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&bindingPutCalls==2);
     d.Target=2;r.formID=0xff000002;
-    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&bindingPutCalls==2);
     r.formID=s.Form;r.protectedItem=true;
-    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&bindingPutCalls==2);
     r.protectedItem=false;d.Target=0;
-    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&bindingPutCalls==2);
     d.Target=UINT32_MAX;
-    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&bindingPutCalls==2);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

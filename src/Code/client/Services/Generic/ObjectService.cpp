@@ -542,7 +542,8 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
                     case ExtraDataType::Poison: case ExtraDataType::Soul:
                     case ExtraDataType::TextDisplayData: break; // Readback below rejects unresolved text
                     case ExtraDataType::Worn: case ExtraDataType::WornLeft:
-                        if (!corpse) supported=false;break;
+                        if (!corpse) supported=false;
+                        break;
                     default: supported=false;break;
                 }
                 if (!supported) break;

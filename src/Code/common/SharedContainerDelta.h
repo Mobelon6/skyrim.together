@@ -48,7 +48,11 @@ inline bool ComparableSharedItem(const Inventory::Entry& entry,bool corpse=false
         std::isfinite(entry.ExtraHealth) && entry.ExtraHealth>=0.f &&
         entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5 &&
         (!entry.ExtraPoisonId || entry.ExtraPoisonId.ModId!=0xffffffffu) &&
-        (entry.ExtraEnchantId.ModId!=0xffffffffu || entry.HasResolvedEnchantEffects());
+        (entry.ExtraEnchantId.ModId!=0xffffffffu || entry.HasResolvedEnchantEffects()) &&
+        std::all_of(entry.EnchantData.Effects.begin(),entry.EnchantData.Effects.end(),[](const auto& effect){
+            return effect.EffectId && effect.EffectId.ModId!=0xffffffffu &&
+                std::isfinite(effect.Magnitude) && std::isfinite(effect.RawCost);
+        });
 }
 // A read is not a known shared stock when a common row cannot be
 // represented. A known empty snapshot (zero rows) is still valid. Local
