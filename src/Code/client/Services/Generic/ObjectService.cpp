@@ -515,11 +515,13 @@ bool ReadContainerInventory(TESObjectREFR* ref,Inventory& inventory,bool nativeV
 // removal ExtraDataList or clear/rebuild the whole container.
 struct NativeRemoval {ExtraDataList* Extra{};int32_t Count{};};
 std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject* base,
-                                              const Inventory::Entry& wanted,bool corpse=false) noexcept
+                                              const Inventory::Entry& wanted,bool corpse=false,
+                                              int64_t required=0) noexcept
 {
     auto* changes=ref->GetContainerChanges();
     if (!changes || !changes->entries || !base || wanted.Count<=0) return {};
     bool hasLists=false;
+    std::optional<NativeRemoval> first;
     for (auto* change:*changes->entries)
     {
         if (!change || change->form!=base || !change->dataList) continue;
@@ -553,13 +555,39 @@ std::optional<NativeRemoval> FindNativeRemoval(TESObjectREFR* ref,TESBoundObject
             TESObjectREFR::GetItemFromExtraData(actual,extra);
             if (corpse) actual.ExtraWorn=actual.ExtraWornLeft=false;
             if (!actual.IsQuestItem && actual.Count>0 && actual.CanBeMerged(wanted))
-                return NativeRemoval{extra,std::min(wanted.Count,actual.Count)};
+            {
+                if(!first)first=NativeRemoval{extra,std::min(wanted.Count,actual.Count)};
+                // Ordinary debit needs only the first matching native list.
+                // Preflight must prove the entire requested quantity.
+                required-=actual.Count;
+                if(required<=0)return first;
+            }
         }
     }
     // A null native list is safe only when this base has no native
-    // extra-data siblings that could be selected instead.
+    // extra-data siblings that could be selected instead. Its quantity
+    // was established by the current/credited inventory readback.
     if (!hasLists && !wanted.ContainsExtraData()) return NativeRemoval{nullptr,wanted.Count};
     return {};
+}
+bool CanRemoveSharedStacks(World& world,TESObjectREFR* ref,const Inventory& debit,bool corpse) noexcept
+{
+    auto& mods=world.GetModSystem();
+    for(auto it=debit.Entries.begin();it!=debit.Entries.end();++it)
+    {
+        if(it->Count<=0)continue;
+        // Split rows may represent one native stack identity. Do not
+        // count the same safe native list separately for each row.
+        if(std::any_of(debit.Entries.begin(),it,[&](const auto& prior){
+            return prior.Count>0&&prior.CanBeMerged(*it);
+        }))continue;
+        int64_t required=0;
+        for(auto tail=it;tail!=debit.Entries.end();++tail)
+            if(tail->Count>0&&tail->CanBeMerged(*it))required+=tail->Count;
+        auto* base=Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(it->BaseId)));
+        if(!FindNativeRemoval(ref,base,*it,corpse,required))return false;
+    }
+    return true;
 }
 int64_t MatchingCount(TESObjectREFR& ref,uint32_t form,const Inventory::Entry& item,bool corpse=false) noexcept
 {
@@ -605,12 +633,9 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     MatchSharedStacks(before,after);
     if (SharedStacksMatched(before,after)) return true;
 
-    // Check that every requested removal has at least one safe native
-    // candidate before modifying anything. No pointer is kept across a
-    // native inventory mutation.
-    for (const auto& entry:before.Entries)
-        if (entry.Count>0 && !FindNativeRemoval(ref,
-            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry,corpse)) return false;
+    // Prove the full debit across all comparable rows before mutating.
+    // No pointer is kept across a native inventory mutation.
+    if(!CanRemoveSharedStacks(world,ref,before,corpse))return false;
 
     ScopedInventoryOverride inventory;
     // Credit every missing stack before debiting anything. Verify the
@@ -634,10 +659,8 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     actualCredit.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     if (!SharedCreditConfirmed(actualCredit,credited)) return false;
 
-    // Revalidate after the adds: a native ExtraDataList may have changed.
-    for (const auto& entry:before.Entries)
-        if (entry.Count>0 && !FindNativeRemoval(ref,
-            Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(entry.BaseId))),entry,corpse)) return false;
+    // Revalidate the full quantity after credits changed native lists.
+    if(!CanRemoveSharedStacks(world,ref,before,corpse))return false;
     for (auto entry:before.Entries)
     {
         if (entry.Count<=0) continue;
@@ -1352,7 +1375,30 @@ void ObjectService::OnSharedInventoryDelta(const NotifyInventoryChanges& message
         "base={} mod={} generation={} item={} item_mod={} expected={} delta={} applied={}",
         id.BaseId,id.ModId,message.ContainerGeneration,message.Item.BaseId.BaseId,
         message.Item.BaseId.ModId,message.Item.Count,delta,applied);});
-    if(!applied)RequestSharedSnapshot(id);
+    if(!applied)
+    {
+        // The entire delta is known for this established cycle, even if
+        // its native application failed or was partial. Retain the last
+        // expected stock through the existing pending/co-save route,
+        // rather than relying solely on a later network round trip.
+        if(delta==message.Item.Count&&delta)
+        {
+            ObjectData pending{};
+            pending.Id=id;
+            auto& mods=m_world.GetModSystem();
+            auto* cell=ref->GetParentCellEx();
+            if(cell&&mods.GetServerModId(cell->formID,pending.CellId)&&pending.CellId)
+            {
+                pending.HasInventory=true;
+                pending.InventoryGeneration=message.ContainerGeneration;
+                pending.InventoryBasis=ObjectData::LiveInventory;
+                pending.VendorInventory=CurrentVendorContainer()==ref;
+                pending.CurrentInventory=std::move(desired);
+                KeepPendingInventory(form,pending);
+            }
+        }
+        RequestSharedSnapshot(id);
+    }
     if(CurrentVendorContainer()==ref)RefreshVendorItems(ref);
 }
 

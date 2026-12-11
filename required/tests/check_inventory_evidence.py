@@ -242,3 +242,79 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native item metadata: exact mapped identity; unresolved enchantment/poison remains unknown")
+
+
+# QA-01 F: production removal selection and complete debit preflight.
+# Native inventory lists and read locks are modeled; actual ABI is not tested.
+removal_start=object_source.index("struct NativeRemoval")
+removal_code=object_source[removal_start:object_source.index("int64_t MatchingCount(",removal_start)]
+removal_test=r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+enum class ExtraDataType{Count,Health,Charge,Enchantment,Poison,Soul,TextDisplayData,Worn,WornLeft,Unknown};
+struct Extra{ExtraDataType type;Extra* next{};ExtraDataType GetType(){return type;}};
+struct Lock{void LockForRead(){}void UnlockRead(){}};
+struct ExtraDataList{Lock lock;Extra* data{};int count{1};int variant{};bool quest{};};
+struct TESForm{uint32_t formID{};static TESForm* GetById(uint32_t);};
+struct TESBoundObject:TESForm{};
+TESBoundObject base{{123}};
+TESForm* TESForm::GetById(uint32_t id){return id==123?&base:nullptr;}
+template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
+struct Inventory{
+ struct Entry{
+  uint32_t BaseId{};int Count{},variant{};bool IsQuestItem{},ExtraWorn{},ExtraWornLeft{};
+  bool CanBeMerged(const Entry& e)const{return BaseId==e.BaseId&&variant==e.variant&&IsQuestItem==e.IsQuestItem&&ExtraWorn==e.ExtraWorn&&ExtraWornLeft==e.ExtraWornLeft;}
+  bool ContainsExtraData()const{return variant||IsQuestItem||ExtraWorn||ExtraWornLeft;}
+ };
+ std::vector<Entry> Entries;
+};
+struct Change{TESBoundObject* form{};std::vector<ExtraDataList*>* dataList{};};
+struct Changes{std::vector<Change*>* entries{};};
+struct TESObjectREFR{
+ Changes changes;
+ Changes* GetContainerChanges(){return &changes;}
+ static void GetItemFromExtraData(Inventory::Entry& e,ExtraDataList* extra){e.Count=extra->count;e.variant=extra->variant;e.IsQuestItem=extra->quest;}
+};
+struct ModSystem{uint32_t GetGameId(uint32_t id){return id;}};
+struct World{ModSystem mods;ModSystem& GetModSystem(){return mods;}};
+"""+removal_code+r"""
+int main(){
+ World world;TESObjectREFR ref;
+ Extra count{ExtraDataType::Count},unknown{ExtraDataType::Unknown};
+ ExtraDataList safe{},unsafe{},other{};
+ safe.data=&count;safe.count=2;safe.variant=1;
+ unsafe.data=&unknown;unsafe.count=4;unsafe.variant=1;
+ other.data=&count;other.count=4;other.variant=2;
+ std::vector<ExtraDataList*> lists{&safe,&unsafe,&other};
+ Change change{&base,&lists};std::vector<Change*> changes{&change};ref.changes.entries=&changes;
+ Inventory debit;Inventory::Entry row{};row.BaseId=123;row.Count=3;row.variant=1;debit.Entries={row};
+ auto first=FindNativeRemoval(&ref,&base,row);assert(first&&first->Count==2);
+ assert(!CanRemoveSharedStacks(world,&ref,debit,false)); // cannot remove only the safe part
+ row.Count=2;debit.Entries={row};assert(CanRemoveSharedStacks(world,&ref,debit,false));
+ debit.Entries.push_back(row);assert(!CanRemoveSharedStacks(world,&ref,debit,false)); // same list cannot cover both rows
+ ExtraDataList second{};second.data=&count;second.count=2;second.variant=1;lists.push_back(&second);
+ assert(CanRemoveSharedStacks(world,&ref,debit,false));
+ second.quest=true;assert(!CanRemoveSharedStacks(world,&ref,debit,false));
+ second.quest=false;second.count=1;assert(!CanRemoveSharedStacks(world,&ref,debit,false));
+ lists.clear();row.variant=0;debit.Entries={row,row};assert(CanRemoveSharedStacks(world,&ref,debit,false)); // plain base; current count established by caller
+ row.BaseId=999;debit.Entries={row};assert(!CanRemoveSharedStacks(world,&ref,debit,false));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"native_removal.cpp";cpp.write_text(removal_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+apply_start=object_source.index("bool ApplyNativeSharedInventory(")
+apply_code=object_source[apply_start:object_source.index("bool CorpseIdentity(",apply_start)]
+assert apply_code.count("if(!CanRemoveSharedStacks(world,ref,before,corpse))return false;")==2
+assert apply_code.index("CanRemoveSharedStacks(")<apply_code.index("ref->AddOrRemoveItem(entry);")
+assert apply_code.rindex("CanRemoveSharedStacks(")<apply_code.index("ref->RemoveItem(")
+delta_start=object_source.index("void ObjectService::OnSharedInventoryDelta(")
+delta_code=object_source[delta_start:object_source.index("void ObjectService::OnAssignObjectsResponse(",delta_start)]
+assert delta_code.index("if(delta==message.Item.Count&&delta)")<delta_code.index("KeepPendingInventory(form,pending);")
+assert delta_code.index("KeepPendingInventory(form,pending);")<delta_code.rindex("RequestSharedSnapshot(id);")
+print("PASS native debit capacity: split lists, unsupported extras, protected rows and pending delta routing")
