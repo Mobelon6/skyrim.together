@@ -60,7 +60,7 @@ namespace
 {
 // Keep the relay consistent with the server's actual ownership arbitration.
 // A historical point may feed interpolation, but cannot renew a priority.
-void NormalizeNativePriorities(OwnerComponent& owner,Movement& movement,
+void NormalizeNativePriorities(OwnerComponent& owner,const Movement& movement,
     bool historical,bool livingNpc,bool placed,bool confirmedFollower) noexcept
 {
     if (!historical)
@@ -69,9 +69,13 @@ void NormalizeNativePriorities(OwnerComponent& owner,Movement& movement,
         owner.NativeFollower=livingNpc&&confirmedFollower&&movement.NativeFollower;
         owner.NativeGuard=livingNpc&&placed&&movement.NativeGuard&&!owner.NativeBrawl&&!owner.NativeFollower;
     }
-    movement.NativeBrawl=owner.NativeBrawl;
-    movement.NativeFollower=owner.NativeFollower;
-    movement.NativeGuard=owner.NativeGuard;
+}
+
+void CopyNativePriorities(const OwnerComponent& owner,Movement& outgoing) noexcept
+{
+    outgoing.NativeBrawl=owner.NativeBrawl;
+    outgoing.NativeFollower=owner.NativeFollower;
+    outgoing.NativeGuard=owner.NativeGuard;
 }
 }
 
@@ -674,7 +678,9 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
 
             auto& relay = messages[pPlayer];
             relay.Tick = message.Tick;
-            relay.Updates[id] = movement;
+            auto& outgoing=relay.Updates[id];
+            outgoing=movement;
+            CopyNativePriorities(owner,outgoing);
         }
     }
 

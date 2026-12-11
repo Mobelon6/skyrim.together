@@ -1383,7 +1383,7 @@ print("PASS native damage: actual HP change, cancelled hit, PvP suppression, own
 # QA-01 E: the actual server priority normalization, including historical
 # movement points, must agree with the ownership arbitration state.
 server_character=(root.parent/"server/Services/CharacterService.cpp").read_text()
-normalize=function(server_character,"void NormalizeNativePriorities(")
+normalize=function(server_character,"void NormalizeNativePriorities(")+function(server_character,"void CopyNativePriorities(")
 code=r"""
 #include <cassert>
 struct OwnerComponent{bool NativeBrawl{},NativeFollower{},NativeGuard{};};
@@ -1391,20 +1391,28 @@ struct Movement{bool NativeBrawl{},NativeFollower{},NativeGuard{};};
 """ + normalize + r"""
 int main(){
  OwnerComponent owner;Movement movement{false,true,true};
- NormalizeNativePriorities(owner,movement,false,true,true,false);
+ // Model the real packet contract: incoming data is immutable; only
+ // the already allocated outgoing entry is changed.
+ auto relay=[&](const Movement& incoming,bool historical,bool living,bool placed,bool confirmed){
+  NormalizeNativePriorities(owner,incoming,historical,living,placed,confirmed);
+  Movement outgoing=incoming;CopyNativePriorities(owner,outgoing);return outgoing;
+ };
+ const Movement incoming{false,true,true};
+ movement=relay(incoming,false,true,true,false);
+ assert(incoming.NativeFollower&&incoming.NativeGuard);
  assert(!owner.NativeFollower&&!movement.NativeFollower&&owner.NativeGuard&&movement.NativeGuard);
- movement={false,true,true};NormalizeNativePriorities(owner,movement,false,true,true,true);
+ movement=relay(Movement{false,true,true},false,true,true,true);
  assert(owner.NativeFollower&&movement.NativeFollower&&!owner.NativeGuard&&!movement.NativeGuard);
- movement={true,false,true};NormalizeNativePriorities(owner,movement,true,true,true,false);
+ movement=relay(Movement{true,false,true},true,true,true,false);
  assert(!owner.NativeBrawl&&!movement.NativeBrawl&&movement.NativeFollower&&!movement.NativeGuard);
- movement={true,true,true};NormalizeNativePriorities(owner,movement,false,false,true,true);
+ movement=relay(Movement{true,true,true},false,false,true,true);
  assert(!owner.NativeBrawl&&!owner.NativeFollower&&!owner.NativeGuard);
  assert(!movement.NativeBrawl&&!movement.NativeFollower&&!movement.NativeGuard);
- movement={false,false,true};NormalizeNativePriorities(owner,movement,false,true,false,false);
+ movement=relay(Movement{false,false,true},false,true,false,false);
  assert(!owner.NativeGuard&&!movement.NativeGuard);
- movement={true,false,false};NormalizeNativePriorities(owner,movement,false,true,true,false);
+ movement=relay(Movement{true,false,false},false,true,true,false);
  assert(owner.NativeBrawl&&movement.NativeBrawl);
- movement={};NormalizeNativePriorities(owner,movement,false,true,true,true);
+ movement=relay(Movement{},false,true,true,true);
  assert(!owner.NativeBrawl&&!movement.NativeBrawl);
 }
 """
@@ -1414,7 +1422,8 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 relay=function(server_character,"void CharacterService::OnReferencesMoveRequest(")
-assert relay.index("NormalizeNativePriorities(owner,movement,historical")<relay.index("relay.Updates[id] = movement;")
+assert relay.index("NormalizeNativePriorities(owner,movement,historical")<relay.index("outgoing=movement;")<relay.index("CopyNativePriorities(owner,outgoing);")
+assert "const Movement& movement" in normalize
 server_death=function((root.parent/"server/Services/ActorValueService.cpp").read_text(),"void ActorValueService::OnDeathStateChange(")
 assert "owner.NativeBrawl=owner.NativeFollower=owner.NativeGuard=false;" in server_death
 print("PASS native priority: canonical relay, historical points, confirmed follower and living actor eligibility, death release")

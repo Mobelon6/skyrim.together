@@ -29,6 +29,10 @@ struct TESObjectREFR:TESForm {
     static inline TESObjectREFR* current{};
     static TESObjectREFR* GetByHandle(uint32_t){return current;}
     uint32_t GetHandle()const{return formID;}
+    bool deleted{},disabled{},loading{};
+    bool IsDeleted()const{return deleted;}
+    bool IsDisabled()const{return disabled;}
+    bool IsStillLoading()const{return loading;}
 };
 struct TESQuest:TESForm {};
 struct TESTopicInfo:TESForm {bool hire{};};
@@ -50,11 +54,12 @@ struct MenuTopicManager {
 };
 struct Service {
     int observations{},choices{},begins{},cancels{},hires{};
-    bool foreign{},defer{};
+    bool foreign{},defer{},pending{};
+    int hireCancels{};
     void ObserveNativeDialogue(){++observations;}
     bool IsForeignFollower(uint32_t)const{return foreign;}
-    bool BeginNativeHire(uint32_t,uint32_t){++hires;return defer;}
-    void CancelNativeHire(){}
+    bool BeginNativeHire(uint32_t,uint32_t){++hires;pending=defer;return defer;}
+    void CancelNativeHire(){if(pending){pending=false;++hireCancels;}}
     uint32_t BeginDialogueOutcome(uint32_t,uint32_t,uint32_t){++begins;return 7;}
     void PublishAcceptedDialogue(const String& text){assert(text=="line");++choices;}
     void CancelDialogueOutcome(uint32_t t){assert(t==7);++cancels;}
@@ -130,12 +135,18 @@ int main(){
     assert(HookPlayDialogueOption(&menu,0)&&calls==7&&s.choices==1);
     replaceWorld=false;info.hire=true;s.defer=true;
     assert(!HookPlayDialogueOption(&menu,0)&&calls==7&&s.hires==1);
+    npc.loading=true;assert(!menu.ResumeNativeHire(12,34)&&calls==7);npc.loading=false;
+    option.quest=nullptr;assert(!menu.ResumeNativeHire(12,34)&&calls==7);option.quest=&quest;
     assert(menu.ResumeNativeHire(12,34)&&calls==8&&s.choices==2);
     replaceWorld=true;
     assert(menu.ResumeNativeHire(12,34)&&calls==9&&s.choices==2);
     replaceWorld=false;w.runner.ticket|=1;
     assert(HookPlayDialogueOption(&menu,0)&&calls==10&&s.choices==2);
     assert(!menu.ResumeNativeHire(12,34));
+    // Selecting an ordinary option without quest metadata supersedes
+    // any earlier reservation instead of silently resuming it later.
+    w.runner.ticket+=1;replaceWorld=false;s.pending=true;option.quest=nullptr;
+    assert(HookPlayDialogueOption(&menu,0)&&calls==11&&!s.pending&&s.hireCancels==1);
 }
 """
 with tempfile.TemporaryDirectory() as d:

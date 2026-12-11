@@ -66,12 +66,13 @@ bool MenuTopicManager::ResumeNativeHire(uint32_t form,uint32_t topic) noexcept
     if (!DialogueWorldReady()||!World::Get().IsGameThread()) return false;
     const auto ticket=World::Get().GetRunner().WorldTicket();
     if (!DialogueWorldTicketReady(ticket)) return false;
+    if (!NativeDialogueOpen(this) || !pOptions) return false;
     const auto* npc=TESObjectREFR::GetByHandle(speaker.handle.iBits);
-    if (!NativeDialogueOpen(this) || !pOptions || !npc || npc->formID!=form) return false;
+    if (!npc || npc->formID!=form || npc->IsDeleted() || npc->IsDisabled() || npc->IsStillLoading()) return false;
     int index=0;
     for (auto* option:*pOptions)
     {
-        if (option && option->text && option->info && option->info->formID==topic && IsNativeHireOption(option->info))
+        if (option && option->text && option->quest && option->info && option->info->formID==topic && IsNativeHireOption(option->info))
         {
             auto& service=World::Get().GetCharacterService();
             service.ObserveNativeDialogue();
@@ -117,11 +118,11 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
                         const bool hire=IsNativeHireOption(option->info);
                         if (service.IsForeignFollower(npc->formID) && (hire || option->quest->formID==0x750BA))
                         {
+                            service.CancelNativeHire();
                             Utils::ShowHudMessage("Этот спутник уже сопровождает другого игрока.");
                             return false;
                         }
                         if (hire && service.BeginNativeHire(npc->formID,option->info->formID)) return false;
-                        if (!hire) service.CancelNativeHire();
                         outcomeToken=service.BeginDialogueOutcome(npc->formID,option->info->formID,option->quest->formID);
                     }
 #endif
@@ -132,6 +133,11 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
 
     }
 
+    // Any selection that proceeds normally supersedes a pending hire.
+    // In particular an option without quest/info must not leave the old
+    // reservation able to resume later in the same dialogue.
+    if (DialogueWorldTicketReady(ticket))
+        World::Get().GetCharacterService().CancelNativeHire();
     const bool accepted=TiltedPhoques::ThisCall(RealPlayDialogueOption, apThis, aIndex);
     if (!DialogueWorldTicketReady(ticket)) return accepted;
     if (accepted)

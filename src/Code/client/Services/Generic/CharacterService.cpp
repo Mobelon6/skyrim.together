@@ -3179,10 +3179,22 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
     const auto now=std::chrono::steady_clock::now();
     if (now<m_followerPoll) return;
     m_followerPoll=now+250ms;
-    if (m_hire.Token && now>=m_hire.Deadline)
+    if (m_hire.Token)
     {
-        CancelNativeHire();
-        Utils::ShowHudMessage("Запрос найма не завершён. Повторите выбор реплики.");
+        auto* menu=MenuTopicManager::Get();
+        auto* ui=UI::Get();
+        const bool closed=!menu || !menu->menuOpen || !ui ||
+            !ui->GetMenuOpen(BSFixedString("Dialogue Menu"));
+        const auto* speaker=closed?nullptr:TESObjectREFR::GetByHandle(menu->speaker.handle.iBits);
+        // Existing polling cadence: a departed dialogue cannot resume
+        // a previously selected hire, even if the same NPC is reopened.
+        if (closed || (speaker && speaker->formID!=m_hire.Form))
+            CancelNativeHire();
+        else if (now>=m_hire.Deadline)
+        {
+            CancelNativeHire();
+            Utils::ShowHudMessage("Запрос найма не завершён. Повторите выбор реплики.");
+        }
     }
     auto* local=PlayerCharacter::Get();
     if (!local || !local->parentCell || !local->GetNiNode() || m_world.IsLoadingSave()) return;
