@@ -26,7 +26,7 @@ struct ScopedExtraDataOverride {~ScopedExtraDataOverride(){}};
 struct ScopedInventoryOverride {~ScopedInventoryOverride(){}};
 struct TESObjectREFR {
     uint32_t formID=0xff000001; Base* baseForm{}; Cell* cell{};
-    bool deleted{},disabled{},disableWorks=true,deleteWorks=true,loading{},protectedItem{};
+    bool deleted{},disabled{},disableWorks=true,deleteWorks=true,loading{},protectedItem{},loseWrite{};
     unsigned disableCalls{},deleteCalls{},changes{};
     Extra extra;
     static inline TESObjectREFR* byHandle{};
@@ -38,12 +38,18 @@ struct TESObjectREFR {
     Cell* GetParentCellEx(){return cell;}
     Extra* GetExtraDataList(){return &extra;}
     void DisableImpl(){++disableCalls;if(disableWorks)disabled=true;}
-    bool MarkChanged(uint32_t){++changes;return true;}
+    bool MarkChanged(uint32_t){++changes;if(loseWrite)extra.entry.count=3;return true;}
 };
 struct TESForm { static inline TESObjectREFR* byId{}; static TESObjectREFR* GetById(uint32_t id){return byId&&byId->formID==id?byId:nullptr;} };
 template<class T>T* Cast(TESObjectREFR* r){return r;}
 struct Stack{struct {uint32_t Remaining=3;} Wire;uint32_t Handle=1,Form=0xff000001,Base=7,Count=3;};
 struct DropBinding{uint32_t Form=0xff000001,Base=7,Cell=9,Count=3,Target=UINT32_MAX;};
+namespace STMCoSave{constexpr uint32_t NoDropTarget=UINT32_MAX;}
+bool putWorks=true;
+unsigned puts{};
+DropBinding persisted{};
+bool PutBinding(const DropBinding* d){++puts;if(!putWorks)return false;persisted=*d;return true;}
+template<class T>T API(const char*){return &PutBinding;}
 struct PapyrusService { bool available{};bool Get(const char*,const char*){return available;} };
 struct World { PapyrusService service;static World& Get(){static World w;return w;}World& ctx(){return *this;}template<class T>T& at(){return service;} };
 struct GameVM {void* virtualMachine{};static inline GameVM* current{};static GameVM* Get(){return current;}};
@@ -88,7 +94,29 @@ int main(){
     r.formID=s.Form;r.disabled=false;
     r.protectedItem=true;assert(Retire(1,0)==Applied::Conflict&&savedCount==3);
     r.protectedItem=false;
-    assert(Retire(1,2)==Applied::Done&&r.extra.entry.count==2&&r.changes==1&&savedCount==2);
+    r.loseWrite=true;
+    const auto beforeUpdates=bindingUpdates;
+    assert(Retire(1,2)==Applied::Unavailable&&r.extra.entry.count==3&&savedCount==3&&bindingUpdates==beforeUpdates);
+    r.loseWrite=false;
+    assert(Retire(1,2)==Applied::Done&&r.extra.entry.count==2&&r.changes==2&&savedCount==2);
+    // A positive pending target already materialized in the exact ESS
+    // must not be debited again or discarded as an unrelated count.
+    d.Target=2;
+    putWorks=false;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Unavailable&&d.Count==3&&d.Target==2);
+    putWorks=true;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Matched&&d.Count==2&&d.Target==UINT32_MAX);
+    assert(persisted.Count==2&&persisted.Target==UINT32_MAX&&r.extra.entry.count==2&&puts==2);
+    d.Count=3;d.Target=1;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    d.Target=2;r.formID=0xff000002;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    r.formID=s.Form;r.protectedItem=true;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    r.protectedItem=false;d.Target=0;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
+    d.Target=UINT32_MAX;
+    assert(ReconcileSavedBinding(&r,d)==SavedBindingState::Conflict&&puts==2);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -300,3 +328,14 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)],check=True)
 assert source.count("!SamePhysicalItem(ref,item)")==2
 print("PASS drop identity postcondition: mapped native base and represented extras, no count/worn conflation")
+
+
+# The exact already-materialized positive target is reconciled both on
+# current-cell recovery and on an actual pickup before the first update.
+pickup=source[source.index("LiveDropWire DescribePickup("):source.index("void ObservedPickup(")]
+restore=source[source.index("bool RestoreCandidate("):source.index("void RestoreSavedCell(")]
+assert "ReconcileSavedBinding(ref,d)!=SavedBindingState::Matched" in pickup
+assert "Count(ref)==s.Count?s.Wire:LiveDropWire{}" in pickup
+assert restore.index("ReconcileSavedBinding(ref,d)")<restore.index("BindSaved(world,ref,d)")
+assert "if(!online&&d.Target==STMCoSave::NoDropTarget)return true; // target already present" in restore
+print("PASS drop recovery routing: already applied exact target finalized before restored reporting or pickup")

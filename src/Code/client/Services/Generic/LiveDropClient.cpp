@@ -163,6 +163,24 @@ bool MatchesBinding(TESObjectREFR* ref,const DropBinding& d) noexcept
         !ref->IsStillLoading()&&ref->formID==d.Form&&ref->baseForm&&ref->baseForm->formID==d.Base&&
         cell&&cell->IsAttached()&&cell->formID==d.Cell&&!Protected(ref)&&Count(ref)==d.Count;
 }
+enum class SavedBindingState { Matched, Unavailable, Conflict };
+SavedBindingState ReconcileSavedBinding(TESObjectREFR* ref,DropBinding& d) noexcept
+{
+    if(MatchesBinding(ref,d))return SavedBindingState::Matched;
+    // The pending positive remainder may already be present in the ESS
+    // while the optional co-save still records the pre-pickup count.
+    // Accept only that exact target on the same native identity. Do not
+    // perform another debit or treat arbitrary differing counts as known.
+    if(!d.Target||d.Target==STMCoSave::NoDropTarget)return SavedBindingState::Conflict;
+    auto applied=d;
+    applied.Count=d.Target;
+    applied.Target=STMCoSave::NoDropTarget;
+    if(!MatchesBinding(ref,applied))return SavedBindingState::Conflict;
+    const auto put=API<bool(*)(const DropBinding*)>("STMCoSaveDropPut");
+    if(!put||!put(&applied))return SavedBindingState::Unavailable;
+    d=applied;
+    return SavedBindingState::Matched;
+}
 bool BindSaved(World& world,TESObjectREFR* ref,const DropBinding& d) noexcept
 {
     if(!MatchesBinding(ref,d))return false;
@@ -236,10 +254,11 @@ LiveDropWire DescribePickup(TESObjectREFR* ref) noexcept
         std::scoped_lock lock(guard);
         for (const auto& [id,s]:stacks)
             if (s.Count&&s.Handle==handle&&s.Form==ref->formID&&s.Base==ref->baseForm->formID)
-                return s.Wire;
+                return !ref->IsDeleted()&&!ref->IsDisabled()&&!Protected(ref)&&Count(ref)==s.Count?s.Wire:LiveDropWire{};
     }
     DropBinding d{};
-    if(!World::Exists()||World::Get().IsLoadingSave()||!ReadBinding(ref->formID,d)||!MatchesBinding(ref,d))return {};
+    if(!World::Exists()||World::Get().IsLoadingSave()||!ReadBinding(ref->formID,d)||
+        ReconcileSavedBinding(ref,d)!=SavedBindingState::Matched)return {};
     auto& world=World::Get();
     if(!world.GetTransport().IsOnline())
     {
@@ -365,6 +384,10 @@ Applied Retire(uint64_t token,uint32_t remaining) noexcept
             constexpr uint32_t itemExtraDataChanged = 1u << 10;
             if (!ref->MarkChanged(itemExtraDataChanged))
                 spdlog::debug("STM drop {}: native MarkChanged returned false", token);
+            // Do not advance the co-save count from the requested write
+            // alone. Re-resolve the exact native reference and read back.
+            ref=Resolve(s);
+            if(!ref||Count(ref)!=remaining)return Applied::Unavailable;
         }
     }
     std::scoped_lock lock(guard);
@@ -553,7 +576,9 @@ bool RestoreCandidate(World& world,uint32_t cell,uint32_t form,uint64_t token,bo
         EraseBinding(d.Form,d.Token);
         return true;
     }
-    if(!MatchesBinding(ref,d))return true;
+    const auto state=ReconcileSavedBinding(ref,d);
+    if(state!=SavedBindingState::Matched)return state==SavedBindingState::Conflict;
+    if(!online&&d.Target==STMCoSave::NoDropTarget)return true; // target already present
     const auto handle=ref->GetHandle().handle.iBits;
     if(!handle)return false;
     if(online)
