@@ -289,7 +289,7 @@ print("PASS native quest callbacks: deferred prompt/send, override/offline, rest
 # Production lumber pump must skip only settled idle work, not an actual
 # native mutation, unknown initial state, incoming notice or send retry.
 local = body("struct LumberNotice {","uint32_t s_nextLumberTicket")
-pump = body("void PumpLumber(World& world)","// A fresh pair or a reloaded client")
+pump = body("GameId LumberId(World& world)","// A fresh pair or a reloaded client")
 code=r"""
 #include <cassert>
 #include <atomic>
@@ -297,7 +297,7 @@ code=r"""
 #include <string>
 #include <vector>
 #include <LumberSync.h>
-struct GameId{uint32_t BaseId{};explicit operator bool()const{return BaseId!=0;}};
+struct GameId{uint32_t BaseId{},ModId{};explicit operator bool()const{return BaseId!=0;}};
 struct RequestQuestUpdate {
  enum{HomeLumberReport,HomeLumberDelta};
  GameId Id{};unsigned Status{},HomeTicket{},Stage{},HomeBalance{},HomeSequence{};
@@ -305,6 +305,7 @@ struct RequestQuestUpdate {
 struct Mods {
  unsigned mappings{};bool available=true;
  bool GetServerModId(uint32_t f,GameId& id){++mappings;id.BaseId=available?f:0;return available;}
+ uint32_t GetGameId(const GameId& id){return id.BaseId;}
 };
 struct Transport {
  bool ok=true;std::vector<RequestQuestUpdate> sent;
@@ -312,11 +313,11 @@ struct Transport {
 };
 struct World{Mods mods;Transport t;Mods& GetModSystem(){return mods;}Transport& GetTransport(){return t;}};
 namespace NativeHomePurchase {
- unsigned forms{},reads{},applies{};bool available=true;
+ unsigned forms{},reads{},applies{};bool available=true,wrongPostRead=false;
  std::optional<uint32_t> count;
  uint32_t LumberForm(){++forms;return available?1:0;}
  std::optional<uint32_t> ReadLumber(){++reads;return count;}
- bool ApplyLumber(uint32_t value){++applies;count=value;return true;}
+ bool ApplyLumber(uint32_t value){++applies;count=wrongPostRead?value-1:value;return true;}
 }
 namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
 namespace fmt{template<class...T>std::string format(const char*,T...){return {};}}
@@ -351,6 +352,20 @@ int main(){
  // Another actual notice still performs native application/readback.
  s_lumber.Notice=LumberNotice{30,2,true};PumpLumber(w);
  assert(count==30&&applies==1&&s_lumber.InFlight==0&&s_lumberSynchronized.load());
+ // A native call can report success, but the subsequent observed
+ // inventory must still match the exact target before enabling deltas.
+ wrongPostRead=true;
+ count=31;s_lumberDirty=true;
+ s_lumber.Notice=LumberNotice{40,2,true};PumpLumber(w);
+ assert(count==40&&s_lumber.LastNative==40&&s_lumber.Pending==1);
+ assert(!s_lumber.HaveBalance&&!s_lumberSynchronized.load()&&w.t.sent.size()==4);
+ // No automatic repeat of the uncertain native mutation. A fresh
+ // authoritative balance can reconcile the actual observed baseline.
+ PumpLumber(w);assert(applies==2&&w.t.sent.size()==4);
+ wrongPostRead=false;
+ s_lumber.Notice=LumberNotice{40,2,true};PumpLumber(w);
+ assert(count==41&&applies==3&&s_lumber.HaveBalance&&s_lumberSynchronized.load());
+ assert(w.t.sent.size()==5&&s_lumber.InFlight==1&&s_lumber.Pending==0);
 }
 """
 with tempfile.TemporaryDirectory() as work:

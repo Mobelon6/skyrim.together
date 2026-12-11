@@ -758,10 +758,10 @@ void PumpLumber(World& world)
         const bool applied=*current==target||NativeHomePurchase::ApplyLumber(target);
         // Do not publish a failed/partial network adjustment as acquisition.
         local.LastNative=NativeHomePurchase::ReadLumber();
-        local.HaveBalance=applied&&local.LastNative.has_value();
+        local.HaveBalance=applied&&local.LastNative==std::optional<uint32_t>{target};
         RuntimeDiagnostics::RecordLazy("home_lumber_native",[&]{return fmt::format(
             "ticket={} sequence={} before={} expected={} known={} actual={} accepted={}",local.Ticket,
-            notice.Sequence,*current,target,local.LastNative.has_value(),local.LastNative.value_or(0),applied);});
+            notice.Sequence,*current,target,local.LastNative.has_value(),local.LastNative.value_or(0),local.HaveBalance);});
         s_lumberSynchronized.store(local.HaveBalance&&notice.BothKnown,std::memory_order_release);
         if (!local.HaveBalance)
             Utils::ShowHudMessage("Не удалось подтвердить общий остаток пиломатериалов; местный остаток сохранён.");
