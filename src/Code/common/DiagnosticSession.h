@@ -16,6 +16,9 @@
 
 namespace RuntimeDiagnostics
 {
+// Shared writer/archive limit: every normally closed report must fit the
+// existing local ZIP and diagnostic transfer size budget.
+inline constexpr uintmax_t MaxLocalReport=64u*1024u*1024u;
 enum class State { Idle, Starting, Recording, Stopping, Complete, Incomplete, Failed };
 constexpr bool Accepts(State s) noexcept {return s==State::Starting||s==State::Recording;}
 inline std::string Clean(std::string_view text)
@@ -97,6 +100,7 @@ class Session
     uint64_t Sequence{},Lost{};
     static constexpr size_t Capacity=4096;
     static constexpr size_t Batch=64;
+    static constexpr size_t EndReserve=512; // bounded sequence/time/loss and fixed END fields
 
     static std::string Row(uint64_t seq,std::string_view stage,std::string_view evidence)
     {
@@ -119,11 +123,15 @@ class Session
                 std::lock_guard lock(Mutex);
                 Report=path;
             }
-            out<<"seq\tunix_ms\tmono_ms\tstage\tevidence\n";
-            out<<"0\t"<<beginWall<<"\t"<<beginMono<<"\tBEGIN\t"
-                <<Clean("schema=3;role="+role+";capture="+std::to_string(id)+
-                ";build="+build+";source_revision="+SourceRevision(revision))<<"\n";
+            constexpr std::string_view header="seq\tunix_ms\tmono_ms\tstage\tevidence\n";
+            const auto begin="0\t"+std::to_string(beginWall)+"\t"+std::to_string(beginMono)+"\tBEGIN\t"+
+                Clean("schema=3;role="+role+";capture="+std::to_string(id)+
+                ";build="+build+";source_revision="+SourceRevision(revision))+"\n";
+            out<<header<<begin;
             out.flush();
+            uintmax_t written=header.size()+begin.size();
+            uint64_t sizeLost=0;
+            bool capped=false;
             std::unique_lock lock(Mutex);
             if(Status.load()==State::Starting)Status=State::Recording;
             for(;;)
@@ -131,10 +139,11 @@ class Session
                 Changed.wait(lock,[&]{return Status.load()==State::Stopping||!Rows.empty();});
                 if(Rows.empty()&&Status.load()==State::Stopping)
                 {
-                    const auto lost=Lost;
+                    const auto lost=Lost+sizeLost;
                     const auto end=++Sequence;
                     lock.unlock();
-                    out<<Row(end,"END","lost="+std::to_string(lost)+";io_error=0");
+                    out<<Row(end,"END","lost="+std::to_string(lost)+";io_error=0"+
+                        (capped?";size_limit=1":""));
                     out.flush();
                     out.close();
                     Status=lost?State::Incomplete:State::Complete;
@@ -147,8 +156,20 @@ class Session
                     Rows.pop_front();
                 }
                 lock.unlock();
-                for(const auto& row:batch)out<<row;
-                out.flush();
+                // Retain a whole-row prefix, reserve the END record, and
+                // account for every omitted row. No game-thread disk access,
+                // forced stop, file rotation or loss of the recorded prefix.
+                bool wrote=false;
+                for(const auto& row:batch)
+                {
+                    if(capped||row.size()>MaxLocalReport-EndReserve-written)
+                    {
+                        capped=true;++sizeLost;
+                        continue;
+                    }
+                    out<<row;written+=row.size();wrote=true;
+                }
+                if(wrote)out.flush();
                 lock.lock();
             }
         }

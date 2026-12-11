@@ -9,7 +9,6 @@
 namespace RuntimeDiagnostics
 {
 namespace fs=std::filesystem;
-inline constexpr uintmax_t MaxLocalReport=64u*1024u*1024u;
 
 inline bool SafeChild(const fs::path& parent,const fs::path& child,bool directory)
 {

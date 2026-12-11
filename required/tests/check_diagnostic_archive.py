@@ -147,13 +147,57 @@ int main(int argc,char** argv)
         "5\t105\t6\tcrash_evidence\tkind=exception_observed code=bad/path flags=0\n");
     const auto crashZip=ExportLocalReport(recovery,"client",803,0);
     std::cout<<recovered.string()<<"\n"<<crashZip.string()<<"\n";
+
+    // Run the real writer up to the actual ZIP/transfer limit. Pace batches
+    // using the flushed file size so queue saturation alone cannot satisfy
+    // this regression. The final over-limit rows must be counted as lost.
+    const auto boundedRoot=root/"bounded";
+    Session bounded;
+    const auto boundedId=bounded.Start(boundedRoot,"client","test");
+    assert(boundedId);
+    for(unsigned i=0;i<1000&&bounded.GetState()==State::Starting;++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    assert(bounded.GetState()==State::Recording);
+    const auto boundedPath=bounded.Path();
+    const std::string payload(4096,'x');
+    uint64_t attempted=0;
+    constexpr unsigned batch=128;
+    const auto record=[&](unsigned n){
+        for(unsigned i=0;i<n;++i){bounded.Record("size_event",payload);++attempted;}
+    };
+    auto bytes=fs::file_size(boundedPath);
+    while(bytes+batch*(payload.size()+128)<MaxLocalReport-512)
+    {
+        const auto expected=bytes+batch*payload.size();
+        record(batch);
+        for(unsigned i=0;i<1000&&fs::file_size(boundedPath)<expected;++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        bytes=fs::file_size(boundedPath);
+        assert(bytes>=expected);
+    }
+    record(512);
+    bounded.Stop();bounded.Wait();
+    assert(bounded.GetState()==State::Incomplete);
+    bytes=fs::file_size(boundedPath);
+    assert(bytes<=MaxLocalReport&&bytes>MaxLocalReport-8192);
+    const auto limited=LoadLocalReport(boundedRoot,"client",boundedId);
+    assert(limited.Info.Ended&&!limited.Info.Complete&&limited.Info.IoError=="0");
+    assert(limited.Bytes.ends_with(";io_error=0;size_limit=1\n"));
+    uint64_t recorded=0;
+    EachReportRow(limited.Bytes,[&](const auto& parts,uint64_t){
+        if(parts[3]=="size_event")++recorded;
+    });
+    assert(attempted>recorded&&ParseCapture(limited.Info.Loss)==attempted-recorded);
+    const auto limitedZip=ExportLocalReport(boundedRoot,"client",boundedId,0);
+    assert(fs::is_regular_file(limitedZip));
+    std::cout<<limitedZip.string()<<"\n";
 }
 ''',encoding="utf-8")
     exe=tmp/"archive"
     subprocess.run(["g++","-std=c++20","-pthread","-Wall","-Wextra","-Werror",
                     "-I",str(root/"common"),str(source),"-lz","-o",str(exe)],check=True)
     outputs=subprocess.check_output([str(exe),temp],text=True).splitlines()
-    assert len(outputs)==7
+    assert len(outputs)==8
     for output,role,capture,complete,lost in zip(outputs,("client","client","server"),(101,202,303),(True,False,False),(0,None,2)):
         path=Path(output)
         assert path.name=="STM-Diagnostics.zip"
@@ -200,5 +244,12 @@ int main(int argc,char** argv)
         assert [x["seq"] for x in crash["observations"]]==[1,2,3,4]
         assert b"0x1234" not in data and b"bad/path" not in data
         assert crash["observations"][1]["evidence"]=="kind=exception_observed code=c0000005 flags=0"
+    with zipfile.ZipFile(outputs[7]) as archive:
+        assert archive.testzip() is None
+        manifest=json.loads(archive.read("Manifest.json"))
+        source=manifest["sources"][0]
+        assert source["end_observed"] and not source["complete"] and source["lost"]>0
+        assert archive.getinfo("Client-A/Report.tsv").file_size<=64*1024*1024
+        assert archive.read("Client-A/Report.tsv").endswith(b";io_error=0;size_limit=1\n")
     assert not list((tmp/"Diagnostics"/"Exports").rglob("Report.partial"))
 print("PASS native ZIP CRC, manifest, exact/recovery selection, aborted/lost streams, limits, async export and refusal")
