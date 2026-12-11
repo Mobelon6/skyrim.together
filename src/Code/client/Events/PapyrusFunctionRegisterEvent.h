@@ -7,16 +7,14 @@ using TiltedPhoques::String;
  */
 struct PapyrusFunctionRegisterEvent
 {
-    explicit PapyrusFunctionRegisterEvent(const char* acpFunctionName, const char* acpNamespace, void* apFunctionAddress, uint8_t aLongSignature)
+    explicit PapyrusFunctionRegisterEvent(const char* acpFunctionName, const char* acpNamespace, void* apFunctionAddress)
         : Name(acpFunctionName)
         , Namespace(acpNamespace)
         , Function(apFunctionAddress)
-        , LongSignature(aLongSignature)
     {
     }
 
     String Name;
     String Namespace;
     void* Function;
-    uint8_t LongSignature; // legacy descriptor byte, not a universal call signature
 };

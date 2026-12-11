@@ -45,7 +45,7 @@ print("PASS world task generation, suspension, resume, disconnect invalidation")
 # production registry methods and door wrapper with small native API stubs.
 client=Path(sys.argv[1],"Code/client")
 binding=(client/"Games/Misc/BSScript.cpp").read_text(encoding="utf-8")
-start=binding.index("void TP_MAKE_THISCALL(HookRegisterPapyrusFunction,")
+start=binding.index("bool TP_MAKE_THISCALL(HookRegisterPapyrusFunction,")
 end=binding.index("\nnamespace\n{",start)
 hook=binding[start:end]
 assert "PapyrusService::PublishBinding(event)" in hook
@@ -77,8 +77,8 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <thread>
 #include "WorldTaskEpoch.h"
 using String=std::string;
-struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function; bool LongSignature{};};
-struct PapyrusBinding{const void* Address{};bool LongSignature{};explicit operator bool()const{return Address!=nullptr;}};
+struct PapyrusFunctionRegisterEvent{String Name,Namespace;void* Function; };
+struct PapyrusBinding{const void* Address{};explicit operator bool()const{return Address!=nullptr;}};
 struct PapyrusService{
     static PapyrusBinding Get(const String&,const String&)noexcept;
     static PapyrusBinding Get(const String&)noexcept;

@@ -858,9 +858,9 @@ void Actor::Reset() noexcept
 {
     using ObjectReference = TESObjectREFR;
 
-    PAPYRUS_FUNCTION(ObjectReference, Reset, void, int, TESObjectREFR*);
+    PAPYRUS_FUNCTION(ObjectReference, Reset, void, TESObjectREFR*);
 
-    s_pReset(this, 0, nullptr);
+    s_pReset(this, nullptr);
 }
 
 bool Actor::PlayIdle(TESIdleForm* apIdle) noexcept

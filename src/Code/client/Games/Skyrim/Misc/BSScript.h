@@ -192,7 +192,7 @@ struct BSScript
         virtual void sub_15();
         virtual void sub_16();
         virtual void sub_17();
-        virtual void BindNativeMethod(IFunction* apFunction);
+        virtual bool BindNativeMethod(IFunction* apFunction);
         virtual void sub_19();
         virtual void sub_1A();
         virtual void sub_1B();

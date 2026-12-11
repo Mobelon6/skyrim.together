@@ -60,3 +60,29 @@
 ## 6. Точка возврата
 
 До QA-01 текущая работа: STM-07.3 / STM-05.5 / STM-01.3. CI 48427720461 success; ещё требуется игровое подтверждение native ownership/HUD, клика, переключения обоих запасов и ESS/solo/аренды. Предыдущие результаты MCM/Overwrite/статтеров сохранить. Другие незакрытые пункты COOP-STATUS остаются в силе. CEF-01 отдельно отложена. План не является отчётом о проведённой ревизии; актуальный результат ведётся только в COOP-STATUS.
+
+## 6. Проверка нативных вызовов AE 1.6.1170.0 от 12.12.2026
+
+Источник — предоставленный пользователем игровой SkyrimSE.exe, 36950016 байт, SHA-256 `80c1ea737d33c6bfac09b101b8d77ab0f9f6630128c3ed052f9d945bed54e7e4`. EXE не хранить в Git. Все адреса ниже — RVA только для сверки, не подставлять в код вместо Address Library.
+
+По RIP-ссылке на имя метода проверена регистрация в соответствующем классе, запись адреса в +0x50 напрямую либо через конструктор, затем использование входных регистров самим callback. При IsInCombat (9EE9C4) и GetLinkedRef (A33B0B) размер выделения 0x58, у GetLinkedRef освобождение A3C7A9 также 0x58. Поле по +0x58 вне объекта. Не читать даже ради диагностики. Первые параметры метода — VM, stack ID, self в R8. Аргументы после self начинаются с R9 или XMM3.
+
+| Метод | Ссылка на имя | Callback | Наблюдение |
+|---|---|---|---|
+| Actor.IsInCombat | 9EE9ED | 9F54A0 | Actor в R8 |
+| FormList.HasForm | A16F36 | A17650 | список R8, форма R9 |
+| ObjectReference.GetLinkedRef | A33B38 | A44B50 | объект R8, ключ R9 |
+| GlobalVariable.SetValue | A215EA | A21440 | XMM3 записывается в [R8+34h] |
+| ReferenceAlias.GetReference | A0377E | A033F0 | владелец и ID через R8 |
+| ReferenceAlias.ForceRefTo | A03856 | A03470 | alias R8, цель R9 |
+| ReferenceAlias.Clear | A036D4 | A033A0 | R8 перенесён в R10 |
+| Actor.EvaluatePackage | 9EC9E5 | 9E81B0 | проверка [R8+10h] |
+| ObjectReference.PlaceAtMe | A34E6B | A2E330 | R8/R9 в R14/R15, count и два флага на стеке |
+| ObjectReference.SetDestroyed | A361AB | A44BF0 | R8 и R9B |
+| ObjectReference.EnableNoWait | A32D2A | A2CD10 | R8 и R9B |
+| Cell.GetFactionOwner | A265D0 | A262E0 | Cell из R8 |
+| ObjectReference.Reset | A35C93 | A2FA10 | ссылка назначения в R9 |
+
+У VM VirtualMachine@Internal@BSScript первичная таблица 1AA0B48, слот 18h (+C0h) ведёт на 1445FE0. Результат 1428C50 передаётся через AL → EDI (14461AB) → EAX (1446233). При включении функции в список берётся ссылка (14291D0–14291DD), временная ссылка снимается перед выходом (1446213). Хук возвращает bool и не публикует отклонённую функцию. Проверка фактически загруженной адресной базы ID 104788 и сторонних хуков остаётся игровой.
+
+Дополнительно проверена передача self через R8 у SetCurrentStageID A46FD0, Enable A2CC50, Disable A2CA70, PlayAnimationAndWait A2E940, SetPosition A309C0, GetRelationshipRank 9E8F60 и SetRelationshipRank 9EA730. Это не доказывает корректное завершение latent-вызовов со stack ID 0. Сохранять отдельные проверки фактической стадии, анимации и появления объекта.

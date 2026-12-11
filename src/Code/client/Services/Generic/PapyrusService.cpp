@@ -41,5 +41,5 @@ void PapyrusService::PublishBinding(const PapyrusFunctionRegisterEvent& acEvent)
     if(!acEvent.Function)return;
     auto& registry = Bindings();
     const std::lock_guard lock(registry.Mutex);
-    registry.Functions[acEvent.Namespace + "::" + acEvent.Name] = {acEvent.Function, acEvent.LongSignature};
+    registry.Functions[acEvent.Namespace + "::" + acEvent.Name] = {acEvent.Function};
 }

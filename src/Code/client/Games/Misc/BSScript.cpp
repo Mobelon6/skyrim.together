@@ -33,7 +33,7 @@
 #include <atomic>
 #include <cstring>
 
-TP_THIS_FUNCTION(TRegisterPapyrusFunction, void, BSScript::IVirtualMachine, NativeFunction*);
+TP_THIS_FUNCTION(TRegisterPapyrusFunction, bool, BSScript::IVirtualMachine, NativeFunction*);
 TP_THIS_FUNCTION(TBindEverythingToScript, void, BSScript::IVirtualMachine*);
 TP_THIS_FUNCTION(TSignaturesMatch, bool, BSScript::NativeFunction, BSScript::NativeFunction*);
 TP_THIS_FUNCTION(TCompareVariables, int64_t, void, BSScript::Variable*, BSScript::Variable*);
@@ -420,20 +420,16 @@ PapyrusBinding HomeNativeBinding(const char* type,const char* method) noexcept
 {
     // Home adapters may also be reached while no playable world exists.
     if(!World::Exists())return {};
-    auto binding=PapyrusService::Get(type,method);
-    // Keep the previous admission of these separate home adapters. Their
-    // actual signatures need per-function native evidence, not the STR
-    // generic wrapper's long contract.
-    return binding.LongSignature<=1?binding:PapyrusBinding{};
+    // AE 1.6.1170: each of the ten callbacks below takes self in R8.
+    // Registration and per-method evidence: docs/architecture/16-QUALITY-AUDIT.md.
+    return PapyrusService::Get(type,method);
 }
 bool SetStewardFlag(TESGlobal* flag,float expected,float value)
 {
     const auto address=HomeNativeBinding("GlobalVariable","SetValue");
     auto* game=GameVM::Get();
     if (!flag||flag->f!=expected||!address||!game||game->inactive||!game->virtualMachine) return false;
-    if (address.LongSignature)
-        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESGlobal*,float)>(const_cast<void*>(address.Address))(game->virtualMachine,0,flag,value);
-    else reinterpret_cast<void(__fastcall*)(TESGlobal*,float)>(const_cast<void*>(address.Address))(flag,value);
+    reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESGlobal*,float)>(const_cast<void*>(address.Address))(game->virtualMachine,0,flag,value);
     return flag->f==value;
 }
 struct StewardPieceBinding
@@ -653,9 +649,7 @@ TESObjectREFR* TrophyLink(BSScript::IVirtualMachine* vm,TESObjectREFR* base,TESF
 {
     const auto address=HomeNativeBinding("ObjectReference","GetLinkedRef");
     if (!address||!base||!vm) return nullptr;
-    return address.LongSignature?
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*)>(const_cast<void*>(address.Address))(vm,0,base,keyword):
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(TESObjectREFR*,TESForm*)>(const_cast<void*>(address.Address))(base,keyword);
+    return reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*)>(const_cast<void*>(address.Address))(vm,0,base,keyword);
 }
 struct TrophyBinding
 {
@@ -1513,9 +1507,7 @@ TESObjectREFR* StewardAliasRef(BSScript::IVirtualMachine* vm,void* alias)
 {
     const auto address=HomeNativeBinding("ReferenceAlias","GetReference");
     if (!address||!alias||!vm) return nullptr;
-    return address.LongSignature?
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address.Address))(vm,0,alias):
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(void*)>(const_cast<void*>(address.Address))(alias);
+    return reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address.Address))(vm,0,alias);
 }
 bool BindStewardAlias(uint32_t plot,StewardAliasBinding& b)
 {
@@ -2390,18 +2382,14 @@ bool NativeHomePurchase::ApplyStewardChange(const StewardChange& e) noexcept
             StewardAliasBinding other;
             if (BindStewardAlias(id,other)&&StewardAliasRef(other.Vm,other.Alias)==actor) return false;
         }
-        if (address.LongSignature)
-            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*,TESObjectREFR*)>(const_cast<void*>(address.Address))(b.Vm,0,b.Alias,actor);
-        else reinterpret_cast<void(__fastcall*)(void*,TESObjectREFR*)>(const_cast<void*>(address.Address))(b.Alias,actor);
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*,TESObjectREFR*)>(const_cast<void*>(address.Address))(b.Vm,0,b.Alias,actor);
         if (StewardAliasRef(b.Vm,b.Alias)!=actor) return false;
     }
     else
     {
         const auto address=HomeNativeBinding("ReferenceAlias","Clear");
         if (!address||!current||current->formID!=e.Actor) return false;
-        if (address.LongSignature)
-            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address.Address))(b.Vm,0,b.Alias);
-        else reinterpret_cast<void(__fastcall*)(void*)>(const_cast<void*>(address.Address))(b.Alias);
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,void*)>(const_cast<void*>(address.Address))(b.Vm,0,b.Alias);
         if (StewardAliasRef(b.Vm,b.Alias)) return false;
     }
     BSScript::Variable value;value.Set(hire);
@@ -2461,9 +2449,7 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
     if(actor&&actor->GetExtension()&&actor->GetExtension()->IsLocal()&&actor->GetNiNode())
         if(const auto address=HomeNativeBinding("Actor","EvaluatePackage"))
         {
-            if(address.LongSignature)
-                reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address.Address))(vm,0,actor);
-            else reinterpret_cast<void(__fastcall*)(Actor*)>(const_cast<void*>(address.Address))(actor);
+            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address.Address))(vm,0,actor);
         }
     return true;
 #else
@@ -2474,8 +2460,7 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
 bool CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
-    // Same registered native, including its observed short/long signature,
-    // already used by the native resident package evaluation path.
+    // Actor.EvaluatePackage reads the actor in R8 (AE RVA 9E81B0).
     auto* game=GameVM::Get();
     auto* vm=game&&!game->inactive?game->virtualMachine:nullptr;
     const auto address=HomeNativeBinding("Actor","EvaluatePackage");
@@ -2484,9 +2469,7 @@ bool CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
        !actor->GetNiNode()||actor->IsDead()||actor->IsDeleted()||
        actor->IsDisabled()||actor->IsStillLoading()||
        !World::Exists()||World::Get().IsLoadingSave()||!World::Get().IsGameThread())return false;
-    if(address.LongSignature)
-        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address.Address))(vm,0,actor);
-    else reinterpret_cast<void(__fastcall*)(Actor*)>(const_cast<void*>(address.Address))(actor);
+    reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address.Address))(vm,0,actor);
     return true;
 #else
     return false;
@@ -2584,19 +2567,13 @@ bool NativeHomePurchase::ApplyTrophy(const Trophy& e) noexcept
     // callbacks. Do not write the master's ambient TrophyBase context:
     // an asynchronous replay could use a different local workbench.
     // Original PSC defaults: count 1, forcePersist false, initiallyDisabled false.
-    auto* spawned=place.LongSignature?
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*,int32_t,bool,bool)>(const_cast<void*>(place.Address))(b.Vm,0,b.Build,b.Placed,1,false,false):
-        reinterpret_cast<TESObjectREFR*(__fastcall*)(TESObjectREFR*,TESForm*,int32_t,bool,bool)>(const_cast<void*>(place.Address))(b.Build,b.Placed,1,false,false);
+    auto* spawned=reinterpret_cast<TESObjectREFR*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,TESForm*,int32_t,bool,bool)>(const_cast<void*>(place.Address))(b.Vm,0,b.Build,b.Placed,1,false,false);
     if (!spawned||spawned->IsDeleted()||spawned->baseForm!=b.Placed||
         spawned->GetParentCellEx()!=b.Build->GetParentCellEx()) return false;
-    if (destroy.LongSignature)
-        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(destroy.Address))(b.Vm,0,b.Base,true);
-    else reinterpret_cast<void(__fastcall*)(TESObjectREFR*,bool)>(const_cast<void*>(destroy.Address))(b.Base,true);
+    reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(destroy.Address))(b.Vm,0,b.Base,true);
     if (b.Idle)
     {
-        if (enable.LongSignature)
-            reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Vm,0,b.Idle,false);
-        else reinterpret_cast<void(__fastcall*)(TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Idle,false);
+        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Vm,0,b.Idle,false);
     }
     // Never delete a partially created trophy or retry an ambiguous spawn.
     // UpdateLogCount is left to the shared native lumber block; no recipe
@@ -2630,9 +2607,7 @@ bool NativeHomePurchase::ApplyStewardPiece(const StewardPiece& piece) noexcept
     if (!storage) return false;
     // Reproduce exactly the three verified native EnableRoomFurniture
     // effects. Never call that time-dependent routine again on the receiver.
-    if (enable.LongSignature)
-        reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Vm,0,b.Marker,false);
-    else reinterpret_cast<void(__fastcall*)(TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Marker,false);
+    reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,TESObjectREFR*,bool)>(const_cast<void*>(enable.Address))(b.Vm,0,b.Marker,false);
     if (b.Marker->IsDisabled()) {Memory::Free(storage);return false;}
     if (*count==0)
     {
@@ -2807,9 +2782,7 @@ NativeHomePurchase::State NativeHomePurchase::Read(uint32_t cellId) noexcept
     BSScript::Variable value;
     if (!vm->GetPropertyValue(object.Value,house->Variable,value)||
         value.type!=BSScript::Variable::kInteger||value.data.i<0) return S::Unknown;
-    const auto* owner=address.LongSignature?
-        reinterpret_cast<TESFaction*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,const TESForm*)>(const_cast<void*>(address.Address))(vm,0,cell):
-        reinterpret_cast<TESFaction*(__fastcall*)(const TESForm*)>(const_cast<void*>(address.Address))(cell);
+    const auto* owner=reinterpret_cast<TESFaction*(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,const TESForm*)>(const_cast<void*>(address.Address))(vm,0,cell);
     const bool faction=owner&&owner->formID==CityHouseBinding::PlayerFaction;
     if (value.data.i>0&&faction&&player->GetItemCountInInventory(key)>0) return S::Owned;
     if (!value.data.i&&!faction&&player->GetItemCountInInventory(key)==0) return S::Unowned;
@@ -2914,7 +2887,7 @@ void NativeHomePurchase::FinishReplay(uint32_t cellId) noexcept
 #endif
 }
 
-void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
+bool TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, NativeFunction* apFunction)
 {
     // SKSE plugins can register other subclasses (including std::function
     // callbacks). Only engine-owned vtables have the vanilla callback layout.
@@ -2924,66 +2897,42 @@ void TP_MAKE_THISCALL(HookRegisterPapyrusFunction, BSScript::IVirtualMachine, Na
             reinterpret_cast<LPCWSTR>(*reinterpret_cast<void* const*>(apFunction)), &owner) ||
         owner != GetModuleHandleW(nullptr))
     {
-        TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
-        return;
+        return TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
     }
+    // VM slot 0x18 returns bool. A rejected function may already have
+    // been released by the time the original call returns.
+    if (!TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction))
+        return false;
+    const auto* type=apFunction->typeName.AsAscii();
+    const auto* name=apFunction->functionName.AsAscii();
+    if (!type || !name || !apFunction->functionAddress) return true;
 #ifdef TP_SKYRIM_1_6_1170
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii())
+    const auto move=StoryTravel::NativeMove(type,name);
+    if (move!=StoryTravel::Move::None)
+        s_storyMoves[static_cast<size_t>(move)].store(apFunction,std::memory_order_release);
+    if (!_stricmp(type,"ObjectReference"))
     {
-        const auto move=StoryTravel::NativeMove(apFunction->typeName.AsAscii(),apFunction->functionName.AsAscii());
-        if (move!=StoryTravel::Move::None)
-            s_storyMoves[static_cast<size_t>(move)].store(apFunction,std::memory_order_release);
+        if (!_stricmp(name,"AddItem")) s_addItemNative.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"RemoveItem")) s_removeItemNative.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"Enable")) s_roomEnable.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"Disable")) s_roomDisable.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"EnableNoWait")) s_buildEnableNative.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"DisableNoWait")) s_buildDisableNative.store(apFunction,std::memory_order_release);
     }
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"AddItem"))
-        s_addItemNative.store(apFunction,std::memory_order_release);
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"RemoveItem"))
-        s_removeItemNative.store(apFunction,std::memory_order_release);
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ObjectReference"))
-    {
-        if (!_stricmp(apFunction->functionName.AsAscii(),"Enable")) s_roomEnable.store(apFunction,std::memory_order_release);
-        if (!_stricmp(apFunction->functionName.AsAscii(),"Disable")) s_roomDisable.store(apFunction,std::memory_order_release);
-        if (!_stricmp(apFunction->functionName.AsAscii(),"EnableNoWait")&&apFunction->usesLongSignature<=1)
-            s_buildEnableNative.store(apFunction,std::memory_order_release);
-        if (!_stricmp(apFunction->functionName.AsAscii(),"DisableNoWait"))
-            s_buildDisableNative.store(apFunction,std::memory_order_release);
-    }
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"Actor")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"EvaluatePackage")&&
-        apFunction->functionAddress&&apFunction->usesLongSignature<=1)
+    else if (!_stricmp(type,"Actor") && !_stricmp(name,"EvaluatePackage"))
         s_bardEvaluateNative.store(apFunction,std::memory_order_release);
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"ReferenceAlias")&&
-        apFunction->functionAddress&&apFunction->usesLongSignature<=1)
+    else if (!_stricmp(type,"ReferenceAlias"))
     {
-        const auto* name=apFunction->functionName.AsAscii();
-        if (!_stricmp(name,"ForceRefTo"))
-            s_aliasForceNative.store(apFunction,std::memory_order_release);
-        if (!_stricmp(name,"Clear"))
-            s_aliasClearNative.store(apFunction,std::memory_order_release);
+        if (!_stricmp(name,"ForceRefTo")) s_aliasForceNative.store(apFunction,std::memory_order_release);
+        else if (!_stricmp(name,"Clear")) s_aliasClearNative.store(apFunction,std::memory_order_release);
     }
-    if (apFunction&&apFunction->typeName.AsAscii()&&apFunction->functionName.AsAscii()&&
-        !_stricmp(apFunction->typeName.AsAscii(),"GlobalVariable")&&
-        !_stricmp(apFunction->functionName.AsAscii(),"SetValue")&&apFunction->usesLongSignature<=1)
+    else if (!_stricmp(type,"GlobalVariable") && !_stricmp(name,"SetValue"))
         s_stewardSetValueNative.store(apFunction,std::memory_order_release);
 #endif
-    // Native callback bindings belong to the VM/process, not to an ESS or
-    // multiplayer world. The world runner deliberately rejects work at title,
-    // during load and across disconnect; it must never discard registration.
-    // Publish before the original registration makes the callback callable.
-    // Publish the engine-owned address regardless of the unverified byte.
-    // The legacy home adapters retain their separate admission above.
-    if(apFunction&&apFunction->functionName.AsAscii()&&apFunction->typeName.AsAscii()&&apFunction->functionAddress)
-    {
-        PapyrusFunctionRegisterEvent event(apFunction->functionName.AsAscii(),apFunction->typeName.AsAscii(),apFunction->functionAddress,apFunction->usesLongSignature);
-        PapyrusService::PublishBinding(event);
-    }
-    TiltedPhoques::ThisCall(RealRegisterPapyrusFunction, apThis, apFunction);
+    // Engine bindings belong to the VM even before World is constructed.
+    PapyrusFunctionRegisterEvent event(name,type,apFunction->functionAddress);
+    PapyrusService::PublishBinding(event);
+    return true;
 }
 
 namespace

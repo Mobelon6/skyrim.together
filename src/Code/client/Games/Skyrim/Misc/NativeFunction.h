@@ -11,9 +11,9 @@ struct NativeFunction
     BSFixedString typeName;
     uint8_t pad20[0x50 - 0x20];
     void* functionAddress;
-    uint8_t usesLongSignature; // legacy observed byte; NOT an authoritative Bethesda callback ABI
 };
-static_assert(offsetof(NativeFunction,usesLongSignature)==0x58);
+// AE 1.6.1170 allocates 0x58 bytes, including the final callback pointer.
+static_assert(sizeof(NativeFunction)==0x58);
 
 static_assert(offsetof(NativeFunction, functionName) == 0x10);
 static_assert(offsetof(NativeFunction, typeName) == 0x18);

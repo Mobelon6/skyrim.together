@@ -8,7 +8,7 @@ root = pathlib.Path(sys.argv[1]).resolve()
 client = root / "Code/client"
 hook = (client / "Games/Misc/BSScript.cpp").read_text(encoding="utf-8")
 home = hook
-hook = hook[hook.index("void TP_MAKE_THISCALL(HookRegisterPapyrusFunction"):hook.index("void TP_MAKE_THISCALL(HookBindEverythingToScript")]
+hook = hook[hook.index("bool TP_MAKE_THISCALL(HookRegisterPapyrusFunction"):hook.index("void TP_MAKE_THISCALL(HookBindEverythingToScript")]
 # Run the actual housing callback adapters, not separate test implementations.
 home_binding = home[home.index("PapyrusBinding HomeNativeBinding("):home.index("\nbool SetStewardFlag(")]
 trophy_link = home[home.index("TESObjectREFR* TrophyLink("):home.index("\nstruct TrophyBinding")]
@@ -22,8 +22,11 @@ combat = actor[actor.index("bool Actor::IsInCombat("):actor.index("\nActor* Acto
 trade = (client / "Services/Generic/NativeTrade.cpp").read_text(encoding="utf-8")
 ready = trade[trade.index("bool Ready() noexcept"):trade.index("GameId PointId(")]
 assigned = trade[trade.index("std::optional<bool> Assigned("):trade.index("bool SetAssigned(")]
-assert "apFunction->functionAddress,apFunction->usesLongSignature);" in registration
-assert "apFunction->functionAddress&&apFunction->usesLongSignature<=1)\n    {\n        PapyrusFunctionRegisterEvent" not in registration
+assert "apFunction->functionAddress);" in registration
+assert "LongSignature" not in home
+descriptor=(client/"Games/Skyrim/Misc/NativeFunction.h").read_text()
+assert "sizeof(NativeFunction)==0x58" in descriptor and "usesLongSignature" not in descriptor
+
 
 with tempfile.TemporaryDirectory() as directory:
     tmp = pathlib.Path(directory)
@@ -61,6 +64,10 @@ struct GameVM {
     static GameVM* Get() { return current; }
 };
 ''')
+    (tmp / "Misc/BSFixedString.h").write_text("""
+struct BSFixedString{const char* value{};const char* AsAscii()const{return value;}};
+""")
+    observers=home[home.index("std::atomic<const void*> s_addItemNative"):home.index("// Accepted QF dispatches")]
     (tmp / "fixture.cpp").write_text(r'''
 #include <TiltedOnlinePCH.h>
 #include <Events/PapyrusFunctionRegisterEvent.h>
@@ -68,6 +75,51 @@ struct GameVM {
 #include <cassert>
 #include <thread>
 #include <optional>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <strings.h>
+#include <atomic>
+#include <array>
+#include <new>
+#include <Games/Skyrim/Misc/NativeFunction.h>
+NativeFunction::~NativeFunction()=default;
+struct Descriptor final:NativeFunction{};
+static_assert(sizeof(Descriptor)==0x58);
+#define TP_SKYRIM_1_6_1170
+#define TP_MAKE_THISCALL(n,t,a) n(t* apThis,a)
+#define _stricmp strcasecmp
+using HMODULE=int;
+using LPCWSTR=const wchar_t*;
+constexpr int GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS=1,GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT=2;
+bool engine=true,accepted=false; int calls=0;
+bool GetModuleHandleExW(int,LPCWSTR,HMODULE* result){*result=engine?1:2;return true;}
+int GetModuleHandleW(void*){return 1;}
+constexpr int RealRegisterPapyrusFunction=0;
+namespace TiltedPhoques {
+bool ThisCall(int,BSScript::IVirtualMachine*,NativeFunction*){++calls;return accepted;}
+}
+namespace StoryTravel {
+enum class Move{None,Count};
+Move NativeMove(const char*,const char*){return Move::None;}
+}
+''' + observers + registration + r'''
+void CheckRegister(BSScript::IVirtualMachine* vm){
+    const auto page=sysconf(_SC_PAGESIZE);
+    auto* mem=static_cast<char*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+    assert(mem!=MAP_FAILED && !mprotect(mem+page,page,PROT_NONE));
+    // Last valid byte at page end. A read at +0x58 must fault.
+    auto* d=new(mem+page-sizeof(Descriptor)) Descriptor{};
+    d->typeName.value="Actor";d->functionName.value="EvaluatePackage";d->functionAddress=&calls;
+    assert(!HookRegisterPapyrusFunction(vm,d));
+    assert(!s_bardEvaluateNative.load()&&!PapyrusService::Get("Actor","EvaluatePackage"));
+    accepted=true;engine=false;
+    assert(HookRegisterPapyrusFunction(vm,d)&&!s_bardEvaluateNative.load());
+    engine=true;
+    assert(HookRegisterPapyrusFunction(vm,d)&&s_bardEvaluateNative.load()==d);
+    assert(PapyrusService::Get("Actor","EvaluatePackage").Address==&calls&&calls==3);
+    s_bardEvaluateNative=nullptr;
+    d->~Descriptor();munmap(mem,page*2);
+}
 
 struct World {
     entt::dispatcher dispatcher;
@@ -106,17 +158,15 @@ struct TESGlobal {float f{};};
 struct ObjectReference : TESObjectREFR {};
 struct Actor {bool IsInCombat(bool ifUnavailable=false) const noexcept;};
 ''' + combat + "\n" + ready + "\n" + assigned + "\n" + home_binding + "\n" + trophy_link + "\n" + steward_flag + r'''
-TESObjectREFR longRef, shortRef;
+TESObjectREFR longRef;
 TESObjectREFR* homeLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESObjectREFR* self,TESForm*) {
-    assert(vm && stack==0 && self); return &longRef;
+    assert(vm==GameVM::current->virtualMachine && stack==0 && self); return &longRef;
 }
-TESObjectREFR* homeShort(TESObjectREFR* self,TESForm*) {assert(self);return &shortRef;}
 void flagLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESGlobal* self,float n) {
-    assert(vm && stack==0 && self);self->f=n;
+    assert(vm==GameVM::current->virtualMachine && stack==0 && self);self->f=n;
 }
-void flagShort(TESGlobal* self,float n) {assert(self);self->f=n;}
-void publishHome(const char* type,const char* method,void* fn,bool isLong) {
-    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
+void publishHome(const char* type,const char* method,void* fn) {
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(method,type,fn));
 }
 const TESForm* expectedPoint{};
 bool isAssigned=false;
@@ -132,9 +182,9 @@ void CheckSoloContainer(){
     TESForm base;
     TESObjectREFR point;point.baseForm=&base;expectedPoint=&point;
     assert(!Assigned(&point).has_value());
-    for(uint8_t raw:{uint8_t{0},uint8_t{1},uint8_t{255}}){
+    for(int repeat=0;repeat<3;++repeat){
         PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-            "HasForm","FormList",reinterpret_cast<void*>(&hasForm),raw));
+            "HasForm","FormList",reinterpret_cast<void*>(&hasForm)));
         isAssigned=false;assert(Assigned(&point)==std::optional<bool>{false});
         isAssigned=true;assert(Assigned(&point)==std::optional<bool>{true});
     }
@@ -183,8 +233,8 @@ bool readNoArgs(ObjectReference* ref) {
     PAPYRUS_FUNCTION(ObjectReference, NoArgs, bool);
     return s_pNoArgs(ref);
 }
-void publish(void* pointer, bool longSignature=true) {
-    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer, longSignature));
+void publish(void* pointer) {
+    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent("Fixture", "ObjectReference", pointer));
 }
 int main() {
     ObjectReference object;expectedRef=&object;
@@ -194,13 +244,14 @@ int main() {
     GameVM::current = &vm;
     // Engine hooks can register before BeginMain has constructed World.
     World::exists=false;
+    CheckRegister(&ivm);
     assert(!readNoArgs(&object));
     assert(!actor.IsInCombat(false)&&actor.IsInCombat(true)&&combatCalls==0);
     std::thread early([] {
         PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-            "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback),0));
+            "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback)));
         PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-            "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs), false));
+            "NoArgs", "ObjectReference", reinterpret_cast<void*>(&noArgs)));
         publish(reinterpret_cast<void*>(&callOne));
     });
     early.join();
@@ -208,10 +259,8 @@ int main() {
     assert(actor.IsInCombat(false)&&combatCalls==1);
     nativeCombat=false;
     assert(!actor.IsInCombat(true)&&combatCalls==2);
-    // The byte may also contain a value outside the assumed boolean
-    // range. Preserve the engine address and the established long ABI.
     PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-        "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback),255));
+        "IsInCombat","Actor",reinterpret_cast<void*>(&combatCallback)));
     nativeCombat=true;
     assert(actor.IsInCombat(false)&&combatCalls==3);
     assert(readNoArgs(&object));
@@ -224,9 +273,9 @@ int main() {
     CheckSoloContainer();
     assert(read(&object) == 41);
     World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(
-        "Fixture", "ObjectReference", reinterpret_cast<void*>(&callOne), true));
+        "Fixture", "ObjectReference", reinterpret_cast<void*>(&callOne)));
     assert(read(&object) == 41);
-    publish(reinterpret_cast<void*>(&callTwo), false);
+    publish(reinterpret_cast<void*>(&callTwo));
     assert(read(&object) == 42);
     GameVM::current = nullptr;
     assert(read(&object) == 0);
@@ -241,7 +290,7 @@ int main() {
     std::thread writer([] {
         for(int i=0;i<2000;++i) {
             publish(reinterpret_cast<void*>(&callOne));
-            publish(reinterpret_cast<void*>(&callTwo), false);
+            publish(reinterpret_cast<void*>(&callTwo));
         }
     });
     for(int i=0;i<2000;++i) {
@@ -256,41 +305,28 @@ int main() {
     TESGlobal flag{1.f};
     assert(!TrophyLink(&ivm,&object,nullptr));
     assert(!SetStewardFlag(&flag,1.f,2.f) && flag.f==1.f);
-    publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeLong),true);
-    publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagLong),true);
+    publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeLong));
+    publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagLong));
     assert(TrophyLink(&ivm,&object,nullptr)==&longRef);
     assert(!TrophyLink(nullptr,&object,nullptr));
     assert(SetStewardFlag(&flag,1.f,2.f));
     vm.inactive=true;
     assert(!SetStewardFlag(&flag,2.f,3.f) && flag.f==2.f);
     vm.inactive=false;
-    publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeShort),false);
-    publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagShort),false);
-    assert(TrophyLink(&ivm,&object,nullptr)==&shortRef);
+    assert(SetStewardFlag(&flag,2.f,3.f));
     World::exists=false;
     assert(!TrophyLink(&ivm,&object,nullptr));
-    assert(!SetStewardFlag(&flag,2.f,3.f) && flag.f==2.f);
-    World::exists=true;
-    assert(SetStewardFlag(&flag,2.f,3.f));
-    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-        "GetLinkedRef","ObjectReference",reinterpret_cast<void*>(&homeShort),255));
-    PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
-        "SetValue","GlobalVariable",reinterpret_cast<void*>(&flagShort),255));
-    assert(!TrophyLink(&ivm,&object,nullptr));
     assert(!SetStewardFlag(&flag,3.f,4.f)&&flag.f==3.f);
-    publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeShort),false);
-    publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagShort),false);
+    World::exists=true;
     std::thread homeWriter([] {
         for(int i=0;i<2000;++i) {
-            publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeLong),true);
-            publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeShort),false);
-            publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagLong),true);
-            publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagShort),false);
+            publishHome("ObjectReference","GetLinkedRef",reinterpret_cast<void*>(&homeLong));
+            publishHome("GlobalVariable","SetValue",reinterpret_cast<void*>(&flagLong));
         }
     });
     for(int i=0;i<2000;++i) {
         auto* linked=TrophyLink(&ivm,&object,nullptr);
-        assert(linked==&longRef || linked==&shortRef);
+        assert(linked==&longRef);
         assert(SetStewardFlag(&flag,flag.f,static_cast<float>(i)));
     }
     homeWriter.join();
@@ -301,4 +337,4 @@ int main() {
                     str(client / "Services/Generic/PapyrusService.cpp"), str(tmp / "fixture.cpp"),
                     "-o", str(tmp / "fixture")], check=True)
     subprocess.run([str(tmp / "fixture")], check=True)
-print("Papyrus registry: production Actor::IsInCombat and offline PersonalStorage::Assigned, fixed STR member ABI with misleading descriptor byte, pre-World registration, retry, VM guards, and concurrency passed")
+print("Papyrus registry: production Actor::IsInCombat and offline PersonalStorage::Assigned, AE member ABI without trailing byte, pre-World registration, retry, VM guards, and concurrency passed")
