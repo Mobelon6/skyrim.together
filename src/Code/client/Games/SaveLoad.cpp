@@ -308,6 +308,10 @@ uint32_t PoolLimit(SavePool::Kind kind)
 
 // Load readiness is intentionally distinct from save readiness. Combat,
 // disabled movement and death must not turn a named F9 into a save gate.
+// AE 1.6.1170 QuickSaveLoadHandler::ProcessButton checks UI +0x160
+// and calls the load predicate at RVA 610860 before queuing F9.
+using CanQuickLoad=bool(BGSSaveLoadManager*);
+CanQuickLoad* canQuickLoad{};
 bool QuickLoadReady() noexcept
 {
     if(!realLoadRequest||!World::Exists()||!SaveManager()||
@@ -315,8 +319,9 @@ bool QuickLoadReady() noexcept
     auto& world=World::Get();
     auto* ui=UI::Get();
     return world.IsGameThread()&&!world.IsLoadingSave()&&!world.GetTransport().AtTitle()&&
-        PlayerCharacter::Get()&&ui&&!world.GetOverlayService().GetActive()&&
-        !ui->GetMenuOpen(BSFixedString("Main Menu"))&&!ui->GetMenuOpen(BSFixedString("Loading Menu"));
+        PlayerCharacter::Get()&&ui&&!ui->numPausesGame&&!world.GetOverlayService().GetActive()&&
+        !ui->GetMenuOpen(BSFixedString("Main Menu"))&&!ui->GetMenuOpen(BSFixedString("Loading Menu"))&&
+        canQuickLoad&&canQuickLoad(SaveManager());
 }
 bool RequestLatestQuickLoad()
 {
@@ -437,6 +442,8 @@ TiltedPhoques::Initializer s_worldLoadHooks([]()
     if(save!=base+saveOffset||!ExecutableAddress(save))return;
     realSaveRequest=reinterpret_cast<SaveRequest*>(save);
     TP_HOOK(&realSaveRequest,ObserveSave);
+    auto* predicate=base+0x610860;
+    if(ExecutableAddress(predicate))canQuickLoad=reinterpret_cast<CanQuickLoad*>(predicate);
     InstallQuickButton(db);
 });
 }

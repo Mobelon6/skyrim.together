@@ -809,3 +809,54 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)],check=True)
 print("PASS production named save and detached snapshot admission; write evidence and optional adapter fallback")
 print("PASS production SKSE callbacks: write failure/exception evidence, remap, revert, empty/missing/version/short records")
+
+# The named F9 path must defer to the same native eligibility decision as
+# QuickSaveLoadHandler. A rejected request leaves the original button route.
+quick_test=r"""
+#include <cassert>
+#include <atomic>
+struct BGSSaveLoadManager{} manager;
+BGSSaveLoadManager* SaveManager(){return &manager;}
+bool realLoadRequest=true;
+std::atomic<unsigned> nativeSaveDepth{};
+struct World{
+ static bool Exists(){return true;}
+ static World& Get(){static World w;return w;}
+ bool IsGameThread(){return true;}
+ bool IsLoadingSave(){return false;}
+ World& GetTransport(){return *this;}
+ World& GetOverlayService(){return *this;}
+ bool AtTitle(){return false;}
+ bool GetActive(){return false;}
+};
+using BSFixedString=const char*;
+struct UI{
+ static UI* Get(){static UI u;return &u;}
+ bool GetMenuOpen(BSFixedString){return false;}
+ unsigned numPausesGame{};
+};
+struct PlayerCharacter{static bool Get(){return true;}};
+bool allow=false;
+unsigned calls=0;
+bool predicate(BGSSaveLoadManager* p){assert(p==&manager);++calls;return allow;}
+""" + engine[engine.index('using CanQuickLoad='):engine.index('bool RequestLatestQuickLoad()')] + r"""
+int main(){
+ assert(!QuickLoadReady());
+ canQuickLoad=predicate;
+ assert(!QuickLoadReady() && calls==1);
+ allow=true;
+ UI::Get()->numPausesGame=1;
+ assert(!QuickLoadReady() && calls==1);
+ UI::Get()->numPausesGame=0;
+ assert(QuickLoadReady() && calls==2);
+ allow=false;
+ assert(!QuickLoadReady() && calls==3);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/'quick_load.cpp'
+    path.write_text(quick_test)
+    subprocess.run(['g++','-std=c++20','-Wall','-Werror',str(path),'-o',str(path.with_suffix(''))],check=True)
+    subprocess.run([str(path.with_suffix(''))],check=True)
+assert function('bool RequestLatestQuickLoad()',engine).count('QuickLoadReady()')==2
+print("PASS F9: native admission, paused menu, queued readiness recheck")
