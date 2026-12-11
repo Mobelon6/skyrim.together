@@ -29,5 +29,5 @@ void AssignObjectsRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader
     }
     if (!WireRead::Bits(aReader,HasVendorView,1)) return InvalidateDecode();
     VendorView={};
-    if(HasVendorView&&!VendorView.Deserialize(aReader)) return InvalidateDecode();
+    if(HasVendorView&&!WireRead::Id(aReader,VendorView)) return InvalidateDecode();
 }

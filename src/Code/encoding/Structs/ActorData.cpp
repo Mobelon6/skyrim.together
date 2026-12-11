@@ -14,7 +14,6 @@ void ActorData::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 
 bool ActorData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    InitialActorValues.Deserialize(aReader);
-    return InitialInventory.Deserialize(aReader)&&WireRead::Bits(aReader,IsDead,1)&&
+    return InitialActorValues.Deserialize(aReader)&&InitialInventory.Deserialize(aReader)&&WireRead::Bits(aReader,IsDead,1)&&
         WireRead::Bits(aReader,IsWeaponDrawn,1);
 }

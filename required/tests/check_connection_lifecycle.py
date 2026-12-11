@@ -315,9 +315,12 @@ assert "request.WorkbenchOp>ActivateRequest::PersonalReset" in (encoding.parent/
 # The signed inventory wire values are uint64_t VarInts (including negative
 # deltas). A failed read must preserve the prior complete snapshot.
 inventory_code=stripped(encoding/"Structs/Inventory.h")+"\n"+stripped(encoding/"Structs/Inventory.cpp")
+actor_code=stripped(encoding/"Structs/ActorValues.h")+"\n"+stripped(encoding/"Structs/ActorValues.cpp")
+# Exercise the real vendor request, including the actual GameId void API.
+vendor_code=stripped(messages/"AssignObjectsRequest.h")+"\n"+stripped(messages/"AssignObjectsRequest.cpp")
 inventory_fixture=fixture[:fixture.index("struct ClientMessage{")]
-inventory_fixture=inventory_fixture.replace("#include <cassert>","#include <cassert>\n#include <algorithm>\n#include <optional>\n#include <limits>")
-inventory_fixture=inventory_fixture.replace("using String=std::string;","using String=std::string;\ntemplate<class T>using Vector=std::vector<T>;")
+inventory_fixture=inventory_fixture.replace("#include <cassert>","#include <cassert>\n#include <algorithm>\n#include <optional>\n#include <limits>\n#include <map>")
+inventory_fixture=inventory_fixture.replace("using String=std::string;","using String=std::string;\ntemplate<class T>using Vector=std::vector<T>;\ntemplate<class K,class V>using Map=std::map<K,V>;")
 inventory_fixture=inventory_fixture.replace(" static void WriteVarInt(", " static void WriteBool(Buffer::Writer& w,bool b){w.WriteBits(b,1);}\n static void WriteFloat(Buffer::Writer& w,float v){w.WriteBytes(reinterpret_cast<const uint8_t*>(&v),sizeof(v));}\n static void WriteVarInt(")
 inventory_fixture+=r"""
 struct MagicEquipment{
@@ -330,8 +333,53 @@ struct MagicEquipment{
   if(shout)Shout.Serialize(w);
  }
 };
-""" + stripped(encoding/"Structs/WireRead.h") + "\n" + inventory_code + r"""
+""" + stripped(encoding/"Structs/WireRead.h") + "\n" + inventory_code + "\n" + actor_code + r"""
+struct ObjectData{
+ uint32_t tag{};
+ bool operator==(const ObjectData&)const=default;
+ void Serialize(Buffer::Writer& w)const{Serialization::WriteVarInt(w,tag);}
+ bool Deserialize(Buffer::Reader& r){return WireRead::UInt32(r,tag);}
+};
+struct ClientMessage{
+ ClientOpcode opcode;
+ bool valid=true;
+ explicit ClientMessage(ClientOpcode op):opcode(op){}
+ virtual ~ClientMessage()=default;
+ ClientOpcode GetOpcode()const{return opcode;}
+ void InvalidateDecode(){valid=false;}
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+""" + vendor_code + r"""
 int main(){
+ AssignObjectsRequest vendor;vendor.HasVendorView=true;vendor.VendorView={55,1};
+ vendor.Objects.push_back({123});
+ Buffer::Writer vw;vendor.SerializeRaw(vw);
+ for(size_t n=0;n<vw.bits.size();++n){
+  Buffer::Reader r{vw.bits,n};AssignObjectsRequest result;result.DeserializeRaw(r);assert(!result.valid);
+ }
+ Buffer::Reader vr{vw.bits,vw.bits.size()};AssignObjectsRequest result;result.DeserializeRaw(vr);
+ assert(result.valid&&result==vendor);
+ vendor.VendorView={};Buffer::Writer cw;vendor.SerializeRaw(cw);
+ Buffer::Reader cr{cw.bits,cw.bits.size()};AssignObjectsRequest closed;closed.DeserializeRaw(cr);
+ assert(closed.valid&&closed==vendor);
+ ActorValues av;av.ActorValuesList[1]=25.f;av.ActorMaxValuesList[1]=100.f;av.ActorMaxValuesList[2]=50.f;
+ ActorValues previous;previous.ActorValuesList[3]=40.f;previous.ActorMaxValuesList[3]=60.f;
+ Buffer::Writer aw;av.Serialize(aw);
+ for(size_t n=0;n<aw.bits.size();++n){
+  Buffer::Reader r{aw.bits,n};auto copy=previous;
+  assert(!copy.Deserialize(r)&&copy.ActorValuesList==previous.ActorValuesList&&copy.ActorMaxValuesList==previous.ActorMaxValuesList);
+ }
+ Buffer::Reader ar{aw.bits,aw.bits.size()};auto copy=previous;
+ assert(copy.Deserialize(ar)&&copy.ActorValuesList==av.ActorValuesList&&copy.ActorMaxValuesList==av.ActorMaxValuesList);
+ Buffer::Writer invalid;Serialization::WriteVarInt(invalid,0xffffffffu);
+ Buffer::Reader ir{invalid.bits,invalid.bits.size()};copy=previous;
+ assert(!copy.Deserialize(ir)&&copy.ActorValuesList==previous.ActorValuesList);
+ Buffer::Writer duplicate;Serialization::WriteVarInt(duplicate,2);
+ for(int i=0;i<2;++i){Serialization::WriteVarInt(duplicate,1);Serialization::WriteFloat(duplicate,25.f);}
+ Serialization::WriteVarInt(duplicate,0);
+ Buffer::Reader dr{duplicate.bits,duplicate.bits.size()};assert(!copy.Deserialize(dr));
+
  Inventory inv;
  Inventory::Entry e{};
  e.BaseId={123,1};e.Count=-8;e.ExtraName="named";e.ExtraChargePresent=true;
@@ -366,3 +414,5 @@ with tempfile.TemporaryDirectory() as tmp:
 for direction in ("Client","Server"):
     assert "if (!ptr->DecodeValid())" in (messages/f"{direction}MessageFactory.cpp").read_text()
 print("PASS inventory checked decode: signed delta, every truncated prefix, true empty snapshot, oversized count and invalid varint")
+
+print("PASS vendor request checked GameId and actor values current/max complete decoding")

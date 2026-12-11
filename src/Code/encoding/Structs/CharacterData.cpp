@@ -48,7 +48,7 @@ bool CharacterData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 
     QuestContent.Deserialize(aReader);
     FaceTints.Deserialize(aReader);
-    AllActorValues.Deserialize(aReader);
+    if (!AllActorValues.Deserialize(aReader)) return false;
 
     IsDead = Serialization::ReadBool(aReader);
     IsWeaponDrawn = Serialization::ReadBool(aReader);

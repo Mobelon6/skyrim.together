@@ -53,7 +53,7 @@ void CharacterSpawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
     ActionsToReplay.Deserialize(aReader);
 
     FaceTints.Deserialize(aReader);
-    InitialActorValues.Deserialize(aReader);
+    if (!InitialActorValues.Deserialize(aReader)) return InvalidateDecode();
     PlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
 
