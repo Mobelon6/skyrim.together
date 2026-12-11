@@ -1,4 +1,5 @@
 #include <Messages/RequestInventoryChanges.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void RequestInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -15,12 +16,9 @@ void RequestInventoryChanges::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
 void RequestInventoryChanges::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    Item.Deserialize(aReader);
-    Drop = Serialization::ReadBool(aReader);
-    UpdateClients = Serialization::ReadBool(aReader);
-    Ground.Deserialize(aReader);
-    ContainerId.Deserialize(aReader);
+    using namespace WireRead;
+    if (!UInt32(aReader,ServerId)||!UInt32(aReader,OwnershipEpoch)||
+        !Item.Deserialize(aReader)||!Bits(aReader,Drop,1)||
+        !Bits(aReader,UpdateClients,1)||!Ground.Deserialize(aReader)||
+        !Id(aReader,ContainerId)) return InvalidateDecode();
 }

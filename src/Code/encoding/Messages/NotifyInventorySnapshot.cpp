@@ -1,4 +1,5 @@
 #include <Messages/NotifyInventorySnapshot.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void NotifyInventorySnapshot::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -18,16 +19,11 @@ void NotifyInventorySnapshot::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
 void NotifyInventorySnapshot::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ServerMessage::DeserializeRaw(aReader);
-
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    CurrentInventory.Deserialize(aReader);
-    CorpseRecovery=Serialization::ReadBool(aReader);
+    using namespace WireRead;
+    if (!UInt32(aReader,ServerId)||!UInt32(aReader,OwnershipEpoch)||
+        !CurrentInventory.Deserialize(aReader)||!Bits(aReader,CorpseRecovery,1)) return InvalidateDecode();
     CorpseReference={};CorpseCell={};CorpsePick={};CorpseGeneration=0;CorpseBasis=0;
-    if(CorpseRecovery)
-    {
-        CorpseReference.Deserialize(aReader);CorpseCell.Deserialize(aReader);CorpsePick.Deserialize(aReader);
-        CorpseGeneration=Serialization::ReadVarInt(aReader)&0xffffffffu;
-        uint64_t basis{};aReader.ReadBits(basis,8);CorpseBasis=static_cast<uint8_t>(basis);
-    }
+    if(CorpseRecovery&&(!Id(aReader,CorpseReference)||!Id(aReader,CorpseCell)||
+        !Id(aReader,CorpsePick)||!UInt32(aReader,CorpseGeneration)||!Bits(aReader,CorpseBasis,8)))
+        return InvalidateDecode();
 }

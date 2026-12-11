@@ -56,7 +56,7 @@ void AssignCharacterRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRead
     IsMount = Serialization::ReadBool(aReader);
     IsPlayerSummon = Serialization::ReadBool(aReader);
 
-    CurrentActorData.Deserialize(aReader);
+    if (!CurrentActorData.Deserialize(aReader)) return InvalidateDecode();
     LeveledNpcPickId.Deserialize(aReader);
     const auto generation=Serialization::ReadVarInt(aReader);
     ResetLeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;

@@ -1,4 +1,5 @@
 #include <Messages/AssignObjectsRequest.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void AssignObjectsRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -18,15 +19,15 @@ void AssignObjectsRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader
     ClientMessage::DeserializeRaw(aReader);
 
     uint64_t count = 0;
-    aReader.ReadBits(count, 8);
+    if (!aReader.ReadBits(count,8)) return InvalidateDecode();
 
     Objects.resize(count);
 
     for (auto i = 0u; i < count; ++i)
     {
-        Objects[i].Deserialize(aReader);
+        if (!Objects[i].Deserialize(aReader)) return InvalidateDecode();
     }
-    HasVendorView=TiltedPhoques::Serialization::ReadBool(aReader);
+    if (!WireRead::Bits(aReader,HasVendorView,1)) return InvalidateDecode();
     VendorView={};
-    if(HasVendorView)VendorView.Deserialize(aReader);
+    if(HasVendorView&&!VendorView.Deserialize(aReader)) return InvalidateDecode();
 }

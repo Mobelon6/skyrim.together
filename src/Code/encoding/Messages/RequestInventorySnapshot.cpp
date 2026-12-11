@@ -1,4 +1,5 @@
 #include <Messages/RequestInventorySnapshot.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void RequestInventorySnapshot::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -12,9 +13,7 @@ void RequestInventorySnapshot::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrit
 void RequestInventorySnapshot::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    CurrentInventory.Deserialize(aReader);
-    HasNativeInventory=Serialization::ReadBool(aReader);
+    using namespace WireRead;
+    if (!UInt32(aReader,ServerId)||!UInt32(aReader,OwnershipEpoch)||
+        !CurrentInventory.Deserialize(aReader)||!Bits(aReader,HasNativeInventory,1)) return InvalidateDecode();
 }

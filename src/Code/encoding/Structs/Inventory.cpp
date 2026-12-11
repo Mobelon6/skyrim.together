@@ -1,4 +1,5 @@
 #include <Structs/Inventory.h>
+#include <Structs/WireRead.h>
 #include <limits>
 #include <TiltedCore/Serialization.hpp>
 
@@ -13,13 +14,11 @@ void Inventory::EffectItem::Serialize(TiltedPhoques::Buffer::Writer& aWriter) co
     EffectId.Serialize(aWriter);
 }
 
-void Inventory::EffectItem::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool Inventory::EffectItem::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    Magnitude = Serialization::ReadFloat(aReader);
-    Area = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    Duration = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    RawCost = Serialization::ReadFloat(aReader);
-    EffectId.Deserialize(aReader);
+    using namespace WireRead;
+    return Float(aReader,Magnitude)&&Int32(aReader,Area)&&Int32(aReader,Duration)&&
+        Float(aReader,RawCost)&&Id(aReader,EffectId);
 }
 
 void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -54,40 +53,33 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
     Serialization::WriteString(aWriter, HasUsableNameData()?ExtraName:String{});
 }
 
-void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    BaseId.Deserialize(aReader);
-    Count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-
-    ExtraCharge = Serialization::ReadFloat(aReader);
-    ExtraChargePresent = Serialization::ReadBool(aReader);
-
-    ExtraEnchantId.Deserialize(aReader);
-    ExtraEnchantCharge = Serialization::ReadVarInt(aReader) & 0xFFFF;
-    EnchantData.Effects.clear();
-    uint64_t effectCount = Serialization::ReadVarInt(aReader);
-    for (uint64_t i = 0; i < effectCount; i++)
+    using namespace WireRead;
+    Entry decoded{};
+    uint32_t charge{},effectCount{};
+    if (!Id(aReader,decoded.BaseId)||!Int32(aReader,decoded.Count)||
+        !Float(aReader,decoded.ExtraCharge)||!Bits(aReader,decoded.ExtraChargePresent,1)||
+        !Id(aReader,decoded.ExtraEnchantId)||!UInt32(aReader,charge)||charge>0xffffu||
+        !UInt32(aReader,effectCount)) return false;
+    decoded.ExtraEnchantCharge=static_cast<uint16_t>(charge);
+    // Do not allocate or iterate on the basis of an unverified wire count:
+    // each successful record consumes actual bytes.
+    for (uint32_t i=0;i<effectCount;++i)
     {
-        EffectItem effect;
-        effect.Deserialize(aReader);
-        EnchantData.Effects.push_back(effect);
+        EffectItem effect{};
+        if (!effect.Deserialize(aReader)) return false;
+        decoded.EnchantData.Effects.push_back(effect);
     }
-
-    ExtraHealth = Serialization::ReadFloat(aReader);
-
-    ExtraPoisonId.Deserialize(aReader);
-    ExtraPoisonCount = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-
-    ExtraSoulLevel = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-
-    EnchantData.IsWeapon = Serialization::ReadBool(aReader);
-    ExtraEnchantRemoveUnequip = Serialization::ReadBool(aReader);
-    ExtraWorn = Serialization::ReadBool(aReader);
-    ExtraWornLeft = Serialization::ReadBool(aReader);
-    IsQuestItem = Serialization::ReadBool(aReader);
-    ExtraNameUnresolved=Serialization::ReadBool(aReader);
-    ExtraName=Serialization::ReadString(aReader);
-    if (!HasUsableNameData()) {ExtraNameUnresolved=true;ExtraName.clear();}
+    if (!Float(aReader,decoded.ExtraHealth)||!Id(aReader,decoded.ExtraPoisonId)||
+        !UInt32(aReader,decoded.ExtraPoisonCount)||!Int32(aReader,decoded.ExtraSoulLevel)||
+        !Bits(aReader,decoded.EnchantData.IsWeapon,1)||!Bits(aReader,decoded.ExtraEnchantRemoveUnequip,1)||
+        !Bits(aReader,decoded.ExtraWorn,1)||!Bits(aReader,decoded.ExtraWornLeft,1)||
+        !Bits(aReader,decoded.IsQuestItem,1)||!Bits(aReader,decoded.ExtraNameUnresolved,1)||
+        !WireRead::String(aReader,decoded.ExtraName)) return false;
+    if (!decoded.HasUsableNameData()) {decoded.ExtraNameUnresolved=true;decoded.ExtraName.clear();}
+    *this=std::move(decoded);
+    return true;
 }
 
 bool Inventory::operator==(const Inventory& acRhs) const noexcept
@@ -121,17 +113,25 @@ void Inventory::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
     CurrentMagicEquipment.Serialize(aWriter);
 }
 
-void Inventory::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool Inventory::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    uint32_t count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    for (uint32_t i = 0; i < count; i++)
+    using namespace WireRead;
+    Inventory decoded{};
+    uint32_t count{};
+    if (!UInt32(aReader,count)) return false;
+    for (uint32_t i=0;i<count;++i)
     {
-        Entry entry;
-        entry.Deserialize(aReader);
-        Entries.push_back(entry);
+        Entry entry{};
+        if (!entry.Deserialize(aReader)) return false;
+        decoded.Entries.push_back(std::move(entry));
     }
-
-    CurrentMagicEquipment.Deserialize(aReader);
+    bool left{},right{},shout{};
+    auto& magic=decoded.CurrentMagicEquipment;
+    if (!Bits(aReader,left,1)||!Bits(aReader,right,1)||!Bits(aReader,shout,1)||
+        (left&&!Id(aReader,magic.LeftHandSpell))||(right&&!Id(aReader,magic.RightHandSpell))||
+        (shout&&!Id(aReader,magic.Shout))) return false;
+    *this=std::move(decoded);
+    return true;
 }
 
 std::optional<Inventory::Entry> Inventory::GetEntryById(GameId& aItemId) const noexcept

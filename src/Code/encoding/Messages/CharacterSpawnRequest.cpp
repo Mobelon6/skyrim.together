@@ -44,7 +44,7 @@ void CharacterSpawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReade
 
     AppearanceBuffer = Serialization::ReadString(aReader);
     InventoryContent = {};
-    InventoryContent.Deserialize(aReader);
+    if (!InventoryContent.Deserialize(aReader)) return InvalidateDecode();
 
     FactionsContent = {};
     FactionsContent.Deserialize(aReader);

@@ -18,6 +18,7 @@ static struct ClientMessageFactoryInit
             {
                 auto ptr = TiltedPhoques::MakeUnique<T>();
                 ptr->DeserializeRaw(aReader);
+                if (!ptr->DecodeValid()) return UniquePtr<ClientMessage>{nullptr};
                 return TiltedPhoques::CastUnique<ClientMessage>(std::move(ptr));
             };
 

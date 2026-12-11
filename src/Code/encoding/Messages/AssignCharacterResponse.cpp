@@ -29,7 +29,7 @@ void AssignCharacterResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     CellId.Deserialize(aReader);
     WorldSpaceId.Deserialize(aReader);
     AllActorValues.Deserialize(aReader);
-    CurrentInventory.Deserialize(aReader);
+    if (!CurrentInventory.Deserialize(aReader)) return InvalidateDecode();
     ActionsToReplay.Deserialize(aReader);
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     Owner = Serialization::ReadBool(aReader);

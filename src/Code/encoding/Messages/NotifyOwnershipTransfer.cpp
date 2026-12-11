@@ -25,7 +25,7 @@ void NotifyOwnershipTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aRea
     ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     OwnerPlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
     OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    CurrentActorData.Deserialize(aReader);
+    if (!CurrentActorData.Deserialize(aReader)) return InvalidateDecode();
     LeveledNpcPickId.Deserialize(aReader);
     const auto generation=Serialization::ReadVarInt(aReader);
     LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;

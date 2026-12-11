@@ -14,7 +14,7 @@ struct ObjectData
     bool operator!=(const ObjectData& acRhs) const noexcept;
 
     void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
-    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+    bool Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
 
     uint32_t ServerId{};
     GameId Id{};

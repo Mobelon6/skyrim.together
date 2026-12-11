@@ -1,5 +1,6 @@
 #pragma once
 #include <Structs/GameId.h>
+#include <Structs/WireRead.h>
 #include <Structs/Vector3_NetQuantize.h>
 #include <TiltedCore/Serialization.hpp>
 #include <cmath>
@@ -38,18 +39,18 @@ struct LiveDropWire
         TiltedPhoques::Serialization::WriteVarInt(w,Motion);
         TiltedPhoques::Serialization::WriteVarInt(w,PreviousRemaining);
     }
-    void Deserialize(TiltedPhoques::Buffer::Reader& r) noexcept
+    bool Deserialize(TiltedPhoques::Buffer::Reader& r) noexcept
     {
+        using namespace WireRead;
         *this={};Position=glm::vec3{};
-        Token=TiltedPhoques::Serialization::ReadVarInt(r);
-        if (!Token) return;
-        Cell.Deserialize(r);World.Deserialize(r);Position.Deserialize(r);
-        X=TiltedPhoques::Serialization::ReadFloat(r);
-        Y=TiltedPhoques::Serialization::ReadFloat(r);
-        Z=TiltedPhoques::Serialization::ReadFloat(r);
-        Remaining=TiltedPhoques::Serialization::ReadVarInt(r)&0xffffffffu;
-        const auto phase=TiltedPhoques::Serialization::ReadVarInt(r);
-        Motion=phase<=Restore?static_cast<uint8_t>(phase):0xff;
-        PreviousRemaining=TiltedPhoques::Serialization::ReadVarInt(r)&0xffffffffu;
+        if (!UInt64(r,Token)) return false;
+        if (!Token) return true;
+        uint64_t packed{};uint32_t phase{};
+        if (!Id(r,Cell)||!Id(r,World)||!Bits(r,packed,64)||
+            !Float(r,X)||!Float(r,Y)||!Float(r,Z)||
+            !UInt32(r,Remaining)||!UInt32(r,phase)||phase>Restore||
+            !UInt32(r,PreviousRemaining)) return false;
+        Position.Unpack(packed);Motion=static_cast<uint8_t>(phase);
+        return true;
     }
 };

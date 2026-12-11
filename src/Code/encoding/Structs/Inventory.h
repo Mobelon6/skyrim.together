@@ -24,7 +24,7 @@ struct Inventory
         }
 
         void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
-        void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+        bool Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
     };
 
     struct EnchantmentData
@@ -73,7 +73,7 @@ struct Inventory
         bool operator!=(const Entry& acRhs) const noexcept;
 
         void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
-        void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+        bool Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
 
         bool ContainsExtraData() const noexcept { return !IsExtraDataEquals(Entry{}); }
 
@@ -125,7 +125,7 @@ struct Inventory
     bool operator!=(const Inventory& acRhs) const noexcept;
 
     void Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept;
-    void Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
+    bool Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept;
 
     std::optional<Entry> GetEntryById(GameId& aItemId) const noexcept;
     int32_t GetEntryCountById(GameId& aItemId) const noexcept;

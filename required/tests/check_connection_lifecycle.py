@@ -311,3 +311,58 @@ assert "aUpdate.Status>NotifyQuestUpdate::QuestStateReport" in (encoding.parent/
 assert "message.Status>RequestQuestUpdate::QuestStateReport" in (encoding.parent/"server/Services/QuestService.cpp").read_text()
 assert "acMessage.WorkbenchOp>NotifyActivate::PersonalOwner" in (encoding.parent/"client/Services/Generic/ObjectService.cpp").read_text()
 assert "request.WorkbenchOp>ActivateRequest::PersonalReset" in (encoding.parent/"server/Services/ObjectService.cpp").read_text()
+
+# The signed inventory wire values are uint64_t VarInts (including negative
+# deltas). A failed read must preserve the prior complete snapshot.
+inventory_code=stripped(encoding/"Structs/Inventory.h")+"\n"+stripped(encoding/"Structs/Inventory.cpp")
+inventory_fixture=fixture[:fixture.index("struct ClientMessage{")]
+inventory_fixture=inventory_fixture.replace("#include <cassert>","#include <cassert>\n#include <algorithm>\n#include <optional>\n#include <limits>")
+inventory_fixture=inventory_fixture.replace("using String=std::string;","using String=std::string;\ntemplate<class T>using Vector=std::vector<T>;")
+inventory_fixture=inventory_fixture.replace(" static void WriteVarInt(", " static void WriteBool(Buffer::Writer& w,bool b){w.WriteBits(b,1);}\n static void WriteFloat(Buffer::Writer& w,float v){w.WriteBytes(reinterpret_cast<const uint8_t*>(&v),sizeof(v));}\n static void WriteVarInt(")
+inventory_fixture+=r"""
+struct MagicEquipment{
+ GameId LeftHandSpell{},RightHandSpell{},Shout{};
+ void Serialize(Buffer::Writer& w)const noexcept{
+  const bool left=bool(LeftHandSpell),right=bool(RightHandSpell),shout=bool(Shout);
+  Serialization::WriteBool(w,left);Serialization::WriteBool(w,right);Serialization::WriteBool(w,shout);
+  if(left)LeftHandSpell.Serialize(w);
+  if(right)RightHandSpell.Serialize(w);
+  if(shout)Shout.Serialize(w);
+ }
+};
+""" + stripped(encoding/"Structs/WireRead.h") + "\n" + inventory_code + r"""
+int main(){
+ Inventory inv;
+ Inventory::Entry e{};
+ e.BaseId={123,1};e.Count=-8;e.ExtraName="named";e.ExtraChargePresent=true;
+ e.ExtraHealth=1.5f;e.ExtraSoulLevel=2;e.ExtraEnchantCharge=5;
+ Inventory::EffectItem effect{};effect.EffectId={345,2};effect.Area=-1;effect.Duration=10;effect.RawCost=2.f;effect.Magnitude=3.f;
+ e.EnchantData.Effects.push_back(effect);e.ExtraEnchantId={77,0xffffffffu};
+ inv.Entries.push_back(e);inv.CurrentMagicEquipment.LeftHandSpell={55,1};
+ Buffer::Writer w;inv.Serialize(w);
+ Inventory prior;Inventory::Entry old{};old.BaseId={44,1};old.Count=99;prior.Entries.push_back(old);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};auto decoded=prior;
+  assert(!decoded.Deserialize(r));assert(decoded==prior);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};auto decoded=prior;
+ assert(decoded.Deserialize(r)&&decoded==inv);
+ assert(decoded.CurrentMagicEquipment.LeftHandSpell==inv.CurrentMagicEquipment.LeftHandSpell);
+ Buffer::Writer empty;Inventory{}.Serialize(empty);
+ Buffer::Reader er{empty.bits,empty.bits.size()};assert(decoded.Deserialize(er)&&decoded.Entries.empty());
+ Buffer::Writer huge;Serialization::WriteVarInt(huge,0xffffffffu);
+ Buffer::Reader hr{huge.bits,huge.bits.size()};decoded=prior;
+ assert(!decoded.Deserialize(hr)&&decoded==prior);
+ Buffer::Writer overlong;for(unsigned i=0;i<10;++i){overlong.WriteBits(127,7);overlong.WriteBits(1,1);}
+ Buffer::Reader bad{overlong.bits,overlong.bits.size()};uint64_t number=99;
+ assert(!WireRead::UInt64(bad,number)&&number==99);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"inventory_wire.cpp");src.write_text(inventory_fixture)
+    exe=Path(tmp,"inventory_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+for direction in ("Client","Server"):
+    assert "if (!ptr->DecodeValid())" in (messages/f"{direction}MessageFactory.cpp").read_text()
+print("PASS inventory checked decode: signed delta, every truncated prefix, true empty snapshot, oversized count and invalid varint")

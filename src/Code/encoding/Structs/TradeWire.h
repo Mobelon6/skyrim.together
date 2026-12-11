@@ -1,5 +1,6 @@
 #pragma once
 #include <Structs/Inventory.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 #include <cmath>
 
@@ -20,11 +21,11 @@ struct Event
         for (auto v:{Session,Peer,Nonce}) TiltedPhoques::Serialization::WriteVarInt(w,v);
         Item.Serialize(w);
     }
-    void Deserialize(TiltedPhoques::Buffer::Reader& r) noexcept
+    bool Deserialize(TiltedPhoques::Buffer::Reader& r) noexcept
     {
-        uint64_t op{};r.ReadBits(op,4);Op=static_cast<uint8_t>(op);
-        for (auto* v:{&Session,&Peer,&Nonce}) *v=TiltedPhoques::Serialization::ReadVarInt(r)&0xffffffffu;
-        Item.Deserialize(r);
+        using namespace WireRead;
+        return Bits(r,Op,4)&&Op<=RescueOpen&&UInt32(r,Session)&&
+            UInt32(r,Peer)&&UInt32(r,Nonce)&&Item.Deserialize(r);
     }
 };
 inline bool Supported(const Inventory::Entry& e) noexcept

@@ -8,6 +8,6 @@ struct RequestTrade final : ClientMessage
     TradeWire::Event Trade{};
     void SerializeRaw(TiltedPhoques::Buffer::Writer& w) const noexcept override {Trade.Serialize(w);}
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& r) noexcept override
-    {ClientMessage::DeserializeRaw(r);Trade.Deserialize(r);}
+    {ClientMessage::DeserializeRaw(r);if(!Trade.Deserialize(r))InvalidateDecode();}
     bool operator==(const RequestTrade& rhs) const noexcept {return Trade==rhs.Trade;}
 };

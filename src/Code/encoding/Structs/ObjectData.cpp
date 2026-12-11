@@ -1,4 +1,5 @@
 #include <Structs/ObjectData.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
@@ -32,22 +33,16 @@ void ObjectData::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcep
     aWriter.WriteBits(InventoryBasis,8);
 }
 
-void ObjectData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool ObjectData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    Id.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    CurrentCoords.Deserialize(aReader);
-    CurrentLockData.Deserialize(aReader);
-    HasLockState=Serialization::ReadBool(aReader);
-    CurrentInventory.Deserialize(aReader);
-    IsSenderFirst = Serialization::ReadBool(aReader);
-    HasInventory = Serialization::ReadBool(aReader);
-    InventoryGeneration = Serialization::ReadVarInt(aReader) & 0xFFFFFFFFu;
-    NativeReset = Serialization::ReadBool(aReader);
-    InventoryOnly = Serialization::ReadBool(aReader);
-    VendorInventory=Serialization::ReadBool(aReader);
-    uint64_t basis{};aReader.ReadBits(basis,8);
-    InventoryBasis=static_cast<uint8_t>(basis);
+    using namespace WireRead;
+    return UInt32(aReader,ServerId)&&WireRead::Id(aReader,Id)&&
+        WireRead::Id(aReader,CellId)&&WireRead::Id(aReader,WorldSpaceId)&&
+        Int32(aReader,CurrentCoords.X)&&Int32(aReader,CurrentCoords.Y)&&
+        Bits(aReader,CurrentLockData.IsLocked,1)&&Bits(aReader,CurrentLockData.LockLevel,8)&&
+        Bits(aReader,HasLockState,1)&&CurrentInventory.Deserialize(aReader)&&
+        Bits(aReader,IsSenderFirst,1)&&Bits(aReader,HasInventory,1)&&
+        UInt32(aReader,InventoryGeneration)&&Bits(aReader,NativeReset,1)&&
+        Bits(aReader,InventoryOnly,1)&&Bits(aReader,VendorInventory,1)&&
+        Bits(aReader,InventoryBasis,8)&&InventoryBasis<=LiveInventory;
 }
