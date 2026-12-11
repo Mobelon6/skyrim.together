@@ -68,3 +68,40 @@ assert 'QueryFullProcessImageNameW(GetCurrentProcess(),0,name.data(),&length)' i
 assert 'GetModuleFileNameW(' not in runtime and 'current_path(' not in runtime
 assert 'RuntimeDirectory::PhysicalExecutableDirectory()/kConfigPathName/kSettingsFileName' in source
 print('Windows path routing: physical executable path wired to server configuration (static checks; no USVFS runtime)')
+
+# Exercise the exact server startup difficulty check, with the console
+# setting storage modeled at its real unsigned 32-bit width.
+game=(root/'Code/server/GameServer.cpp').read_text()
+ctor=game.index('GameServer::GameServer(')
+start=game.index('    if (!GameplaySetting::Valid(GameplaySetting::Difficulty,',ctor)
+end=game.index('\n    if (!bEnableDeathSystem)',start)
+startup=game[start:end]
+with tempfile.TemporaryDirectory() as work:
+    work=pathlib.Path(work)
+    code=work/'difficulty.cpp'
+    code.write_text(r'''
+#include <GameplaySetting.h>
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+struct Setting {
+    uint32_t value{};
+    template<class T>T value_as()const{return static_cast<T>(value);}
+    Setting& operator=(uint32_t v){value=v;return *this;}
+}uDifficulty;
+namespace spdlog{template<class... A>void warn(const char*,A...){}}
+void Validate(){
+'''+startup+r'''
+}
+int main(){
+    for(uint32_t n=0;n<=5;++n){uDifficulty=n;Validate();assert(uDifficulty.value==n);}
+    for(uint32_t n:{6u,255u,256u,257u,261u,0xffffffffu}){
+        uDifficulty=n;Validate();assert(uDifficulty.value==4);
+    }
+}
+''')
+    exe=work/'difficulty'
+    subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror',
+                    '-I',str((root/'Code/common').resolve()),str(code),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print('PASS server startup difficulty validates full INI/CLI value before wire narrowing')

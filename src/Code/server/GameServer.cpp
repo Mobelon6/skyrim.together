@@ -189,12 +189,13 @@ GameServer::GameServer(Console::ConsoleRegistry& aConsole) noexcept
         port++;
     }
 
-    if (uDifficulty.value_as<uint8_t>() > 5)
+    // Validate the full INI/CLI value before narrowing it to the wire type.
+    if (!GameplaySetting::Valid(GameplaySetting::Difficulty,uDifficulty.value_as<uint32_t>()))
     {
         spdlog::warn(
             "Game difficulty is invalid (should be from 0 to 5, current value is {}), setting difficulty to 4 "
             "(master).",
-            uDifficulty.value_as<uint8_t>());
+            uDifficulty.value_as<uint32_t>());
 
         uDifficulty = 4;
     }

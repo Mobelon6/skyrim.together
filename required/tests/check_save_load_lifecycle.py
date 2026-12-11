@@ -740,14 +740,20 @@ namespace fmt {
    return "Save"+std::to_string(number)+"_"+own+"_"+std::string(marker)+std::to_string(token)+
      "_000000_"+stamp+"_"+std::to_string(level)+"_1";
  }
- template<class... A>std::string format(const char*,A...){return {};}
+ // Exact diagnostic overload only: a generic variadic overload would
+ // win over the filename overload for the mutable char stamp[16].
+ std::string format(const char*,uint64_t,unsigned,bool,bool,bool){return {};}
 }
+unsigned nativeCalls{};
 bool exportPresent=true,callback=true,success=true,accepted=true;
 uint64_t writeEvidence{};
 uint64_t AdapterStamp(){return writeEvidence;}
 void* GetModuleHandleW(const wchar_t*){return exportPresent?&exportPresent:nullptr;}
 auto GetProcAddress(void*,const char*){return &AdapterStamp;}
 bool ObserveSave(int*,int,uint32_t,const char* name){
+ ++nativeCalls;
+ const auto entry=SavePool::Parse(name,owner,SavePool::Kind::Quick);
+ assert(entry&&entry->Number==nativeCalls&&entry->Token==1000u*nativeCalls);
  auto ess=dir/(std::string(name)+".ess");auto co=ess;co.replace_extension(".skse");
  std::ofstream(ess)<<"ESS";std::ofstream(co)<<"SKSE";
  if(callback)writeEvidence=(writeEvidence&~uint64_t{1})+2+(success?1:0);
@@ -758,15 +764,15 @@ named_code+=named
 named_code+=r"""
 int main(int argc,char** argv){
  assert(argc==2);dir=argv[1];using SavePool::Kind;
- assert(WriteNamed(1000,Kind::Quick)&&proof.Token==1000);
+ assert(WriteNamed(1000,Kind::Quick)&&proof.Token==1000&&nativeCalls==1);
  auto first=proof.Ess;assert(ConfirmedFiles(first));
- success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token);
+ success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token&&nativeCalls==2);
  assert(ConfirmedFiles(first));
- success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token);
- callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token);
+ success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token&&nativeCalls==3);
+ callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token&&nativeCalls==4);
  accepted=true;exportPresent=false;callback=false;
- assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000);
- assert(ConfirmedFiles(first)&&ConfirmedFiles(proof.Ess));
+ assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000&&nativeCalls==5);
+ assert(ConfirmedFiles(first)&&ConfirmedFiles(proof.Ess)&&first!=proof.Ess);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
