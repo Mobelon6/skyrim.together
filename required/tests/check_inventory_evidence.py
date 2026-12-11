@@ -151,3 +151,94 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS shared stock admission: unknown native data stays unknown; known empty remains valid")
+
+
+
+# QA-01 F: execute the real identity mapping and native metadata reader
+# against stubbed native objects (no live engine or ABI assertion).
+native_ref=(root/"client/Games/Skyrim/TESObjectREFR.cpp").read_text()
+map_fn=native_ref[native_ref.index("bool MapNativeInventoryForm("):native_ref.index("void QueueReferenceInventoryChange(")]
+meta_start=native_ref.index("void TESObjectREFR::GetItemFromExtraData(")
+meta_reader=native_ref[meta_start:native_ref.index("\nnamespace\n{",meta_start)]
+native_meta_test=r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <map>
+struct GameId {
+ uint32_t ModId{},BaseId{};
+ explicit operator bool() const {return ModId||BaseId;}
+};
+struct ModSystem {
+ bool GetServerModId(uint32_t form,GameId& id) {
+  if((form>>24)==0xfe)return false;
+  id={form>>24==0xff?0xffffffffu:0u,form&0xffffffu};
+  return true; // also models unregistered standard plugin -> zero slot
+ }
+ uint32_t GetGameId(const GameId& id) {return id.ModId==0?id.BaseId:0;}
+};
+struct World {ModSystem mods;static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
+enum class FormType{Weapon,Other};
+struct TESForm{uint32_t formID{};FormType formType{};static TESForm* GetById(uint32_t id){static TESForm form{123,FormType::Weapon};return id==123?&form:nullptr;}};
+enum class ExtraDataType {Count,Charge,Enchantment,Health,Poison,Soul,TextDisplayData,Worn,WornLeft};
+struct ExtraCount{int count{};};
+struct ExtraCharge{float fCharge{};};
+struct EffectItem{TESForm* pEffectSetting{};struct{float fMagnitude{};int iArea{},iDuration{};}data;float fRawCost{};};
+struct Enchantment:TESForm{std::vector<EffectItem*> listOfEffects;};
+struct ExtraEnchantment{Enchantment* pEnchantment{};uint16_t usCharge{};bool bRemoveOnUnequip{};};
+struct ExtraHealth{float fHealth{};};
+struct ExtraPoison{TESForm* pPoison{};uint32_t uiCount{};};
+struct ExtraSoul{uint8_t cSoul{};};
+struct ExtraTextDisplayData{struct{const char* AsAscii(){return "";}}DisplayName;uint16_t usCustomNameLength{};void* pDisplayNameText{};void* pOwnerQuest{};int iOwnerInstance{-1};};
+struct ExtraDataList{
+ std::map<ExtraDataType,void*> extras;bool quest{};
+ void* GetByType(ExtraDataType type){auto i=extras.find(type);return i==extras.end()?nullptr:i->second;}
+ bool Contains(ExtraDataType type){return GetByType(type)!=nullptr;}
+ bool HasQuestObjectAlias(){return quest;}
+};
+template<class T>T* Cast(void* p){return static_cast<T*>(p);}
+struct Inventory{
+ struct EffectItem{float Magnitude{},RawCost{};int Area{},Duration{};GameId EffectId{};};
+ struct Entry{
+  GameId BaseId{},ExtraEnchantId{},ExtraPoisonId{};int Count{1},ExtraSoulLevel{};
+  float ExtraCharge{},ExtraHealth{};uint16_t ExtraEnchantCharge{};uint32_t ExtraPoisonCount{};
+  bool ExtraChargePresent{},ExtraEnchantRemoveUnequip{},ExtraNameUnresolved{},ExtraWorn{},ExtraWornLeft{},IsQuestItem{};
+  struct{std::vector<EffectItem> Effects;bool IsWeapon{};}EnchantData;
+  std::string ExtraName;static constexpr size_t MaxNameBytes=1024;
+  bool HasResolvedEnchantEffects()const{return !EnchantData.Effects.empty();}
+ };
+};
+struct TESObjectREFR{static void GetItemFromExtraData(Inventory::Entry&,ExtraDataList*)noexcept;};
+"""+map_fn+meta_reader+r"""
+int main(){
+ auto& mods=World::Get().GetModSystem();GameId id{8,8};
+ assert(MapNativeInventoryForm(mods,123,id)&&id.BaseId==123);
+ assert(!MapNativeInventoryForm(mods,0x0200007b,id)&&!id);
+ assert(!MapNativeInventoryForm(mods,0xfe00007b,id)&&!id);
+ assert(MapNativeInventoryForm(mods,0xff00007b,id)&&id.ModId==0xffffffffu);
+ auto read=[](ExtraDataList& list){Inventory::Entry e;e.BaseId={0,123};TESObjectREFR::GetItemFromExtraData(e,&list);return e;};
+ ExtraDataList list;assert(read(list).BaseId);
+ ExtraCount count{4};list.extras[ExtraDataType::Count]=&count;
+ ExtraPoison poison{};list.extras[ExtraDataType::Poison]=&poison;
+ auto invalid=read(list);assert(!invalid.BaseId&&invalid.Count==4);
+ TESForm unregistered{0x0200007b};poison.pPoison=&unregistered;assert(!read(list).BaseId);
+ TESForm registered{123};poison.pPoison=&registered;assert(read(list).ExtraPoisonId.BaseId==123&&read(list).BaseId);
+ list.extras.erase(ExtraDataType::Poison);
+ ExtraEnchantment extra{};list.extras[ExtraDataType::Enchantment]=&extra;
+ assert(!read(list).BaseId);
+ Enchantment enchant{};enchant.formID=0x0200007b;extra.pEnchantment=&enchant;assert(!read(list).BaseId);
+ enchant.formID=123;assert(read(list).BaseId&&read(list).ExtraEnchantId.BaseId==123);
+ enchant.formID=0xff000001;assert(!read(list).BaseId); // missing dynamic effect
+ EffectItem effect{};enchant.listOfEffects={&effect};assert(!read(list).BaseId);
+ effect.pEffectSetting=&unregistered;assert(!read(list).BaseId);
+ effect.pEffectSetting=&registered;auto good=read(list);assert(good.BaseId&&good.EnchantData.IsWeapon&&good.EnchantData.Effects.size()==1);
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"native_metadata.cpp";cpp.write_text(native_meta_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native item metadata: exact mapped identity; unresolved enchantment/poison remains unknown")

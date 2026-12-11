@@ -64,8 +64,26 @@ void ObserveNativeContainer(TESObjectREFR* ref) noexcept
         World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
 }
 
+// Inventory identity must survive the existing forward/reverse mapping.
+// A missing standard plugin can otherwise map through the zero slot as
+// though it were a Skyrim.esm form. Temporary IDs are local observations;
+// the existing shared-stock admission decides whether they can be used.
+bool MapNativeInventoryForm(ModSystem& mods,uint32_t form,GameId& id) noexcept
+{
+    id={};
+    GameId candidate{};
+    if(!form||!mods.GetServerModId(form,candidate)||!candidate)return false;
+    if(form>=0xff000000u)
+    {
+        if(candidate.ModId!=0xffffffffu||candidate.BaseId!=(form&0xffffffu))return false;
+    }
+    else if(mods.GetGameId(candidate)!=form)return false;
+    id=candidate;
+    return true;
+}
 void QueueReferenceInventoryChange(InventoryChangeEvent aEvent, TESObjectREFR* apTransferReference)
 {
+    if(!aEvent.Item.BaseId)return; // unresolved native identity, never an ordinary delta
     aEvent.IsPlayerTransfer = apTransferReference && apTransferReference == PlayerCharacter::Get();
     World::Get().GetRunner().Trigger(std::move(aEvent));
 }
@@ -531,6 +549,7 @@ TESObjectCELL* TESObjectREFR::GetParentCellEx() const noexcept
 void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataList* apExtraDataList) noexcept
 {
     auto& modSystem = World::Get().GetModSystem();
+    bool metadataKnown=true;
 
     if (ExtraCount* pExtraCount = Cast<ExtraCount>(apExtraDataList->GetByType(ExtraDataType::Count)))
     {
@@ -543,19 +562,19 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
         arEntry.ExtraChargePresent = true;
     }
 
-    if (ExtraEnchantment* pExtraEnchantment = Cast<ExtraEnchantment>(apExtraDataList->GetByType(ExtraDataType::Enchantment));
-        pExtraEnchantment && pExtraEnchantment->pEnchantment)
+    if (ExtraEnchantment* pExtraEnchantment = Cast<ExtraEnchantment>(apExtraDataList->GetByType(ExtraDataType::Enchantment)))
     {
-
-        modSystem.GetServerModId(pExtraEnchantment->pEnchantment->formID, arEntry.ExtraEnchantId);
-
-        if (arEntry.ExtraEnchantId.ModId == 0xFFFFFFFFu)
+        if (!pExtraEnchantment->pEnchantment ||
+            !MapNativeInventoryForm(modSystem,pExtraEnchantment->pEnchantment->formID,arEntry.ExtraEnchantId))
+            metadataKnown=false;
+        else if (arEntry.ExtraEnchantId.ModId == 0xFFFFFFFFu)
         {
             for (EffectItem* pEffectItem : pExtraEnchantment->pEnchantment->listOfEffects)
             {
                 if (!pEffectItem || !pEffectItem->pEffectSetting)
                 {
                     arEntry.EnchantData.Effects.clear();
+                    metadataKnown=false;
                     break; // an incomplete effect list is not a shared enchantment
                 }
 
@@ -564,18 +583,22 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
                 effect.Area = pEffectItem->data.iArea;
                 effect.Duration = pEffectItem->data.iDuration;
                 effect.RawCost = pEffectItem->fRawCost;
-                if (!modSystem.GetServerModId(pEffectItem->pEffectSetting->formID, effect.EffectId) || !effect.EffectId)
+                if (!MapNativeInventoryForm(modSystem,pEffectItem->pEffectSetting->formID,effect.EffectId) ||
+                    effect.EffectId.ModId==0xffffffffu)
                 {
                     arEntry.EnchantData.Effects.clear();
+                    metadataKnown=false;
                     break;
                 }
                 arEntry.EnchantData.Effects.push_back(effect);
             }
 
             uint32_t objectId = modSystem.GetGameId(arEntry.BaseId);
-            TESForm* pObject = TESForm::GetById(objectId);
+            TESForm* pObject = objectId?TESForm::GetById(objectId):nullptr;
             if (pObject)
                 arEntry.EnchantData.IsWeapon = pObject->formType == FormType::Weapon;
+            else metadataKnown=false;
+            if (!arEntry.HasResolvedEnchantEffects()) metadataKnown=false;
         }
 
         arEntry.ExtraEnchantCharge = pExtraEnchantment->usCharge;
@@ -589,12 +612,11 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
 
     if (ExtraPoison* pExtraPoison = Cast<ExtraPoison>(apExtraDataList->GetByType(ExtraDataType::Poison)))
     {
-        TP_ASSERT(pExtraPoison->pPoison, "Null poison in ExtraPoison");
-        if (pExtraPoison && pExtraPoison->pPoison)
-        {
-            modSystem.GetServerModId(pExtraPoison->pPoison->formID, arEntry.ExtraPoisonId);
-            arEntry.ExtraPoisonCount = pExtraPoison->uiCount;
-        }
+        if (!pExtraPoison->pPoison ||
+            !MapNativeInventoryForm(modSystem,pExtraPoison->pPoison->formID,arEntry.ExtraPoisonId) ||
+            arEntry.ExtraPoisonId.ModId==0xffffffffu)
+            metadataKnown=false;
+        arEntry.ExtraPoisonCount = pExtraPoison->uiCount;
     }
 
     if (ExtraSoul* pExtraSoul = Cast<ExtraSoul>(apExtraDataList->GetByType(ExtraDataType::Soul)))
@@ -623,6 +645,11 @@ void TESObjectREFR::GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataLis
     arEntry.ExtraWornLeft = apExtraDataList->Contains(ExtraDataType::WornLeft);
 
     arEntry.IsQuestItem = apExtraDataList->HasQuestObjectAlias();
+    // Preserve the actual row/count as unknown rather than downgrading an
+    // unrepresentable enchanted/poisoned item to a matching plain item.
+    // No new wire flag; known-stock, matching and delta admission already
+    // reject a missing identity. Never change the native ExtraDataList.
+    if(!metadataKnown)arEntry.BaseId={};
 }
 
 namespace
@@ -768,7 +795,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
                 continue;
 
             Inventory::Entry entry;
-            modSystem.GetServerModId(pGameEntry->form->formID, entry.BaseId);
+            MapNativeInventoryForm(modSystem,pGameEntry->form->formID,entry.BaseId);
             entry.Count = pGameEntry->count;
 
             inventory.Entries.push_back(std::move(entry));
@@ -789,7 +816,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
             continue;
 
         Inventory::Entry entry{};
-        modSystem.GetServerModId(pGameEntry->form->formID, entry.BaseId);
+        MapNativeInventoryForm(modSystem,pGameEntry->form->formID,entry.BaseId);
         entry.Count = pGameEntry->count;
 
         if (pGameEntry->dataList)
@@ -819,7 +846,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
 
     for (auto& entry : extraInventory.Entries)
     {
-        auto duplicate = std::find_if(minimizedExtraInventory.Entries.begin(), minimizedExtraInventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return newEntry.CanBeMerged(entry); });
+        auto duplicate = std::find_if(minimizedExtraInventory.Entries.begin(), minimizedExtraInventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return entry.BaseId && newEntry.CanBeMerged(entry); });
 
         if (duplicate == std::end(minimizedExtraInventory.Entries))
         {
@@ -837,7 +864,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
         if (entry.ContainsExtraData())
             continue;
 
-        auto duplicate = std::find_if(inventory.Entries.begin(), inventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return newEntry.CanBeMerged(entry); });
+        auto duplicate = std::find_if(inventory.Entries.begin(), inventory.Entries.end(), [entry](const Inventory::Entry& newEntry) { return entry.BaseId && newEntry.CanBeMerged(entry); });
 
         if (duplicate == std::end(inventory.Entries))
             continue;
@@ -941,6 +968,7 @@ bool HasNativeQuestStack(const TESObjectREFR* ref,const TESBoundObject* base) no
 
 void TESObjectREFR::AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory) noexcept
 {
+    if(!arEntry.BaseId)return;
     ModSystem& modSystem = World::Get().GetModSystem();
 
     uint32_t objectId = modSystem.GetGameId(arEntry.BaseId);
@@ -1169,7 +1197,7 @@ struct ContainerCountObservation
         Before=NativeContainerCount(ref,base);
         if(!Network)return; // offline evidence must never use network identifiers
         Vendor=World::Get().IsGameThread()&&ObjectService::IsNativeVendorStock(ref);
-        World::Get().GetModSystem().GetServerModId(base->formID,Item.BaseId);
+        MapNativeInventoryForm(World::Get().GetModSystem(),base->formID,Item.BaseId);
         BaseOnly=!extra;
         if(BaseOnly)ProtectedBaseBefore=HasNativeQuestStack(ref,base);
         if (extra)
@@ -1229,7 +1257,7 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         auto& modSystem = World::Get().GetModSystem();
 
         Inventory::Entry item{};
-        modSystem.GetServerModId(apItem->formID, item.BaseId);
+        MapNativeInventoryForm(modSystem,apItem->formID,item.BaseId);
         item.Count = aCount;
 
         if (apExtraData)
@@ -1280,7 +1308,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         if (actual>0&&actual<=aCount)
         {
             Inventory::Entry entry{};
-            if (World::Get().GetModSystem().GetServerModId(apItem->formID,entry.BaseId))
+            if (MapNativeInventoryForm(World::Get().GetModSystem(),apItem->formID,entry.BaseId))
             {
                 entry.Count=-static_cast<int32_t>(actual);
                 QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID,std::move(entry)),nullptr);
@@ -1306,7 +1334,7 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         auto& modSystem = World::Get().GetModSystem();
 
         Inventory::Entry item{};
-        modSystem.GetServerModId(apItem->formID, item.BaseId);
+        MapNativeInventoryForm(modSystem,apItem->formID,item.BaseId);
 
         if (apExtraList)
         {
