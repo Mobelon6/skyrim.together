@@ -26,5 +26,6 @@ void StringCacheService::HandleDisconnected(const DisconnectedEvent& acEvent) no
 
 void StringCacheService::HandleStringCacheUpdate(const StringCacheUpdate& acMessage) noexcept
 {
-    StringCache::Get().Deserialize(acMessage);
+    if (!StringCache::Get().Deserialize(acMessage))
+        spdlog::warn("Ignoring non-contiguous or duplicate string cache update");
 }

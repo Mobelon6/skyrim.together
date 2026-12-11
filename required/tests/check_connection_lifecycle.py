@@ -534,3 +534,71 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS animation/action/replay/movement/script/tint checked decoding, exact differential and truncated/oversized payload")
+
+# QA-01 G: actual connection dictionary update codec and cache append.
+cache_fixture=inventory_fixture[:inventory_fixture.index("struct MagicEquipment{")]
+cache_fixture=cache_fixture.replace("#include <cassert>","#include <cassert>\n#include <set>\n#include <iostream>")
+cache_fixture+=r"""
+using TiltedPhoques::String;
+using TiltedPhoques::Vector;
+namespace TiltedPhoques{
+ template<class T>using Set=std::set<T>;
+ struct Allocator{static int GetDefault(){return 0;}};
+ struct ScopedAllocator{explicit ScopedAllocator(int){}};
+}
+#define TP_NOCOPYMOVE(T) T(const T&)=delete; T& operator=(const T&)=delete
+struct ServerMessage{
+ ServerOpcode opcode;
+ bool valid=true;
+ explicit ServerMessage(ServerOpcode op):opcode(op){}
+ virtual ~ServerMessage()=default;
+ ServerOpcode GetOpcode()const{return opcode;}
+ void InvalidateDecode(){valid=false;}
+ virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
+ virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
+};
+""" + stripped(encoding/"Structs/WireRead.h") + "\n" + stripped(messages/"StringCacheUpdate.h")+"\n"+stripped(messages/"StringCacheUpdate.cpp")+"\n"+stripped(encoding/"StringCache.h")+"\n"+stripped(encoding/"StringCache.cpp")+r"""
+int main(){
+ auto& cache=StringCache::Get();cache.Clear();
+ StringCacheUpdate update;update.StartId=0;update.Values={"first","second"};
+ Buffer::Writer w;update.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};StringCacheUpdate got;got.DeserializeRaw(r);assert(!got.valid);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};StringCacheUpdate got;got.DeserializeRaw(r);
+ assert(got.valid&&got==update&&cache.Deserialize(got));
+ assert(cache.Size()==2&&cache[0u].value()=="first"&&cache[1u].value()=="second");
+ assert(!cache.Deserialize(got)&&cache.Size()==2);
+ StringCacheUpdate gap;gap.StartId=3;gap.Values={"later"};
+ assert(!cache.Deserialize(gap)&&cache.Size()==2);
+ StringCacheUpdate duplicate;duplicate.StartId=2;duplicate.Values={"third","third"};
+ assert(!cache.Deserialize(duplicate)&&cache.Size()==2&&!cache.Contains("third"));
+ duplicate.Values={"third","first"};
+ assert(!cache.Deserialize(duplicate)&&cache.Size()==2&&!cache.Contains("third"));
+ duplicate.Values={"third","fourth"};assert(cache.Deserialize(duplicate));
+ assert(cache.Size()==4&&cache[2u].value()=="third"&&cache[3u].value()=="fourth");
+ for(const auto start:{65535u,65536u}){
+  Buffer::Writer bad;Serialization::WriteVarInt(bad,start);Serialization::WriteVarInt(bad,1);
+  Serialization::WriteString(bad,"x");
+  Buffer::Reader br{bad.bits,bad.bits.size()};StringCacheUpdate result;result.DeserializeRaw(br);assert(!result.valid);
+ }
+ cache.Clear();
+ cache.AddWanted("new");assert(cache.ProcessDirty());cache.AddWanted("new");assert(!cache.ProcessDirty());
+ cache.Clear();
+ for(uint32_t i=0;i<StringCache::MaxEntries;++i)assert(cache.Add(std::to_string(i))==i);
+ assert(cache.Add("literal-only")==StringCache::UncachedId&&!cache.Contains("literal-only"));
+ cache.AddWanted("literal-only");assert(!cache.ProcessDirty());
+ uint32_t cursor=StringCache::MaxEntries-1;
+ auto tail=cache.Serialize(cursor);
+ assert(tail.StartId==StringCache::MaxEntries-1&&tail.Values.size()==1&&cursor==StringCache::MaxEntries);
+ auto empty=cache.Serialize(cursor);assert(empty.StartId==StringCache::MaxEntries&&empty.Values.empty());
+ assert(cache.Deserialize(empty));
+ cache.Clear();
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"string_cache_wire.cpp");src.write_text(cache_fixture)
+    exe=Path(tmp,"string_cache_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS string cache: complete codec, truncated updates, gap and duplicate rejection, atomic append, uint16 cursor boundary and literal fallback")
