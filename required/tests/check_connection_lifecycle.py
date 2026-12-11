@@ -660,3 +660,85 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS travel/follower/health/rest/time codecs: complete, every truncated prefix, explicit empty follower report, zero revision and nonfinite fields")
+
+# QA-01 G: actual faction and quest-log payloads, and full NPC assignment.
+assignment_fixture=anim_fixture[:anim_fixture.index("template<class M>void packet(")]
+# Only the unused legacy individual decoder needs that interface; compile
+# the production Faction writer/equality, not its unchecked legacy reader.
+faction_src=stripped(encoding/"Structs/Faction.cpp")
+faction_src=faction_src[:faction_src.index("void Faction::Deserialize(")]
+assignment_fixture+=stripped(encoding/"Structs/Faction.h")+"\n"+faction_src+"\n"
+assignment_fixture+=inventory_fixture[inventory_fixture.index("struct MagicEquipment{"):inventory_fixture.index("namespace WireRead",inventory_fixture.index("struct MagicEquipment{"))]
+assignment_fixture+=inventory_code+"\n"+actor_code+"\n"
+for name in ("Factions","QuestLog","ActorData","CharacterData"):
+    assignment_fixture+=stripped(encoding/"Structs"/(name+".h"))+"\n"+stripped(encoding/"Structs"/(name+".cpp"))+"\n"
+for name in ("AssignCharacterRequest","AssignCharacterResponse","CharacterSpawnRequest","NotifyOwnershipTransfer","RequestFactionsChanges","NotifyFactionsChanges"):
+    assignment_fixture+=stripped(messages/(name+".h"))+"\n"+stripped(messages/(name+".cpp"))+"\n"
+assignment_fixture+=r"""
+template<class M,class Check>void assignmentPacket(const M& m,Check check){
+ Buffer::Writer w;m.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};M result{};result.DeserializeRaw(r);assert(!result.valid);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};M result{};result.DeserializeRaw(r);
+ assert(result.valid&&result==m&&check(result));
+}
+template<class M>void assignmentPacket(const M& m){assignmentPacket(m,[](const M&){return true;});}
+int main(){
+ Factions factions;Faction f{};f.Id={123,1};f.Rank=-1;
+ factions.NpcFactions.push_back(f);f.Rank=5;f.Id={456,2};factions.ExtraFactions.push_back(f);
+ Buffer::Writer fw;factions.Serialize(fw);
+ Factions original;original.NpcFactions.push_back(f);
+ for(size_t n=0;n<fw.bits.size();++n){Buffer::Reader r{fw.bits,n};auto copy=original;assert(!copy.Deserialize(r)&&copy==original);}
+ Buffer::Reader fr{fw.bits,fw.bits.size()};auto copy=original;assert(copy.Deserialize(fr)&&copy==factions);
+ for(bool extra:{false,true}){
+  Buffer::Writer bad;if(extra)Serialization::WriteVarInt(bad,0);
+  Serialization::WriteVarInt(bad,512);
+  Buffer::Reader r{bad.bits,bad.bits.size()};copy=original;assert(!copy.Deserialize(r)&&copy==original);
+ }
+ QuestLog quests;quests.Entries.push_back({{99,1},65535});
+ Buffer::Writer qw;quests.Serialize(qw);
+ QuestLog prior;prior.Entries.push_back({{88,2},10});
+ for(size_t n=0;n<qw.bits.size();++n){Buffer::Reader r{qw.bits,n};auto q=prior;assert(!q.Deserialize(r)&&q==prior);}
+ Buffer::Reader qr{qw.bits,qw.bits.size()};auto q=prior;assert(q.Deserialize(qr)&&q==quests);
+ RequestFactionsChanges fc;fc.Changes[9]=factions;assignmentPacket(fc);
+ NotifyFactionsChanges fn;fn.Changes=fc.Changes;assignmentPacket(fn);
+ AssignCharacterRequest req;req.Cookie=1;req.ReferenceId={77,1};req.FormId={66,1};
+ req.CellId={55,1};req.Position.value=31;req.Rotation.value=11;
+ req.AppearanceBuffer="appearance";req.FactionsContent=factions;req.QuestContent=quests;
+ req.LatestAction.EventName=String("cached");req.HasNativeInventory=true;
+ req.HasSavedCorpseInventory=true;req.LeveledNpcPickId={44,1};req.ResetLeveledGeneration=7;
+ req.CurrentActorData.InitialActorValues.ActorValuesList[1]=100;
+ req.CurrentActorData.InitialActorValues.ActorMaxValuesList[1]=200;
+ Inventory::Entry item{};item.BaseId={333,1};item.Count=9;req.CurrentActorData.InitialInventory.Entries.push_back(item);
+ assignmentPacket(req,[&](const auto& m){return m.CurrentActorData==req.CurrentActorData&&m.CurrentActorData.InitialActorValues.ActorMaxValuesList==req.CurrentActorData.InitialActorValues.ActorMaxValuesList;});
+ req.HasNativeInventory=false;req.HasSavedCorpseInventory=false;req.ResetLeveledGeneration=0;assignmentPacket(req);
+ AssignCharacterResponse resp;resp.Cookie=1;resp.ServerId=17;resp.PlayerId=2;resp.Owner=true;resp.OwnershipEpoch=3;
+ resp.Position.value=31;resp.CellId=req.CellId;resp.LeveledNpcPickId=req.LeveledNpcPickId;resp.LeveledGeneration=7;
+ resp.RestoredCorpseInventory=true;resp.CurrentInventory=req.CurrentActorData.InitialInventory;
+ assignmentPacket(resp);
+ CharacterSpawnRequest spawn;spawn.ServerId=17;spawn.FormId=req.ReferenceId;spawn.BaseId=req.FormId;
+ spawn.CellId=req.CellId;spawn.Position.value=31;spawn.Rotation.value=11;spawn.AppearanceBuffer=req.AppearanceBuffer;
+ spawn.FactionsContent=factions;spawn.InventoryContent=resp.CurrentInventory;spawn.LeveledNpcPickId=resp.LeveledNpcPickId;
+ spawn.LeveledGeneration=7;spawn.OwnershipEpoch=3;spawn.IsPlayerSummon=true;
+ spawn.InitialActorValues=req.CurrentActorData.InitialActorValues;
+ assignmentPacket(spawn,[&](const auto& m){return m.InitialActorValues.ActorMaxValuesList==spawn.InitialActorValues.ActorMaxValuesList;});
+ NotifyOwnershipTransfer transfer;transfer.ServerId=17;transfer.OwnerPlayerId=2;transfer.OwnershipEpoch=4;
+ transfer.CurrentActorData=req.CurrentActorData;transfer.LeveledNpcPickId=resp.LeveledNpcPickId;
+ transfer.LeveledGeneration=7;transfer.FactionsContent=factions;
+ assignmentPacket(transfer);
+ auto& location=transfer.FinalPosition.emplace();location.CellId=req.CellId;location.Position.value=42;
+ assignmentPacket(transfer);
+ CharacterData data;data.ReferenceId=req.ReferenceId;data.FormId=req.FormId;data.CellId=req.CellId;
+ data.FactionsContent=factions;data.QuestContent=quests;data.IsDead=true;data.IsWeaponDrawn=true;
+ Buffer::Writer dw;data.Serialize(dw);
+ for(size_t n=0;n<dw.bits.size();++n){Buffer::Reader r{dw.bits,n};CharacterData result;assert(!result.Deserialize(r));}
+ Buffer::Reader dr{dw.bits,dw.bits.size()};CharacterData result;assert(result.Deserialize(dr)&&result==data);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"assignment_wire.cpp");src.write_text(assignment_fixture)
+    exe=Path(tmp,"assignment_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS faction/quest and complete character assignment/spawn/handoff payloads, signed rank, oversized counts and every truncated prefix")

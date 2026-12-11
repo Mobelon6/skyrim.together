@@ -1,4 +1,5 @@
 #include <Messages/AssignCharacterResponse.h>
+#include <Structs/WireRead.h>
 
 void AssignCharacterResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -22,21 +23,21 @@ void AssignCharacterResponse::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
 
 void AssignCharacterResponse::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    Cookie = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    PlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    Position.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
+    using namespace WireRead;
+    if (!UInt32(aReader,Cookie)) return InvalidateDecode();
+    if (!UInt32(aReader,ServerId)) return InvalidateDecode();
+    if (!UInt32(aReader,PlayerId)) return InvalidateDecode();
+    { uint64_t packed{}; if (!Bits(aReader,packed,64)) return InvalidateDecode(); Position.Unpack(packed); }
+    if (!WireRead::Id(aReader,CellId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,WorldSpaceId)) return InvalidateDecode();
     if (!AllActorValues.Deserialize(aReader)) return InvalidateDecode();
     if (!CurrentInventory.Deserialize(aReader)) return InvalidateDecode();
     if (!ActionsToReplay.Deserialize(aReader)) return InvalidateDecode();
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    Owner = Serialization::ReadBool(aReader);
-    IsDead = Serialization::ReadBool(aReader);
-    IsWeaponDrawn = Serialization::ReadBool(aReader);
-    LeveledNpcPickId.Deserialize(aReader);
-    const auto generation=Serialization::ReadVarInt(aReader);
-    LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
-    RestoredCorpseInventory=Serialization::ReadBool(aReader);
+    if (!UInt32(aReader,OwnershipEpoch)) return InvalidateDecode();
+    if (!Bits(aReader,Owner,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsDead,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsWeaponDrawn,1)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,LeveledNpcPickId)) return InvalidateDecode();
+    if (!UInt32(aReader,LeveledGeneration)) return InvalidateDecode();
+    if (!Bits(aReader,RestoredCorpseInventory,1)) return InvalidateDecode();
 }

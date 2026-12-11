@@ -1,4 +1,5 @@
 #include <Structs/CharacterData.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
@@ -25,32 +26,31 @@ void CharacterData::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noex
 
 bool CharacterData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    ReferenceId.Deserialize(aReader);
-    FormId.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    Position.Deserialize(aReader);
-    Rotation.Deserialize(aReader);
+    using namespace WireRead;
+    if (!WireRead::Id(aReader,ReferenceId)) return false;
+    if (!WireRead::Id(aReader,FormId)) return false;
+    if (!WireRead::Id(aReader,CellId)) return false;
+    if (!WireRead::Id(aReader,WorldSpaceId)) return false;
+    { uint64_t packed{}; if (!Bits(aReader,packed,64)) return false; Position.Unpack(packed); }
+    { uint32_t packed{}; if (!Bits(aReader,packed,32)) return false; Rotation.Unpack(packed); }
 
-    uint64_t dest = 0;
-    aReader.ReadBits(dest, 32);
-    ChangeFlags = dest & 0xFFFFFFFF;
+    if (!Bits(aReader,ChangeFlags,32)) return false;
 
-    AppearanceBuffer = Serialization::ReadString(aReader);
+    if (!WireRead::String(aReader,AppearanceBuffer)) return false;
     InventoryContent = {};
     if (!InventoryContent.Deserialize(aReader)) return false;
 
     FactionsContent = {};
-    FactionsContent.Deserialize(aReader);
+    if (!FactionsContent.Deserialize(aReader)) return false;
 
     LatestAction = ActionEvent{};
     if (!LatestAction.ApplyDifferential(aReader)) return false;
 
-    QuestContent.Deserialize(aReader);
+    if (!QuestContent.Deserialize(aReader)) return false;
     if (!FaceTints.Deserialize(aReader)) return false;
     if (!AllActorValues.Deserialize(aReader)) return false;
 
-    IsDead = Serialization::ReadBool(aReader);
-    IsWeaponDrawn = Serialization::ReadBool(aReader);
+    if (!Bits(aReader,IsDead,1)) return false;
+    if (!Bits(aReader,IsWeaponDrawn,1)) return false;
     return true;
 }

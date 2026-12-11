@@ -1,4 +1,5 @@
 #include <Messages/CharacterSpawnRequest.h>
+#include <Structs/WireRead.h>
 
 void CharacterSpawnRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -28,40 +29,38 @@ void CharacterSpawnRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
 
 void CharacterSpawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ServerMessage::DeserializeRaw(aReader);
 
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    FormId.Deserialize(aReader);
-    BaseId.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    Position.Deserialize(aReader);
-    Rotation.Deserialize(aReader);
+    if (!UInt32(aReader,ServerId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,FormId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,BaseId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,CellId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,WorldSpaceId)) return InvalidateDecode();
+    { uint64_t packed{}; if (!Bits(aReader,packed,64)) return InvalidateDecode(); Position.Unpack(packed); }
+    { uint32_t packed{}; if (!Bits(aReader,packed,32)) return InvalidateDecode(); Rotation.Unpack(packed); }
 
-    uint64_t dest = 0;
-    aReader.ReadBits(dest, 32);
-    ChangeFlags = dest & 0xFFFFFFFF;
+    if (!Bits(aReader,ChangeFlags,32)) return InvalidateDecode();
 
-    AppearanceBuffer = Serialization::ReadString(aReader);
+    if (!WireRead::String(aReader,AppearanceBuffer)) return InvalidateDecode();
     InventoryContent = {};
     if (!InventoryContent.Deserialize(aReader)) return InvalidateDecode();
 
     FactionsContent = {};
-    FactionsContent.Deserialize(aReader);
+    if (!FactionsContent.Deserialize(aReader)) return InvalidateDecode();
 
     ActionsToReplay = {};
     if (!ActionsToReplay.Deserialize(aReader)) return InvalidateDecode();
 
     if (!FaceTints.Deserialize(aReader)) return InvalidateDecode();
     if (!InitialActorValues.Deserialize(aReader)) return InvalidateDecode();
-    PlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    if (!UInt32(aReader,PlayerId)) return InvalidateDecode();
+    if (!UInt32(aReader,OwnershipEpoch)) return InvalidateDecode();
 
-    IsDead = Serialization::ReadBool(aReader);
-    IsPlayer = Serialization::ReadBool(aReader);
-    IsWeaponDrawn = Serialization::ReadBool(aReader);
-    IsPlayerSummon = Serialization::ReadBool(aReader);
-    LeveledNpcPickId.Deserialize(aReader);
-    const auto generation=Serialization::ReadVarInt(aReader);
-    LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
+    if (!Bits(aReader,IsDead,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsPlayer,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsWeaponDrawn,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsPlayerSummon,1)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,LeveledNpcPickId)) return InvalidateDecode();
+    if (!UInt32(aReader,LeveledGeneration)) return InvalidateDecode();
 }

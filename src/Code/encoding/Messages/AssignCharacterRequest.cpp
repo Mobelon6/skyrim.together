@@ -1,4 +1,5 @@
 #include <Messages/AssignCharacterRequest.h>
+#include <Structs/WireRead.h>
 
 void AssignCharacterRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -27,39 +28,37 @@ void AssignCharacterRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter
 
 void AssignCharacterRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ClientMessage::DeserializeRaw(aReader);
 
-    Cookie = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    ReferenceId.Deserialize(aReader);
-    FormId.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    Position.Deserialize(aReader);
-    Rotation.Deserialize(aReader);
+    if (!UInt32(aReader,Cookie)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,ReferenceId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,FormId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,CellId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,WorldSpaceId)) return InvalidateDecode();
+    { uint64_t packed{}; if (!Bits(aReader,packed,64)) return InvalidateDecode(); Position.Unpack(packed); }
+    { uint32_t packed{}; if (!Bits(aReader,packed,32)) return InvalidateDecode(); Rotation.Unpack(packed); }
 
-    uint64_t dest = 0;
-    aReader.ReadBits(dest, 32);
-    ChangeFlags = dest & 0xFFFFFFFF;
+    if (!Bits(aReader,ChangeFlags,32)) return InvalidateDecode();
 
-    AppearanceBuffer = Serialization::ReadString(aReader);
+    if (!WireRead::String(aReader,AppearanceBuffer)) return InvalidateDecode();
 
     FactionsContent = {};
-    FactionsContent.Deserialize(aReader);
+    if (!FactionsContent.Deserialize(aReader)) return InvalidateDecode();
 
     LatestAction = ActionEvent{};
     if (!LatestAction.ApplyDifferential(aReader)) return InvalidateDecode();
 
-    QuestContent.Deserialize(aReader);
+    if (!QuestContent.Deserialize(aReader)) return InvalidateDecode();
     if (!FaceTints.Deserialize(aReader)) return InvalidateDecode();
 
-    IsDragon = Serialization::ReadBool(aReader);
-    IsMount = Serialization::ReadBool(aReader);
-    IsPlayerSummon = Serialization::ReadBool(aReader);
+    if (!Bits(aReader,IsDragon,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsMount,1)) return InvalidateDecode();
+    if (!Bits(aReader,IsPlayerSummon,1)) return InvalidateDecode();
 
     if (!CurrentActorData.Deserialize(aReader)) return InvalidateDecode();
-    LeveledNpcPickId.Deserialize(aReader);
-    const auto generation=Serialization::ReadVarInt(aReader);
-    ResetLeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
-    HasNativeInventory=Serialization::ReadBool(aReader);
-    HasSavedCorpseInventory=Serialization::ReadBool(aReader);
+    if (!WireRead::Id(aReader,LeveledNpcPickId)) return InvalidateDecode();
+    if (!UInt32(aReader,ResetLeveledGeneration)) return InvalidateDecode();
+    if (!Bits(aReader,HasNativeInventory,1)) return InvalidateDecode();
+    if (!Bits(aReader,HasSavedCorpseInventory,1)) return InvalidateDecode();
 }

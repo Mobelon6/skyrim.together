@@ -1,4 +1,5 @@
 #include <Messages/NotifyOwnershipTransfer.h>
+#include <Structs/WireRead.h>
 
 void NotifyOwnershipTransfer::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -20,22 +21,24 @@ void NotifyOwnershipTransfer::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
 
 void NotifyOwnershipTransfer::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ServerMessage::DeserializeRaw(aReader);
 
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnerPlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
+    if (!UInt32(aReader,ServerId)) return InvalidateDecode();
+    if (!UInt32(aReader,OwnerPlayerId)) return InvalidateDecode();
+    if (!UInt32(aReader,OwnershipEpoch)) return InvalidateDecode();
     if (!CurrentActorData.Deserialize(aReader)) return InvalidateDecode();
-    LeveledNpcPickId.Deserialize(aReader);
-    const auto generation=Serialization::ReadVarInt(aReader);
-    LeveledGeneration=generation<=0xffffffffull?static_cast<uint32_t>(generation):0;
-    FactionsContent.Deserialize(aReader);
-    if (Serialization::ReadBool(aReader))
+    if (!WireRead::Id(aReader,LeveledNpcPickId)) return InvalidateDecode();
+    if (!UInt32(aReader,LeveledGeneration)) return InvalidateDecode();
+    if (!FactionsContent.Deserialize(aReader)) return InvalidateDecode();
+    bool hasFinalPosition{};
+    if (!Bits(aReader,hasFinalPosition,1)) return InvalidateDecode();
+    if (hasFinalPosition)
     {
         auto& location = FinalPosition.emplace();
-        location.CellId.Deserialize(aReader);
-        location.WorldSpaceId.Deserialize(aReader);
-        location.Position.Deserialize(aReader);
+        if (!WireRead::Id(aReader,location.CellId)) return InvalidateDecode();
+        if (!WireRead::Id(aReader,location.WorldSpaceId)) return InvalidateDecode();
+        { uint64_t packed{}; if (!Bits(aReader,packed,64)) return InvalidateDecode(); location.Position.Unpack(packed); }
     }
     else
         FinalPosition.reset();
