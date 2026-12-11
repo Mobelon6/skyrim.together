@@ -304,3 +304,82 @@ assert "result.NativeReset=false;" in server_object
 restore=object_source[object_source.index("bool ObjectService::RestorePendingInventory("):object_source.index("void ObjectService::KeepPendingInventory(")]
 assert restore.index("m_nativeResets.contains(ref->formID)")<restore.index("PendingInventorySave::Read(")
 print("PASS native reset reply admission: unrelated replies cannot mutate or acknowledge a new native cycle")
+
+
+# QA-01 F: actual placed-object and trade form mapping, including the
+# standard-plugin zero-slot alias and masked network base IDs.
+trade_source=(root/"client/Services/Generic/NativeTrade.cpp").read_text()
+placed=object_source[object_source.index("bool MapPlacedObjectId("):object_source.index("\n}\nGameId ObjectService::SharedContainerId(")]
+resolve=trade_source[trade_source.index("TESForm* ResolveTradeForm("):trade_source.index("bool ReadExtra(")]
+capture=trade_source[trade_source.index("bool Capture("):trade_source.index("int64_t Count(TESObjectREFR& ref,")]
+identity_test=r"""
+#include <cassert>
+#include <cstdint>
+#include <vector>
+struct GameId{
+ uint32_t ModId{},BaseId{};
+ explicit operator bool()const{return ModId||BaseId;}
+ bool operator==(const GameId&)const=default;
+};
+struct ModSystem{
+ bool GetServerModId(uint32_t form,GameId& id){
+  if((form>>24)==0xfe)return false;
+  id={form>>24==0xff?0xffffffffu:0u,form&0xffffffu};
+  return true;
+ }
+ uint32_t GetGameId(const GameId& id){return id.ModId==0?id.BaseId&0xffffffu:0;}
+};
+struct World{ModSystem mods;static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
+struct TESForm{uint32_t formID{};static TESForm* GetById(uint32_t);};
+struct TESBoundObject:TESForm{};
+TESBoundObject known{{123}},unmapped{{0x0200007b}};
+TESForm* TESForm::GetById(uint32_t id){return id==123?&known:nullptr;}
+template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
+struct Inventory{
+ struct Entry{
+  GameId BaseId{},ExtraEnchantId{},ExtraPoisonId{};int Count{};
+  struct Effect{GameId EffectId{};};
+  struct{std::vector<Effect> Effects;} EnchantData;
+  bool ContainsExtraData()const{return false;}
+ };
+};
+bool Supported(const Inventory::Entry& e){return e.BaseId&&e.Count>0&&e.BaseId.ModId!=0xffffffffu;}
+struct ExtraDataList{};
+struct Row{TESBoundObject* form{};std::vector<ExtraDataList*>* dataList{};bool IsQuestObject(){return false;}};
+struct Changes{std::vector<Row*>* entries{};};
+struct TESObjectREFR{Changes* GetContainerChanges(){return nullptr;}};
+bool ReadExtra(ExtraDataList*,Inventory::Entry&,bool=false){return true;}
+"""+placed+resolve+capture+r"""
+int main(){
+ auto& mods=World::Get().GetModSystem();GameId id{9,9};
+ assert(MapPlacedObjectId(mods,123,id)&&id.BaseId==123);
+ assert(!MapPlacedObjectId(mods,0x0200007b,id)&&!id);
+ assert(!MapPlacedObjectId(mods,0xfe00007b,id)&&!id);
+ assert(!MapPlacedObjectId(mods,0xff00007b,id)&&!id);
+ assert(ResolveTradeForm(mods,{0,123})==&known);
+ assert(!ResolveTradeForm(mods,{0,0x0100007b})); // masked alias
+ assert(!ResolveTradeForm(mods,{99,123}));
+ assert(!ResolveTradeForm(mods,{0xffffffffu,123}));
+ TESObjectREFR from;Inventory::Entry item{};
+ assert(Capture(from,&known,nullptr,2,item)&&item.Count==2);
+ assert(!Capture(from,&unmapped,nullptr,2,item));
+ assert(!Capture(from,&known,nullptr,0,item));
+ item={};item.BaseId={0,123};item.Count=1;
+ assert(ResolveItem(item));
+ item.ExtraPoisonId={0,0x0100007b};assert(!ResolveItem(item));
+ item.ExtraPoisonId={};item.ExtraEnchantId={0,0x0100007b};assert(!ResolveItem(item));
+ item.ExtraEnchantId={0xffffffffu,1};item.EnchantData.Effects={{{0,123}}};
+ assert(ResolveItem(item));
+ item.EnchantData.Effects[0].EffectId={0,0x0100007b};assert(!ResolveItem(item));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"stock_trade_identity.cpp";cpp.write_text(identity_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assert "MapPlacedObjectId(m_world.GetModSystem(),vendorForm,view)" in object_source
+assert "MapPlacedObjectId(mods,ref->formID,data.Id)" in object_source
+assert "MapPlacedObjectId(mods,cell->formID,data.CellId)" in object_source
+assert "MapPlacedObjectId(mods,space->formID,data.WorldSpaceId)" in object_source
+print("PASS placed stock and trade identities: round-trip mapping before assignment, escrow or native credit")

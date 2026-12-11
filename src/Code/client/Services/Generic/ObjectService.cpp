@@ -840,6 +840,18 @@ void ObjectService::ObserveVendorMutation(uint32_t form) noexcept
         m_nativeObservations.insert_or_assign(form,true);
     }
 }
+namespace
+{
+bool MapPlacedObjectId(ModSystem& mods,uint32_t form,GameId& id) noexcept
+{
+    id={};
+    GameId mapped{};
+    if(!form||form>=0xff000000u||!mods.GetServerModId(form,mapped)||!mapped||
+       mapped.ModId==0xffffffffu||mods.GetGameId(mapped)!=form)return false;
+    id=mapped;
+    return true;
+}
+}
 GameId ObjectService::SharedContainerId(TESObjectREFR* ref,bool observedVendor) noexcept
 {
     if (ref)
@@ -847,7 +859,7 @@ GameId ObjectService::SharedContainerId(TESObjectREFR* ref,bool observedVendor) 
     const bool nativeVendor=ref && (observedVendor||CurrentVendorContainer()==ref);
     if (!IsReadyContainer(ref,nativeVendor) || !ShouldSyncObject(ref)) return {};
     GameId id{};
-    if (!m_world.GetModSystem().GetServerModId(ref->formID,id) || id.ModId==0xffffffffu) return {};
+    if(!MapPlacedObjectId(m_world.GetModSystem(),ref->formID,id))return {};
     return id;
 }
 
@@ -1012,7 +1024,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
     m_vendorForm=vendorForm;
     GameId view{};
     if(online&&vendor&&ShouldSyncObject(vendor))
-        m_world.GetModSystem().GetServerModId(vendorForm,view);
+        MapPlacedObjectId(m_world.GetModSystem(),vendorForm,view);
     // Only the currently open stock identity is advertised. This lets a
     // native reset avoid replacing the stock while a peer uses the same
     // VENC from a different merchant CELL.
@@ -1081,7 +1093,7 @@ void ObjectService::OnUpdate(const UpdateEvent&) noexcept
         if (resetting)
         {
             if (!ref || !IsReadyContainer(ref,observedVendor) || !ShouldSyncObject(ref) ||
-                !m_world.GetModSystem().GetServerModId(form,id)) continue;
+                !MapPlacedObjectId(m_world.GetModSystem(),form,id)) continue;
         }
         else id=SharedContainerId(ref,observedVendor);
         if (!id) continue;
@@ -1106,8 +1118,8 @@ bool ObjectService::MakeObjectData(TESObjectREFR* ref,ObjectData& data,bool obse
     auto* cell=ref->GetParentCellEx();
     if (!cell) return false;
     auto& mods=m_world.GetModSystem();
-    if (!mods.GetServerModId(ref->formID,data.Id) || !mods.GetServerModId(cell->formID,data.CellId)) return false;
-    if (auto* space=ref->GetWorldSpace();space && !mods.GetServerModId(space->formID,data.WorldSpaceId)) return false;
+    if(!MapPlacedObjectId(mods,ref->formID,data.Id)||!MapPlacedObjectId(mods,cell->formID,data.CellId))return false;
+    if(auto* space=ref->GetWorldSpace();space&&!MapPlacedObjectId(mods,space->formID,data.WorldSpaceId))return false;
     data.CurrentCoords=GridCellCoords::CalculateGridCellCoords(ref->position.x,ref->position.y);
     if (cell->IsAttached() && !ref->IsDeleted() && !ref->IsStillLoading())
     {

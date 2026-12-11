@@ -265,18 +265,26 @@ bool PartyPeer(World& world,uint32_t peer)
     return party.IsInParty() && members.size()==2 &&
         std::find(members.begin(),members.end(),peer)!=members.end();
 }
+TESForm* ResolveTradeForm(ModSystem& mods,const GameId& id) noexcept
+{
+    if(!id||id.ModId==0xffffffffu)return nullptr;
+    const auto form=mods.GetGameId(id);
+    GameId roundTrip{};
+    if(!form||form>=0xff000000u||!mods.GetServerModId(form,roundTrip)||roundTrip!=id)return nullptr;
+    return TESForm::GetById(form);
+}
 bool ResolveItem(const Inventory::Entry& item)
 {
     if (!Supported(item)) return false;
     auto& mods=World::Get().GetModSystem();
-    if (!Cast<TESBoundObject>(TESForm::GetById(mods.GetGameId(item.BaseId)))) return false;
+    if (!Cast<TESBoundObject>(ResolveTradeForm(mods,item.BaseId))) return false;
     if (item.ExtraEnchantId.ModId==0xffffffffu)
     {
         for (const auto& effect:item.EnchantData.Effects)
-            if (!TESForm::GetById(mods.GetGameId(effect.EffectId))) return false;
+            if (!ResolveTradeForm(mods,effect.EffectId)) return false;
     }
-    else if (item.ExtraEnchantId && !TESForm::GetById(mods.GetGameId(item.ExtraEnchantId))) return false;
-    return !item.ExtraPoisonId || TESForm::GetById(mods.GetGameId(item.ExtraPoisonId));
+    else if (item.ExtraEnchantId && !ResolveTradeForm(mods,item.ExtraEnchantId)) return false;
+    return !item.ExtraPoisonId || ResolveTradeForm(mods,item.ExtraPoisonId);
 }
 bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item,bool countOnly=false)
 {
@@ -304,7 +312,9 @@ bool ReadExtra(ExtraDataList* extra,Inventory::Entry& item,bool countOnly=false)
 }
 bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32_t count,Inventory::Entry& item)
 {
-    if (!base || count<=0 || !World::Get().GetModSystem().GetServerModId(base->formID,item.BaseId)) return false;
+    if(!base||count<=0)return false;
+    auto& mods=World::Get().GetModSystem();
+    if(!mods.GetServerModId(base->formID,item.BaseId)||ResolveTradeForm(mods,item.BaseId)!=base)return false;
     item.Count=1;
     if (auto* changes=from.GetContainerChanges();changes && changes->entries)
         for (auto* row:*changes->entries)
