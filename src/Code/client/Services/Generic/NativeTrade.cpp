@@ -336,16 +336,31 @@ bool Capture(TESObjectREFR& from,TESBoundObject* base,ExtraDataList* extra,int32
     item.Count=count;
     return ResolveItem(item);
 }
-int64_t Count(TESObjectREFR& ref,const Inventory::Entry& key)
+std::optional<int64_t> KnownTradeCount(const Inventory& inv,const Inventory::Entry& key) noexcept
 {
     int64_t total=0;
-    const auto form=World::Get().GetModSystem().GetGameId(key.BaseId);
+    for(const auto& entry:inv.Entries)
+    {
+        // This is a read of one native base, not an arbitrary inventory.
+        // An unknown row or impossible remainder can hide part of this
+        // very stack. Never convert it to zero or an apparent debit.
+        if(entry.BaseId!=key.BaseId||entry.Count<=0)return {};
+        if(entry.IsQuestItem)continue;
+        if(!ComparableSharedItem(entry,true))return {}; // worn rows may coexist
+        if(entry.CanBeMerged(key))total+=entry.Count;
+    }
+    return total;
+}
+std::optional<int64_t> Count(TESObjectREFR& ref,const Inventory::Entry& key)
+{
+    auto& mods=World::Get().GetModSystem();
+    auto* base=ResolveTradeForm(mods,key.BaseId);
+    if(!base)return {};
+    const auto form=base->formID;
     // Keep exact metadata and native readback; avoid rebuilding the
     // player's entire inventory for one escrow/healing stack.
     auto inv=ref.GetInventory([form](TESForm& f){return f.formID==form;});
-    for (const auto& entry:inv.Entries)
-        if (entry.Count>0 && entry.CanBeMerged(key)) total+=entry.Count;
-    return total;
+    return KnownTradeCount(inv,key);
 }
 struct Exact {ExtraDataList* List{};int32_t Count{};};
 std::optional<Exact> FindExact(TESObjectREFR& ref,TESBoundObject* base,const Inventory::Entry& key)
@@ -380,12 +395,15 @@ int32_t MoveEscrow(const Inventory::Entry& wanted,TESObjectREFR* destination)
         const auto native=FindExact(*escrow,base,item);
         if(!native || native->Count<=0) break;
         const auto before=Count(*escrow,item);
-        const auto received=destination?Count(*destination,item):0;
-        if(before<native->Count)break;
+        const auto received=destination?Count(*destination,item):std::optional<int64_t>{0};
+        if(!before||!received||*before<native->Count)break;
         escrow->RemoveItem(base,native->Count,destination?ITEM_REMOVE_REASON::kStoreInContainer:
             ITEM_REMOVE_REASON::kRemove,native->List,destination);
-        const auto debit=before-Count(*escrow,item);
-        const auto credit=destination?Count(*destination,item)-received:debit;
+        const auto after=Count(*escrow,item);
+        const auto delivered=destination?Count(*destination,item):std::optional<int64_t>{0};
+        if(!after||!delivered)break;
+        const auto debit=*before-*after;
+        const auto credit=destination?*delivered-*received:debit;
         if(debit<=0 || debit>native->Count || debit!=credit)break;
         moved+=static_cast<int32_t>(debit);item.Count-=static_cast<int32_t>(debit);
         if(debit!=native->Count)break;
@@ -396,6 +414,8 @@ int32_t Credit(PlayerCharacter& player,const Inventory::Entry& item)
 {
     if (!ResolveItem(item))return 0;
     auto* base=Cast<TESBoundObject>(TESForm::GetById(World::Get().GetModSystem().GetGameId(item.BaseId)));
+    const auto before=Count(player,item);
+    if(!before)return 0;
     auto* extra=TESObjectREFR::GetExtraDataFromItem(item);
     Inventory::Entry actual{};actual.BaseId=item.BaseId;actual.Count=1;
     if(!ReadExtra(extra,actual) || !actual.CanBeMerged(item))
@@ -404,9 +424,10 @@ int32_t Credit(PlayerCharacter& player,const Inventory::Entry& item)
         if(extra) Memory::Delete(extra);
         return 0;
     }
-    const auto before=Count(player,item);
     {ScopedInventoryOverride guard;player.AddObjectToContainer(base,extra,item.Count,nullptr);}
-    const auto credited=Count(player,item)-before;
+    const auto after=Count(player,item);
+    if(!after)return 0;
+    const auto credited=*after-*before;
     return credited>0 && credited<=item.Count?static_cast<int32_t>(credited):0;
 }
 int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
@@ -434,9 +455,9 @@ int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
         Inventory::Entry clean{};
         if(!Capture(player,base,nullptr,1,clean) || !clean.CanBeMerged(item))break;
         const auto before=Count(player,item);
-        if(before<0 || before>=INT32_MAX)break;
+        if(!before||*before>=INT32_MAX)break;
         player.AddObjectToContainer(base,nullptr,1,nullptr);
-        if(Count(player,item)!=before+1)break;
+        if(Count(player,item)!=*before+1)break;
         const float healthBefore=player.GetActorValue(ActorValueInfo::kHealth);
         const bool accepted=drink(&player,potion,nullptr);
         const float healthAfter=player.GetActorValue(ActorValueInfo::kHealth);
@@ -449,8 +470,9 @@ int32_t ConsumeHealing(PlayerCharacter& player,const Inventory::Entry& item)
         RuntimeDiagnostics::RecordLazy("rescue_native_drink",[&]{return fmt::format(
             "session={} player={} grant={} base={} mod={} accepted={} hp_before={} hp_after={} count_before={} count_after_drink={}",
             trade.Session,World::Get().GetTransport().GetLocalPlayerId(),trade.LastGrant,item.BaseId.BaseId,
-            item.BaseId.ModId,accepted,healthBefore,healthAfter,before,afterDrink);});
-        if(afterDrink==before+1)
+            item.BaseId.ModId,accepted,healthBefore,healthAfter,*before,afterDrink.value_or(-1));});
+        if(!afterDrink)break;
+        if(*afterDrink==*before+1)
         {
             // Some native paths apply the effect but leave the staged
             // copy in inventory. Remove ONLY one still-fungible copy;
@@ -695,10 +717,12 @@ bool InterceptRemove(TESObjectREFR* from,TESObjectREFR* to,TESBoundObject* base,
     }
     auto* escrow=Escrow();if(!escrow){Finish(true);return true;}
     const auto before=Count(*player,item),old=Count(*escrow,item);
-    if(before<count)return true;
+    if(!before||!old||*before<count)return true;
     {ScopedInventoryOverride guard;player->RemoveItem(base,count,ITEM_REMOVE_REASON::kStoreInContainer,extra,escrow);}
-    const auto debit=before-Count(*player,item);
-    const auto credit=Count(*escrow,item)-old;
+    const auto after=Count(*player,item),stored=Count(*escrow,item);
+    if(!after||!stored){Finish(true);return true;}
+    const auto debit=*before-*after;
+    const auto credit=*stored-*old;
     RuntimeDiagnostics::RecordLazy("trade_escrow_move",[&]{return fmt::format(
         "session={} player={} nonce={} base={} mod={} requested={} debit={} credit={}",
         trade.Session,world.GetTransport().GetLocalPlayerId(),nonce,item.BaseId.BaseId,item.BaseId.ModId,count,debit,credit);});

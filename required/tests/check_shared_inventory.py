@@ -311,7 +311,7 @@ print("PASS native reset reply admission: unrelated replies cannot mutate or ack
 trade_source=(root/"client/Services/Generic/NativeTrade.cpp").read_text()
 placed=object_source[object_source.index("bool MapPlacedObjectId("):object_source.index("\n}\nGameId ObjectService::SharedContainerId(")]
 resolve=trade_source[trade_source.index("TESForm* ResolveTradeForm("):trade_source.index("bool ReadExtra(")]
-capture=trade_source[trade_source.index("bool Capture("):trade_source.index("int64_t Count(TESObjectREFR& ref,")]
+capture=trade_source[trade_source.index("bool Capture("):trade_source.index("std::optional<int64_t> KnownTradeCount(")]
 identity_test=r"""
 #include <cassert>
 #include <cstdint>
@@ -447,3 +447,99 @@ assert "AppendNativeInventoryCount(inventory,entry,pGameEntry->count)" in reader
 assert "remainder -= innerEntry.Count;" in reader
 assert "MergeNativeInventoryChanges(inventory,extraInventory);" in reader
 print("PASS native inventory reducer: duplicate base rows, signed change, split quantities, distinct extra/quest/unknown rows")
+
+
+# QA-01 F: execute actual targeted trade readback and native escrow
+# transfer with modeled native state. Uncertain reads cannot authorize
+# an additional debit or a receipt. A confirmed partial transfer survives.
+trade_count=trade_source[trade_source.index("std::optional<int64_t> KnownTradeCount("):trade_source.index("struct Exact")]
+move_escrow=trade_source[trade_source.index("int32_t MoveEscrow("):trade_source.index("int32_t Credit(")]
+trade_readback_test=r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+#include <functional>
+struct GameId{uint32_t BaseId{},ModId{};bool operator==(const GameId&)const=default;};
+struct Inventory{
+ struct Entry{
+  GameId BaseId{};int Count{};bool IsQuestItem{},worn{},known=true;unsigned variant{};
+  bool CanBeMerged(const Entry& e)const{return BaseId==e.BaseId&&variant==e.variant&&worn==e.worn&&IsQuestItem==e.IsQuestItem&&known&&e.known;}
+ };
+ std::vector<Entry> Entries;
+};
+bool ComparableSharedItem(const Inventory::Entry& e,bool allowWorn){return e.BaseId.BaseId&&e.known&&(allowWorn||!e.worn);}
+struct TESForm{uint32_t formID=7;static TESForm* GetById(uint32_t);};
+struct TESBoundObject:TESForm{};
+TESBoundObject base;
+TESForm* TESForm::GetById(uint32_t form){return form==7?&base:nullptr;}
+template<class T>T* Cast(TESForm* p){return static_cast<T*>(p);}
+struct Mods{uint32_t GetGameId(const GameId& id){return id.BaseId;}};
+struct World{Mods mods;static World& Get(){static World w;return w;}Mods& GetModSystem(){return mods;}};
+TESForm* ResolveTradeForm(Mods& mods,const GameId& id){return TESForm::GetById(mods.GetGameId(id));}
+bool ResolveItem(const Inventory::Entry& e){return e.BaseId.BaseId==7&&e.Count>0;}
+enum class ITEM_REMOVE_REASON{kStoreInContainer,kRemove};
+struct TESObjectREFR{
+ Inventory stock;int calls{};int failAt{};
+ Inventory GetInventory(std::function<bool(TESForm&)> filter){assert(filter(base));return stock;}
+ void RemoveItem(TESBoundObject*,int n,ITEM_REMOVE_REASON,void*,TESObjectREFR* dest){
+  ++calls;stock.Entries[0].Count-=n;
+  if(!stock.Entries[0].Count)stock.Entries.clear();
+  if(dest){
+   if(dest->stock.Entries.empty())dest->stock.Entries.push_back({{7,0},n});
+   else dest->stock.Entries[0].Count+=n;
+  }
+  if(calls==failAt)stock.Entries.push_back({{},1});
+ }
+};
+TESObjectREFR escrow;
+TESObjectREFR* Escrow(){return &escrow;}
+struct Exact{void* List{};int Count{};};
+std::optional<Exact> FindExact(TESObjectREFR& r,TESBoundObject*,const Inventory::Entry& item){
+ if(r.stock.Entries.empty())return {};
+ return Exact{nullptr,item.Count>1?1:item.Count};
+}
+struct ScopedInventoryOverride{~ScopedInventoryOverride(){}};
+"""+trade_count+move_escrow+r"""
+int main(){
+ Inventory::Entry key{{7,0},3},plain=key;
+ Inventory inv;assert(KnownTradeCount(inv,key)==0);
+ inv.Entries={plain,plain};assert(KnownTradeCount(inv,key)==6);
+ auto variant=plain;variant.variant=1;
+ auto worn=plain;worn.worn=true;
+ auto quest=plain;quest.IsQuestItem=true;
+ inv.Entries={plain,variant,worn,quest};assert(KnownTradeCount(inv,key)==3);
+ inv.Entries.push_back({{},1});assert(!KnownTradeCount(inv,key));
+ inv.Entries={plain};inv.Entries[0].Count=-1;assert(!KnownTradeCount(inv,key));
+ inv.Entries={plain};inv.Entries[0].known=false;assert(!KnownTradeCount(inv,key));
+ inv.Entries={plain};inv.Entries[0].BaseId={8,0};assert(!KnownTradeCount(inv,key));
+ TESObjectREFR dest;
+ escrow.stock.Entries={plain,{{},1}};
+ assert(MoveEscrow(key,nullptr)==0&&escrow.calls==0);
+ escrow.stock.Entries={plain};dest.stock.Entries={{{},1}};
+ assert(MoveEscrow(key,&dest)==0&&escrow.calls==0);
+ dest.stock.Entries.clear();escrow.failAt=2;
+ assert(MoveEscrow(key,&dest)==1&&escrow.calls==2);
+ assert(dest.stock.Entries[0].Count==2); // second result uncertain, never grant it again
+ escrow={};escrow.stock.Entries={plain};dest={};
+ assert(MoveEscrow(key,&dest)==3&&escrow.calls==3);
+ assert(dest.stock.Entries[0].Count==3&&escrow.stock.Entries.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"trade_readback.cpp";cpp.write_text(trade_readback_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+credit=trade_source[trade_source.index("int32_t Credit("):trade_source.index("int32_t ConsumeHealing(")]
+heal=trade_source[trade_source.index("int32_t ConsumeHealing("):trade_source.index("bool RefreshDisplay(")]
+deposit=trade_source[trade_source.index("bool InterceptRemove("):trade_source.index("bool TryActivate(")]
+assert credit.index("if(!before)return 0;")<credit.index("GetExtraDataFromItem(")
+assert credit.index("if(!after)return 0;")<credit.index("const auto credited=")
+assert heal.index("if(!before||")<heal.index("AddObjectToContainer(")
+assert heal.index("if(!afterDrink)break;")<heal.index("player.RemoveItem(")
+assert deposit.index("if(!before||!old||")<deposit.index("player->RemoveItem(")
+assert deposit.index("if(!after||!stored)")<deposit.index("Send({Deposit,")
+trade_server=(root/"server/Services/TradeService.cpp").read_text()
+assert trade_server.index("if(applied!=e.Item.Count){Finish(existing);return;}")<trade_server.index("s.Pending.push_back({who,e.Item});")
+print("PASS trade native readback: unknown differs from known empty, partial/failed movement and receipt admission")

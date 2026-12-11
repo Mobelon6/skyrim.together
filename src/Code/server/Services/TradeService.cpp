@@ -201,6 +201,7 @@ void TradeService::OnRequest(const PacketEvent<RequestTrade>& packet) noexcept
         RuntimeDiagnostics::RecordLazy("trade_deposit_applied",[&]{return fmt::format(
             "session={} player={} nonce={} base={} mod={} expected={} actual={}",existing,who,e.Nonce,
             e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count,applied);});
+        if(applied!=e.Item.Count){Finish(existing);return;}
         if(s.Healing)
         {
             // The same current-take path is used, but only the helper can
