@@ -1,4 +1,5 @@
 #include <Messages/RequestOwnershipClaim.h>
+#include <Structs/WireRead.h>
 
 void RequestOwnershipClaim::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -11,11 +12,12 @@ void RequestOwnershipClaim::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
 
 void RequestOwnershipClaim::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ClientMessage::DeserializeRaw(aReader);
 
-    ServerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    ExpectedOwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    NativeBrawl=Serialization::ReadBool(aReader);
-    NativeFollower=Serialization::ReadBool(aReader);
-    NativeGuard=Serialization::ReadBool(aReader);
+    if (!UInt32(aReader,ServerId)) return InvalidateDecode();
+    if (!UInt32(aReader,ExpectedOwnershipEpoch)) return InvalidateDecode();
+    if (!Bits(aReader,NativeBrawl,1)) return InvalidateDecode();
+    if (!Bits(aReader,NativeFollower,1)) return InvalidateDecode();
+    if (!Bits(aReader,NativeGuard,1)) return InvalidateDecode();
 }

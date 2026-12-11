@@ -1,4 +1,5 @@
 #include <Messages/NotifyPlayerCellChanged.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void NotifyPlayerCellChanged::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -12,12 +13,18 @@ void NotifyPlayerCellChanged::SerializeRaw(TiltedPhoques::Buffer::Writer& aWrite
 
 void NotifyPlayerCellChanged::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ServerMessage::DeserializeRaw(aReader);
 
-    PlayerId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    WorldSpaceId.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    HasPosition=Serialization::ReadBool(aReader);
+    if (!UInt32(aReader,PlayerId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,WorldSpaceId)) return InvalidateDecode();
+    if (!WireRead::Id(aReader,CellId)) return InvalidateDecode();
+    if (!Bits(aReader,HasPosition,1)) return InvalidateDecode();
     Position=glm::vec3{};
-    if (HasPosition) Position.Deserialize(aReader);
+    if (HasPosition)
+    {
+        uint64_t packed{};
+        if (!Bits(aReader,packed,64)) return InvalidateDecode();
+        Position.Unpack(packed);
+    }
 }

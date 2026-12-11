@@ -742,3 +742,64 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS faction/quest and complete character assignment/spawn/handoff payloads, signed rank, oversized counts and every truncated prefix")
+
+# QA-01 G: actual authentication, settings and remaining STM actor metadata codecs.
+auth_fixture=assignment_fixture[:assignment_fixture.index("template<class M,class Check>void assignmentPacket(")]
+auth_fixture=auth_fixture.replace("#include <cassert>","#include <cassert>\n#include <cmath>")
+for name in ("Mods","ServerSettings","TimeModel"):
+    auth_fixture+=stripped(encoding/"Structs"/(name+".h"))+"\n"+stripped(encoding/"Structs"/(name+".cpp"))+"\n"
+for name in ("AuthenticationRequest","AuthenticationResponse","NotifySettingsChange","RequestOwnershipClaim","RequestEquipmentChanges","NotifyEquipmentChanges","NotifyActorTeleport","NotifyRemoveCharacter","NotifyPlayerCellChanged","PlayerRespawnRequest"):
+    auth_fixture+=stripped(messages/(name+".h"))+"\n"+stripped(messages/(name+".cpp"))+"\n"
+auth_fixture+=r"""
+template<class M,class Check>void authPacket(const M& m,Check check){
+ Buffer::Writer w;m.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};M result{};result.DeserializeRaw(r);assert(!result.valid);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};M result{};result.DeserializeRaw(r);
+ assert(result.valid&&result==m&&check(result));
+}
+template<class M>void authPacket(const M& m){authPacket(m,[](const M&){return true;});}
+int main(){
+ Mods mods;mods.ModList.push_back({"Skyrim.esm",0,false});mods.ModList.push_back({"Patch.esl",0,true});
+ Mods previous;previous.ModList.push_back({"Old.esp",7,false});
+ Buffer::Writer mw;mods.Serialize(mw);
+ for(size_t n=0;n<mw.bits.size();++n){Buffer::Reader r{mw.bits,n};auto copy=previous;assert(!copy.Deserialize(r)&&copy==previous);}
+ Buffer::Reader mr{mw.bits,mw.bits.size()};auto mcopy=previous;assert(mcopy.Deserialize(mr)&&mcopy==mods);
+ ServerSettings settings;settings.Difficulty=4;settings.PvpEnabled=true;settings.ConsoleCommandsAllowed=false;
+ settings.TimeScale=0;settings.PeriodicSaveMinutes=10;settings.CanEditGameplay=true;settings.PairQuickSaves=true;
+ settings.CanStartPairedQuick=true;settings.QuickSavePeer=17;settings.QuickSaveChoice=2;
+ ServerSettings oldSettings;oldSettings.Difficulty=1;
+ Buffer::Writer sw;settings.Serialize(sw);
+ for(size_t n=0;n<sw.bits.size();++n){Buffer::Reader r{sw.bits,n};auto copy=oldSettings;assert(!copy.Deserialize(r)&&copy==oldSettings);}
+ Buffer::Reader sr{sw.bits,sw.bits.size()};auto copy=oldSettings;assert(copy.Deserialize(sr)&&copy==settings);
+ AuthenticationRequest req;req.DiscordId=0xfedcba9876543210ull;req.SKSEActive=true;req.MO2Active=true;
+ req.Version="build";req.Username="player";req.UserMods=mods;req.Token="example";req.CellId={55,1};req.Level=42;
+ authPacket(req);req.Token.clear();authPacket(req);
+ AuthenticationResponse response;response.Type=AuthenticationResponse::ResponseType::kAccepted;
+ response.PlayerId=2;response.UserMods=mods;response.Settings=settings;response.Version="build";response.SKSEActive=true;response.MO2Active=true;
+ authPacket(response,[&](const auto& got){return got.Version==response.Version&&got.SKSEActive&&got.MO2Active;});
+ for(uint32_t type=1;type<=static_cast<uint32_t>(AuthenticationResponse::ResponseType::kServerFull);++type){
+  response.Type=static_cast<AuthenticationResponse::ResponseType>(type);response.PlayerId=0;authPacket(response);
+ }
+ response.Type=static_cast<AuthenticationResponse::ResponseType>(255);
+ Buffer::Writer bad;response.SerializeRaw(bad);Buffer::Reader br{bad.bits,bad.bits.size()};AuthenticationResponse rejected;rejected.DeserializeRaw(br);assert(!rejected.valid);
+ NotifySettingsChange changed;changed.Settings=settings;authPacket(changed);
+ RequestOwnershipClaim claim;claim.ServerId=17;claim.ExpectedOwnershipEpoch=4;claim.NativeFollower=true;authPacket(claim);
+ claim.ExpectedOwnershipEpoch=0;authPacket(claim);
+ RequestEquipmentChanges equip;equip.ServerId=17;equip.OwnershipEpoch=4;equip.ItemId={333,1};equip.Count=2;equip.IsAmmo=true;
+ Inventory::Entry item{};item.BaseId=equip.ItemId;item.Count=9;equip.CurrentInventory.Entries.push_back(item);authPacket(equip);
+ NotifyEquipmentChanges eq;eq.ServerId=17;eq.OwnershipEpoch=4;eq.ItemId=equip.ItemId;eq.Count=2;eq.Unequip=true;authPacket(eq);
+ NotifyActorTeleport tele;tele.ServerId=17;tele.OwnershipEpoch=4;tele.FormId={66,1};tele.CellId={55,1};tele.Position.value=31;authPacket(tele);
+ NotifyRemoveCharacter remove;remove.ServerId=17;remove.OutOfRange=true;authPacket(remove);remove.OutOfRange=false;authPacket(remove);
+ NotifyPlayerCellChanged cell;cell.PlayerId=2;cell.CellId=tele.CellId;authPacket(cell);
+ cell.HasPosition=true;cell.Position.value=42;authPacket(cell);
+ PlayerRespawnRequest respawn;authPacket(respawn);respawn.InPlace=true;authPacket(respawn);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"auth_actor_wire.cpp");src.write_text(auth_fixture)
+    exe=Path(tmp,"auth_actor_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS authentication/settings/mod lists/ownership/equipment/teleport/remove/cell/respawn, valid zero/false fields and all truncated prefixes")

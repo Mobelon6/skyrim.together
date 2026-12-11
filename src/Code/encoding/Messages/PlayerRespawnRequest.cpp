@@ -1,4 +1,5 @@
 #include <Messages/PlayerRespawnRequest.h>
+#include <Structs/WireRead.h>
 
 void PlayerRespawnRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -7,6 +8,7 @@ void PlayerRespawnRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) 
 
 void PlayerRespawnRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
+    using namespace WireRead;
     ClientMessage::DeserializeRaw(aReader);
-    InPlace=Serialization::ReadBool(aReader);
+    if (!Bits(aReader,InPlace,1)) return InvalidateDecode();
 }

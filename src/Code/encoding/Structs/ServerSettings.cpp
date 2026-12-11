@@ -1,4 +1,5 @@
 #include "ServerSettings.h"
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
@@ -32,21 +33,18 @@ void ServerSettings::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noe
     Serialization::WriteVarInt(aWriter, QuickSaveChoice);
 }
 
-void ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+bool ServerSettings::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    Difficulty = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    GreetingsEnabled = Serialization::ReadBool(aReader);
-    PvpEnabled = Serialization::ReadBool(aReader);
-    SyncPlayerHomes = Serialization::ReadBool(aReader);
-    DeathSystemEnabled = Serialization::ReadBool(aReader);
-    SyncPlayerCalendar = Serialization::ReadBool(aReader);
-    AutoPartyJoin = Serialization::ReadBool(aReader);
-    ConsoleCommandsAllowed = Serialization::ReadBool(aReader);
-    TimeScale = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    PeriodicSaveMinutes = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    CanEditGameplay = Serialization::ReadBool(aReader);
-    PairQuickSaves = Serialization::ReadBool(aReader);
-    CanStartPairedQuick = Serialization::ReadBool(aReader);
-    QuickSavePeer=Serialization::ReadVarInt(aReader)&0xFFFFFFFF;
-    QuickSaveChoice=Serialization::ReadVarInt(aReader)&0xFFFFFFFF;
+    using namespace WireRead;
+    ServerSettings decoded{};
+    if (!UInt32(aReader,decoded.Difficulty)||
+        !Bits(aReader,decoded.GreetingsEnabled,1)||!Bits(aReader,decoded.PvpEnabled,1)||
+        !Bits(aReader,decoded.SyncPlayerHomes,1)||!Bits(aReader,decoded.DeathSystemEnabled,1)||
+        !Bits(aReader,decoded.SyncPlayerCalendar,1)||!Bits(aReader,decoded.AutoPartyJoin,1)||
+        !Bits(aReader,decoded.ConsoleCommandsAllowed,1)||!UInt32(aReader,decoded.TimeScale)||
+        !UInt32(aReader,decoded.PeriodicSaveMinutes)||!Bits(aReader,decoded.CanEditGameplay,1)||
+        !Bits(aReader,decoded.PairQuickSaves,1)||!Bits(aReader,decoded.CanStartPairedQuick,1)||
+        !UInt32(aReader,decoded.QuickSavePeer)||!UInt32(aReader,decoded.QuickSaveChoice)) return false;
+    *this=decoded;
+    return true;
 }

@@ -1,4 +1,5 @@
 #include <Messages/AuthenticationRequest.h>
+#include <Structs/WireRead.h>
 
 void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -18,16 +19,12 @@ void AuthenticationRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter)
 void AuthenticationRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-
-    DiscordId = Serialization::ReadVarInt(aReader);
-    SKSEActive = Serialization::ReadBool(aReader);
-    MO2Active = Serialization::ReadBool(aReader);
-    Token = Serialization::ReadString(aReader);
-    Version = Serialization::ReadString(aReader);
-    UserMods.Deserialize(aReader);
-    Username = Serialization::ReadString(aReader);
-    WorldSpaceId.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    Level = Serialization::ReadVarInt(aReader) & 0xFFFF;
-    if (!PlayerTime.Deserialize(aReader)) return InvalidateDecode();
+    using namespace WireRead;
+    uint32_t level{};
+    if (!UInt64(aReader,DiscordId)||!Bits(aReader,SKSEActive,1)||!Bits(aReader,MO2Active,1)||
+        !WireRead::String(aReader,Token)||!WireRead::String(aReader,Version)||
+        !UserMods.Deserialize(aReader)||!WireRead::String(aReader,Username)||
+        !WireRead::Id(aReader,WorldSpaceId)||!WireRead::Id(aReader,CellId)||
+        !UInt32(aReader,level)||level>0xffffu||!PlayerTime.Deserialize(aReader)) return InvalidateDecode();
+    Level=static_cast<uint16_t>(level);
 }
