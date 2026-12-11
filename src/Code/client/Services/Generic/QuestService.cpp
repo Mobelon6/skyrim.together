@@ -698,6 +698,18 @@ bool RefreshNativeStages(World& world)
     s_homeEnabled.store(valid,std::memory_order_release);
     return valid;
 }
+// Admit only the exact static HearthFires form. A failed standard-plugin
+// mapping can fall through to a different server slot; an incoming
+// network base can also be masked by reverse mapping.
+GameId LumberId(World& world) noexcept
+{
+    const auto form=NativeHomePurchase::LumberForm();
+    auto& mods=world.GetModSystem();
+    GameId id{};
+    if (!form||form>=0xff000000u||!mods.GetServerModId(form,id)||!id||
+        id.ModId==0xffffffffu||mods.GetGameId(id)!=form) return {};
+    return id;
+}
 // Observe one native item only on native mutations, UpdateLogCount,
 // first readiness or an incoming balance. No world scan or ledger.
 void PumpLumber(World& world)
@@ -711,10 +723,8 @@ void PumpLumber(World& world)
         local.Pending&&local.Sequence!=UINT32_MAX;
     if (local.Reported&&local.Known&&!local.Notice&&!canSendDelta&&
         !s_lumberDirty.load(std::memory_order_acquire)) return;
-    const auto form=NativeHomePurchase::LumberForm();
-    if (!form) return;
-    GameId id{};
-    if (!world.GetModSystem().GetServerModId(form,id)||!id) return;
+    const auto id=LumberId(world);
+    if (!id) return;
     const bool dirty=s_lumberDirty.exchange(false,std::memory_order_acq_rel);
     std::optional<uint32_t> current;
     if (dirty||!local.Known||local.Notice)
@@ -2022,7 +2032,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         if (RefreshNativeStages(m_world)&&s_lumber.Reported&&s_lumber.Known&&
             aUpdate.HomeTicket==s_lumber.Ticket&&aUpdate.HomeSequence<=s_lumber.Sequence&&
             aUpdate.HomeBalance<=LumberSync::Max&&(aUpdate.Stage==1||aUpdate.Stage==2)&&
-            m_world.GetModSystem().GetGameId(aUpdate.Id)==NativeHomePurchase::LumberForm())
+            aUpdate.Id&&aUpdate.Id==LumberId(m_world))
             s_lumber.Notice=LumberNotice{aUpdate.HomeBalance,aUpdate.HomeSequence,aUpdate.Stage==2};
         return;
     }

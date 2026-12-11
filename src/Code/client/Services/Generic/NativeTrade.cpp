@@ -1005,9 +1005,12 @@ bool Ready() noexcept
 }
 GameId PointId(uint32_t form) noexcept
 {
+    if (!form||form>=0xff000000u||!World::Exists()) return {};
+    auto& mods=World::Get().GetModSystem();
     GameId id{};
-    if (form&&World::Exists()&&World::Get().GetModSystem().GetServerModId(form,id)&&id.ModId!=0xffffffffu) return id;
-    return {};
+    if (!mods.GetServerModId(form,id)||!id||id.ModId==0xffffffffu||
+        mods.GetGameId(id)!=form) return {};
+    return id;
 }
 uint32_t Owner(uint32_t form) noexcept
 {

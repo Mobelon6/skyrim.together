@@ -312,6 +312,9 @@ trade_source=(root/"client/Services/Generic/NativeTrade.cpp").read_text()
 placed=object_source[object_source.index("bool MapPlacedObjectId("):object_source.index("\n}\nGameId ObjectService::SharedContainerId(")]
 resolve=trade_source[trade_source.index("TESForm* ResolveTradeForm("):trade_source.index("bool ReadExtra(")]
 capture=trade_source[trade_source.index("bool Capture("):trade_source.index("std::optional<int64_t> KnownTradeCount(")]
+quest_source=(root/"client/Services/Generic/QuestService.cpp").read_text()
+personal_id=trade_source[trade_source.index("GameId PointId("):trade_source.index("uint32_t Owner(")]
+lumber_id=quest_source[quest_source.index("GameId LumberId("):quest_source.index("// Observe one native item")]
 identity_test=r"""
 #include <cassert>
 #include <cstdint>
@@ -329,7 +332,8 @@ struct ModSystem{
  }
  uint32_t GetGameId(const GameId& id){return id.ModId==0?id.BaseId&0xffffffu:0;}
 };
-struct World{ModSystem mods;static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
+struct World{ModSystem mods;static bool Exists(){return true;}static World& Get(){static World w;return w;}ModSystem& GetModSystem(){return mods;}};
+namespace NativeHomePurchase {uint32_t lumberForm=0x300e;uint32_t LumberForm(){return lumberForm;}}
 struct TESForm{uint32_t formID{};static TESForm* GetById(uint32_t);};
 struct TESBoundObject:TESForm{};
 TESBoundObject known{{123}},unmapped{{0x0200007b}};
@@ -349,10 +353,19 @@ struct Row{TESBoundObject* form{};std::vector<ExtraDataList*>* dataList{};bool I
 struct Changes{std::vector<Row*>* entries{};};
 struct TESObjectREFR{Changes* GetContainerChanges(){return nullptr;}};
 bool ReadExtra(ExtraDataList*,Inventory::Entry&,bool=false){return true;}
-"""+placed+resolve+capture+r"""
+"""+placed+resolve+capture+personal_id+lumber_id+r"""
 int main(){
  auto& mods=World::Get().GetModSystem();GameId id{9,9};
  assert(MapPlacedObjectId(mods,123,id)&&id.BaseId==123);
+ assert(PointId(123)==id);
+ assert(!PointId(0));assert(!PointId(0x0200007b));assert(!PointId(0xfe00007b));assert(!PointId(0xff00007b));
+ const GameId lumber{0,0x300e}, maskedLumber{0,0x0100300e};
+ assert(LumberId(World::Get())==lumber);
+ assert(mods.GetGameId(maskedLumber)==NativeHomePurchase::LumberForm());
+ assert(maskedLumber!=LumberId(World::Get()));
+ for(auto form:{0u,0x0200300eu,0xfe00300eu,0xff00300eu}){
+  NativeHomePurchase::lumberForm=form;assert(!LumberId(World::Get()));
+ }
  assert(!MapPlacedObjectId(mods,0x0200007b,id)&&!id);
  assert(!MapPlacedObjectId(mods,0xfe00007b,id)&&!id);
  assert(!MapPlacedObjectId(mods,0xff00007b,id)&&!id);
@@ -382,7 +395,10 @@ assert "MapPlacedObjectId(m_world.GetModSystem(),vendorForm,view)" in object_sou
 assert "MapPlacedObjectId(mods,ref->formID,data.Id)" in object_source
 assert "MapPlacedObjectId(mods,cell->formID,data.CellId)" in object_source
 assert "MapPlacedObjectId(mods,space->formID,data.WorldSpaceId)" in object_source
-print("PASS placed stock and trade identities: round-trip mapping before assignment, escrow or native credit")
+assert "request.Id=PointId(form)" in trade_source
+assert "const auto id=LumberId(world);" in quest_source
+assert "aUpdate.Id&&aUpdate.Id==LumberId(m_world)" in quest_source
+print("PASS placed stock, trade, personal point and lumber identities: exact round-trip before assignment, escrow, balance or native credit")
 
 
 # QA-01 F: execute the actual native signed-count reducer used by common
