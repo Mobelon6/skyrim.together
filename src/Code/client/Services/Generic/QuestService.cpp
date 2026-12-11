@@ -1986,6 +1986,7 @@ HeldStages* QuestService::GetHeldStages(uint32_t form,TESQuest* quest) noexcept
 
 void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
 {
+    if (aUpdate.Status>NotifyQuestUpdate::QuestStateReport) return;
     if (aUpdate.Status==NotifyQuestUpdate::HomeStateRequest)
     {
         if (RefreshNativeStages(m_world)&&!aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)

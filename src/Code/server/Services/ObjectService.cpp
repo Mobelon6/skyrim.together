@@ -354,6 +354,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
 void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) const noexcept
 {
     const auto& request=acMessage.Packet;
+    if (request.WorkbenchOp>ActivateRequest::PersonalReset) return;
     if (request.WorkbenchOp>=ActivateRequest::PersonalClaim&&request.WorkbenchOp<=ActivateRequest::PersonalReset)
     {
         auto* sender=acMessage.pPlayer;

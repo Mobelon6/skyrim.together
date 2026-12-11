@@ -1,5 +1,6 @@
 
 #include <Messages/RequestQuestUpdate.h>
+#include <Structs/WireRead.h>
 #include <TiltedCore/Serialization.hpp>
 
 void RequestQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
@@ -43,54 +44,37 @@ void RequestQuestUpdate::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
 void RequestQuestUpdate::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-    Id.Deserialize(aReader);
-
-    uint64_t tmp;
-    aReader.ReadBits(tmp, 16);
-    Stage = tmp & 0xFFFF;
-
-    aReader.ReadBits(tmp, 8);
-    Status = tmp & 0xFF;
-
-    aReader.ReadBits(tmp, 8);
-    ClientQuestType = tmp & 0xFF;
-    aReader.ReadBits(tmp,1);
-    JournalQuest=tmp!=0;
-    aReader.ReadBits(tmp,1);
-    Repeat=tmp!=0;
-    Instance=0;
-    Targets.clear();
-    if (Repeat)
-        Instance=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
-    if (Repeat||Status==QuestStateReport)
-        Targets=TiltedPhoques::Serialization::ReadString(aReader);
-    aReader.ReadBits(tmp,1);
-    RewardCandidate=tmp!=0;
-    aReader.ReadBits(tmp,1);
-    LocalStage=tmp!=0;
-    RewardToken=RewardPlayer=0; RewardItem={};
-    if (Status>Stopped&&Status!=HomePurchased&&Status!=HomeFurnished&&Status!=HomePlotPurchased&&Status!=HomeRoomChanged&&Status!=HomeStewardOrdered&&Status!=HomeStewardPiece&&Status!=HomeStewardCompleted&&Status!=HomeTrophyBuilt&&Status!=HomeResidentPurchased&&Status!=HomeStewardChanged&&Status!=HomeLumberReport&&Status!=HomeLumberDelta&&Status!=HomeConstructionPiece&&Status!=HomeStateRequest&&Status!=HomeStateReport&&Status!=HomeSavedConstructionPiece&&Status!=QuestStateReport)
+    using namespace WireRead;
+    const auto invalid=[&]{Status=0xff;};
+    if (!WireRead::Id(aReader,Id)||!Bits(aReader,Stage,16)||
+        !Bits(aReader,Status,8)||Status>QuestStateReport||
+        !Bits(aReader,ClientQuestType,8)||!Bits(aReader,JournalQuest,1)||
+        !Bits(aReader,Repeat,1)) return invalid();
+    Instance=0;Targets.clear();
+    if (Repeat&&!UInt32(aReader,Instance)) return invalid();
+    if ((Repeat||Status==QuestStateReport)&&!WireRead::String(aReader,Targets)) return invalid();
+    if (!Bits(aReader,RewardCandidate,1)||!Bits(aReader,LocalStage,1)) return invalid();
+    RewardToken=RewardPlayer=0;RewardItem={};
+    if (Status>Stopped&&Status<=RewardKept)
     {
-        RewardToken=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
-        RewardItem.Deserialize(aReader);
-        RewardPlayer=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
+        if (!UInt32(aReader,RewardToken)||!WireRead::Id(aReader,RewardItem)||
+            !UInt32(aReader,RewardPlayer)) return invalid();
     }
-    HomePart={}; HomeIndex=0;
-    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt||Status==HomeStewardChanged||Status==HomeConstructionPiece||Status==HomeSavedConstructionPiece)
+    HomePart={};HomeIndex=0;
+    if (Status==HomeStewardPiece||Status==HomeTrophyBuilt||Status==HomeStewardChanged||
+        Status==HomeConstructionPiece||Status==HomeSavedConstructionPiece)
     {
-        HomePart.Deserialize(aReader);
-        aReader.ReadBits(tmp,16); HomeIndex=tmp&0xffff;
+        if (!WireRead::Id(aReader,HomePart)||!Bits(aReader,HomeIndex,16)) return invalid();
     }
     if (Status==HomeResidentPurchased)
     {
-        aReader.ReadBits(tmp,16); HomeIndex=tmp&0xffff;
-        if(!HomeIndex)HomePart.Deserialize(aReader);
+        if (!Bits(aReader,HomeIndex,16)||(!HomeIndex&&!WireRead::Id(aReader,HomePart)))
+            return invalid();
     }
     HomeTicket=HomeSequence=HomeBalance=0;
     if (Status==HomeLumberReport||Status==HomeLumberDelta)
     {
-        HomeTicket=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
-        HomeSequence=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
-        HomeBalance=TiltedPhoques::Serialization::ReadVarInt(aReader)&0xffffffffu;
+        if (!UInt32(aReader,HomeTicket)||!UInt32(aReader,HomeSequence)||
+            !UInt32(aReader,HomeBalance)) return invalid();
     }
 }

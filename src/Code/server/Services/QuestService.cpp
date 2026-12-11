@@ -41,6 +41,7 @@ QuestService::QuestService(World& aWorld, entt::dispatcher& aDispatcher)
 void QuestService::OnQuestChanges(const PacketEvent<RequestQuestUpdate>& acMessage) noexcept
 {
     const auto& message = acMessage.Packet;
+    if (message.Status>RequestQuestUpdate::QuestStateReport) return;
 
     auto* pPlayer = acMessage.pPlayer;
     auto* pParty=m_world.GetPartyService().GetPlayerParty(pPlayer);

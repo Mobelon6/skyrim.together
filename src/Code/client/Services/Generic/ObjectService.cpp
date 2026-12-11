@@ -1619,6 +1619,7 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
 {
+    if (acMessage.WorkbenchOp>NotifyActivate::PersonalOwner) return;
     if (acMessage.WorkbenchOp==NotifyActivate::PersonalOwner) {NativePersonalStorage::OnOwner(acMessage);return;}
     if (acMessage.WorkbenchOp) {OnWorkbenchReply(acMessage);return;}
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ActivatorId);

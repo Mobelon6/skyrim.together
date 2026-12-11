@@ -1,4 +1,5 @@
 #include <Messages/ActivateRequest.h>
+#include <Structs/WireRead.h>
 
 void ActivateRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -21,25 +22,16 @@ void ActivateRequest::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const
 void ActivateRequest::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ClientMessage::DeserializeRaw(aReader);
-
-    Id.Deserialize(aReader);
-    CellId.Deserialize(aReader);
-    ActivatorId = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    uint64_t preActivationOpenState = 0;
-    aReader.ReadBits(preActivationOpenState, 8);
-    PreActivationOpenState = preActivationOpenState & 0xFF;
-    uint64_t op{};aReader.ReadBits(op,8);
-    WorkbenchOp=static_cast<uint8_t>(op);
-    WorkbenchNonce=Serialization::ReadVarInt(aReader)&0xffffffffu;
-    QuestId.Deserialize(aReader);
-    QuestItem={}; QuestAlias=PickupCount=0; QuestStage=0;
+    using namespace WireRead;
+    const auto invalid=[&]{WorkbenchOp=0xff;};
+    if (!WireRead::Id(aReader,Id)||!WireRead::Id(aReader,CellId)||
+        !UInt32(aReader,ActivatorId)||!Bits(aReader,PreActivationOpenState,8)||
+        !Bits(aReader,WorkbenchOp,8)||WorkbenchOp>PersonalReset||
+        !UInt32(aReader,WorkbenchNonce)||!WireRead::Id(aReader,QuestId)) return invalid();
+    QuestItem={};QuestAlias=PickupCount=0;QuestStage=0;
     if (QuestId)
     {
-        QuestItem.Deserialize(aReader);
-        QuestAlias=Serialization::ReadVarInt(aReader)&0xffffffffu;
-        uint64_t stage{};
-        aReader.ReadBits(stage,16);
-        QuestStage=static_cast<uint16_t>(stage);
-        PickupCount=Serialization::ReadVarInt(aReader)&0xffffffffu;
+        if (!WireRead::Id(aReader,QuestItem)||!UInt32(aReader,QuestAlias)||
+            !Bits(aReader,QuestStage,16)||!UInt32(aReader,PickupCount)) return invalid();
     }
 }

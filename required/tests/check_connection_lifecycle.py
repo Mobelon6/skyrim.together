@@ -138,6 +138,10 @@ for direction in ("Client","Server"):
     factory_code+=factory[factory.index(f"UniquePtr<{direction}Message> {direction}MessageFactory::Extract("):]+"\n"
 scalar_names=("RequestGameplaySetting","RequestPairedSave","NotifyPairedSave","RequestWorldReload","NotifyWorldReload","RequestDiagnosticCapture","NotifyDiagnosticCapture")
 scalar_code="\n".join("\n".join(l for l in (messages/(name+".h")).read_text().splitlines() if not l.startswith("#")) for name in scalar_names)
+route_names=("RequestQuestUpdate","NotifyQuestUpdate","ActivateRequest","NotifyActivate")
+def stripped(path):
+    return "\n".join(l for l in path.read_text().splitlines() if not l.startswith("#"))
+route_code=stripped(encoding/"Structs/WireRead.h")+"\n"+"\n".join(stripped(messages/(name+".h"))+"\n"+stripped(messages/(name+".cpp")) for name in route_names)
 fixture=r"""
 #include <cassert>
 #include <cstdint>
@@ -145,12 +149,15 @@ fixture=r"""
 #include <memory>
 #include <vector>
 #include <utility>
+#include <string>
+#include <type_traits>
 template<class T>using UniquePtr=std::unique_ptr<T>;
 namespace TiltedPhoques {
 struct Buffer{
  struct Writer{
   std::vector<bool> bits;
   void WriteBits(uint64_t v,unsigned n){for(unsigned i=0;i<n;++i)bits.push_back((v>>i)&1);}
+  void WriteBytes(const uint8_t* p,size_t n){while(bits.size()%8)bits.push_back(false);for(size_t i=0;i<n;++i)WriteBits(p[i],8);}
  };
  struct Reader{
   const std::vector<bool>& bits;size_t limit{},pos{};
@@ -162,14 +169,37 @@ struct Buffer{
    }
    return true;
   }
+  bool ReadBytes(uint8_t* p,size_t n){
+   pos=(pos+7)/8*8;
+   if(pos>limit||n>(limit-pos)/8)return false;
+   for(size_t i=0;i<n;++i){uint64_t v{};if(!ReadBits(v,8))return false;p[i]=static_cast<uint8_t>(v);}
+   return true;
+  }
  };
+};
+using String=std::string;
+struct Serialization{
+ static void WriteVarInt(Buffer::Writer& w,uint64_t v){
+  do{w.WriteBits(v,7);v>>=7;w.WriteBits(v!=0,1);}while(v);
+ }
+ static void WriteString(Buffer::Writer& w,const String& v){
+  WriteVarInt(w,v.size());w.WriteBytes(reinterpret_cast<const uint8_t*>(v.data()),v.size());
+ }
 };
 }
 using TiltedPhoques::Buffer;
+using TiltedPhoques::Serialization;
+struct GameId{
+ uint32_t BaseId{},ModId{};
+ explicit operator bool()const{return BaseId||ModId;}
+ bool operator==(const GameId&)const=default;
+ void Serialize(Buffer::Writer& w)const{Serialization::WriteVarInt(w,BaseId);Serialization::WriteVarInt(w,ModId);}
+};
 """ + opcodes.replace("#pragma once","") + r"""
 struct ClientMessage{
  ClientOpcode opcode;
  explicit ClientMessage(ClientOpcode op):opcode(op){}
+ ClientOpcode GetOpcode()const{return opcode;}
  virtual ~ClientMessage()=default;
  virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
  virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
@@ -177,6 +207,7 @@ struct ClientMessage{
 struct ServerMessage{
  ServerOpcode opcode;
  explicit ServerMessage(ServerOpcode op):opcode(op){}
+ ServerOpcode GetOpcode()const{return opcode;}
  virtual ~ServerMessage()=default;
  virtual void SerializeRaw(Buffer::Writer&)const noexcept{}
  virtual void DeserializeRaw(Buffer::Reader&)noexcept{}
@@ -185,7 +216,7 @@ struct ClientMessageFactory{UniquePtr<ClientMessage> Extract(Buffer::Reader&)con
 struct ServerMessageFactory{UniquePtr<ServerMessage> Extract(Buffer::Reader&)const noexcept;};
 std::function<UniquePtr<ClientMessage>(Buffer::Reader&)> s_clientMessageExtractor[kClientOpcodeMax];
 std::function<UniquePtr<ServerMessage>(Buffer::Reader&)> s_serverMessageExtractor[kServerOpcodeMax];
-""" + factory_code + scalar_code + r"""
+""" + factory_code + scalar_code + route_code + r"""
 template<class M,class Check>void exercise(M msg,Check check){
  Buffer::Writer w;msg.SerializeRaw(w);
  for(size_t n=0;n<w.bits.size();++n){
@@ -195,7 +226,48 @@ template<class M,class Check>void exercise(M msg,Check check){
  Buffer::Reader r{w.bits,w.bits.size()};M result;
  result.DeserializeRaw(r);assert(check(result,true));
 }
+template<class M>void questRoutes(){
+ for(unsigned status=0;status<=M::QuestStateReport;++status){
+  M m{};m.Id={123,1};m.Stage=7;m.Status=static_cast<uint8_t>(status);m.ClientQuestType=3;
+  m.JournalQuest=true;m.RewardCandidate=true;
+  // Derive expectations from the fields actually encoded, including optional branches.
+  if(status>M::Stopped&&status<M::HomePurchased){m.RewardToken=88;m.RewardItem={77,0};m.RewardPlayer=5;}
+  if(status==M::HomeStewardPiece||status==M::HomeTrophyBuilt||status==M::HomeStewardChanged||
+     status==M::HomeConstructionPiece||status==M::HomeSavedConstructionPiece){m.HomePart={99,1};m.HomeIndex=2;}
+  if(status==M::HomeResidentPurchased){m.HomeIndex=0;m.HomePart={92,1};}
+  if(status==M::QuestStateReport)m.Targets="1:2";
+  if constexpr(std::is_same_v<M,RequestQuestUpdate>){
+   if(status==M::HomeLumberReport||status==M::HomeLumberDelta){m.HomeTicket=10;m.HomeSequence=3;m.HomeBalance=0;}
+  }else if(status==M::HomeLumberBalance){m.HomeTicket=10;m.HomeSequence=3;m.HomeBalance=0;}
+  if(status==M::HomeStateRequest){m.Id={};m.Stage=0;}
+  exercise(m,[&](auto v,bool ok){return ok?v==m:v.Status==0xff;});
+  if(status==M::StageUpdate){
+   m.Repeat=true;m.Instance=0xffffffffu;m.Targets="repeat";
+   exercise(m,[&](auto v,bool ok){return ok?v==m:v.Status==0xff;});
+   m.Targets.clear();exercise(m,[&](auto v,bool ok){return ok?v==m:v.Status==0xff;});
+  }
+  if(status==M::HomeResidentPurchased){
+   m.HomeIndex=2;m.HomePart={};exercise(m,[&](auto v,bool ok){return ok?v==m:v.Status==0xff;});
+  }
+ }
+}
+template<class M>void activationRoutes(){
+ M m{};m.Id={123,1};m.ActivatorId=7;m.PreActivationOpenState=2;
+ if constexpr(std::is_same_v<M,ActivateRequest>)m.CellId={456,0};
+ exercise(m,[&](auto v,bool ok){return ok?v==m:v.WorkbenchOp==0xff;});
+ m.QuestId={43,1};m.QuestItem={99,0};m.QuestAlias=2;m.QuestStage=3;m.PickupCount=1;
+ exercise(m,[&](auto v,bool ok){return ok?v==m:v.WorkbenchOp==0xff;});
+ m.QuestId={};m.QuestItem={};m.QuestAlias=m.QuestStage=m.PickupCount=0;
+ m.WorkbenchOp=1;m.WorkbenchNonce=0xffffffffu;
+ exercise(m,[&](auto v,bool ok){return ok?v==m:v.WorkbenchOp==0xff;});
+}
 int main(){
+ questRoutes<RequestQuestUpdate>();questRoutes<NotifyQuestUpdate>();
+ activationRoutes<ActivateRequest>();activationRoutes<NotifyActivate>();
+ Buffer::Writer overlong;
+ for(unsigned i=0;i<5;++i){overlong.WriteBits(127,7);overlong.WriteBits(1,1);}
+ Buffer::Reader bad{overlong.bits,overlong.bits.size()};
+ uint32_t value=9;assert(!WireRead::UInt32(bad,value)&&value==9);
  unsigned clientCalls=0,serverCalls=0;
  s_clientMessageExtractor[0]=[&](Buffer::Reader&){++clientCalls;return std::make_unique<ClientMessage>(kAuthenticationRequest);};
  s_serverMessageExtractor[0]=[&](Buffer::Reader&){++serverCalls;return std::make_unique<ServerMessage>(kAuthenticationResponse);};
@@ -234,3 +306,8 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS opcode coverage, empty/partial/out-of-range/unregistered opcode and complete vs partial control payloads")
+
+assert "aUpdate.Status>NotifyQuestUpdate::QuestStateReport" in (encoding.parent/"client/Services/Generic/QuestService.cpp").read_text()
+assert "message.Status>RequestQuestUpdate::QuestStateReport" in (encoding.parent/"server/Services/QuestService.cpp").read_text()
+assert "acMessage.WorkbenchOp>NotifyActivate::PersonalOwner" in (encoding.parent/"client/Services/Generic/ObjectService.cpp").read_text()
+assert "request.WorkbenchOp>ActivateRequest::PersonalReset" in (encoding.parent/"server/Services/ObjectService.cpp").read_text()
