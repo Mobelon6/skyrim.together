@@ -67,7 +67,11 @@ void CalendarService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 {
     ServerTimeSettings timeMsg;
     // the player with the furthest date is used
-    bool playerHasFurthestTime = acEvent.PlayerTime.GetTimeInDays() > m_dateTime.GetTimeInDays();
+    const auto& incoming=acEvent.PlayerTime.m_timeModel;
+    // GetTimeInDays loops over Month. Validate the received model first
+    // and never poison the server clock with an incomplete native date.
+    const bool playerHasFurthestTime=RestClock::Valid(incoming,DateTime::GetNumberOfDaysByMonthIndex)&&
+        RestClock::HoursBetween(m_dateTime.m_timeModel,incoming,DateTime::GetNumberOfDaysByMonthIndex)>0.0;
 
     if (playerHasFurthestTime)
     {

@@ -40,6 +40,7 @@
 #include <atomic>
 #include <tuple>
 #include <chrono>
+#include <cmath>
 
 #include <Events/EventDispatcher.h>
 
@@ -1686,7 +1687,8 @@ static bool IsCheckedByStage(const TESCondition& acConditions, TESQuest* apQuest
 {
     for (const TESConditionItem* pItem = acConditions.pHead; pItem; pItem = pItem->pNext)
     {
-        if (pItem->UsesGlobal() || pItem->params[0] != apQuest)
+        if (pItem->UsesGlobal() || pItem->params[0] != apQuest ||
+            !std::isfinite(pItem->comparisonValue))
             continue;
 
         const TESConditionItem::OpCode cOpCode = pItem->GetOpCode();
@@ -1702,10 +1704,10 @@ static bool IsCheckedByStage(const TESCondition& acConditions, TESQuest* apQuest
         }
         else if (pItem->function == TESConditionItem::kGetStageDone)
         {
-            const uint16_t cStage = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(pItem->params[1]));
+            const auto cStage = reinterpret_cast<uintptr_t>(pItem->params[1]);
             // GetStageDone tests an independent stage bit, not the
-            // numeric order of stages. An unrelated later bit cannot
-            // hold this packet at the head of the scene queue.
+            // numeric order of stages. Do not truncate an invalid
+            // parameter into an apparently matching native stage.
             if (cStage != aStage) continue;
             checkedStage = cStage;
             before = Compare(cOpCode, 0.f, pItem->comparisonValue);

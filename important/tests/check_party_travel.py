@@ -283,3 +283,85 @@ with tempfile.TemporaryDirectory() as td:
         subprocess.run(['g++','-std=c++20','-pthread','-Wall','-Werror','-I',str((root/'common').resolve()),str(cpp),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
         print('PASS',side,'carriage production handlers')
+
+
+# QA-01 E: real client calendar admission / deferred first update.
+calendar=(root/"client/Services/Generic/CalendarService.cpp").read_text()
+server_calendar=(root/"server/Services/CalendarService.cpp").read_text()
+def extract_calendar(src,signature):
+    i=src.index(signature);j=src.index("{",i);depth=1;k=j+1
+    while depth:
+        depth+=(src[k]=="{")-(src[k]=="}");k+=1
+    return src[i:k]
+clock_code=r"""
+#include <cassert>
+#include <cstdint>
+#include <cmath>
+#include <optional>
+#include <limits>
+#include <RestClock.h>
+struct TimeModel{float TimeScale=20.f,Time=12.f;uint32_t Year=1,Month=1,Day=1;};
+struct DateTime{
+ TimeModel m_timeModel;
+ DateTime()=default;DateTime(TimeModel t):m_timeModel(t){}
+ static uint32_t GetNumberOfDaysByMonthIndex(int m){return m==1?28:31;}
+ void Update(uint64_t){}
+};
+struct Global{float f;};
+struct TimeData{
+ Global* GameDay{};Global* GameMonth{};Global* GameYear{};Global* GameHour{};
+ Global* GameDaysPassed{};Global* TimeScale{};
+ static inline TimeData* current{};static TimeData* Get(){return current;}
+};
+struct ServerTimeSettings{TimeModel timeModel;uint32_t Revision{};bool RestAdvance{};};
+struct World{bool loading{};struct Settings{bool SyncPlayerCalendar=false;}settings;
+ bool IsLoadingSave(){return loading;}Settings& GetServerSettings(){return settings;}
+ uint64_t GetTick(){return 100;}
+};
+namespace fmt{template<class...T>int format(const char*,T...){return 0;}}
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+constexpr float kTransitionSpeed=5.f;
+struct CalendarService{
+ World m_world;bool s_resting{},s_gameClockLocked{};std::optional<ServerTimeSettings> m_deferred;
+ DateTime m_onlineTime,m_localTime,m_offlineTime;uint32_t m_revision{};
+ uint64_t m_lastTick{};float m_fadeTimer{};
+ void OnTimeUpdate(const ServerTimeSettings&)noexcept;
+};
+"""
+clock_code+=extract_calendar(calendar,"bool ReadyClock(")
+clock_code+=extract_calendar(calendar,"bool ReadClockModel(")
+clock_code+=extract_calendar(calendar,"void CalendarService::OnTimeUpdate(")
+clock_code+=r"""
+int main(){
+ CalendarService service;
+ ServerTimeSettings first;first.timeModel.Time=8;first.Revision=1;
+ service.OnTimeUpdate(first);assert(!service.s_gameClockLocked&&service.m_deferred);
+ ServerTimeSettings newer=first;newer.timeModel.Time=10;newer.Revision=2;
+ service.OnTimeUpdate(newer);assert(service.m_deferred->Revision==2);
+ Global day{5},month{2},year{201},hour{6},elapsed{30},scale{20};
+ TimeData globals{&day,&month,&year,&hour,&elapsed,&scale};TimeData::current=&globals;
+ day.f=std::numeric_limits<float>::quiet_NaN();
+ auto invalid=*service.m_deferred;service.OnTimeUpdate(invalid);assert(!service.s_gameClockLocked&&service.m_deferred);
+ day.f=5;auto pending=*service.m_deferred;service.OnTimeUpdate(pending);
+ assert(service.s_gameClockLocked&&!service.m_deferred&&service.m_revision==2);
+ assert(service.m_localTime.m_timeModel.Year==201&&service.m_localTime.m_timeModel.Day==5);
+ assert(service.m_onlineTime.m_timeModel.Time==10);
+ TimeData::current=nullptr;newer.Revision=3;service.OnTimeUpdate(newer);assert(service.m_deferred);
+ TimeData::current=&globals;service.s_resting=true;newer.Revision=4;service.OnTimeUpdate(newer);
+ assert(service.m_deferred->Revision==4&&service.m_revision==2);
+ service.s_resting=false;pending=*service.m_deferred;service.OnTimeUpdate(pending);
+ assert(!service.m_deferred&&service.m_revision==4);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"calendar_admission.cpp";src.write_text(clock_code)
+    exe=src.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(root/"common"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+update=extract_calendar(calendar,"void CalendarService::HandleUpdate(")
+assert update.index("if(!s_resting&&m_deferred)")<update.index("if(!s_gameClockLocked)return;")
+assert "const auto pending=*m_deferred;" in update
+join=extract_calendar(server_calendar,"void CalendarService::OnPlayerJoin(")
+assert join.index("RestClock::Valid(incoming")<join.index("RestClock::HoursBetween(")
+assert "GetTimeInDays() >" not in join
+print("PASS calendar: latest deferred snapshot, invalid native date, initial local calendar, rest deferral and validated server join")

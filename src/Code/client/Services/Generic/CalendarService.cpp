@@ -83,6 +83,26 @@ bool ReadyClock(const TimeData* t)
 {return t&&t->GameDay&&t->GameMonth&&t->GameYear&&t->GameHour&&t->GameDaysPassed&&t->TimeScale;}
 bool RestMenu()
 {auto* ui=UI::Get();return ui&&ui->GetMenuOpen(BSFixedString("Sleep/Wait Menu"));}
+
+// The native globals are floats, whereas TimeModel's date is unsigned.
+// Validate before converting (main menu/load can expose incomplete data).
+bool ReadClockModel(const TimeData* t,TimeModel& model) noexcept
+{
+    if(!ReadyClock(t))return false;
+    const auto day=t->GameDay->f,month=t->GameMonth->f,year=t->GameYear->f;
+    if(!(day>=1.f&&day<=31.f&&month>=0.f&&month<12.f&&year>=0.f&&year<=9999.f)||
+        std::floor(day)!=day||std::floor(month)!=month||std::floor(year)!=year)return false;
+    TimeModel next{};
+    next.Day=static_cast<uint32_t>(day);
+    next.Month=static_cast<uint32_t>(month);
+    next.Year=static_cast<uint32_t>(year);
+    next.Time=t->GameHour->f;
+    next.TimeScale=t->TimeScale->f;
+    if(!RestClock::Valid(next,DateTime::GetNumberOfDaysByMonthIndex)||
+        !std::isfinite(next.TimeScale)||next.TimeScale<0.f)return false;
+    model=next;
+    return true;
+}
 }
 constexpr float kTransitionSpeed=5.f;
 bool CalendarService::s_gameClockLocked=false;
@@ -162,13 +182,19 @@ void CalendarService::OnTimeUpdate(const ServerTimeSettings& msg) noexcept
         !std::isfinite(msg.timeModel.TimeScale)||msg.timeModel.TimeScale<0.f)return;
     if(s_resting){m_deferred=msg;return;}
     auto* t=TimeData::Get();
-    if(!ReadyClock(t))return;
     const bool wasLocked=s_gameClockLocked;
+    // Keep the latest valid server snapshot if native globals are not
+    // available yet. The ordinary update consumes it when ready.
+    TimeModel initial{};
+    if(!ReadyClock(t)||(!wasLocked&&!ReadClockModel(t,initial)))
+    {m_deferred=msg;return;}
+    m_deferred.reset();
     const double hours=wasLocked&&msg.RestAdvance&&msg.Revision==m_revision?
         RestClock::HoursBetween(m_onlineTime.m_timeModel,msg.timeModel,DateTime::GetNumberOfDaysByMonthIndex):0.0;
     if(!wasLocked)
     {
-        ToggleGameClock(false);
+        m_offlineTime=DateTime(initial);
+        s_gameClockLocked=true;
         m_localTime=m_offlineTime;
     }
     if(hours>0.0&&hours<=25.0)
@@ -201,21 +227,15 @@ float CalendarService::TimeInterpolate(const TimeModel& from,TimeModel& to) cons
         return TiltedPhoques::Mod(TiltedPhoques::Lerp(0.f,t+24.f,m_fadeTimer/kTransitionSpeed)+from.Time,24.f);
     return TiltedPhoques::Lerp(from.Time,to.Time,m_fadeTimer/kTransitionSpeed);
 }
-void CalendarService::ToggleGameClock(bool enable)
-{
-    auto* t=TimeData::Get();
-    if(!ReadyClock(t)){s_gameClockLocked=false;return;}
-    m_offlineTime.m_timeModel.Day=t->GameDay->f;
-    m_offlineTime.m_timeModel.Month=t->GameMonth->f;
-    m_offlineTime.m_timeModel.Year=t->GameYear->f;
-    m_offlineTime.m_timeModel.Time=t->GameHour->f;
-    m_offlineTime.m_timeModel.TimeScale=t->TimeScale->f;
-    s_gameClockLocked=!enable;
-}
-
 void CalendarService::HandleUpdate(const UpdateEvent& event) noexcept
 {
     if(m_world.IsLoadingSave()){ResetClock();return;}
+    if(!s_resting&&m_deferred)
+    {
+        const auto pending=*m_deferred;
+        OnTimeUpdate(pending);
+        if(m_deferred)return; // still awaiting native readiness
+    }
     if(!s_gameClockLocked)return;
     auto* t=TimeData::Get();
     if(!ReadyClock(t)){m_lastTick=0;return;}

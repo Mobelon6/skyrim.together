@@ -506,3 +506,43 @@ assert "RewardClock::now()<done->second.Deadline" in valid
 answer=extract_function(source,"void AnswerQuestReward(")
 assert answer.index("RewardClock::now()>=ticket->second.Deadline")<answer.index("RequestQuestUpdate::RewardChoose")
 print("PASS unique reward: positive stack evidence, missing/ambiguous/special stack refusal, ESS reset cancels pending reward rounds, shared stages preserved")
+
+
+# Scene condition stage identifiers must not be silently truncated.
+stage_check=extract_function(source,"static bool Compare(")+extract_function(source,"static bool IsCheckedByStage(")
+code=r"""
+#include <cassert>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+struct TESQuest{uint16_t currentStage=10;};
+struct TESConditionItem{
+ enum Function{kGetStage=58,kGetStageDone=59};
+ enum class OpCode{kEqualTo,kNotEqualTo,kGreaterThan,kGreaterThanOrEqualTo,kLessThan,kLessThanOrEqualTo};
+ TESConditionItem* pNext{};float comparisonValue=1.f;Function function=kGetStageDone;
+ void* params[2]{};OpCode op=OpCode::kEqualTo;bool global{};
+ bool UsesGlobal()const{return global;}OpCode GetOpCode()const{return op;}
+};
+struct TESCondition{TESConditionItem* pHead{};};
+""" + stage_check + r"""
+int main(){
+ TESQuest quest;TESConditionItem item;item.params[0]=&quest;
+ TESCondition condition{&item};
+ item.params[1]=reinterpret_cast<void*>(uintptr_t{40});
+ assert(IsCheckedByStage(condition,&quest,40,false));
+ assert(!IsCheckedByStage(condition,&quest,30,true));
+ item.params[1]=reinterpret_cast<void*>(uintptr_t{65536+40});
+ assert(!IsCheckedByStage(condition,&quest,40,true));
+ item.params[1]=reinterpret_cast<void*>(uintptr_t{40});item.comparisonValue=std::numeric_limits<float>::quiet_NaN();
+ assert(!IsCheckedByStage(condition,&quest,40,true));
+ item.function=TESConditionItem::kGetStage;item.comparisonValue=40;
+ assert(IsCheckedByStage(condition,&quest,40,false));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"scene_stage_identity.cpp";cpp.write_text(code)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS scene condition exact stage identity and finite comparison")
