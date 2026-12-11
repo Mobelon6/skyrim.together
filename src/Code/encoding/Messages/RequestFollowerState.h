@@ -1,5 +1,6 @@
 #pragma once
 #include "Message.h"
+#include <Structs/WireRead.h>
 #include <Structs/GameId.h>
 
 struct RequestFollowerState final : ClientMessage
@@ -13,5 +14,5 @@ struct RequestFollowerState final : ClientMessage
     void SerializeRaw(TiltedPhoques::Buffer::Writer& w) const noexcept override
     { w.WriteBits(Kind,2); Npc.Serialize(w); Serialization::WriteVarInt(w,Token); }
     void DeserializeRaw(TiltedPhoques::Buffer::Reader& r) noexcept override
-    { ClientMessage::DeserializeRaw(r); uint64_t k{}; r.ReadBits(k,2); Kind=static_cast<uint8_t>(k); Npc.Deserialize(r); Token=Serialization::ReadVarInt(r)&0xffffffffu; }
+    { ClientMessage::DeserializeRaw(r); if(!WireRead::Bits(r,Kind,2)||Kind>Cancel||!WireRead::Id(r,Npc)||!WireRead::UInt32(r,Token)) InvalidateDecode(); }
 };

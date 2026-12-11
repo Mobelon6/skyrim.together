@@ -1,4 +1,6 @@
 #include <Messages/NotifyHealthChangeBroadcast.h>
+#include <cmath>
+#include <Structs/WireRead.h>
 
 void NotifyHealthChangeBroadcast::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -11,9 +13,8 @@ void NotifyHealthChangeBroadcast::SerializeRaw(TiltedPhoques::Buffer::Writer& aW
 void NotifyHealthChangeBroadcast::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     ServerMessage::DeserializeRaw(aReader);
-
-    Id = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    OwnershipEpoch = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    DeltaHealth = Serialization::ReadFloat(aReader);
-    KeepAlive = Serialization::ReadBool(aReader);
+    using namespace WireRead;
+    if (!UInt32(aReader,Id)||!UInt32(aReader,OwnershipEpoch)||
+        !Float(aReader,DeltaHealth)||!std::isfinite(DeltaHealth)||
+        !Bits(aReader,KeepAlive,1)) return InvalidateDecode();
 }

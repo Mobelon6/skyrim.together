@@ -602,3 +602,61 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS string cache: complete codec, truncated updates, gap and duplicate rejection, atomic append, uint16 cursor boundary and literal fallback")
+
+# QA-01 G: real group travel, follower, health and clock codecs.
+group_fixture=anim_fixture[:anim_fixture.index("namespace WireRead")]
+group_fixture=group_fixture.replace("#include <cassert>","#include <cassert>\n#include <cmath>")
+group_fixture+=stripped(encoding/"Structs/WireRead.h")+"\n"+stripped(encoding/"Structs/TimeModel.h")+"\n"+stripped(encoding/"Structs/TimeModel.cpp")+"\n"
+for name in ("PartyTravelRequest","NotifyPartyTravel","RequestHealthChangeBroadcast","NotifyHealthChangeBroadcast","ServerTimeSettings"):
+    group_fixture+=stripped(messages/(name+".h"))+"\n"+stripped(messages/(name+".cpp"))+"\n"
+for name in ("RequestRestTime","RequestFollowerState","NotifyFollowerState"):
+    group_fixture+=stripped(messages/(name+".h"))+"\n"
+group_fixture+=r"""
+template<class M,class Check>void complete(const M& m,Check check){
+ Buffer::Writer w;m.SerializeRaw(w);
+ for(size_t n=0;n<w.bits.size();++n){
+  Buffer::Reader r{w.bits,n};M result{};result.DeserializeRaw(r);assert(!result.valid);
+ }
+ Buffer::Reader r{w.bits,w.bits.size()};M result{};result.DeserializeRaw(r);
+ assert(result.valid&&check(result));
+}
+template<class M>void packet(const M& m){complete(m,[&](const M& got){return got==m;});}
+template<class M>void invalid(const M& m){
+ Buffer::Writer w;m.SerializeRaw(w);Buffer::Reader r{w.bits,w.bits.size()};M got{};got.DeserializeRaw(r);assert(!got.valid);
+}
+int main(){
+ for(uint32_t action=0;action<=ArriveByMarker;++action){
+  PartyTravelRequest m;m.Action=action;m.Rider=7;m.Trip=19;m.Cell={55,1};m.Position.value=37;packet(m);
+ }
+ PartyTravelRequest unknown;unknown.Action=255;invalid(unknown);
+ for(uint32_t kind=0;kind<=InviteMarkerPassenger;++kind){
+  NotifyPartyTravel m;m.Kind=kind;m.Rider=7;m.Trip=19;m.Name="player";
+  if(kind==TransportPassenger){m.Cell={55,1};m.Position.value=37;}
+  packet(m);
+ }
+ NotifyPartyTravel unknownNotice;unknownNotice.Kind=255;invalid(unknownNotice);
+ RequestFollowerState report;complete(report,[&](const auto& m){return !m.Npc&&!m.Token&&m.Kind==report.Report;});
+ report.Kind=report.Reserve;report.Npc={55,1};report.Token=7;
+ complete(report,[&](const auto& m){return m.Kind==report.Kind&&m.Npc==report.Npc&&m.Token==report.Token;});
+ report.Kind=3;invalid(report);
+ for(uint8_t kind=0;kind<=NotifyFollowerState::Denied;++kind){
+  NotifyFollowerState m;m.Kind=kind;m.Npc={55,1};m.Token=7;
+  complete(m,[&](const auto& got){return got.Kind==m.Kind&&got.Npc==m.Npc&&got.Token==m.Token;});
+ }
+ RequestHealthChangeBroadcast health;health.Id=9;health.OwnershipEpoch=3;health.DeltaHealth=-7.5f;health.KeepAlive=true;packet(health);
+ health.DeltaHealth=std::numeric_limits<float>::quiet_NaN();invalid(health);
+ NotifyHealthChangeBroadcast notice;notice.Id=9;notice.OwnershipEpoch=3;notice.DeltaHealth=7.5f;packet(notice);
+ notice.DeltaHealth=std::numeric_limits<float>::infinity();invalid(notice);
+ RequestRestTime rest;rest.Start.Day=7;rest.Arrival=rest.Start;rest.Arrival.Time=17;rest.Revision=0;packet(rest);
+ rest.Arrival.Time=std::numeric_limits<float>::quiet_NaN();invalid(rest);
+ ServerTimeSettings clock;clock.timeModel.Time=23;clock.Revision=5;clock.RestAdvance=true;packet(clock);
+ clock.timeModel.TimeScale=0;clock.Revision=0;clock.RestAdvance=false;packet(clock);
+ clock.timeModel.Time=std::numeric_limits<float>::infinity();invalid(clock);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"group_wire.cpp");src.write_text(group_fixture)
+    exe=Path(tmp,"group_wire")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS travel/follower/health/rest/time codecs: complete, every truncated prefix, explicit empty follower report, zero revision and nonfinite fields")

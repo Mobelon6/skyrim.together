@@ -1,4 +1,5 @@
 #include <Messages/NotifyPartyTravel.h>
+#include <Structs/WireRead.h>
 
 void NotifyPartyTravel::SerializeRaw(TiltedPhoques::Buffer::Writer& writer) const noexcept
 {
@@ -17,14 +18,16 @@ void NotifyPartyTravel::SerializeRaw(TiltedPhoques::Buffer::Writer& writer) cons
 void NotifyPartyTravel::DeserializeRaw(TiltedPhoques::Buffer::Reader& reader) noexcept
 {
     ServerMessage::DeserializeRaw(reader);
-    Rider = Serialization::ReadVarInt(reader);
-    Trip = Serialization::ReadVarInt(reader);
-    Kind = Serialization::ReadVarInt(reader);
-    if (Kind == TransportPassenger)
+    using namespace WireRead;
+    if (!UInt32(reader,Rider)||!UInt32(reader,Trip)||
+        !UInt32(reader,Kind)||Kind>InviteMarkerPassenger) return InvalidateDecode();
+    Cell={};World={};Position=glm::vec3{};
+    if (Kind==TransportPassenger)
     {
-        Cell.Deserialize(reader);
-        World.Deserialize(reader);
-        Position.Deserialize(reader);
+        uint64_t position{};
+        if (!Id(reader,Cell)||!Id(reader,World)||!Bits(reader,position,64))
+            return InvalidateDecode();
+        Position.Unpack(position);
     }
-    Name = Serialization::ReadString(reader);
+    if (!WireRead::String(reader,Name)) return InvalidateDecode();
 }

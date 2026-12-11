@@ -1,4 +1,5 @@
 #include <Messages/ServerTimeSettings.h>
+#include <Structs/WireRead.h>
 
 void ServerTimeSettings::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -8,7 +9,6 @@ void ServerTimeSettings::SerializeRaw(TiltedPhoques::Buffer::Writer& aWriter) co
 
 void ServerTimeSettings::DeserializeRaw(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    timeModel.Deserialize(aReader);
-    uint64_t revision{},rest{};aReader.ReadBits(revision,32);aReader.ReadBits(rest,1);
-    Revision=static_cast<uint32_t>(revision);RestAdvance=rest!=0;
+    if (!timeModel.Deserialize(aReader)||!WireRead::Bits(aReader,Revision,32)||
+        !WireRead::Bits(aReader,RestAdvance,1)) return InvalidateDecode();
 }
