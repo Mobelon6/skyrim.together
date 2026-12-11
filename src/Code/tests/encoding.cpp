@@ -1683,6 +1683,39 @@ TEST_CASE("STM shared stock admission distinguishes known empty from invalid row
     stock.Entries[0].IsQuestItem=true;
     REQUIRE(KnownSharedStock(stock)); // preserve local native originals
 }
+TEST_CASE("STM invalid shared deltas and saved candidates preserve known stock","[stm.world]")
+{
+    Inventory known{};
+    Inventory::Entry row{};row.BaseId=GameId(1,0x1234);row.Count=3;
+    known.Entries={row};
+    const auto original=known;
+    auto invalid=row;
+    invalid.ExtraCharge=std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    invalid.Count=-2;
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    REQUIRE(known==original);
+    invalid=row;invalid.ExtraEnchantId=GameId(0xffffffffu,1);
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    invalid=row;invalid.BaseId=GameId(0xffffffffu,1);
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    invalid=row;invalid.ExtraWorn=true;
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    invalid=row;invalid.IsQuestItem=true;
+    REQUIRE(ApplySharedContainerDelta(known,invalid)==0);
+    REQUIRE(known==original);
+    Inventory candidate{};auto valid=row;valid.Count=5;
+    invalid=row;invalid.ExtraSoulLevel=6;candidate.Entries={valid,invalid};
+    REQUIRE_FALSE(MergeSavedInventory(known,candidate));
+    REQUIRE(known==original);
+    REQUIRE_FALSE(PendingInventoryCovered(known,candidate));
+    REQUIRE_FALSE(PendingInventoryCovered(candidate,known));
+    candidate.Entries={valid};candidate.Entries[0].ExtraWorn=true;
+    REQUIRE(MergeSavedCorpseInventory(known,candidate));
+    REQUIRE(known.Entries.size()==1);
+    REQUIRE(known.Entries[0].Count==5);
+    REQUIRE_FALSE(known.Entries[0].IsWorn());
+}
 TEST_CASE("STM D-12 saved conflict keeps maximum counts and different instances","[stm.world]")
 {
     Inventory a{},b{};

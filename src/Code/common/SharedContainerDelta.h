@@ -31,26 +31,33 @@ inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t receiv
         oldGeneration<std::numeric_limits<uint32_t>::max()&&received==oldGeneration+1;
 }
 
+// Identical representation rules for shared snapshots, live changes
+// and saved candidates. Signed quantity is checked by the caller.
+inline bool ComparableSharedItem(const Inventory::Entry& entry) noexcept
+{
+    return entry.BaseId && entry.BaseId.ModId!=0xffffffffu &&
+        entry.HasUsableNameData() && !entry.IsWorn() &&
+        std::isfinite(entry.ExtraCharge) && entry.ExtraCharge>=0.f &&
+        std::isfinite(entry.ExtraHealth) && entry.ExtraHealth>=0.f &&
+        entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5 &&
+        (!entry.ExtraPoisonId || entry.ExtraPoisonId.ModId!=0xffffffffu) &&
+        (entry.ExtraEnchantId.ModId!=0xffffffffu || entry.HasResolvedEnchantEffects());
+}
 // A read is not a known shared stock when a common row cannot be
 // represented. A known empty snapshot (zero rows) is still valid. Local
 // quest originals are excluded by the native shared mutation path.
 inline bool KnownSharedStock(const Inventory& inventory) noexcept
 {
     return std::all_of(inventory.Entries.begin(),inventory.Entries.end(),[](const auto& entry){
-        return entry.IsQuestItem || (entry.BaseId && entry.BaseId.ModId!=0xffffffffu &&
-            entry.Count>0 && entry.HasUsableNameData() && !entry.IsWorn() &&
-            std::isfinite(entry.ExtraCharge) && entry.ExtraCharge>=0.f &&
-            std::isfinite(entry.ExtraHealth) && entry.ExtraHealth>=0.f &&
-            entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5 &&
-            (!entry.ExtraPoisonId || entry.ExtraPoisonId.ModId!=0xffffffffu) &&
-            (entry.ExtraEnchantId.ModId!=0xffffffffu || entry.HasResolvedEnchantEffects()));
+        return entry.IsQuestItem || (entry.Count>0 && ComparableSharedItem(entry));
     });
 }
 
 // Only the shared remainder; never a veto or player-inventory correction.
 inline int32_t ApplySharedContainerDelta(Inventory& inventory,const Inventory::Entry& item) noexcept
 {
-    if (item.Count==std::numeric_limits<int32_t>::min()) return 0;
+    if (!item.Count || item.Count==std::numeric_limits<int32_t>::min() ||
+        item.IsQuestItem || !ComparableSharedItem(item)) return 0;
     return inventory.AddOrRemoveEntry(item);
 }
 
@@ -90,13 +97,7 @@ inline bool SharedCreditConfirmed(Inventory actual,Inventory credited) noexcept
 // originals never become an additional common award.
 inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) noexcept
 {
-    const auto comparable=[](const Inventory::Entry& e)
-    {
-        return e.IsQuestItem || (e.BaseId && e.Count>0 && e.HasUsableNameData() &&
-            (e.ExtraEnchantId.ModId!=0xffffffffu || e.HasResolvedEnchantEffects()));
-    };
-    if (!std::all_of(current.Entries.begin(),current.Entries.end(),comparable) ||
-        !std::all_of(incoming.Entries.begin(),incoming.Entries.end(),comparable)) return false;
+    if (!KnownSharedStock(current) || !KnownSharedStock(incoming)) return false;
     auto left=current;
     auto right=incoming;
     left.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
@@ -113,13 +114,7 @@ inline bool MergeSavedInventory(Inventory& current,const Inventory& incoming) no
 // native inventory. Extra local items and protected originals stay local.
 inline bool PendingInventoryCovered(Inventory current,Inventory pending) noexcept
 {
-    const auto comparable=[](const Inventory::Entry& e)
-    {
-        return e.IsQuestItem||(e.BaseId&&e.Count>0&&e.HasUsableNameData()&&
-            (e.ExtraEnchantId.ModId!=0xffffffffu||e.HasResolvedEnchantEffects()));
-    };
-    if(!std::all_of(current.Entries.begin(),current.Entries.end(),comparable)||
-       !std::all_of(pending.Entries.begin(),pending.Entries.end(),comparable))return false;
+    if(!KnownSharedStock(current)||!KnownSharedStock(pending))return false;
     current.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     pending.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     MatchSharedStacks(current,pending);

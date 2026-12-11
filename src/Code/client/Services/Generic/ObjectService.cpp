@@ -599,6 +599,7 @@ bool ApplyNativeSharedInventory(World& world,TESObjectREFR* ref,const Inventory&
     auto before=current;
     auto after=desired;
     if (corpse) {NormalizeCorpseItems(before);NormalizeCorpseItems(after);}
+    if (!KnownSharedStock(before)||!KnownSharedStock(after)) return false;
     before.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     after.RemoveByFilter([](const auto& e){return e.IsQuestItem;});
     MatchSharedStacks(before,after);

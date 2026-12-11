@@ -100,7 +100,7 @@ object_source=(root/"client/Services/Generic/ObjectService.cpp").read_text()
 stock_header=(root/"common/SharedContainerDelta.h").read_text()
 server_object=(root/"server/Services/ObjectService.cpp").read_text()
 read_stock=object_source[object_source.index("bool ReadContainerInventory("):object_source.index("// Unknown extra data")]
-stock_predicate=stock_header[stock_header.index("inline bool KnownSharedStock("):stock_header.index("// Only the shared remainder")]
+stock_predicate=stock_header[stock_header.index("inline bool ComparableSharedItem("):stock_header.index("// Only the shared remainder")]
 stock_test=r"""
 #include <algorithm>
 #include <cassert>
