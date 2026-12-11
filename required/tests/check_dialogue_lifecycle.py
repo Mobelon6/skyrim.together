@@ -155,3 +155,62 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native dialogue fallback, suspended/absent world, accepted/rejected choice, follower condition, hire and stale epoch")
+
+
+# QA-01 E: real native dialogue actor admission and identity at outcome poll.
+root=Path(sys.argv[1])/"Code/client"
+character=(root/"Services/Generic/CharacterService.cpp").read_text()
+def body(source,signature):
+    i=source.index(signature);j=source.index("{",i);depth=1;k=j+1
+    while depth:
+        depth+=(source[k]=="{")-(source[k]=="}");k+=1
+    return source[i:k]
+admit=body(character,"bool ReadyDialogueActor(")
+code=r"""
+#include <cassert>
+struct ActorExtension {
+ enum class ReconciliationStage{None,Rebuilding};
+ ReconciliationStage Reconciliation=ReconciliationStage::None;
+ bool player{};bool IsPlayer()const{return player;}
+};
+struct Actor {
+ bool deleted{},disabled{},loading{},dead{},node=true,hasExt=true;
+ ActorExtension ext;
+ bool IsDeleted()const{return deleted;}bool IsDisabled()const{return disabled;}
+ bool IsStillLoading()const{return loading;}bool IsDead()const{return dead;}
+ bool GetNiNode()const{return node;}ActorExtension* GetExtension(){return hasExt?&ext:nullptr;}
+};
+""" + admit + r"""
+int main(){
+ Actor actor;assert(ReadyDialogueActor(&actor)&&!ReadyDialogueActor(nullptr));
+ actor.hasExt=false;assert(!ReadyDialogueActor(&actor));actor.hasExt=true;
+ actor.deleted=true;assert(!ReadyDialogueActor(&actor));actor.deleted=false;
+ actor.disabled=true;assert(!ReadyDialogueActor(&actor));actor.disabled=false;
+ actor.loading=true;assert(!ReadyDialogueActor(&actor));actor.loading=false;
+ actor.dead=true;assert(!ReadyDialogueActor(&actor));actor.dead=false;
+ actor.node=false;assert(!ReadyDialogueActor(&actor));actor.node=true;
+ actor.ext.player=true;assert(!ReadyDialogueActor(&actor));actor.ext.player=false;
+ actor.ext.Reconciliation=ActorExtension::ReconciliationStage::Rebuilding;
+ assert(!ReadyDialogueActor(&actor));actor.ext.Reconciliation=ActorExtension::ReconciliationStage::None;
+ assert(ReadyDialogueActor(&actor));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"dialogue_admission.cpp";src.write_text(code)
+    exe=Path(d)/"dialogue_admission"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+poll=body(character,"void CharacterService::RunDialogueOutcomeUpdates(")
+assert "Utils::GetByServerId<Actor>(m_outcome.Server)" in poll
+assert poll.index("actor->formID!=m_outcome.Form")<poll.index("NativeRelationship(m_world,actor)")
+voice=body((root/"Games/Skyrim/Actor.cpp").read_text(),"float TP_MAKE_THISCALL(HookSpeakSoundFunction,")
+assert "extension && apName && *apName" in voice
+assert "spdlog::debug" not in voice
+subtitles=body((root/"Games/Misc/SubtitleManager.cpp").read_text(),"void TP_MAKE_THISCALL(HookShowSubtitle,")
+assert "extension && !extension->IsPlayer()" in subtitles
+assert "apSubtitleText && *apSubtitleText && isNpc" in subtitles
+guard=body(character,"void CharacterService::TryClaimNativeGuardReaction(")
+assert guard.index("IsForeignFollower(form->Id)")<guard.index("HasNativeGuardReaction(m_world,actor)")
+follower=body(character,"void CharacterService::OnFollowerState(")
+assert "m_world.get<RemoteComponent>(entity).GuardClaimEpoch=0;" in follower
+print("PASS dialogue native readiness, current server actor identity, null voice/subtitle admission, guard rearm on follower release")

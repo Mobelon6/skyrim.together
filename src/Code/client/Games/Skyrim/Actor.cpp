@@ -1517,16 +1517,15 @@ static TSpeakSoundFunction* RealSpeakSoundFunction = nullptr;
 
 float TP_MAKE_THISCALL(HookSpeakSoundFunction, Actor, const char* apName, uint32_t* a3, uint32_t a4, uint32_t a5, uint32_t a6, uint64_t a7, uint64_t a8, uint64_t a9, bool a10, uint64_t a11, bool a12, bool a13, bool a14)
 {
-    spdlog::debug("a3: {:X}, a4: {}, a5: {}, a6: {}, a7: {}, a8: {:X}, a9: {:X}, a10: {}, a11: {:X}, a12: {}, a13: {}, a14: {}", (uint64_t)a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
-
     // The player having the conversation may not own this NPC. Ambient
     // speech still comes only from the actor's simulation owner.
     const bool cIsPlayerDialogue = MenuTopicManager::IsPlayerDialogueSpeaker(apThis);
-    const bool cShouldSync = apThis->GetExtension()->IsLocal() || cIsPlayerDialogue;
+    const auto* extension=apThis->GetExtension();
+    const bool cShouldSync = extension && apName && *apName && (extension->IsLocal() || cIsPlayerDialogue);
 
     // Lines from a scene let other clients that play the same scene skip them, unless their copy is stuck in an earlier
     // phase. Menu dialogue always plays.
-    BGSScene* pScene = cIsPlayerDialogue ? nullptr : apThis->GetCurrentScene();
+    BGSScene* pScene = cShouldSync && !cIsPlayerDialogue ? apThis->GetCurrentScene() : nullptr;
     uint32_t sceneId = 0;
     uint32_t scenePhase = 0;
     if (pScene && pScene->isPlaying)

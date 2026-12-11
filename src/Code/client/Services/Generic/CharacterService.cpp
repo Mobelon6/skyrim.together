@@ -1219,7 +1219,7 @@ void CharacterService::TryClaimNativeGuardReaction(entt::entity entity) const no
        remote->NativeInteractionPriority||!remote->OwnershipEpoch||
        remote->GuardClaimEpoch==remote->OwnershipEpoch||remote->FailedLeveledPick||
        m_world.any_of<WaitingFor3D,LocalComponent>(entity)||m_pendingLeveledConforms.count(form->Id)||
-       m_localQuestActors.contains(form->Id))return;
+       m_localQuestActors.contains(form->Id)||IsForeignFollower(form->Id))return;
     auto* actor=Cast<Actor>(TESForm::GetById(form->Id));
     if(!HasNativeGuardReaction(m_world,actor))return;
     RequestOwnershipClaim claim{};
@@ -2018,6 +2018,14 @@ static bool IsLineVoicedByLocalScene(Actor* apActor, const GameId& acSceneId, ui
 
 namespace
 {
+bool ReadyDialogueActor(Actor* actor) noexcept
+{
+    return actor && !actor->IsDeleted() && !actor->IsDisabled() && !actor->IsStillLoading() &&
+        !actor->IsDead() && actor->GetNiNode() && actor->GetExtension() &&
+        !actor->GetExtension()->IsPlayer() &&
+        actor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None;
+}
+
 std::optional<int32_t> NativeRelationship(World& world,Actor* actor) noexcept
 {
     const auto method=world.ctx().at<PapyrusService>().Get("Actor","GetRelationshipRank");
@@ -2034,7 +2042,7 @@ uint32_t CharacterService::BeginDialogueOutcome(uint32_t form,uint32_t topic,uin
     m_outcome={}; // a different selected line invalidates the previous watch
     if (!m_transport.IsOnline() || m_world.IsLoadingSave() || !m_world.GetPartyService().IsInParty()) return 0;
     auto* actor=Cast<Actor>(TESForm::GetById(form));
-    if (!actor || actor->IsTemporary() || actor->IsDead() || actor->GetExtension()->IsPlayer()) return 0;
+    if (!ReadyDialogueActor(actor) || actor->IsTemporary()) return 0;
     const auto rank=NativeRelationship(m_world,actor);
     if (!rank || *rank < -4 || *rank > 4) return 0;
     DialogueRequest request{};
@@ -2076,8 +2084,8 @@ void CharacterService::RunDialogueOutcomeUpdates() noexcept
     m_outcome.Poll=now+250ms;
     if (IsNativeBrawlOpponent(m_outcome.Form)) m_outcome.ObserveUntil=now+15s;
     if (now>=m_outcome.ObserveUntil) return;
-    auto* actor=Cast<Actor>(TESForm::GetById(m_outcome.Form));
-    if (!actor || actor->IsDead() || actor->IsDisabled() || !actor->GetNiNode() || actor->IsStillLoading()) return;
+    auto* actor=Utils::GetByServerId<Actor>(m_outcome.Server);
+    if (!ReadyDialogueActor(actor) || actor->formID!=m_outcome.Form) return;
     const auto rank=NativeRelationship(m_world,actor);
     if (!rank || *rank<=m_outcome.Baseline || *rank<1 || *rank>4) return;
     DialogueRequest request{};
@@ -2219,8 +2227,7 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
             m_outcome.Quest!=acMessage.QuestId || std::chrono::steady_clock::now()>=m_outcome.Expires ||
             acMessage.Rank<1 || acMessage.Rank>4) return;
         auto* actor=Utils::GetByServerId<Actor>(acMessage.ServerId);
-        if (!actor || actor->formID!=m_outcome.Form || actor->IsDead() || actor->IsDisabled() ||
-            !actor->GetNiNode() || actor->IsStillLoading()) return;
+        if (!ReadyDialogueActor(actor) || actor->formID!=m_outcome.Form) return;
         const auto rank=NativeRelationship(m_world,actor);
         if (!rank) return;
         if (*rank<acMessage.Rank)
@@ -2236,7 +2243,7 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
     }
     // A member can initiate dialogue with an NPC owned by this client.
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ServerId);
-    if (!pActor)
+    if (!ReadyDialogueActor(pActor) || acMessage.SoundFilename.empty())
         return;
 
     // Every client plays scenes itself, the local copy usually voices the line. Menu and other-scene lines still play.
@@ -2283,8 +2290,9 @@ void CharacterService::OnSubtitleEvent(const SubtitleEvent& acEvent) noexcept
 void CharacterService::OnNotifySubtitle(const NotifySubtitle& acMessage) noexcept
 {
     Actor* pActor = Utils::GetByServerId<Actor>(acMessage.ServerId);
-    if (!pActor)
-        return;
+    if (!ReadyDialogueActor(pActor) || acMessage.Text.empty()) return;
+    auto* subtitles=SubtitleManager::Get();
+    if (!subtitles) return;
 
     // The local copy of the scene shows its own subtitle, see OnNotifyDialogue. Only the actor's own voice line ending
     // hides a subtitle, so a remote one arriving after the local line has finished would stay on screen.
@@ -2295,7 +2303,7 @@ void CharacterService::OnNotifySubtitle(const NotifySubtitle& acMessage) noexcep
     TESTopicInfo* pInfo = nullptr;
     pInfo = Cast<TESTopicInfo>(TESForm::GetById(acMessage.TopicFormId));
 
-    SubtitleManager::Get()->ShowSubtitle(pActor, acMessage.Text.c_str(), pInfo);
+    subtitles->ShowSubtitle(pActor, acMessage.Text.c_str(), pInfo);
 }
 
 void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessage) noexcept
@@ -3145,8 +3153,16 @@ void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
             m_followerReportKnown=false;
             m_followerClaimId=m_followerClaimEpoch=0;
         }
-        if(released&&IsNativeBrawlOpponent(form))
-            m_brawlClaimId=m_brawlClaimEpoch=0;
+        if(released)
+        {
+            if(IsNativeBrawlOpponent(form)) m_brawlClaimId=m_brawlClaimEpoch=0;
+            // A confirmed foreign right can reject a guard claim even
+            // when no native follower priority was in the movement stream.
+            // Re-arm only on that right actually being released.
+            for(auto entity:m_world.view<FormIdComponent,RemoteComponent>())
+                if(m_world.get<FormIdComponent>(entity).Id==form)
+                    m_world.get<RemoteComponent>(entity).GuardClaimEpoch=0;
+        }
         return;
     }
     if (!m_hire.Token || msg.Token!=m_hire.Token || msg.Npc!=m_hire.Npc)
