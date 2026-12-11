@@ -339,3 +339,45 @@ assert publish.index("!KnownCorpseStock(")<publish.index("snapshot.CurrentInvent
 receive=object_source[object_source.index("void ObjectService::OnSharedCorpseSnapshot("):object_source.index("bool ObjectService::ApplySharedCorpseInventory(")]
 assert receive.index("!KnownCorpseStock(message.CurrentInventory)")<receive.index("PendingInventorySave::Store(")
 print("PASS placed corpse known-stock admission and same-cell retained recovery routing")
+
+
+# QA-01 F: execute actual reset reply classification and acceptance.
+# No engine/transport timing assumed; the direct reply is distinct from
+# ordinary assignments and catch-up, including a rejected reset.
+reset_start=stock_header.index("inline constexpr bool IsNativeResetReply(")
+reset_code=stock_header[reset_start:stock_header.index("// Identical representation rules",reset_start)]
+reset_test=r"""
+#include <cassert>
+#include <cstdint>
+#include <limits>
+"""+reset_code+r"""
+int main(){
+ assert(!IsNativeResetReply(false,false,false));
+ assert(!IsNativeResetReply(false,true,false));
+ assert(!IsNativeResetReply(true,false,false));
+ assert(!IsNativeResetReply(true,false,true));
+ assert(!IsNativeResetReply(true,true,true));
+ assert(IsNativeResetReply(true,true,false));
+ assert(NativeResetAccepted(2,3,true,true));
+ assert(!NativeResetAccepted(2,1,false,true));
+ assert(!NativeResetAccepted(2,3,false,true));
+ assert(!NativeResetAccepted(2,3,true,false));
+ assert(!NativeResetAccepted(2,4,true,true));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"reset_reply.cpp";cpp.write_text(reset_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+assign_start=object_source.index("void ObjectService::OnAssignObjectsResponse(")
+assign=object_source[assign_start:object_source.index("entt::entity ObjectService::CreateObjectEntity(",assign_start)]
+assert assign.index("!IsNativeResetReply(")<assign.index("data.InventoryGeneration<seen->second")
+assert assign.index("!IsNativeResetReply(")<assign.index("if (data.InventoryOnly)")
+assert assign.index("!IsNativeResetReply(")<assign.index("KeepPendingInventory(form,data);")
+assert "else if(data.NativeReset)continue;" in assign
+assert "result.NativeReset=object.NativeReset;" in server_object
+assert "result.NativeReset=false;" in server_object
+restore=object_source[object_source.index("bool ObjectService::RestorePendingInventory("):object_source.index("void ObjectService::KeepPendingInventory(")]
+assert restore.index("m_nativeResets.contains(ref->formID)")<restore.index("PendingInventorySave::Read(")
+print("PASS native reset reply admission: unrelated replies cannot mutate or acknowledge a new native cycle")

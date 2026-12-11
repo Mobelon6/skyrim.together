@@ -1238,7 +1238,8 @@ bool ObjectService::ApplySharedInventory(TESObjectREFR* ref,const ObjectData& da
 
 bool ObjectService::RestorePendingInventory(TESObjectREFR* ref,const ObjectData* confirmed) noexcept
 {
-    if(m_world.IsLoadingSave()||!ref||!PendingInventorySave::Has(ref->formID))return false;
+    if(m_world.IsLoadingSave()||!ref||m_nativeResets.contains(ref->formID)||
+       !PendingInventorySave::Has(ref->formID))return false;
     const bool nativeVendor=CurrentVendorContainer()==ref;
     if(!IsReadyContainer(ref,nativeVendor)||!ShouldSyncObject(ref))return false;
     auto* cell=ref->GetParentCellEx();
@@ -1420,14 +1421,35 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
             m_nativeResets.erase(form);
             continue;
         }
+        // A pre-reset assignment/catch-up may arrive before the reset
+        // is sent or while it is in flight. Never store or apply its
+        // older inventory over the new native cycle. Handle the direct
+        // reset reply before stale-generation filtering, so a rejection
+        // cannot leave Sent permanently waiting for a second response.
+        if (auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end())
+        {
+            if(reset->second.Conflicted||
+               !IsNativeResetReply(reset->second.Sent,data.NativeReset,data.InventoryOnly))continue;
+            const bool accepted=NativeResetAccepted(reset->second.Generation,
+                data.InventoryGeneration,data.IsSenderFirst,data.HasInventory);
+            if (!accepted)
+            {
+                reset->second.Conflicted=true;
+                m_observedGenerations.erase(form);
+                m_pendingInventories.erase(data.Id);
+                PendingInventorySave::Erase(form);
+                spdlog::warn("STM container {:X}: native reset conflicts with current shared cycle",form);
+                continue;
+            }
+            m_nativeResets.erase(reset);
+        }
+        else if(data.NativeReset)continue; // obsolete direct reply
         const auto seen=m_observedGenerations.find(form);
         const bool currentCycle=seen!=m_observedGenerations.end()&&seen->second==data.InventoryGeneration;
         if (data.HasInventory && seen!=m_observedGenerations.end() &&
             data.InventoryGeneration<seen->second) continue;
         if(const auto prior=m_pendingInventories.find(data.Id);data.HasInventory&&
             prior!=m_pendingInventories.end()&&data.InventoryGeneration<prior->second.InventoryGeneration)continue;
-        if (const auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Conflicted)
-            continue; // a rejected reset is not permission to overwrite the new native cycle
         if (data.InventoryOnly)
         {
             if (!data.HasInventory) continue; // read-only query found no known baseline
@@ -1456,21 +1478,6 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& message
             continue;
         }
         if (ref) CreateObjectEntity(form,data.ServerId);
-        if (auto reset=m_nativeResets.find(form);reset!=m_nativeResets.end() && reset->second.Sent)
-        {
-            const bool accepted=NativeResetAccepted(reset->second.Generation,
-                data.InventoryGeneration,data.IsSenderFirst,data.HasInventory);
-            if (!accepted)
-            {
-                reset->second.Conflicted=true;
-                m_observedGenerations.erase(form);
-                m_pendingInventories.erase(data.Id);
-                PendingInventorySave::Erase(form);
-                spdlog::warn("STM container {:X}: native reset conflicts with current shared cycle",form);
-                continue; // preserve native state for this disputed reference
-            }
-            m_nativeResets.erase(reset);
-        }
         if(data.HasInventory&&PendingInventorySave::Conflicted(form))
         {
             KeepPendingInventory(form,data);

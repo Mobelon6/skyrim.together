@@ -22,6 +22,13 @@ inline constexpr bool NativeVendorRestockObserved(uint32_t faction,uint32_t prev
     return faction&&faction==previousFaction&&marker>previousMarker&&
         generated&&knownCycle&&!resetPending;
 }
+// A normal assignment or catch-up can have been in flight before
+// native reset was observed. Only the response to the actual reset
+// request can acknowledge or reject that reset.
+inline constexpr bool IsNativeResetReply(bool sent,bool resetReply,bool inventoryOnly) noexcept
+{
+    return sent&&resetReply&&!inventoryOnly;
+}
 inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t received,
     bool senderFirst,bool knownInventory) noexcept
 {

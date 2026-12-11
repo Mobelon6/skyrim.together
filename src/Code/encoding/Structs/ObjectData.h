@@ -27,7 +27,7 @@ struct ObjectData
     bool IsSenderFirst{};
     bool HasInventory{}; // false is unknown, not a known empty container
     uint32_t InventoryGeneration{}; // one native reset cycle
-    bool NativeReset{};
+    bool NativeReset{}; // request: observed native reset; direct response: echo of that request (not a broadcast)
     bool InventoryOnly{};
     enum : uint8_t { GeneratedInventory=0, SavedInventory=1, LiveInventory=2 };
     uint8_t InventoryBasis{}; // actual native-load evidence or accepted live change

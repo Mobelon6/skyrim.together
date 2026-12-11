@@ -2429,6 +2429,10 @@ TEST_CASE("STM native merchant stock reset requires the exact known cycle and ac
     REQUIRE_FALSE(CanAcceptNativeReset(3,3,true,false,true,true));
     REQUIRE_FALSE(CanAcceptNativeReset(0,0,true,false,true,false));
     REQUIRE_FALSE(CanAcceptNativeReset(UINT32_MAX,UINT32_MAX,true,false,true,false));
+    REQUIRE(IsNativeResetReply(true,true,false));
+    REQUIRE_FALSE(IsNativeResetReply(false,true,false));
+    REQUIRE_FALSE(IsNativeResetReply(true,false,false)); // ordinary assignment/broadcast
+    REQUIRE_FALSE(IsNativeResetReply(true,true,true)); // catch-up is never a reset reply
     REQUIRE(NativeResetAccepted(3,4,true,true));
     REQUIRE_FALSE(NativeResetAccepted(3,4,false,true));
     REQUIRE_FALSE(NativeResetAccepted(3,5,true,true));

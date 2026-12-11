@@ -220,6 +220,7 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             else if (const auto retired=m_retiredInventories.find(object.Id);retired!=m_retiredInventories.end())
                 result=retired->second;
             result.InventoryOnly=true;
+            result.NativeReset=false;
             result.IsSenderFirst=false;
             RuntimeDiagnostics::RecordLazy("container_server_catchup",[&]{return fmt::format(
                 "base={} mod={} player={} known={} generation={} rows={}",object.Id.BaseId,object.Id.ModId,
@@ -327,6 +328,9 @@ void ObjectService::OnAssignObjectsRequest(const PacketEvent<AssignObjectsReques
             }
         }
         auto result=Snapshot(entity);
+        // Echo the request type only in the direct reply, including a
+        // rejection. Broadcast snapshots must not acknowledge a reset.
+        result.NativeReset=object.NativeReset;
         result.IsSenderFirst=firstInventory || (!existing && !result.HasInventory);
         if (unresolvedSaved)
         {
