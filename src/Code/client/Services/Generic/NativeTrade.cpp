@@ -1357,7 +1357,11 @@ void AdvanceSwitch() noexcept
         add(*queue,BSFixedString("ContainerMenu"),UIMessage::kHide,nullptr);
         return;
     }
-    const auto decision=DecideSwitch(pending.Phase,valid&&!Occupied(pending.Point),menuOpen,visible?visible->formID:0,
+    const bool online=World::Get().GetTransport().IsOnline();
+    const auto owner=online?Owner(pending.Point):0;
+    const bool access=SwitchAccess(pending.WasAssigned,online,owner,
+        World::Get().GetTransport().GetLocalPlayerId());
+    const auto decision=DecideSwitch(pending.Phase,valid&&access,menuOpen,visible?visible->formID:0,
         pending.OldTarget,pending.NewTarget,!menuOpen&&NativeTrade::ReadyPlayer(),
         std::chrono::steady_clock::now()>=pending.Deadline);
     if (decision==SwitchAction::Wait) return;

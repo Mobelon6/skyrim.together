@@ -21,6 +21,14 @@ constexpr MenuAccessAction MenuAccess(bool rented,bool rentalValid,bool occupied
     if(rented)return rentalValid?MenuAccessAction::Rental:MenuAccessAction::Expired;
     return occupied?MenuAccessAction::Busy:MenuAccessAction::Normal;
 }
+// The claim must still belong to this player when the native close
+// completes. "Not occupied by a peer" also includes a lost claim.
+// Releasing an existing local designation needs no new claim.
+constexpr bool SwitchAccess(bool wasAssigned,bool online,uint32_t owner,uint32_t self) noexcept
+{
+    if (!online) return true;
+    return wasAssigned?(!owner||(self&&owner==self)):(self&&owner==self);
+}
 enum class SwitchPhase:uint8_t {Idle,Claiming,Closing,Opening};
 enum class SwitchAction:uint8_t {Wait,Open,Complete,Cancel};
 // Only the native menu lifecycle authorizes the next single open.

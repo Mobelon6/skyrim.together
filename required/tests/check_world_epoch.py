@@ -645,6 +645,23 @@ int main(){
  assert(p.Down(a,inside));assert(p.Up(0,inside,toggle)&&!toggle);
  assert(!p.Down(a,{std::numeric_limits<float>::quiet_NaN(),inside.Y}));
  assert(!p.Down(a,{Right,inside.Y}));
+ // Claim acknowledged, but later released before the native menu closes.
+ constexpr uint32_t self=1,peer=2,oldTarget=11,newTarget=22;
+ const auto close=[&](bool wasAssigned,bool online,uint32_t owner,uint32_t player){
+  return DecideSwitch(SwitchPhase::Closing,SwitchAccess(wasAssigned,online,owner,player),
+                      false,0,oldTarget,newTarget,true,false);
+ };
+ assert(close(false,true,self,self)==SwitchAction::Open);
+ assert(close(false,true,0,self)==SwitchAction::Cancel);
+ assert(close(false,true,peer,self)==SwitchAction::Cancel);
+ assert(close(false,true,0,0)==SwitchAction::Cancel);
+ assert(close(true,true,0,self)==SwitchAction::Open);
+ assert(close(true,true,peer,self)==SwitchAction::Cancel);
+ assert(close(false,false,0,0)==SwitchAction::Open);
+ assert(close(true,false,0,0)==SwitchAction::Open);
+ // Do not reopen before actual native menu close, even with live claim.
+ assert(DecideSwitch(SwitchPhase::Closing,SwitchAccess(false,true,self,self),
+                    true,oldTarget,oldTarget,newTarget,true,false)==SwitchAction::Wait);
 }
 """
 with tempfile.TemporaryDirectory() as d:
@@ -656,7 +673,11 @@ chest=input_body(personal,"UI_MESSAGE_RESULTS ChestMessage(")
 assert "press.Down(clickFrame,p)" in chest and "press.Up(clickFrame,p,toggle)" in chest
 assert "Toggle(frame)" in chest and "ClickFrame(frame)" in chest
 assert "hudFrame.load()!=expected" in input_body(personal,"void Toggle(")
-print("PASS personal chest press: native target, modal absence, stale generation and lost release")
+switch=input_body(personal,"void AdvanceSwitch()")
+assert "SwitchAccess(pending.WasAssigned,online,owner," in switch
+assert "DecideSwitch(pending.Phase,valid&&access," in switch
+assert switch.index("DecideSwitch(pending.Phase,valid&&access,")<switch.index("!SetAssigned(point,!pending.WasAssigned)")
+print("PASS personal chest press and switch: native target, modal absence, stale generation, live claim at close and solo release")
 
 # D: run actual MCM snapshot/read/submit through the existing world epoch,
 # including invalid settings, guest access, failed admission and rebind
