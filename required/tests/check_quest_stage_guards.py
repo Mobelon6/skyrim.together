@@ -289,7 +289,7 @@ print("PASS native quest callbacks: deferred prompt/send, override/offline, rest
 # Production lumber pump must skip only settled idle work, not an actual
 # native mutation, unknown initial state, incoming notice or send retry.
 local = body("struct LumberNotice {","uint32_t s_nextLumberTicket")
-pump = body("GameId LumberId(World& world)","// A fresh pair or a reloaded client")
+pump = body("bool MapHomeId(ModSystem& mods","// A fresh pair or a reloaded client")
 code=r"""
 #include <cassert>
 #include <atomic>
@@ -297,7 +297,7 @@ code=r"""
 #include <string>
 #include <vector>
 #include <LumberSync.h>
-struct GameId{uint32_t BaseId{},ModId{};explicit operator bool()const{return BaseId!=0;}};
+struct GameId{uint32_t BaseId{},ModId{};explicit operator bool()const{return BaseId!=0;}bool operator==(const GameId&)const=default;};
 struct RequestQuestUpdate {
  enum{HomeLumberReport,HomeLumberDelta};
  GameId Id{};unsigned Status{},HomeTicket{},Stage{},HomeBalance{},HomeSequence{};
@@ -311,6 +311,7 @@ struct Transport {
  bool ok=true;std::vector<RequestQuestUpdate> sent;
  bool Send(RequestQuestUpdate p){if(!ok)return false;sent.push_back(p);return true;}
 };
+using ModSystem=Mods;
 struct World{Mods mods;Transport t;Mods& GetModSystem(){return mods;}Transport& GetTransport(){return t;}};
 namespace NativeHomePurchase {
  unsigned forms{},reads{},applies{};bool available=true,wrongPostRead=false;

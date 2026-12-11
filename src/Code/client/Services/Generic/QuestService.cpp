@@ -698,16 +698,29 @@ bool RefreshNativeStages(World& world)
     s_homeEnabled.store(valid,std::memory_order_release);
     return valid;
 }
-// Admit only the exact static HearthFires form. A failed standard-plugin
-// mapping can fall through to a different server slot; an incoming
-// network base can also be masked by reverse mapping.
+// Native estate bindings refer to static forms, including the actual
+// placed steward/bard and trophy base. A failed standard-plugin mapping
+// can fall through to slot zero; reverse mapping can mask a network base.
+bool MapHomeId(ModSystem& mods,uint32_t form,GameId& id) noexcept
+{
+    id={};
+    GameId mapped{};
+    if (!form||form>=0xff000000u||!mods.GetServerModId(form,mapped)||!mapped||
+        mapped.ModId==0xffffffffu||mods.GetGameId(mapped)!=form) return false;
+    id=mapped;
+    return true;
+}
+uint32_t ResolveHomeId(ModSystem& mods,const GameId& id) noexcept
+{
+    if (!id||id.ModId==0xffffffffu) return 0;
+    const auto form=mods.GetGameId(id);
+    GameId canonical{};
+    return MapHomeId(mods,form,canonical)&&canonical==id?form:0;
+}
 GameId LumberId(World& world) noexcept
 {
-    const auto form=NativeHomePurchase::LumberForm();
-    auto& mods=world.GetModSystem();
     GameId id{};
-    if (!form||form>=0xff000000u||!mods.GetServerModId(form,id)||!id||
-        id.ModId==0xffffffffu||mods.GetGameId(id)!=form) return {};
+    MapHomeId(world.GetModSystem(),NativeHomePurchase::LumberForm(),id);
     return id;
 }
 // Observe one native item only on native mutations, UpdateLogCount,
@@ -802,7 +815,7 @@ void PumpHomeState(World& world)
         {
             if (!form||NativeHomePurchase::Read(form)!=NativeHomePurchase::State::Owned) return;
             RequestQuestUpdate packet{};
-            if (!world.GetModSystem().GetServerModId(form,packet.Id)||!packet.Id) return;
+            if (!MapHomeId(world.GetModSystem(),form,packet.Id)||!packet.Id) return;
             packet.Status=RequestQuestUpdate::HomeStateReport;packet.Stage=kind;
             world.GetTransport().Send(packet);
         };
@@ -827,7 +840,7 @@ void PumpHomeState(World& world)
                     if (!CityHouseBinding::ValidSavedResident(plot.Quest,kind,1)||
                         NativeHomePurchase::ReadResident({id,kind,1})!=CityHouseBinding::ResidentState::Complete) continue;
                     RequestQuestUpdate packet{};
-                    if (!world.GetModSystem().GetServerModId(id,packet.Id)||!packet.Id) continue;
+                    if (!MapHomeId(world.GetModSystem(),id,packet.Id)||!packet.Id) continue;
                     packet.Status=RequestQuestUpdate::HomeResidentPurchased;
                     packet.Stage=kind;packet.HomeIndex=1;
                     world.GetTransport().Send(packet);
@@ -839,7 +852,7 @@ void PumpHomeState(World& world)
                 {
                     RequestQuestUpdate packet{};
                     const auto& piece=fact.Piece;
-                    if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||!packet.Id) continue;
+                    if (!MapHomeId(world.GetModSystem(),piece.Plot,packet.Id)||!packet.Id) continue;
                     packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
                     using Kind=NativeHomePurchase::BuildFactKind;
                     switch(fact.Kind)
@@ -849,7 +862,7 @@ void PumpHomeState(World& world)
                         case Kind::Furnished:packet.Status=RequestQuestUpdate::HomeStewardPiece;break;
                         case Kind::Completed:packet.Status=RequestQuestUpdate::HomeStewardCompleted;break;
                     }
-                    if (piece.Token&&(!world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)||!packet.HomePart))
+                    if (piece.Token&&(!MapHomeId(world.GetModSystem(),piece.Token,packet.HomePart)||!packet.HomePart))
                         continue;
                     world.GetTransport().Send(packet);
                 }
@@ -862,8 +875,8 @@ void PumpHomeState(World& world)
         for (const auto& trophy:NativeHomePurchase::ReadSavedTrophies(cell))
         {
             RequestQuestUpdate packet{};
-            if (!world.GetModSystem().GetServerModId(trophy.Base,packet.Id)||!packet.Id||
-                !world.GetModSystem().GetServerModId(trophy.Token,packet.HomePart)||!packet.HomePart) continue;
+            if (!MapHomeId(world.GetModSystem(),trophy.Base,packet.Id)||!packet.Id||
+                !MapHomeId(world.GetModSystem(),trophy.Token,packet.HomePart)||!packet.HomePart) continue;
             packet.Status=RequestQuestUpdate::HomeTrophyBuilt;
             world.GetTransport().Send(packet);
         }
@@ -881,8 +894,8 @@ void PumpCityPurchases(World& world)
             RuntimeDiagnostics::RecordLazy("home_build_local_confirmed",[&]{return fmt::format(
                 "plot={} token={} slot={} index={}",piece.Plot,piece.Token,piece.Slot,piece.Index);});
             RequestQuestUpdate packet{};
-            if (world.GetModSystem().GetServerModId(piece.Plot,packet.Id)&&
-                world.GetModSystem().GetServerModId(piece.Token,packet.HomePart))
+            if (MapHomeId(world.GetModSystem(),piece.Plot,packet.Id)&&
+                MapHomeId(world.GetModSystem(),piece.Token,packet.HomePart))
             {
                 packet.Status=RequestQuestUpdate::HomeConstructionPiece;
                 packet.Stage=piece.Slot;packet.HomeIndex=piece.Index;
@@ -941,7 +954,7 @@ void PumpCityPurchases(World& world)
         if (state&&*state==it->second.Choice&&NativeHomePurchase::Read(it->first)==S::Owned)
         {
             RequestQuestUpdate packet{};
-            if (world.GetModSystem().GetServerModId(it->first,packet.Id))
+            if (MapHomeId(world.GetModSystem(),it->first,packet.Id))
             {
                 packet.Status=RequestQuestUpdate::HomeRoomChanged;
                 packet.Stage=it->second.Choice;
@@ -1081,8 +1094,8 @@ void PumpCityPurchases(World& world)
         if (NativeHomePurchase::ReadStewardChange(e)==CityHouseBinding::ResidentState::Complete)
         {
             RequestQuestUpdate packet{};
-            if (world.GetModSystem().GetServerModId(e.Plot,packet.Id)&&
-                world.GetModSystem().GetServerModId(e.Actor,packet.HomePart))
+            if (MapHomeId(world.GetModSystem(),e.Plot,packet.Id)&&
+                MapHomeId(world.GetModSystem(),e.Actor,packet.HomePart))
             {
                 packet.Status=RequestQuestUpdate::HomeStewardChanged;
                 packet.Stage=e.Action;
@@ -1120,7 +1133,7 @@ void PumpCityPurchases(World& world)
         {
             RuntimeDiagnostics::RecordLazy("home_local_purchase_confirmed",[&]{return fmt::format("cell={} owned=true fragment=true",cell);});
             RequestQuestUpdate packet{};
-            if (world.GetModSystem().GetServerModId(cell,packet.Id))
+            if (MapHomeId(world.GetModSystem(),cell,packet.Id))
             {
                 packet.Status=NativeHomePurchase::IsPlotQuest(cell)?RequestQuestUpdate::HomePlotPurchased:
                     NativeHomePurchase::IsFurniture(cell)?RequestQuestUpdate::HomeFurnished:
@@ -1221,8 +1234,8 @@ void NativeHomePurchase::ObservedResidentResult(const ResidentPurchase& e) noexc
             generation!=s_homeGeneration.load(std::memory_order_acquire)||
             NativeHomePurchase::ReadResident(e)!=CityHouseBinding::ResidentState::Complete) return;
         RequestQuestUpdate packet{};
-        if (!world.GetModSystem().GetServerModId(e.Plot,packet.Id)||
-            (e.Actor&&!world.GetModSystem().GetServerModId(e.Actor,packet.HomePart))) return;
+        if (!MapHomeId(world.GetModSystem(),e.Plot,packet.Id)||
+            (e.Actor&&!MapHomeId(world.GetModSystem(),e.Actor,packet.HomePart))) return;
         if(!CityHouseBinding::ValidLiveResident(packet.Id.BaseId,e.Kind,e.Value,bool(packet.HomePart)))return;
         // A newly observed local bard change supersedes any deferred
         // earlier remote result for this exact reversible property.
@@ -1244,8 +1257,8 @@ void NativeHomePurchase::ObservedTrophy(const Trophy& e) noexcept
             generation!=s_homeGeneration.load(std::memory_order_acquire)||
             NativeHomePurchase::ReadTrophy(e)!=CityHouseBinding::TrophyState::Complete) return;
         RequestQuestUpdate packet{};
-        if (!world.GetModSystem().GetServerModId(e.Base,packet.Id)||
-            !world.GetModSystem().GetServerModId(e.Token,packet.HomePart)) return;
+        if (!MapHomeId(world.GetModSystem(),e.Base,packet.Id)||
+            !MapHomeId(world.GetModSystem(),e.Token,packet.HomePart)) return;
         packet.Status=RequestQuestUpdate::HomeTrophyBuilt;
         world.GetTransport().Send(packet);
     });
@@ -1264,8 +1277,8 @@ void NativeHomePurchase::ObservedStewardPiece(const StewardPiece& piece) noexcep
             generation!=s_homeGeneration.load(std::memory_order_acquire)||
             NativeHomePurchase::ReadStewardPiece(piece)!=CityHouseBinding::PieceState::Complete) return;
         RequestQuestUpdate packet{};
-        if (!world.GetModSystem().GetServerModId(piece.Plot,packet.Id)||
-            !world.GetModSystem().GetServerModId(piece.Token,packet.HomePart)) return;
+        if (!MapHomeId(world.GetModSystem(),piece.Plot,packet.Id)||
+            !MapHomeId(world.GetModSystem(),piece.Token,packet.HomePart)) return;
         packet.Status=RequestQuestUpdate::HomeStewardPiece;
         packet.Stage=piece.Room;
         packet.HomeIndex=piece.Index;
@@ -1284,7 +1297,7 @@ void NativeHomePurchase::ObservedStewardOrder(uint32_t flag,bool completed) noex
             generation!=s_homeGeneration.load(std::memory_order_acquire)) return;
         const auto order=NativeHomePurchase::DescribeStewardOrder(flag);
         RequestQuestUpdate packet{};
-        if (!order||!world.GetModSystem().GetServerModId(order->Plot,packet.Id)) return;
+        if (!order||!MapHomeId(world.GetModSystem(),order->Plot,packet.Id)) return;
         if (completed&&NativeHomePurchase::ReadStewardCompletion(order->Plot,order->Room)!=CityHouseBinding::PieceState::Complete)
             return;
         packet.Stage=order->Room;
@@ -1984,7 +1997,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
             CityHouseBinding::ValidHomeFact(aUpdate.Id.BaseId,aUpdate.Stage))
         {
-            const auto id=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const auto id=ResolveHomeId(m_world.GetModSystem(),aUpdate.Id);
             const bool known=aUpdate.Stage==CityHouseBinding::OwnedCity?CityHouseBinding::Find(id)!=nullptr:
                 aUpdate.Stage==CityHouseBinding::OwnedDecoration?NativeHomePurchase::IsFurniture(id):
                 NativeHomePurchase::IsPlotQuest(id);
@@ -2001,7 +2014,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
                 CityHouseBinding::ValidBuildPiece(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex)))
         {
             auto& mods=m_world.GetModSystem();
-            const auto plot=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            const auto plot=ResolveHomeId(mods,aUpdate.Id),token=ResolveHomeId(mods,aUpdate.HomePart);
             if (NativeHomePurchase::IsPlotQuest(plot)&&token)
             {
                 const NativeHomePurchase::BuildPiece piece{plot,token,aUpdate.Stage,aUpdate.HomeIndex};
@@ -2042,7 +2055,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
             !aUpdate.HomeIndex&&CityHouseBinding::ValidStewardChange(aUpdate.Id.BaseId,aUpdate.Stage))
         {
             auto& mods=m_world.GetModSystem();
-            const auto plot=mods.GetGameId(aUpdate.Id),actor=mods.GetGameId(aUpdate.HomePart);
+            const auto plot=ResolveHomeId(mods,aUpdate.Id),actor=ResolveHomeId(mods,aUpdate.HomePart);
             if (NativeHomePurchase::IsPlotQuest(plot)&&actor)
                 s_incomingAliases[plot]={{plot,actor,aUpdate.Stage},StageClock::now()+std::chrono::seconds(30)};
         }
@@ -2053,11 +2066,11 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
             CityHouseBinding::ValidLiveResident(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex,bool(aUpdate.HomePart)))
         {
-            const auto plot=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const auto plot=ResolveHomeId(m_world.GetModSystem(),aUpdate.Id);
             if (NativeHomePurchase::IsPlotQuest(plot))
             {
                 const auto key=std::pair{plot,aUpdate.Stage};
-                const auto actor=aUpdate.HomePart?m_world.GetModSystem().GetGameId(aUpdate.HomePart):0;
+                const auto actor=aUpdate.HomePart?ResolveHomeId(m_world.GetModSystem(),aUpdate.HomePart):0;
                 if(aUpdate.HomePart&&!actor)return;
                 const NativeHomePurchase::ResidentPurchase e{plot,aUpdate.Stage,aUpdate.HomeIndex,actor};
                 // Apply already-ready previous purchase before accepting
@@ -2081,7 +2094,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
             !aUpdate.Repeat&&!aUpdate.Stage&&!aUpdate.HomeIndex)
         {
             auto& mods=m_world.GetModSystem();
-            const auto base=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            const auto base=ResolveHomeId(mods,aUpdate.Id),token=ResolveHomeId(mods,aUpdate.HomePart);
             if (base&&token)
             {
                 auto [it,inserted]=s_incomingTrophies.try_emplace(base,NativeHomePurchase::Trophy{base,token});
@@ -2097,7 +2110,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
             CityHouseBinding::ValidStewardPart(aUpdate.Id.BaseId,aUpdate.Stage,aUpdate.HomeIndex))
         {
             auto& mods=m_world.GetModSystem();
-            const auto plot=mods.GetGameId(aUpdate.Id),token=mods.GetGameId(aUpdate.HomePart);
+            const auto plot=ResolveHomeId(mods,aUpdate.Id),token=ResolveHomeId(mods,aUpdate.HomePart);
             if (NativeHomePurchase::IsPlotQuest(plot)&&token)
             {
                 const auto key=std::tuple{plot,aUpdate.Stage,aUpdate.HomeIndex};
@@ -2112,7 +2125,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat&&
             CityHouseBinding::ValidStewardOrder(aUpdate.Id.BaseId,aUpdate.Stage))
         {
-            const auto plot=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const auto plot=ResolveHomeId(m_world.GetModSystem(),aUpdate.Id);
             if (NativeHomePurchase::IsPlotQuest(plot))
             {
                 auto& pending=aUpdate.Status==NotifyQuestUpdate::HomeStewardCompleted?s_incomingStewardDone:s_incomingSteward;
@@ -2125,7 +2138,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Repeat)
         {
-            const auto cell=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const auto cell=ResolveHomeId(m_world.GetModSystem(),aUpdate.Id);
             if (CityHouseBinding::ValidRoom(cell,aUpdate.Stage))
             {
                 // Don't dispatch a second replacement over an in-flight
@@ -2146,7 +2159,7 @@ void QuestService::OnQuestUpdate(const NotifyQuestUpdate& aUpdate) noexcept
     {
         if (RefreshNativeStages(m_world)&&aUpdate.Id&&!aUpdate.Stage&&!aUpdate.Repeat)
         {
-            const auto id=m_world.GetModSystem().GetGameId(aUpdate.Id);
+            const auto id=ResolveHomeId(m_world.GetModSystem(),aUpdate.Id);
             const bool known=aUpdate.Status==NotifyQuestUpdate::HomePlotPurchased?NativeHomePurchase::IsPlotQuest(id):
                 aUpdate.Status==NotifyQuestUpdate::HomePurchased?CityHouseBinding::Find(id)!=nullptr:
                 NativeHomePurchase::IsFurniture(id);

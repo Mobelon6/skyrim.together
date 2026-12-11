@@ -314,7 +314,7 @@ resolve=trade_source[trade_source.index("TESForm* ResolveTradeForm("):trade_sour
 capture=trade_source[trade_source.index("bool Capture("):trade_source.index("std::optional<int64_t> KnownTradeCount(")]
 quest_source=(root/"client/Services/Generic/QuestService.cpp").read_text()
 personal_id=trade_source[trade_source.index("GameId PointId("):trade_source.index("uint32_t Owner(")]
-lumber_id=quest_source[quest_source.index("GameId LumberId("):quest_source.index("// Observe one native item")]
+lumber_id=quest_source[quest_source.index("bool MapHomeId("):quest_source.index("// Observe one native item")]
 identity_test=r"""
 #include <cassert>
 #include <cstdint>
@@ -358,6 +358,15 @@ int main(){
  auto& mods=World::Get().GetModSystem();GameId id{9,9};
  assert(MapPlacedObjectId(mods,123,id)&&id.BaseId==123);
  assert(PointId(123)==id);
+ assert(MapHomeId(mods,123,id)&&id==PointId(123));
+ assert(ResolveHomeId(mods,id)==123);
+ for(auto form:{0u,0x0200007bu,0xfe00007bu,0xff00007bu}){
+  id={9,9};assert(!MapHomeId(mods,form,id)&&!id);
+ }
+ assert(!ResolveHomeId(mods,{0,0x0100007b}));
+ assert(!ResolveHomeId(mods,{99,123}));
+ assert(!ResolveHomeId(mods,{0xffffffffu,123}));
+ assert(!ResolveHomeId(mods,{}));
  assert(!PointId(0));assert(!PointId(0x0200007b));assert(!PointId(0xfe00007b));assert(!PointId(0xff00007b));
  const GameId lumber{0,0x300e}, maskedLumber{0,0x0100300e};
  assert(LumberId(World::Get())==lumber);
@@ -398,7 +407,11 @@ assert "MapPlacedObjectId(mods,space->formID,data.WorldSpaceId)" in object_sourc
 assert "request.Id=PointId(form)" in trade_source
 assert "const auto id=LumberId(world);" in quest_source
 assert "aUpdate.Id&&aUpdate.Id==LumberId(m_world)" in quest_source
-print("PASS placed stock, trade, personal point and lumber identities: exact round-trip before assignment, escrow, balance or native credit")
+home_send=quest_source[quest_source.index("void PumpHomeState("):quest_source.index("void NativeHomePurchase::ObservedRoom(")]
+home_receive=quest_source[quest_source.index("void QuestService::OnQuestUpdate("):quest_source.index("// Recovery reports have their own guarded path")]
+assert home_send.count("MapHomeId(world.GetModSystem(),")==19 and "GetServerModId(" not in home_send
+assert home_receive.count("ResolveHomeId(")==14 and ".GetGameId(" not in home_receive
+print("PASS placed stock, trade, personal point, lumber and estate identities: exact round-trip before native action")
 
 
 # QA-01 F: execute the actual native signed-count reducer used by common
