@@ -2067,7 +2067,12 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
     if (b.OppositeBenchToken)
     {
         const auto opposite=BuildTokenCount(b,b.OppositeBenchToken);
-        if (!tokens||!opposite||*tokens>1||*opposite!=1) return false;
+        if (!tokens||!opposite) return false;
+        const auto state=CityHouseBinding::ClassifyBench(b.Effects,*tokens,*opposite);
+        // The native replay can already have completed the reciprocal
+        // change. Do not credit or remove another token in that case.
+        if (state==CityHouseBinding::BuildState::Complete) return true;
+        if (state!=CityHouseBinding::BuildState::NeedsToken) return false;
         // Credit the new native recipe token first, with the original
         // holding-chest transfer (never simulate a fresh craft).
     }
@@ -2092,6 +2097,12 @@ bool NativeHomePurchase::FinishBuildPiece(const BuildPiece& e,bool completion) n
     if (BuildTokens(b)!=1) return false;
     if (b.OppositeBenchToken)
     {
+        // The original native effects may already have removed the
+        // counterpart. Confirm the whole current pair before any debit.
+        const auto opposite=BuildTokenCount(b,b.OppositeBenchToken);
+        if (!opposite) return false;
+        if (*opposite==0) return true; // BuildTokens(b)==1 was confirmed above
+        if (*opposite!=1) return false;
         // Only the confirmed counterpart in this plot is removed. Never
         // touch a token in the player's bag outside the matching trigger.
         const auto chest=BuildCount(b.Holding,b.OppositeBenchToken);

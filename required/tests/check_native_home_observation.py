@@ -238,3 +238,94 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS native purchase candidates reject unrelated VM work; existing positive routes and runtime lumber ID retained")
+
+# QA-01 F: execute the real FinishBuildPiece on modeled native recipe
+# inventories. A completed reciprocal bench must be idempotent and only
+# a known single opposite token may be removed after confirmed credit.
+finish=source[source.index("bool NativeHomePurchase::FinishBuildPiece("):source.index("std::vector<NativeHomePurchase::BuildFact> NativeHomePurchase::ReadSavedBuildFacts(")]
+code=r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include "CityHouseBinding.h"
+#define TP_SKYRIM_1_6_1170
+enum class ITEM_REMOVE_REASON{kRemove};
+struct TESBoundObject{unsigned index;};
+TESBoundObject selected{0},opposite{1};
+struct TESObjectREFR{
+ std::optional<int64_t> counts[2]{0,0};
+ unsigned adds{},removes{};
+ bool disabled=false,failAdd=false,clearOppositeOnAdd=false;
+ bool IsDisabled()const{return disabled;}
+ void AddObjectToContainer(TESBoundObject* token,void*,int count,void*){
+  ++adds;if(!failAdd){*counts[token->index]+=count;if(clearOppositeOnAdd)counts[1]=0;}
+ }
+ void RemoveItem(TESBoundObject* token,int count,ITEM_REMOVE_REASON,void*,TESObjectREFR* target){
+  ++removes;*counts[token->index]-=count;if(target)*target->counts[token->index]+=count;
+ }
+};
+TESObjectREFR holder,player,marker;
+struct PlayerCharacter{static TESObjectREFR* Get(){return &player;}};
+struct ScopedInventoryOverride{ScopedInventoryOverride(){}};
+struct BSFixedString{explicit BSFixedString(const char*){}};
+struct VM{template<class...T>bool DispatchMethodCall2(T...){return true;}};
+struct Memory{static void* Allocate(unsigned){return nullptr;}};
+struct StewardCompletionArguments{
+ StewardCompletionArguments(VM*,uint64_t,uint16_t,uint32_t){}
+};
+#include <new>
+struct BuildPieceBinding{
+ bool Layout{},Remodel{},Remodeled{},Effects{true},Structure{true},InTrigger{};
+ TESObjectREFR *Marker=&marker,*Holding=&holder;
+ TESBoundObject *Token=&selected,*OppositeBenchToken=&opposite;
+ VM* Vm{};uint64_t MasterHandle{},HouseHandle{};uint32_t Part{};
+};
+BuildPieceBinding binding;
+namespace NativeHomePurchase{
+ struct BuildPiece{uint32_t Plot{},Token{};uint16_t Slot{},Index{};};
+ bool FinishBuildPiece(const BuildPiece&,bool) noexcept;
+}
+bool ResolveBuildPiece(const NativeHomePurchase::BuildPiece&,BuildPieceBinding& b,bool){b=binding;return true;}
+bool StructureStages(const BuildPieceBinding&){return true;}
+std::optional<int64_t> BuildCount(TESObjectREFR* ref,TESBoundObject* token){return ref->counts[token->index];}
+std::optional<int64_t> BuildTokenCount(const BuildPieceBinding& b,TESBoundObject* token){
+ const auto chest=BuildCount(b.Holding,token);
+ if(!chest||!b.InTrigger)return chest;
+ const auto carried=BuildCount(&player,token);
+ if(!carried)return {};
+ return *chest+*carried;
+}
+std::optional<int64_t> BuildTokens(const BuildPieceBinding& b){return BuildTokenCount(b,b.Token);}
+CityHouseBinding::BuildState BuildReadback(const BuildPieceBinding& b,int64_t tokens){
+ return CityHouseBinding::ClassifyBench(b.Effects,tokens,BuildTokenCount(b,b.OppositeBenchToken).value_or(-1));
+}
+""" + finish + r"""
+int main(){
+ using namespace NativeHomePurchase;
+ BuildPiece e{1,2,CityHouseBinding::BenchSlot,0};
+ const auto reset=[](std::optional<int64_t> a,std::optional<int64_t> b){
+  holder={};player={};binding={};holder.counts[0]=a;holder.counts[1]=b;
+ };
+ reset(1,0);assert(FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+ reset(0,1);assert(FinishBuildPiece(e,true));assert(holder.counts[0]==1&&holder.counts[1]==0&&holder.adds==1&&holder.removes==1);
+ reset(1,1);assert(FinishBuildPiece(e,true));assert(!holder.adds&&holder.removes==1);
+ reset(0,1);holder.clearOppositeOnAdd=true;
+ assert(FinishBuildPiece(e,true));assert(holder.adds==1&&!holder.removes&&holder.counts[1]==0);
+ reset(0,1);binding.InTrigger=true;player.counts[1]=0;
+ assert(FinishBuildPiece(e,true));assert(player.counts[0]==1&&holder.counts[0]==0&&holder.counts[1]==0);
+ reset(0,1);holder.failAdd=true;assert(!FinishBuildPiece(e,true));assert(!holder.removes&&holder.counts[1]==1);
+ for(const auto a:{0,1,2}){
+  reset(a,{});assert(!FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+  reset(a,2);assert(!FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+ }
+ reset(0,0);assert(!FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+ reset(2,1);assert(!FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+ reset(0,1);binding.Effects=false;assert(!FinishBuildPiece(e,true));assert(!holder.adds&&!holder.removes);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"home_bench_finish.cpp");src.write_text(code)
+    exe=Path(tmp,"home_bench_finish")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(Path(sys.argv[1])/"Code/common"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS native bench finish: complete/partial/unknown/failed credit and exact reciprocal debit")
