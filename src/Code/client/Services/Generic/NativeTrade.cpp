@@ -68,15 +68,24 @@ TESObjectREFR* Resolve(uint32_t refId,uint32_t baseId) noexcept
     if (!cell || cell->formID!=mod->GetFormId(ServiceCell) || !base || base->count) return nullptr;
     return ref;
 }
-bool EmptyEscrow(TESObjectREFR& ref) noexcept
+enum class EscrowRead { Unavailable, Empty, Nonempty };
+EscrowRead ReadEscrow(TESObjectREFR& ref) noexcept
 {
-    // This shortcut is valid ONLY for the verified empty service base.
+    // Valid ONLY for the verified empty service base.
     const auto* changes=ref.GetContainerChanges();
-    if (!changes || !changes->entries) return true;
-    for (const auto* row:*changes->entries)
-        if (row && (!row->form || row->count!=0)) return false;
-    return true;
+    if(!changes||!changes->entries)return EscrowRead::Unavailable;
+    for(const auto* row:*changes->entries)
+        if(row&&(!row->form||row->count!=0))return EscrowRead::Nonempty;
+    return EscrowRead::Empty;
 }
+bool ReturnConfirmed(EscrowRead before,EscrowRead after) noexcept
+{
+    // Preserve the fresh, uninitialized empty-base convention. A known
+    // nonempty escrow becoming unreadable is NOT evidence of return.
+    return after==EscrowRead::Empty||
+        (before==EscrowRead::Unavailable&&after==EscrowRead::Unavailable);
+}
+void PublishPlayerInventory(World& world,PlayerCharacter& player);
 }
 
 TESObjectREFR* Escrow() noexcept { return Resolve(EscrowRef,EscrowBase); }
@@ -113,15 +122,23 @@ ReturnResult ReturnEscrow(World& world) noexcept
     // native transfer retains extra data and ownership; never touch display.
     // The existing STR wrapper uses the same native Papyrus function.
     PapyrusFunction<void,TESObjectREFR,TESObjectREFR*,bool,bool> transfer(native);
-    ScopedEquipOverride equip;
-    const bool hadItems=!EmptyEscrow(*escrow);
-    transfer(escrow,player,true,true);
-    if (!EmptyEscrow(*escrow))
+    const auto before=ReadEscrow(*escrow);
+    if(before==EscrowRead::Empty)return ReturnResult::Complete;
     {
-        spdlog::warn("STM trade escrow {:X}: native return incomplete; remaining items preserved",escrow->formID);
+        ScopedEquipOverride equip;
+        ScopedInventoryOverride inventory;
+        transfer(escrow,player,true,true);
+    }
+    const auto after=ReadEscrow(*escrow);
+    // Like a deposit or grant, this is a native transfer. Publish the
+    // actual player inventory once, not nested requested item deltas.
+    if(world.GetTransport().IsOnline())PublishPlayerInventory(world,*player);
+    if(!ReturnConfirmed(before,after))
+    {
+        spdlog::warn("STM trade escrow {:X}: native return not confirmed; remaining native state retained",escrow->formID);
         return ReturnResult::Incomplete;
     }
-    if (hadItems) Utils::ShowHudMessage("Оставшиеся вклады обмена возвращены.");
+    if(before==EscrowRead::Nonempty)Utils::ShowHudMessage("Оставшиеся вклады обмена возвращены.");
     return ReturnResult::Complete;
 }
 
@@ -195,6 +212,9 @@ void MarkPending(uint32_t nonce)
 }
 void PublishPlayerInventory(World& world,PlayerCharacter& player)
 {
+    if(!world.GetTransport().IsOnline()||world.IsLoadingSave())return;
+    const auto* changes=player.GetContainerChanges();
+    if(!changes||!changes->entries)return;
     auto view=world.view<FormIdComponent,LocalComponent>();
     for (auto entity:view)
         if (view.get<FormIdComponent>(entity).Id==player.formID)
@@ -203,8 +223,9 @@ void PublishPlayerInventory(World& world,PlayerCharacter& player)
             RequestInventorySnapshot request{};
             request.ServerId=local.Id;request.OwnershipEpoch=local.OwnershipEpoch;
             request.CurrentInventory=player.GetActorInventory();
-            const auto* changes=player.GetContainerChanges();
-            request.HasNativeInventory=changes && changes->entries;
+            const auto* observed=player.GetContainerChanges();
+            if(!observed||!observed->entries)return;
+            request.HasNativeInventory=true;
             world.GetTransport().Send(request);
             player.UpdateItemList(nullptr);
             return;
@@ -847,6 +868,9 @@ void OnMessage(const NotifyTrade& message) noexcept
             player && PartyPeer(world,trade.Peer))
         {
             n=ConsumeHealing(*player,item);
+            // The native path may leave a staged copy on an uncertain
+            // result; the actual inventory is still the reference.
+            PublishPlayerInventory(world,*player);
             trade.AwaitingResult=true;
             trade.Deadline=Clock::now()+12s;
         }

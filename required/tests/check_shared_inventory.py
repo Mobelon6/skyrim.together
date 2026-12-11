@@ -543,3 +543,51 @@ assert deposit.index("if(!after||!stored)")<deposit.index("Send({Deposit,")
 trade_server=(root/"server/Services/TradeService.cpp").read_text()
 assert trade_server.index("if(applied!=e.Item.Count){Finish(existing);return;}")<trade_server.index("s.Pending.push_back({who,e.Item});")
 print("PASS trade native readback: unknown differs from known empty, partial/failed movement and receipt admission")
+
+
+# QA-01 F: verify actual escrow return admission with the native
+# empty-base list modeled. Missing data after observed stock is not a
+# successful transfer; retain initial uninitialized-base compatibility.
+return_helpers=trade_source[trade_source.index("enum class EscrowRead"):trade_source.index("void PublishPlayerInventory(World& world,PlayerCharacter& player);")]
+return_test=r"""
+#include <cassert>
+#include <vector>
+struct Form{};
+struct Row{Form* form{};int count{};};
+struct Changes{std::vector<Row*>* entries{};};
+struct TESObjectREFR{Changes* changes{};Changes* GetContainerChanges(){return changes;}};
+"""+return_helpers+r"""
+int main(){
+ TESObjectREFR ref;
+ assert(ReadEscrow(ref)==EscrowRead::Unavailable);
+ Changes changes;ref.changes=&changes;
+ assert(ReadEscrow(ref)==EscrowRead::Unavailable);
+ std::vector<Row*> entries;changes.entries=&entries;
+ assert(ReadEscrow(ref)==EscrowRead::Empty);
+ Form form;Row row{&form,2};entries.push_back(&row);
+ auto before=ReadEscrow(ref);assert(before==EscrowRead::Nonempty);
+ assert(!ReturnConfirmed(before,ReadEscrow(ref)));
+ ref.changes=nullptr;
+ assert(!ReturnConfirmed(before,ReadEscrow(ref)));
+ ref.changes=&changes;row.count=0;
+ assert(ReturnConfirmed(before,ReadEscrow(ref)));
+ row.form=nullptr;assert(ReadEscrow(ref)==EscrowRead::Nonempty);
+ assert(ReturnConfirmed(EscrowRead::Unavailable,EscrowRead::Unavailable));
+ assert(!ReturnConfirmed(EscrowRead::Unavailable,EscrowRead::Nonempty));
+ assert(!ReturnConfirmed(EscrowRead::Empty,EscrowRead::Unavailable));
+}
+"""
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/"escrow_return.cpp";cpp.write_text(return_test)
+    exe=cpp.with_suffix("")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+return_path=trade_source[trade_source.index("ReturnResult ReturnEscrow("):trade_source.index("using Clock=std::chrono::steady_clock;")]
+assert return_path.index("ScopedInventoryOverride inventory;")<return_path.index("transfer(escrow,player,true,true);")
+assert return_path.index("transfer(escrow,player,true,true);")<return_path.index("PublishPlayerInventory(world,*player);")
+assert return_path.index("ReadEscrow(*escrow);",return_path.index("transfer(escrow,player,true,true);"))<return_path.index("if(!ReturnConfirmed(before,after))")
+publish=trade_source[trade_source.index("void PublishPlayerInventory(World& world,PlayerCharacter& player)\n{"):trade_source.index("bool ReadyPlayer()")]
+assert publish.index("if(!changes||!changes->entries)return;")<publish.index("player.GetActorInventory()")
+assert publish.index("if(!observed||!observed->entries)return;")<publish.index("Send(request);")
+assert "n=ConsumeHealing(*player,item);" in trade_source and "PublishPlayerInventory(world,*player);\n            trade.AwaitingResult=true;" in trade_source
+print("PASS escrow return evidence and actual post-transfer player snapshot routing")
