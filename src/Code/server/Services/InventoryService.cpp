@@ -331,6 +331,12 @@ void InventoryService::OnInventorySnapshot(const PacketEvent<RequestInventorySna
     }
 
     auto& inventory=view.get<InventoryComponent>(*it);
+    const auto* actor=m_world.try_get<CharacterComponent>(*it);
+    const auto* form=m_world.try_get<FormIdComponent>(*it);
+    const bool placedCorpse=actor&&actor->IsDead()&&!actor->IsPlayer()&&!actor->IsPlayerSummon()&&
+        form&&form->Id&&form->Id.ModId!=0xffffffffu;
+    if(placedCorpse&&!KnownCorpseStock(message.CurrentInventory,message.HasNativeInventory))
+        return; // unavailable or invalid snapshot cannot overwrite the known remainder
     if (const auto* character=m_world.try_get<CharacterComponent>(*it);
         character && !character->IsPlayer() && character->IsDead() &&
         inventory.NativeInventoryKnown && !message.HasNativeInventory) return;

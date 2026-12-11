@@ -133,6 +133,10 @@ int main(){
  assert(!ReadContainerInventory(&ref,result)&&result.Entries.size()==1);
  ref.changes.entries=&ref;
  assert(ReadContainerInventory(&ref,result)&&result.Entries.empty());
+ assert(KnownCorpseStock(result)&&!KnownCorpseStock(result,false));
+ auto worn=row;worn.worn=true;result.Entries={worn};
+ assert(KnownCorpseStock(result)&&!KnownSharedStock(result)&&result.Entries[0].worn);
+ result.Entries[0].nameKnown=false;assert(!KnownCorpseStock(result));
  ref.value.Entries={row};assert(ReadContainerInventory(&ref,result)&&result.Entries[0].Count==3);
  ref.value.Entries[0].BaseId={};
  assert(!ReadContainerInventory(&ref,result)&&result.Entries[0].BaseId.BaseId==123);
@@ -318,3 +322,20 @@ delta_code=object_source[delta_start:object_source.index("void ObjectService::On
 assert delta_code.index("if(delta==message.Item.Count&&delta)")<delta_code.index("KeepPendingInventory(form,pending);")
 assert delta_code.index("KeepPendingInventory(form,pending);")<delta_code.rindex("RequestSharedSnapshot(id);")
 print("PASS native debit capacity: split lists, unsupported extras, protected rows and pending delta routing")
+
+
+# QA-01 F: admission shared with actual native read fixture above;
+# check that owner/assignment/publish and client pending paths use it.
+corpse_server=(root/"server/Services/CharacterService.cpp").read_text()
+inventory_server=(root/"server/Services/InventoryService.cpp").read_text()
+snapshot=inventory_server[inventory_server.index("void InventoryService::OnInventorySnapshot("):inventory_server.index("void InventoryService::OnEquipmentChanges(")]
+assert snapshot.index("if(placedCorpse&&!KnownCorpseStock(")<snapshot.index("inventory.Content = message.CurrentInventory;")
+assert "bool unresolved=savedCandidate&&!KnownCorpseStock(" in corpse_server
+assert "prior.Cell==message.CellId" in corpse_server
+assert "KnownCorpseStock(*prior.CorpseInventory)" in corpse_server
+assert "(placedCorpse?knownCorpse:message.HasNativeInventory)" in corpse_server
+publish=corpse_server[corpse_server.index("bool CharacterService::PublishCorpseInventory("):corpse_server.index("void CharacterService::RefreshCorpseInventories(")]
+assert publish.index("!KnownCorpseStock(")<publish.index("snapshot.CurrentInventory=inventory->Content;")
+receive=object_source[object_source.index("void ObjectService::OnSharedCorpseSnapshot("):object_source.index("bool ObjectService::ApplySharedCorpseInventory(")]
+assert receive.index("!KnownCorpseStock(message.CurrentInventory)")<receive.index("PendingInventorySave::Store(")
+print("PASS placed corpse known-stock admission and same-cell retained recovery routing")

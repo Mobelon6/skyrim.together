@@ -775,7 +775,8 @@ bool ObjectService::RestorePendingCorpse(Actor* actor,const Inventory* confirmed
 void ObjectService::OnSharedCorpseSnapshot(const NotifyInventorySnapshot& message) noexcept
 {
     if(m_world.IsLoadingSave()||!m_transport.IsOnline()||!message.CorpseReference||
-       !message.CorpseCell||!message.CorpseGeneration||message.CorpseBasis>ObjectData::LiveInventory)return;
+       !message.CorpseCell||!message.CorpseGeneration||message.CorpseBasis>ObjectData::LiveInventory||
+       !KnownCorpseStock(message.CurrentInventory))return;
     auto& mods=m_world.GetModSystem();
     const auto form=mods.GetGameId(message.CorpseReference);
     const auto cell=mods.GetGameId(message.CorpseCell);

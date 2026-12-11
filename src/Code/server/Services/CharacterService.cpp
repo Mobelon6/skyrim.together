@@ -305,11 +305,13 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 characterComponent.LeveledNpcPickId.Id==message.LeveledNpcPickId &&
                 location.Cell==message.CellId && !message.ResetLeveledGeneration &&
                 message.HasNativeInventory && message.HasSavedCorpseInventory;
-            bool changed=false,unresolved=false;
-            if (savedCandidate && inventory.CorpseInventoryBasis!=ObjectData::LiveInventory &&
+            bool changed=false;
+            bool unresolved=savedCandidate&&!KnownCorpseStock(message.CurrentActorData.InitialInventory);
+            if (savedCandidate && !unresolved && inventory.CorpseInventoryBasis!=ObjectData::LiveInventory &&
                 characterComponent.LeveledGeneration==1)
             {
-                if (!inventory.NativeInventoryKnown || inventory.CorpseInventoryBasis==ObjectData::GeneratedInventory)
+                if (!KnownCorpseStock(inventory.Content,inventory.NativeInventoryKnown) ||
+                    inventory.CorpseInventoryBasis==ObjectData::GeneratedInventory)
                 {
                     inventory.Content=message.CurrentActorData.InitialInventory;
                     inventory.NativeInventoryKnown=true;
@@ -444,8 +446,8 @@ bool CharacterService::PublishCorpseInventory(entt::entity entity,Player* origin
     const auto* owner=m_world.try_get<OwnerComponent>(entity);
     if(!form||!form->Id||form->Id.ModId==0xffffffffu||!actor||!actor->IsDead()||
         actor->IsPlayer()||actor->IsPlayerSummon()||!actor->LeveledGeneration||
-        !location||!location->Cell||!inventory||!inventory->NativeInventoryKnown||
-        !owner)return false;
+        !location||!location->Cell||!inventory||
+        !KnownCorpseStock(inventory->Content,inventory->NativeInventoryKnown)||!owner)return false;
     const auto pick=actor->LeveledNpcPickId.Id;
     if(pick.ModId==0xffffffffu)return false;
     NotifyInventorySnapshot snapshot{};
@@ -464,7 +466,8 @@ void CharacterService::RefreshCorpseInventories(Player& player) const noexcept
         PublishCorpseInventory(entity,nullptr,&player);
     for(const auto& [id,data]:m_retiredPlacedActors)
     {
-        if(!data.CorpseInventory||!data.Cell||!data.Generation||data.Pick.ModId==0xffffffffu)continue;
+        if(!data.CorpseInventory||!KnownCorpseStock(*data.CorpseInventory)||
+            !data.Cell||!data.Generation||data.Pick.ModId==0xffffffffu)continue;
         NotifyInventorySnapshot snapshot{};
         snapshot.CorpseRecovery=true;
         snapshot.CorpseReference=GameId(static_cast<uint32_t>(id>>32),static_cast<uint32_t>(id));
@@ -489,9 +492,8 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
     {
         RetiredPlacedActor retained{character->LeveledNpcPickId.Id,character->LeveledGeneration,{}};
         const auto* inventory=m_world.try_get<InventoryComponent>(*it);
-        if (character->IsDead() && inventory && inventory->NativeInventoryKnown &&
-            std::all_of(inventory->Content.Entries.begin(),inventory->Content.Entries.end(),
-                [](const auto& entry){return entry.BaseId && entry.Count>0;}))
+        if (character->IsDead() && inventory &&
+            KnownCorpseStock(inventory->Content,inventory->NativeInventoryKnown))
         {
             retained.CorpseInventory=inventory->Content; // empty is a known result too
             retained.InventoryBasis=inventory->CorpseInventoryBasis;
@@ -1107,8 +1109,10 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     GameId selectedPick=message.LeveledNpcPickId;
     std::optional<Inventory> retainedInventory;
     bool unresolvedSavedCorpse=false;
-    const bool savedCorpse=!isCustom && !message.IsPlayerSummon && message.CurrentActorData.IsDead &&
-        message.HasNativeInventory && message.HasSavedCorpseInventory && !message.ResetLeveledGeneration;
+    const bool placedCorpse=!isCustom&&!message.IsPlayerSummon&&message.CurrentActorData.IsDead;
+    const bool knownCorpse=placedCorpse&&
+        KnownCorpseStock(message.CurrentActorData.InitialInventory,message.HasNativeInventory);
+    const bool savedCorpse=knownCorpse&&message.HasSavedCorpseInventory&&!message.ResetLeveledGeneration;
     uint8_t inventoryBasis=savedCorpse?ObjectData::SavedInventory:ObjectData::GeneratedInventory;
     if (!isCustom && !message.IsPlayerSummon)
     {
@@ -1123,9 +1127,13 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
             {
                 // Both observations must refer to the same native corpse,
                 // not an alive actor, different leveled base or reset.
-                if (prior.CorpseInventory && CanRestoreCorpseInventory(
-                    message.CurrentActorData.IsDead,message.HasNativeInventory,
-                    prior.Pick==selectedPick,message.ResetLeveledGeneration))
+                // The new local read may be unavailable. That does not
+                // invalidate a previously confirmed stock in the same
+                // cell/pick/cycle. Keep it until native readiness.
+                if (prior.CorpseInventory && prior.Cell && prior.Cell==message.CellId &&
+                    CanRestoreCorpseInventory(message.CurrentActorData.IsDead,
+                        KnownCorpseStock(*prior.CorpseInventory),
+                        prior.Pick==selectedPick,message.ResetLeveledGeneration))
                 {
                     retainedInventory=std::move(retired->second.CorpseInventory);
                     inventoryBasis=prior.InventoryBasis;
@@ -1135,7 +1143,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
                             retainedInventory=message.CurrentActorData.InitialInventory;
                         else if (!MergeSavedCorpseInventory(*retainedInventory,message.CurrentActorData.InitialInventory))
                             unresolvedSavedCorpse=true;
-                        inventoryBasis=ObjectData::SavedInventory;
+                        if(!unresolvedSavedCorpse)inventoryBasis=ObjectData::SavedInventory;
                     }
                 }
                 if (prior.Pick) selectedPick=prior.Pick;
@@ -1159,7 +1167,8 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
 
     auto& inventoryComponent = m_world.emplace<InventoryComponent>(cEntity);
     inventoryComponent.Content = retainedInventory ? std::move(*retainedInventory) : message.CurrentActorData.InitialInventory;
-    inventoryComponent.NativeInventoryKnown = retainedInventory.has_value() || message.HasNativeInventory;
+    inventoryComponent.NativeInventoryKnown = retainedInventory.has_value() ||
+        (placedCorpse?knownCorpse:message.HasNativeInventory);
     inventoryComponent.CorpseInventoryBasis=inventoryBasis;
 
     auto& actorValuesComponent = m_world.emplace<ActorValuesComponent>(cEntity);

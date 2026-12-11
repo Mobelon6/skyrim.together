@@ -1716,6 +1716,27 @@ TEST_CASE("STM invalid shared deltas and saved candidates preserve known stock",
     REQUIRE(known.Entries[0].Count==5);
     REQUIRE_FALSE(known.Entries[0].IsWorn());
 }
+TEST_CASE("STM placed corpse stock needs native readiness and comparable rows","[stm.world]")
+{
+    Inventory stock{};
+    REQUIRE_FALSE(KnownCorpseStock(stock,false));
+    REQUIRE(KnownCorpseStock(stock,true)); // known empty
+    Inventory::Entry item{};item.BaseId=GameId(1,0x1234);item.Count=2;item.ExtraWorn=true;
+    stock.Entries={item};
+    REQUIRE(KnownCorpseStock(stock));
+    REQUIRE_FALSE(KnownSharedStock(stock)); // no worn marker in ordinary container
+    REQUIRE(stock.Entries[0].ExtraWorn);
+    stock.Entries[0].BaseId={};
+    REQUIRE_FALSE(KnownCorpseStock(stock));
+    stock.Entries[0]=item;stock.Entries[0].ExtraHealth=std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_FALSE(KnownCorpseStock(stock));
+    stock.Entries[0]=item;stock.Entries[0].Count=-1;
+    REQUIRE_FALSE(KnownCorpseStock(stock));
+    stock.Entries[0]=item;stock.Entries[0].ExtraNameUnresolved=true;
+    REQUIRE_FALSE(KnownCorpseStock(stock));
+    stock.Entries[0].IsQuestItem=true;
+    REQUIRE(KnownCorpseStock(stock)); // native quest original remains local
+}
 TEST_CASE("STM D-12 saved conflict keeps maximum counts and different instances","[stm.world]")
 {
     Inventory a{},b{};

@@ -33,10 +33,10 @@ inline constexpr bool NativeResetAccepted(uint32_t oldGeneration,uint32_t receiv
 
 // Identical representation rules for shared snapshots, live changes
 // and saved candidates. Signed quantity is checked by the caller.
-inline bool ComparableSharedItem(const Inventory::Entry& entry) noexcept
+inline bool ComparableSharedItem(const Inventory::Entry& entry,bool corpse=false) noexcept
 {
     return entry.BaseId && entry.BaseId.ModId!=0xffffffffu &&
-        entry.HasUsableNameData() && !entry.IsWorn() &&
+        entry.HasUsableNameData() && (corpse||!entry.IsWorn()) &&
         std::isfinite(entry.ExtraCharge) && entry.ExtraCharge>=0.f &&
         std::isfinite(entry.ExtraHealth) && entry.ExtraHealth>=0.f &&
         entry.ExtraSoulLevel>=0 && entry.ExtraSoulLevel<=5 &&
@@ -50,6 +50,15 @@ inline bool KnownSharedStock(const Inventory& inventory) noexcept
 {
     return std::all_of(inventory.Entries.begin(),inventory.Entries.end(),[](const auto& entry){
         return entry.IsQuestItem || (entry.Count>0 && ComparableSharedItem(entry));
+    });
+}
+
+// Worn flags describe equipment, not another corpse loot identity.
+// Validate without copying or changing the incoming snapshot.
+inline bool KnownCorpseStock(const Inventory& inventory,bool nativeReady=true) noexcept
+{
+    return nativeReady&&std::all_of(inventory.Entries.begin(),inventory.Entries.end(),[](const auto& entry){
+        return entry.IsQuestItem || (entry.Count>0 && ComparableSharedItem(entry,true));
     });
 }
 
