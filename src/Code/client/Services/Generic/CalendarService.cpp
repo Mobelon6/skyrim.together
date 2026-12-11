@@ -119,6 +119,11 @@ constexpr float kTransitionSpeed=5.f;
 bool CalendarService::s_gameClockLocked=false;
 bool CalendarService::s_resting=false;
 
+bool CalendarService::ReadPlayerClock(TimeModel& model) noexcept
+{
+    return ReadClockModel(TimeData::Get(),model);
+}
+
 bool CalendarService::AllowGameTick() noexcept
 {return !s_gameClockLocked||s_resting;}
 
@@ -133,6 +138,7 @@ CalendarService::CalendarService(World& aWorld,entt::dispatcher& aDispatcher,Tra
 
 void CalendarService::ResetClock() noexcept
 {
+    m_dayRemainder=0;
     s_gameClockLocked=s_resting=false;
     m_deferred.reset();m_restPeer.reset();m_revision=m_restRevision=0;
     m_fadeTimer=0.f;m_lastTick=m_lastLogTick=0;
@@ -273,7 +279,14 @@ void CalendarService::HandleUpdate(const UpdateEvent& event) noexcept
     t->GameDay->f=m_localTime.m_timeModel.Day;
     t->GameMonth->f=m_localTime.m_timeModel.Month;
     t->GameYear->f=m_localTime.m_timeModel.Year;
-    t->GameDaysPassed->f+=m_onlineTime.GetDeltaTime(delta)/24.f;
+    // Carry sub-ULP increments while preserving external changes and native rest.
+    auto& days=t->GameDaysPassed->f;
+    if(std::isfinite(days))
+    {
+        const double next=static_cast<double>(days)+m_dayRemainder+m_onlineTime.GetDeltaTime(delta)/24.0;
+        days=static_cast<float>(next);
+        m_dayRemainder=next-days;
+    }
     if(m_fadeTimer<kTransitionSpeed)
     {
         t->GameHour->f=TimeInterpolate(m_offlineTime.m_timeModel,m_onlineTime.m_timeModel);

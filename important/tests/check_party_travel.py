@@ -297,7 +297,7 @@ int main(){
 # Reload and disconnect both cancel the transient trip before releasing actors.
 game=(root/'server/GameServer.cpp').read_text()
 for begin,end in [('void GameServer::OnDisconnection(', 'void GameServer::ReleasePlayerActors('),
-                  ('void GameServer::ResetPlayerWorld(', 'void GameServer::Send(')]:
+                  ('void GameServer::ResetPlayerWorld(', 'bool GameServer::Send(')]:
     route=game[game.index(begin):game.index(end,game.index(begin))]
     assert route.index('at<OverlayService>().ResetPlayerWorld(')<route.index('ReleasePlayerActors(')
     if 'NotifyWorldReload ready' in route:
@@ -369,7 +369,7 @@ struct CalendarService{
  World m_world;TransportService m_transport;bool s_resting{},s_gameClockLocked{};std::optional<ServerTimeSettings> m_deferred;
  DateTime m_onlineTime,m_localTime,m_offlineTime;uint32_t m_revision{},m_restRevision{};
  std::optional<uint32_t> m_restPeer;TimeModel m_restStart{};float m_restStartDays{};
- uint64_t m_lastTick{},m_lastLogTick{};float m_fadeTimer{};
+ uint64_t m_lastTick{},m_lastLogTick{};double m_dayRemainder{};float m_fadeTimer{};
  void OnTimeUpdate(const ServerTimeSettings&)noexcept;
  void ConfirmRest()noexcept;void FinishRest()noexcept;void ResetClock()noexcept;
 };
@@ -421,7 +421,7 @@ int main(){
  service.OnTimeUpdate(first);assert(service.m_revision==4);
  service.m_world.resetting=false;
  service.ConfirmRest();assert(service.m_restPeer==9);
- service.ResetClock();assert(!service.m_restPeer&&!service.s_resting&&!service.s_gameClockLocked);
+ service.m_dayRemainder=0.00001;service.ResetClock();assert(service.m_dayRemainder==0);assert(!service.m_restPeer&&!service.s_resting&&!service.s_gameClockLocked);
 }
 """
 with tempfile.TemporaryDirectory() as d:

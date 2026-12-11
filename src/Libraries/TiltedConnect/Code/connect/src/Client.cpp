@@ -232,7 +232,7 @@ namespace TiltedPhoques
         OnUpdate();
     }
 
-    void Client::Send(Packet* apPacket, const EPacketFlags acPacketFlags) const noexcept
+    bool Client::Send(Packet* apPacket, const EPacketFlags acPacketFlags) const noexcept
     {
         m_currentFrame.UncompressedSentBytes += apPacket->m_size;
 
@@ -251,8 +251,8 @@ namespace TiltedPhoques
 
         m_currentFrame.SentBytes += apPacket->m_size;
 
-        m_pInterface->SendMessageToConnection(m_connection, apPacket->m_pData, apPacket->m_size,
-            ToSteamSendFlags(acPacketFlags), nullptr);
+        return m_pInterface->SendMessageToConnection(m_connection, apPacket->m_pData, apPacket->m_size,
+            ToSteamSendFlags(acPacketFlags), nullptr) == k_EResultOK;
     }
 
     bool Client::IsConnected() const noexcept

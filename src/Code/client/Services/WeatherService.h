@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 
 struct World;
 struct TransportService;
@@ -36,6 +37,7 @@ private:
     bool m_publishing{};
     bool m_nearbyPeer{};
     bool m_weatherOverride{};
+    std::chrono::steady_clock::time_point m_retry{};
 
     entt::scoped_connection m_updateConnection;
     entt::scoped_connection m_disconnectConnection;

@@ -43,7 +43,7 @@ struct Player
 
     void SetCellComponent(const CellIdComponent& aCellComponent) noexcept;
 
-    void Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
+    bool Send(const ServerMessage& acServerMessage, TiltedPhoques::EPacketFlags aPacketFlags = TiltedPhoques::kReliable) const;
 
 private:
     uint64_t m_lastWorldReload{};

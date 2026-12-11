@@ -22,7 +22,7 @@ TESObjectREFR* TESQuest::GetAliasedRef(uint32_t aAliasID) noexcept
 
 TESQuest::State TESQuest::getState()
 {
-    if (flags >= 0)
+    if (!(flags & Flags::StageWait))
     {
         if (unkFlags)
             return State::WaitingPromotion;

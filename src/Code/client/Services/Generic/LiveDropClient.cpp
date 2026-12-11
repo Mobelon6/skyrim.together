@@ -583,8 +583,7 @@ bool RestoreCandidate(World& world,uint32_t cell,uint32_t form,uint64_t token,bo
     if(!handle)return false;
     if(online)
     {
-        BindSaved(world,ref,d);
-        return true;
+        return BindSaved(world,ref,d);
     }
     {
         std::scoped_lock lock(guard);

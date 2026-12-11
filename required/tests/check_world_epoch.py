@@ -2,6 +2,7 @@
 import subprocess, tempfile, sys
 from pathlib import Path
 subprocess.run([sys.executable, str(Path(__file__).with_name("check_papyrus_registry.py")), sys.argv[1]], check=True)
+subprocess.run([sys.executable, str(Path(__file__).with_name("check_runtime_regressions.py")), sys.argv[1]], check=True)
 
 common=Path(sys.argv[1],"Code/common").resolve()
 with tempfile.TemporaryDirectory() as tmp:
@@ -143,7 +144,7 @@ print("PASS Papyrus bindings survive world suspension, missing door callback rem
 # No idle Steam poll on an invalid handle; keep pending DNS processing.
 connect=(Path(sys.argv[1])/"Libraries/TiltedConnect/Code/connect/src/Client.cpp").read_text(encoding="utf-8")
 start=connect.index("void Client::Update() noexcept")
-end=connect.index("void Client::Send(",start)
+end=connect.index("bool Client::Send(",start)
 update=connect[start:end]
 assert update.index("m_connection == k_HSteamNetConnection_Invalid && !m_pHandle")<update.index("m_pInterface->RunCallbacks()")
 assert "while (m_connection != k_HSteamNetConnection_Invalid)" in update

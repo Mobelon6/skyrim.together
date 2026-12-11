@@ -1,6 +1,7 @@
 #include <DiagnosticSession.h>
 
 #include <Services/TransportService.h>
+#include <Services/CalendarService.h>
 
 #include <Events/ConnectedEvent.h>
 #include <Events/ConnectionErrorEvent.h>
@@ -212,9 +213,7 @@ bool TransportService::Send(const ClientMessage& acMessage, const TiltedPhoques:
         acMessage.Serialize(writer);
         TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), writer.Size());
 
-        Client::Send(&packet, aPacketFlags);
-
-        return true;
+        return Client::Send(&packet, aPacketFlags);
     }
 
     return false;
@@ -277,24 +276,20 @@ void TransportService::OnConnected()
 
     PlayerCharacter* pPlayer = PlayerCharacter::Get();
 
+    if (!pPlayer || !pPlayer->parentCell) { CloseWorld(); return; }
     // null if discord is not active
     // TODO: think about user opt out
     request.DiscordId = m_world.ctx().at<DiscordService>().GetUser().id;
     auto* pNpc = Cast<TESNPC>(pPlayer->baseForm);
-    if (pNpc)
-    {
-        request.Username = pNpc->fullName.value.AsAscii();
-    }
-    else
-    {
-        request.Username = "Some dragon boi";
-    }
+    const char* name = pNpc ? pNpc->fullName.value.AsAscii() : nullptr;
+    request.Username = name && *name ? name : "Some dragon boi";
 
     auto* const cpModManager = ModManager::Get();
 
+    if (!cpModManager) { CloseWorld(); return; }
     for (auto* pMod : cpModManager->mods)
     {
-        if (!pMod->IsLoaded())
+        if (!pMod || !pMod->IsLoaded())
             continue;
 
         auto& entry = request.UserMods.ModList.emplace_back();
@@ -311,14 +306,14 @@ void TransportService::OnConnected()
 
     request.Level = pPlayer->GetLevel();
 
-    auto* pGameTime = TimeData::Get();
-    request.PlayerTime.TimeScale = pGameTime->TimeScale->f;
-    request.PlayerTime.Time = pGameTime->GameHour->f;
-    request.PlayerTime.Year = pGameTime->GameYear->f;
-    request.PlayerTime.Month = pGameTime->GameMonth->f;
-    request.PlayerTime.Day = pGameTime->GameDay->f;
-
-    Send(request);
+    // Day zero is an unavailable sample. The server already ignores invalid
+    // dates on join and returns its current clock without blocking play.
+    if (!CalendarService::ReadPlayerClock(request.PlayerTime)) request.PlayerTime.Day=0;
+    if (!Send(request))
+    {
+        spdlog::warn("STM: authentication request was not queued");
+        CloseWorld();
+    }
 }
 
 void TransportService::OnDisconnected(EDisconnectReason aReason)

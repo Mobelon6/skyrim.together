@@ -2471,7 +2471,7 @@ bool NativeHomePurchase::ApplyResident(const ResidentPurchase& e) noexcept
 #endif
 }
 
-void CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
+bool CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
 {
 #ifdef TP_SKYRIM_1_6_1170
     // Same registered native, including its observed short/long signature,
@@ -2483,10 +2483,13 @@ void CharacterService::EvaluateNativeFollowerPackage(Actor* actor) noexcept
        !actor->GetExtension()->IsLocal()||!actor->currentProcess||
        !actor->GetNiNode()||actor->IsDead()||actor->IsDeleted()||
        actor->IsDisabled()||actor->IsStillLoading()||
-       !World::Exists()||World::Get().IsLoadingSave()||!World::Get().IsGameThread())return;
+       !World::Exists()||World::Get().IsLoadingSave()||!World::Get().IsGameThread())return false;
     if(address.LongSignature)
         reinterpret_cast<void(__fastcall*)(BSScript::IVirtualMachine*,uint32_t,Actor*)>(const_cast<void*>(address.Address))(vm,0,actor);
     else reinterpret_cast<void(__fastcall*)(Actor*)>(const_cast<void*>(address.Address))(actor);
+    return true;
+#else
+    return false;
 #endif
 }
 

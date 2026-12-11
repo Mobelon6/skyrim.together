@@ -19,6 +19,9 @@ registration = hook[:hook.index("\nnamespace\n{")]
 assert "World::Get()" not in registration and "runner.Trigger" not in registration
 actor = (client / "Games/Skyrim/Actor.cpp").read_text(encoding="utf-8")
 combat = actor[actor.index("bool Actor::IsInCombat("):actor.index("\nActor* Actor::GetCombatTarget()")]
+trade = (client / "Services/Generic/NativeTrade.cpp").read_text(encoding="utf-8")
+ready = trade[trade.index("bool Ready() noexcept"):trade.index("GameId PointId(")]
+assigned = trade[trade.index("std::optional<bool> Assigned("):trade.index("bool SetAssigned(")]
 assert "apFunction->functionAddress,apFunction->usesLongSignature);" in registration
 assert "apFunction->functionAddress&&apFunction->usesLongSignature<=1)\n    {\n        PapyrusFunctionRegisterEvent" not in registration
 
@@ -64,22 +67,45 @@ struct GameVM {
 #include <Services/PapyrusService.h>
 #include <cassert>
 #include <thread>
+#include <optional>
 
 struct World {
     entt::dispatcher dispatcher;
     PapyrusService service{dispatcher};
     static inline bool exists=true;
+    bool gameThread=true,loading=false;
+    struct Transport {bool title=false,online=false;
+        bool AtTitle() const {return title;}
+        bool IsOnline() const {return online;}
+    } transport;
+    bool IsGameThread() const {return gameThread;}
+    bool IsLoadingSave() const {return loading;}
+    Transport& GetTransport(){return transport;}
     static bool Exists() { return exists; }
     static World& Get() { assert(exists);static World w; return w; }
     World& ctx() { return *this; }
     template<class T> T& at() { return service; }
 };
-struct TESForm {};
-struct TESObjectREFR {};
+enum class FormType { Container, Other };
+struct TESForm {FormType formType=FormType::Container;};
+struct TESObjectREFR : TESForm {
+    TESForm* baseForm{};
+    bool temporary=false,deleted=false,service=false;
+    bool IsTemporary() const {return temporary;}
+    bool IsDeleted() const {return deleted;}
+};
+struct BGSListForm : TESForm {};
+namespace NativeTrade {
+    bool SupportedRuntime(){return true;}
+    bool IsServiceContainer(TESObjectREFR* point){return point->service;}
+}
+BGSListForm personalList;
+BGSListForm* listBinding=&personalList;
+BGSListForm* Bindings(){return listBinding;}
 struct TESGlobal {float f{};};
 struct ObjectReference : TESObjectREFR {};
 struct Actor {bool IsInCombat(bool ifUnavailable=false) const noexcept;};
-''' + combat + "\n" + home_binding + "\n" + trophy_link + "\n" + steward_flag + r'''
+''' + combat + "\n" + ready + "\n" + assigned + "\n" + home_binding + "\n" + trophy_link + "\n" + steward_flag + r'''
 TESObjectREFR longRef, shortRef;
 TESObjectREFR* homeLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESObjectREFR* self,TESForm*) {
     assert(vm && stack==0 && self); return &longRef;
@@ -91,6 +117,40 @@ void flagLong(BSScript::IVirtualMachine* vm,uint32_t stack,TESGlobal* self,float
 void flagShort(TESGlobal* self,float n) {assert(self);self->f=n;}
 void publishHome(const char* type,const char* method,void* fn,bool isLong) {
     PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(method,type,fn,isLong));
+}
+const TESForm* expectedPoint{};
+bool isAssigned=false;
+unsigned hasFormCalls{};
+bool hasForm(BSScript::IVirtualMachine* vm,uint32_t stack,const BGSListForm* list,TESForm* point){
+    assert(vm==GameVM::current->virtualMachine && stack==0 && list==&personalList && point==expectedPoint);
+    ++hasFormCalls;
+    return isAssigned;
+}
+void CheckSoloContainer(){
+    auto& world=World::Get();
+    assert(!world.GetTransport().IsOnline());
+    TESForm base;
+    TESObjectREFR point;point.baseForm=&base;expectedPoint=&point;
+    assert(!Assigned(&point).has_value());
+    for(uint8_t raw:{uint8_t{0},uint8_t{1},uint8_t{255}}){
+        PapyrusService::PublishBinding(PapyrusFunctionRegisterEvent(
+            "HasForm","FormList",reinterpret_cast<void*>(&hasForm),raw));
+        isAssigned=false;assert(Assigned(&point)==std::optional<bool>{false});
+        isAssigned=true;assert(Assigned(&point)==std::optional<bool>{true});
+    }
+    assert(hasFormCalls==6);
+    listBinding=nullptr;assert(!Assigned(&point));listBinding=&personalList;
+    point.temporary=true;assert(!Assigned(&point));point.temporary=false;
+    point.deleted=true;assert(!Assigned(&point));point.deleted=false;
+    point.service=true;assert(!Assigned(&point));point.service=false;
+    base.formType=FormType::Other;assert(!Assigned(&point));base.formType=FormType::Container;
+    world.loading=true;assert(!Assigned(&point));world.loading=false;
+    world.transport.title=true;assert(!Assigned(&point));world.transport.title=false;
+    world.gameThread=false;assert(!Assigned(&point));world.gameThread=true;
+    GameVM::current->inactive=true;assert(!Assigned(&point));GameVM::current->inactive=false;
+    auto* vm=GameVM::current;GameVM::current=nullptr;assert(!Assigned(&point));GameVM::current=vm;
+    assert(hasFormCalls==6);
+    assert(Assigned(&point)==std::optional<bool>{true}&&hasFormCalls==7);
 }
 const ObjectReference* expectedRef{};
 const Actor* expectedActor{};
@@ -161,6 +221,7 @@ int main() {
       assert(transient.Get("ObjectReference","Fixture")); }
     World::exists=true;
     assert(World::Get().service.Get("ObjectReference","NoArgs"));
+    CheckSoloContainer();
     assert(read(&object) == 41);
     World::Get().service.HandlePapyrusFunctionEvent(PapyrusFunctionRegisterEvent(
         "Fixture", "ObjectReference", reinterpret_cast<void*>(&callOne), true));
@@ -240,4 +301,4 @@ int main() {
                     str(client / "Services/Generic/PapyrusService.cpp"), str(tmp / "fixture.cpp"),
                     "-o", str(tmp / "fixture")], check=True)
     subprocess.run([str(tmp / "fixture")], check=True)
-print("Papyrus registry: production Actor::IsInCombat, fixed STR member ABI with misleading descriptor byte, pre-World registration, retry, VM guards, and concurrency passed")
+print("Papyrus registry: production Actor::IsInCombat and offline PersonalStorage::Assigned, fixed STR member ABI with misleading descriptor byte, pre-World registration, retry, VM guards, and concurrency passed")

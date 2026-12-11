@@ -152,7 +152,7 @@ private:
     void RunDialogueOutcomeUpdates() noexcept;
     void RunNativeFollowerUpdates() noexcept;
     // Use the already registered native Actor.EvaluatePackage after handoff.
-    static void EvaluateNativeFollowerPackage(Actor*) noexcept;
+    static bool EvaluateNativeFollowerPackage(Actor*) noexcept;
     void RunRemoteUpdates() noexcept;
     void RunFactionsUpdates() const noexcept;
     void RunSpawnUpdates() const noexcept;

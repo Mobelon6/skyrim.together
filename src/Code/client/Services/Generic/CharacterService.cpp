@@ -1636,9 +1636,8 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
        !IsForeignFollower(actor->formID)&&!actor->IsDead()&&actor->currentProcess)
     {
         auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
-        if(quest&&quest->GetAliasedRef(0)==actor)
+        if(quest&&quest->GetAliasedRef(0)==actor&&EvaluateNativeFollowerPackage(actor))
         {
-            EvaluateNativeFollowerPackage(actor);
             RuntimeDiagnostics::RecordLazy("follower_native_evaluate",[&]{return fmt::format(
                 "entity={} epoch={} form={}",grant.ServerId,grant.OwnershipEpoch,actor->formID);});
         }

@@ -71,6 +71,7 @@ void WeatherService::ResetWeather() noexcept
     ReleaseOverride();
     m_cachedWeatherId=m_followingLeader=m_scopeCell=m_scopeWorld=0;
     m_publishing=m_nearbyPeer=false;
+    m_retry={};
 }
 void WeatherService::OnDisconnected(const DisconnectedEvent&) noexcept {ResetWeather();}
 void WeatherService::OnPartyJoinedEvent(const PartyJoinedEvent&) noexcept {ResetWeather();}
@@ -102,6 +103,7 @@ void WeatherService::RefreshScope() noexcept
     if(m_followingLeader!=follower||m_publishing!=leader)
     {
         ReleaseOverride();
+        m_retry={};
         m_cachedWeatherId=0;
     }
     if(!follower)ReleaseOverride();
@@ -110,7 +112,13 @@ void WeatherService::RefreshScope() noexcept
     const bool entered=follower&&follower!=m_followingLeader;
     m_followingLeader=follower;m_publishing=leader;m_nearbyPeer=peerNearby;
     m_scopeCell=cell;m_scopeWorld=world;
-    if(entered)m_transport.Send(RequestCurrentWeather());
+    if(follower && (entered || (m_retry!=std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now()>=m_retry)))
+    {
+        m_retry={};
+        if(!m_transport.Send(RequestCurrentWeather()))
+            m_retry=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+    }
 }
 
 void WeatherService::OnWeatherChange(const NotifyWeatherChange& msg) noexcept
@@ -120,6 +128,7 @@ void WeatherService::OnWeatherChange(const NotifyWeatherChange& msg) noexcept
     const auto id=m_world.GetModSystem().GetGameId(msg.Id);
     if(!id||id==0xA6858||!Cast<TESWeather>(TESForm::GetById(id)))return;
     // The existing update path applies only in a live, non-map scope.
+    m_retry={};
     m_cachedWeatherId=id;
 }
 
@@ -134,11 +143,11 @@ void WeatherService::OnUpdate(const UpdateEvent&) noexcept
     if(m_publishing)
     {
         if(!weather){m_cachedWeatherId=0;return;}
-        if(weather->formID==m_cachedWeatherId)return;
-        m_cachedWeatherId=weather->formID;
+        if(weather->formID==m_cachedWeatherId || std::chrono::steady_clock::now()<m_retry)return;
         RequestWeatherChange request{};
-        if(m_world.GetModSystem().GetServerModId(weather->formID,request.Id))
-            m_transport.Send(request);
+        if(m_world.GetModSystem().GetServerModId(weather->formID,request.Id) && m_transport.Send(request))
+            m_cachedWeatherId=weather->formID;
+        else m_retry=std::chrono::steady_clock::now()+std::chrono::seconds(1);
     }
     else if(!weather||weather->formID!=m_cachedWeatherId)
         SetCachedWeather();

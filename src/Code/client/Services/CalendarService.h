@@ -20,6 +20,7 @@ class CalendarService final : public BSTEventSink<TESActivateEvent>
 public:
     CalendarService(World&, entt::dispatcher&, TransportService&);
 
+    static bool ReadPlayerClock(TimeModel& model) noexcept;
     static bool AllowGameTick() noexcept;
     void ConfirmRest() noexcept; // observation only, never blocks the original callback
     void ResetClock() noexcept;
@@ -48,6 +49,7 @@ private:
     float m_fadeTimer = 0.f;
     static bool s_gameClockLocked;
 
+    double m_dayRemainder{};
     uint64_t m_lastTick = 0;
     uint64_t m_lastLogTick = 0;
     World& m_world;

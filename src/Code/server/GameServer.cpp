@@ -1014,7 +1014,7 @@ void GameServer::ResetPlayerWorld(Player& player,uint64_t token)
     m_pWorld->ctx().at<ObjectService>().RefreshPlayer(player);
 }
 
-void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
+bool GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& acServerMessage, const TiltedPhoques::EPacketFlags aPacketFlags) const
 {
     static thread_local TiltedPhoques::ScratchAllocator s_allocator{1 << 18};
 
@@ -1025,9 +1025,10 @@ void GameServer::Send(const ConnectionId_t aConnectionId, const ServerMessage& a
     acServerMessage.Serialize(writer);
 
     TiltedPhoques::PacketView packet(reinterpret_cast<char*>(buffer.GetWriteData()), static_cast<uint32_t>(writer.Size()));
-    Server::Send(aConnectionId, &packet, aPacketFlags);
-
+    const bool queued = Server::Send(aConnectionId, &packet, aPacketFlags);
     s_allocator.Reset();
+    if (!queued) spdlog::warn("STM: outgoing packet rejected for connection {}", aConnectionId);
+    return queued;
 }
 
 void GameServer::SendToLoaded(const ServerMessage& acServerMessage) const
@@ -1068,6 +1069,7 @@ bool GameServer::SendToPlayersInRange(const ServerMessage& acServerMessage, cons
 
     const auto& cellComponent = view.get<CellIdComponent>(*it);
 
+    bool queued = true;
     bool isDragon = false;
     if (const auto* characterComponent = m_pWorld->try_get<CharacterComponent>(acOrigin))
         isDragon = characterComponent->IsDragon();
@@ -1075,10 +1077,10 @@ bool GameServer::SendToPlayersInRange(const ServerMessage& acServerMessage, cons
     for (Player* pPlayer : m_pWorld->GetPlayerManager())
     {
         if (cellComponent.IsInRange(pPlayer->GetCellComponent(), isDragon) && pPlayer != apExcludedPlayer)
-            pPlayer->Send(acServerMessage);
+            queued = pPlayer->Send(acServerMessage) && queued;
     }
 
-    return true;
+    return queued;
 }
 
 void GameServer::SendToParty(const ServerMessage& acServerMessage, const PartyComponent& acPartyComponent, const Player* apExcludeSender) const

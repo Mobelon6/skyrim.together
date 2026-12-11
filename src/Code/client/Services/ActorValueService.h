@@ -99,7 +99,7 @@ private:
      * If the small health member variable has collected any health changes, this function
      * broadcasts those changes to the other clients.
      */
-    void RunSmallHealthUpdates() noexcept;
+    void RunSmallHealthUpdates(bool flush = false) noexcept;
     /**
      * @brief Checks and broadcasts death state changes.
      */

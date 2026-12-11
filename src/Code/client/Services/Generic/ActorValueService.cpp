@@ -250,13 +250,13 @@ void ActorValueService::PublishNpcLife(Actor& actor,uint32_t id,uint32_t epoch) 
     m_transport.Send(life);
 }
 
-void ActorValueService::RunSmallHealthUpdates() noexcept
+void ActorValueService::RunSmallHealthUpdates(bool flush) noexcept
 {
     static std::chrono::steady_clock::time_point lastSendTimePoint;
     constexpr auto cDelayBetweenUpdates = 250ms;
 
     const auto now = std::chrono::steady_clock::now();
-    if (now - lastSendTimePoint < cDelayBetweenUpdates)
+    if (!flush && now - lastSendTimePoint < cDelayBetweenUpdates)
         return;
 
     lastSendTimePoint = now;
@@ -346,6 +346,8 @@ void ActorValueService::RunActorValuesUpdates() noexcept
 
     lastSendTimePoint = now;
 
+    // A later delta must never reapply damage already in this absolute sample.
+    RunSmallHealthUpdates(true);
     BroadcastActorValues();
 }
 
