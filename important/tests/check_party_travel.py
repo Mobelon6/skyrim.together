@@ -332,6 +332,7 @@ clock_code=r"""
 #include <cmath>
 #include <optional>
 #include <limits>
+#include <vector>
 #include <RestClock.h>
 struct TimeModel{float TimeScale=20.f,Time=12.f;uint32_t Year=1,Month=1,Day=1;};
 struct DateTime{
@@ -347,22 +348,38 @@ struct TimeData{
  static inline TimeData* current{};static TimeData* Get(){return current;}
 };
 struct ServerTimeSettings{TimeModel timeModel;uint32_t Revision{};bool RestAdvance{};};
-struct World{bool loading{};struct Settings{bool SyncPlayerCalendar=false;}settings;
- bool IsLoadingSave(){return loading;}Settings& GetServerSettings(){return settings;}
+struct RequestRestTime{TimeModel Start,Arrival;uint32_t Revision{};};
+struct Party{bool joined{};std::vector<uint32_t> members;
+ bool IsInParty()const{return joined;}const auto& GetPartyMembers()const{return members;}};
+struct TransportService{bool online=true;uint32_t GetLocalPlayerId(){return 7;}
+ bool IsOnline(){return online;}std::vector<RequestRestTime> sent;
+ bool Send(const RequestRestTime& r){sent.push_back(r);return true;}};
+struct World{bool loading{},resetting{};Party party;struct Settings{bool SyncPlayerCalendar=false;}settings;
+ bool IsLoadingSave(){return loading;}bool IsWorldResetPending(){return resetting;}
+ bool IsGameThread(){return true;}Party& GetPartyService(){return party;}
+ Settings& GetServerSettings(){return settings;}
  uint64_t GetTick(){return 100;}
 };
+bool RestMenu(){return true;}
+namespace spdlog{void warn(const char*){}}
 namespace fmt{template<class...T>int format(const char*,T...){return 0;}}
 namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
 constexpr float kTransitionSpeed=5.f;
 struct CalendarService{
- World m_world;bool s_resting{},s_gameClockLocked{};std::optional<ServerTimeSettings> m_deferred;
- DateTime m_onlineTime,m_localTime,m_offlineTime;uint32_t m_revision{};
- uint64_t m_lastTick{};float m_fadeTimer{};
+ World m_world;TransportService m_transport;bool s_resting{},s_gameClockLocked{};std::optional<ServerTimeSettings> m_deferred;
+ DateTime m_onlineTime,m_localTime,m_offlineTime;uint32_t m_revision{},m_restRevision{};
+ std::optional<uint32_t> m_restPeer;TimeModel m_restStart{};float m_restStartDays{};
+ uint64_t m_lastTick{},m_lastLogTick{};float m_fadeTimer{};
  void OnTimeUpdate(const ServerTimeSettings&)noexcept;
+ void ConfirmRest()noexcept;void FinishRest()noexcept;void ResetClock()noexcept;
 };
 """
 clock_code+=extract_calendar(calendar,"bool ReadyClock(")
 clock_code+=extract_calendar(calendar,"bool ReadClockModel(")
+clock_code+=extract_calendar(calendar,"std::optional<uint32_t> RestPeer(")
+clock_code+=extract_calendar(calendar,"void CalendarService::ConfirmRest(")
+clock_code+=extract_calendar(calendar,"void CalendarService::FinishRest(")
+clock_code+=extract_calendar(calendar,"void CalendarService::ResetClock(")
 clock_code+=extract_calendar(calendar,"void CalendarService::OnTimeUpdate(")
 clock_code+=r"""
 int main(){
@@ -384,6 +401,27 @@ int main(){
  assert(service.m_deferred->Revision==4&&service.m_revision==2);
  service.s_resting=false;pending=*service.m_deferred;service.OnTimeUpdate(pending);
  assert(!service.m_deferred&&service.m_revision==4);
+ // No party must not suppress the original local sleep/wait clock.
+ service.ConfirmRest();assert(service.s_resting&&!service.m_restPeer);
+ elapsed.f+=.125f;service.FinishRest();
+ assert(!service.s_resting&&service.m_transport.sent.empty());
+ assert(service.m_onlineTime.m_timeModel.Time==13.f);
+ assert(elapsed.f==30.125f); // native elapsed not added a second time
+ auto& party=service.m_world.party;party.joined=true;party.members={7,9};
+ service.ConfirmRest();assert(service.m_restPeer==9);
+ elapsed.f+=.125f;service.FinishRest();
+ assert(service.m_transport.sent.size()==1&&service.m_transport.sent[0].Arrival.Time==16.f);
+ // A different duo at completion must not inherit the previous rest.
+ service.ConfirmRest();party.members={7,11};elapsed.f+=.125f;service.FinishRest();
+ assert(service.m_transport.sent.size()==1&&!service.m_restPeer);
+ party.members={7};service.ConfirmRest();assert(service.s_resting&&!service.m_restPeer);
+ party.members={7,9};elapsed.f+=.125f;service.FinishRest();
+ assert(service.m_transport.sent.size()==1);
+ service.m_world.resetting=true;service.ConfirmRest();assert(!service.s_resting);
+ service.OnTimeUpdate(first);assert(service.m_revision==4);
+ service.m_world.resetting=false;
+ service.ConfirmRest();assert(service.m_restPeer==9);
+ service.ResetClock();assert(!service.m_restPeer&&!service.s_resting&&!service.s_gameClockLocked);
 }
 """
 with tempfile.TemporaryDirectory() as d:
@@ -397,7 +435,7 @@ assert "const auto pending=*m_deferred;" in update
 join=extract_calendar(server_calendar,"void CalendarService::OnPlayerJoin(")
 assert join.index("RestClock::Valid(incoming")<join.index("RestClock::HoursBetween(")
 assert "GetTimeInDays() >" not in join
-print("PASS calendar: latest deferred snapshot, invalid native date, initial local calendar, rest deferral and validated server join")
+print("PASS calendar: native readiness, initial local calendar, rest deferral, native solo/duo rest and same-peer admission, validated server join")
 
 
 # QA-01 E: real direct teleport server/client handlers. Native lookup,

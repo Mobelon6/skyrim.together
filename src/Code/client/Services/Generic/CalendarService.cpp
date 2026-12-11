@@ -84,6 +84,17 @@ bool ReadyClock(const TimeData* t)
 bool RestMenu()
 {auto* ui=UI::Get();return ui&&ui->GetMenuOpen(BSFixedString("Sleep/Wait Menu"));}
 
+std::optional<uint32_t> RestPeer(World& world,TransportService& transport) noexcept
+{
+    const auto& party=world.GetPartyService();
+    const auto& members=party.GetPartyMembers();
+    if(!party.IsInParty()||members.size()!=2)return {};
+    const auto self=transport.GetLocalPlayerId();
+    if(members[0]==self&&members[1]!=self)return members[1];
+    if(members[1]==self&&members[0]!=self)return members[0];
+    return {};
+}
+
 // The native globals are floats, whereas TimeModel's date is unsigned.
 // Validate before converting (main menu/load can expose incomplete data).
 bool ReadClockModel(const TimeData* t,TimeModel& model) noexcept
@@ -123,7 +134,7 @@ CalendarService::CalendarService(World& aWorld,entt::dispatcher& aDispatcher,Tra
 void CalendarService::ResetClock() noexcept
 {
     s_gameClockLocked=s_resting=false;
-    m_deferred.reset();m_revision=m_restRevision=0;
+    m_deferred.reset();m_restPeer.reset();m_revision=m_restRevision=0;
     m_fadeTimer=0.f;m_lastTick=m_lastLogTick=0;
 }
 void CalendarService::OnDisconnected(const DisconnectedEvent&) noexcept
@@ -132,19 +143,22 @@ void CalendarService::OnDisconnected(const DisconnectedEvent&) noexcept
 void CalendarService::ConfirmRest() noexcept
 {
     if(!s_gameClockLocked||s_resting||!m_world.IsGameThread()||
-        m_world.IsLoadingSave()||!m_transport.IsOnline()||
-        !m_world.GetPartyService().IsInParty()||!RestMenu())return;
+        m_world.IsLoadingSave()||m_world.IsWorldResetPending()||!m_transport.IsOnline()||!RestMenu())return;
+    // The local native clock must run during rest even without a duo.
+    // Membership determines whether the result can be shared, not whether
+    // the original sleep/wait simulation may advance.
     auto* t=TimeData::Get();
     if(!ReadyClock(t))return;
     m_restStart=m_onlineTime.m_timeModel;m_restStartDays=t->GameDaysPassed->f;
-    m_restRevision=m_revision;s_resting=true;
+    m_restRevision=m_revision;m_restPeer=RestPeer(m_world,m_transport);s_resting=true;
 }
 
 void CalendarService::FinishRest() noexcept
 {
     s_resting=false;
+    const auto peer=m_restPeer;m_restPeer.reset();
     auto* t=TimeData::Get();
-    if(!ReadyClock(t)||m_world.IsLoadingSave()||!m_transport.IsOnline())
+    if(!ReadyClock(t)||m_world.IsLoadingSave()||m_world.IsWorldResetPending()||!m_transport.IsOnline())
     {m_deferred.reset();return;}
     const float hours=(t->GameDaysPassed->f-m_restStartDays)*24.f;
     const auto deferred=m_deferred;m_deferred.reset();
@@ -158,7 +172,7 @@ void CalendarService::FinishRest() noexcept
         m_onlineTime=arrival;
         m_localTime.m_timeModel.Time+=hours;m_localTime.Update(0);
         m_lastTick=m_world.GetTick();m_fadeTimer=kTransitionSpeed;
-        if(m_world.GetPartyService().IsInParty()&&(!deferred||deferred->Revision==m_restRevision))
+        if(peer&&RestPeer(m_world,m_transport)==peer&&(!deferred||deferred->Revision==m_restRevision))
         {
             RequestRestTime request;request.Start=m_restStart;request.Arrival=arrival.m_timeModel;
             request.Revision=m_restRevision;
@@ -178,7 +192,7 @@ void CalendarService::FinishRest() noexcept
 
 void CalendarService::OnTimeUpdate(const ServerTimeSettings& msg) noexcept
 {
-    if(m_world.IsLoadingSave()||!RestClock::Valid(msg.timeModel,DateTime::GetNumberOfDaysByMonthIndex)||
+    if(m_world.IsLoadingSave()||m_world.IsWorldResetPending()||!RestClock::Valid(msg.timeModel,DateTime::GetNumberOfDaysByMonthIndex)||
         !std::isfinite(msg.timeModel.TimeScale)||msg.timeModel.TimeScale<0.f)return;
     if(s_resting){m_deferred=msg;return;}
     auto* t=TimeData::Get();
@@ -229,7 +243,7 @@ float CalendarService::TimeInterpolate(const TimeModel& from,TimeModel& to) cons
 }
 void CalendarService::HandleUpdate(const UpdateEvent& event) noexcept
 {
-    if(m_world.IsLoadingSave()){ResetClock();return;}
+    if(m_world.IsLoadingSave()||m_world.IsWorldResetPending()){ResetClock();return;}
     if(!s_resting&&m_deferred)
     {
         const auto pending=*m_deferred;

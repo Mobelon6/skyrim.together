@@ -40,6 +40,7 @@ private:
     TimeModel m_restStart{};
     float m_restStartDays{};
     uint32_t m_revision{},m_restRevision{};
+    std::optional<uint32_t> m_restPeer;
     std::optional<ServerTimeSettings> m_deferred;
     static bool s_resting;
     void FinishRest() noexcept;
