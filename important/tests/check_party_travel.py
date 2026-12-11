@@ -126,6 +126,18 @@ int main(){
  assert(service.m_rides.empty()&&yes.events.back().Kind==CancelPassenger&&yes.events.back().Trip==23);
  rider.bound=true;act(rider,BoardCarriage,24);assert(service.m_rides.count(1));
  service.ResetPlayerWorld(2);service.ResetPlayerWorld(3);assert(service.m_rides.empty());
+ // A cancel followed immediately by a new board must not be rejected
+ // merely because the update tick has not run yet.
+ act(rider,BoardCarriage,30);act(yes,AcceptCarriage,30);
+ act(rider,CancelCarriage,30);
+ assert(service.m_rides.empty()&&yes.events.back().Kind==CancelPassenger&&yes.events.back().Trip==30);
+ act(rider,BoardCarriage,31);assert(service.m_rides.at(1).number==31);
+ act(rider,CancelCarriage,31);
+ // A former leader must not emit a new marker invitation on late arrival.
+ act(rider,OpenTravelMap,32);auto oldCount=yes.events.size();
+ w.leader=2;act(rider,ArriveByMarker,32,300);
+ assert(yes.events.size()==oldCount&&!service.m_rides.at(1).destination.Cell);
+ service.UpdateRides({});assert(service.m_rides.empty());
 }
 """
 client = r"""
@@ -179,7 +191,8 @@ struct World{Party p;Mods m;Runner runner;bool resetting{};
  auto& GetPartyService(){return p;}auto& GetModSystem(){return m;}bool IsLoadingSave(){return resetting;}
  bool IsWorldResetPending(){return resetting;}auto& GetRunner(){return runner;}};
 struct Transport{bool connected=true,sendOK=true;std::vector<PartyTravelRequest> sent;
- bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}bool Send(PartyTravelRequest p){if(!sendOK)return false;sent.push_back(p);return true;}};
+ unsigned attempts{};
+ bool IsConnected(){return connected;}unsigned GetLocalPlayerId(){return 7;}bool Send(PartyTravelRequest p){++attempts;if(!sendOK)return false;sent.push_back(p);return true;}};
 struct NotifyTeleport{unsigned CellId{},WorldSpaceId{};glm::vec3 Position{};};
 struct CefListValue{static auto Create(){return std::make_shared<CefListValue>();}
  void SetInt(int,unsigned){}void SetString(int,const char*){}};
@@ -267,6 +280,18 @@ int main(){
  s.m_world.runner.Drain();assert(!s.m_mapConfirmed);
  s.m_world.resetting=true;s.OnEvent(&event,nullptr);assert(s.m_world.runner.jobs.empty());
  s.m_world.resetting=false;s.OnEvent(&event,nullptr);s.m_world.runner.Drain();assert(s.m_mapConfirmed);
+ // A carriage supersedes a confirmed map arm. The next map can arm again.
+ s.m_shareNpc=true;s.OnBoardCarriage(board);
+ assert(s.m_boardedTrip&&!s.m_mapTrip&&!s.m_mapConfirmed);
+ s.ClearCarriage();
+ s.m_transport.sendOK=false;auto attempts=s.m_transport.attempts;
+ s.UpdateMapTravel();assert(!s.m_mapTrip&&s.m_transport.attempts==attempts+1);
+ s.UpdateMapTravel();assert(s.m_transport.attempts==attempts+1);
+ s.OnEvent(&event,nullptr);assert(s.m_world.runner.jobs.empty());
+ s.m_transport.sendOK=true;s.m_mapRefresh={};s.UpdateMapTravel();
+ assert(s.m_mapTrip&&!s.m_mapConfirmed&&s.m_transport.sent.back().Action==OpenTravelMap);
+ s.m_world.resetting=true;s.UpdateMapTravel();assert(!s.m_mapTrip&&!s.m_mapConfirmed);
+ s.m_world.resetting=false;s.UpdateMapTravel();assert(s.m_mapTrip);
 }
 """
 # Reload and disconnect both cancel the transient trip before releasing actors.

@@ -63,7 +63,7 @@ void OverlayService::OnBoardCarriage(const ActivateEvent& event) noexcept
 {
     auto* player = PlayerCharacter::Get();
     if (!m_shareNpc || !player || m_boardedTrip || !m_transport.IsConnected() ||
-        m_world.IsLoadingSave() || !m_world.GetPartyService().IsLeader() ||
+        m_world.IsLoadingSave() || m_world.IsWorldResetPending() || !m_world.GetPartyService().IsLeader() ||
         event.ResolveActivator()!=player || !IsPassengerSeat(event.ResolveObject()))
         return;
     if (++m_tripCounter == 0)
@@ -76,6 +76,7 @@ void OverlayService::OnBoardCarriage(const ActivateEvent& event) noexcept
         cancel.Trip = m_mapTrip;
         m_transport.Send(cancel);
         m_mapTrip = 0;
+        m_mapConfirmed = false;
     }
     m_boardedTrip = m_tripCounter;
     m_departure = player->position;
@@ -102,6 +103,7 @@ void OverlayService::ClearCarriage() noexcept
     CloseTravelPrompt();
     m_boardedTrip = m_mapTrip = 0;
     m_mapConfirmed = m_mapWasOpen = false;
+    m_mapRefresh = {};
     m_offer.reset();
     m_acceptedRide = false;
 }
@@ -185,9 +187,9 @@ void OverlayService::UpdateCarriage() noexcept
         }
         if (result.Action == ArriveByCarriage || now >= m_boardDeadline || (moved > 900.f && moved < 4096.f))
         {
-            m_transport.Send(result);
+            const bool sent=m_transport.Send(result);
             m_boardedTrip = 0;
-            RuntimeDiagnostics::RecordLazy("travel_carriage_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action);});
+            RuntimeDiagnostics::RecordLazy("travel_carriage_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action)+" sent="+std::to_string(sent);});
         }
     }
     if (!m_offer)
@@ -255,7 +257,7 @@ void OverlayService::ConfirmMarkerTravel() noexcept
 {
     // Fired by Skyrim after genuine fast travel. Closing the map or loading a save is insufficient.
     const auto trip=m_mapTrip.load(std::memory_order_acquire);
-    if (!m_world.IsWorldResetPending()&&trip&&m_shareMap&&m_world.GetPartyService().IsLeader()&&!m_boardedTrip&&!m_acceptedRide)
+    if (!m_world.IsWorldResetPending()&&!m_world.IsLoadingSave()&&trip&&m_shareMap&&m_world.GetPartyService().IsLeader()&&!m_boardedTrip&&!m_acceptedRide&&!m_offer)
     {
         m_mapConfirmed = true;
         RuntimeDiagnostics::RecordLazy("travel_fast_native_end",[&]{return "rider="+std::to_string(m_transport.GetLocalPlayerId())+" trip="+std::to_string(trip);});
@@ -266,29 +268,35 @@ void OverlayService::UpdateMapTravel() noexcept
 {
     auto* player = PlayerCharacter::Get();
     auto* ui = UI::Get();
-    if (!ui || !player || !m_transport.IsConnected() || !m_world.GetPartyService().IsInParty())
+    if (!ui || !player || m_world.IsLoadingSave() || m_world.IsWorldResetPending() ||
+        !m_transport.IsConnected() || !m_world.GetPartyService().IsInParty())
     {
         m_mapTrip = 0;
         m_mapWasOpen = m_mapConfirmed = false;
+        m_mapRefresh = {};
         return;
     }
     static const BSFixedString map("MapMenu"), loading("Loading Menu");
     const bool open = ui->GetMenuOpen(map);
     const bool enabled = m_shareMap && m_world.GetPartyService().IsLeader() && !m_boardedTrip && !m_acceptedRide && !m_offer;
     const auto now = Clock::now();
+    if (!enabled && !m_mapTrip)
+        m_mapRefresh = {};
     if (enabled && open && !m_mapConfirmed && player->parentCell && player->GetWorldSpace() &&
-        (!m_mapTrip || now >= m_mapRefresh))
+        (!m_mapWasOpen || now >= m_mapRefresh))
     {
-        if (!m_mapTrip)
-        {
-            if (++m_tripCounter == 0) ++m_tripCounter;
-            m_mapTrip = m_tripCounter;
-            m_mapOrigin = player->position;
-        }
+        const auto activeTrip=m_mapTrip.load(std::memory_order_acquire);
+        if (!activeTrip && ++m_tripCounter == 0) ++m_tripCounter;
         PartyTravelRequest arm;
         arm.Action = OpenTravelMap;
-        arm.Trip = m_mapTrip;
-        m_transport.Send(arm);
+        arm.Trip = activeTrip ? activeTrip : m_tripCounter;
+        // Only a locally accepted send arms the native completion callback.
+        // On refusal use the existing refresh cadence, not a per-frame retry.
+        if (m_transport.Send(arm) && !activeTrip)
+        {
+            m_mapOrigin = player->position;
+            m_mapTrip = arm.Trip;
+        }
         m_mapRefresh = now + std::chrono::seconds(30);
     }
     if (open || ui->GetMenuOpen(loading) || m_mapWasOpen)
@@ -310,9 +318,10 @@ void OverlayService::UpdateMapTravel() noexcept
     }
     if (result.Action == ArriveByMarker || !enabled || now >= m_mapExpires)
     {
-        m_transport.Send(result);
+        const bool sent=m_transport.Send(result);
         m_mapTrip = 0;
-        RuntimeDiagnostics::RecordLazy("travel_map_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action);});
+        RuntimeDiagnostics::RecordLazy("travel_map_result_requested",[&]{return "rider="+std::to_string(result.Rider)+" trip="+std::to_string(result.Trip)+" action="+std::to_string(result.Action)+" sent="+std::to_string(sent);});
         m_mapConfirmed = false;
+        m_mapRefresh = {};
     }
 }

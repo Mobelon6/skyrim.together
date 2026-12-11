@@ -82,8 +82,24 @@ void OverlayService::OnPartyTravel(const PacketEvent<PartyTravelRequest>& event)
     if (sender.GetId() == packet.Rider)
     {
         if (packet.Action == CancelCarriage)
-            ride.expires = Clock::now();
-        else if (packet.Action == (ride.marker ? ArriveByMarker : ArriveByCarriage) && !ride.destination.Cell && packet.Cell && packet.World == ride.originWorld
+        {
+            // Complete the cancellation before another request can open a
+            // new trip in the same server tick. Unannounced map arms have no UI.
+            if (!ride.marker || ride.destination.Cell)
+            {
+                NotifyPartyTravel cancel;
+                cancel.Kind=CancelPassenger;
+                cancel.Rider=packet.Rider;
+                cancel.Trip=packet.Trip;
+                for (const auto& [id,accepted]:ride.passengers)
+                    if (auto* guest=m_world.GetPlayerManager().GetById(id))
+                        guest->Send(cancel);
+            }
+            m_rides.erase(i);
+            return;
+        }
+        else if (m_world.GetPartyService().IsPlayerLeader(&sender) &&
+                 packet.Action == (ride.marker ? ArriveByMarker : ArriveByCarriage) && !ride.destination.Cell && packet.Cell && packet.World == ride.originWorld
                  && std::isfinite(packet.Position.x) && std::isfinite(packet.Position.y) && std::isfinite(packet.Position.z)
                  && !Within(packet.Position, ride.origin, ride.marker ? 1.f : 4096.f))
         {
