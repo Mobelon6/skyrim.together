@@ -776,10 +776,11 @@ bool TryActivate(TESObjectREFR* target) noexcept
     auto& world=World::Get();
     if(!world.GetTransport().IsOnline() || world.IsLoadingSave() || !SupportedRuntime())return false;
     const auto peer=NearPeer(world,target,true);
-    if (auto* candidate=Cast<Actor>(target);candidate && candidate->GetExtension() && candidate->GetExtension()->IsRemotePlayer())
-        RuntimeDiagnostics::RecordLazy("trade_activation",[&]{return fmt::format(
-            "form={} peer={} ready={} closing={}",candidate->formID,peer,ReadyPlayer(),trade.Closing);});
-    if(!peer)return false;
+    auto* candidate=Cast<Actor>(target);
+    if(!peer && (!candidate || !candidate->GetExtension() || !candidate->GetExtension()->IsRemotePlayer()))return false;
+    RuntimeDiagnostics::RecordLazy("trade_activation",[&]{return fmt::format(
+        "form={} peer={} ready={} closing={}",target->formID,peer,ReadyPlayer(),trade.Closing);});
+    if(!peer){Utils::ShowHudMessage("Напарник пока недоступен для обмена.");return true;}
     const auto* actor=Cast<Actor>(target);
     const bool healing=actor && actor->actorState.IsBleedingOut();
     if(healing && !trade.Session && !PartyPeer(world,peer))return false;

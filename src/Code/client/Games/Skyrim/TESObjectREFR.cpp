@@ -1122,8 +1122,9 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 
     if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
-    if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
-        !apObjectToGet && (aCount==0 || aCount==1) && NativeTrade::TryActivate(apThis)) return true;
+    // An actor interaction is selected by the actual target, not a stack count.
+    if (!ScopedActivateOverride::IsOverriden() && localPlayer && apThis &&
+        apThis->formType==Actor::Type && !apObjectToGet && NativeTrade::TryActivate(apThis)) return true;
     if(!ScopedActivateOverride::IsOverriden()&&localPlayer&&
        !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
         World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);

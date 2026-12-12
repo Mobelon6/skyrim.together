@@ -387,3 +387,64 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(path),"-o",str(path.with_suffix(""))],check=True)
     subprocess.run([str(path.with_suffix(""))],check=True)
 print("PASS requested item base count, signed adjustments, unknown inventory and overflow")
+
+# Compare the actual scoped animation filter and actual server follower branches.
+character_server=(root/"Code/server/Services/CharacterService.cpp").read_text()
+rights=character_server[character_server.index("    if (req.Kind==RequestFollowerState::Teammate)"):character_server.index("    if (!req.Npc || !req.Token) return;")]
+tests=r"""
+#include <cassert>
+#include <map>
+#include <array>
+#include <chrono>
+#include <Games/ReplicaTransition.h>
+struct Actor{};
+struct Id{
+    uint32_t BaseId{},ModId{};
+    bool operator==(const Id&)const=default;
+    explicit operator bool()const{return BaseId!=0;}
+    uint64_t LogFormat()const{return (uint64_t(ModId)<<32)|BaseId;}
+};
+struct RequestFollowerState{enum{Report,Teammate};unsigned Kind;Id Npc;unsigned Token;};
+struct NotifyFollowerState{enum{Busy,Free};Id Npc;int Kind{};};
+struct Player{unsigned busy{};void Send(NotifyFollowerState s){if(s.Kind==s.Busy)++busy;}};
+struct FormIdComponent{struct Id Id;};
+struct OwnerComponent{bool NativeFollower=true;};
+struct World{
+    FormIdComponent form{{55,1}};OwnerComponent owner;
+    template<class...T>std::array<int,1> view(){return {0};}
+    template<class T>T& get(int){if constexpr(std::is_same_v<T,OwnerComponent>)return owner;else return form;}
+}m_world;
+namespace RuntimeDiagnostics{template<class F> void RecordLazy(const char*,F){}}
+namespace fmt{template<class...Args> int format(Args...){return 0;}}
+void BroadcastFollower(Id,unsigned,bool){}
+struct FollowerRight{Id Npc;unsigned Owner,Token;bool Confirmed;std::chrono::steady_clock::time_point Deadline;bool Extra{};};
+std::map<uint64_t,FollowerRight> m_followerRights;
+void apply(Player* player,unsigned id,RequestFollowerState req){
+""" + rights + r"""
+}
+int main(){
+    using namespace ReplicaTransition;
+    Actor a,b;
+    {ScopedReplicaTransition first(&a);
+     {ScopedReplicaTransition second(&b);assert(ScopedReplicaTransition::Current==&b);}
+     assert(ScopedReplicaTransition::Current==&a);}
+    assert(!ScopedReplicaTransition::Current);
+    assert(RejectAction(0x489ED,100,0)&&RejectAction(0x13EC9,150,0));
+    assert(RejectAction(0x9BB4E,80,90)&&!RejectAction(0x9BB4E,91,90));
+    assert(MergeState(7u<<21,2u<<21,false)==(7u<<21));
+    assert(MergeState(0,7u<<25,true)==0 && MergeState(0,7u<<25,false)==(7u<<25));
+    Player host,leader;Id mod{55,1},standard{99,0};
+    apply(&host,4,{1,mod,1});apply(&host,4,{0,standard,0});
+    assert(m_followerRights.size()==2);
+    apply(&leader,3,{1,mod,1});assert(leader.busy==1);
+    apply(&leader,3,{1,mod,0});assert(m_followerRights.at(mod.LogFormat()).Owner==4);
+    apply(&host,4,{0,{},0});assert(m_followerRights.size()==1);
+    apply(&host,4,{1,mod,0});assert(m_followerRights.empty()&&!m_world.owner.NativeFollower);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"replica.cpp"
+    path.write_text(tests)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(client),str(path),"-o",str(path.with_suffix(""))],check=True)
+    subprocess.run([str(path.with_suffix(""))],check=True)
+print("PASS scoped transition, death/knockdown replay, mod teammate and alias coexistence, leader conflict and dismissal")

@@ -368,6 +368,9 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
     if (!std::isfinite(next)) return;
     if (extension->IsPlayer())
     {
+        // Only the real player enters native bleedout. A lethal delta on
+        // a clone would trigger ragdoll before its movement sample arrives.
+        if(extension->IsRemote())next=std::max(1.f,next);
         actor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE,ActorValueInfo::kHealth,next);
         return;
     }

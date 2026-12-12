@@ -901,7 +901,7 @@ with tempfile.TemporaryDirectory() as d:
     exe=Path(d)/"replica_life"
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-assert "if (replica.PendingDeath) ApplyPendingReplicaDeath(entity,pActor);" in function(character,"void CharacterService::RunRemoteUpdates(")
+assert "if (replica.PendingDeath)\n        {\n            ApplyPendingReplicaDeath(entity,pActor);" in function(character,"void CharacterService::RunRemoteUpdates(")
 assert character.count("PendingDeath.reset();")>=5
 print("PASS deferred replica life/max values: cell/3D readiness, exact epoch, invalid samples, latest transition, native rejection without repeated mutation")
 

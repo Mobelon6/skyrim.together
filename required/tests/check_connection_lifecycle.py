@@ -517,7 +517,7 @@ int main(){
  Buffer::Reader rr{rw.bits,rw.bits.size()};ActionReplayChain replay;assert(replay.Deserialize(rr)&&replay==chain);
  Movement move;move.OwnershipEpoch=7;move.CellId={123,1};move.WorldSpaceId={55,0};
  move.Position.value=37;move.Rotation.value=11;move.Variables=wanted;move.Direction=2.5f;
- move.CombatMode=2;move.BleedingOut=true;move.NativeFollower=true;move.HasLookAt=true;move.LookOffset.value=99;
+ move.CombatMode=2;move.Drawn=true;move.ConfirmedDead=true;move.BleedingOut=true;move.NativeFollower=true;move.HasLookAt=true;move.LookOffset.value=99;
  ClientReferencesMoveRequest movement;movement.Tick=123;movement.Updates[42]=move;packet(movement);
  ServerReferencesMoveRequest movement2;movement2.Tick=movement.Tick;movement2.Updates=movement.Updates;packet(movement2);
  ScriptAnimationRequest script;script.FormID=42;script.Animation=String("cached");script.EventName=String("literal");packet(script);
@@ -638,7 +638,7 @@ int main(){
  RequestFollowerState report;complete(report,[&](const auto& m){return !m.Npc&&!m.Token&&m.Kind==report.Report;});
  report.Kind=report.Reserve;report.Npc={55,1};report.Token=7;
  complete(report,[&](const auto& m){return m.Kind==report.Kind&&m.Npc==report.Npc&&m.Token==report.Token;});
- report.Kind=3;invalid(report);
+ report.Kind=report.Teammate;invalid(report);report.Token=1;complete(report,[&](const auto& m){return m.Kind==report.Teammate&&m.Token==1;});
  for(uint8_t kind=0;kind<=NotifyFollowerState::Denied;++kind){
   NotifyFollowerState m;m.Kind=kind;m.Npc={55,1};m.Token=7;
   complete(m,[&](const auto& got){return got.Kind==m.Kind&&got.Npc==m.Npc&&got.Token==m.Token;});

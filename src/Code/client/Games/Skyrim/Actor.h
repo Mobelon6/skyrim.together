@@ -268,8 +268,11 @@ struct Actor : TESObjectREFR
     enum ActorFlags1
     {
         HAS_SCENE_DATA = 1 << 3,
+        // AE 1.6.1170 Actor.IsPlayerTeammate, RVA 9F5500 reads [actor+E8] bit 26.
+        PLAYER_TEAMMATE = 1u << 26,
     };
 
+    bool IsPlayerTeammate() const noexcept { return (flags1 & PLAYER_TEAMMATE)!=0; }
     bool IsMount() const noexcept { return flags2 & ActorFlags::IS_A_MOUNT; }
 
     bool IsEssential() const noexcept { return flags2 & ActorFlags::IS_ESSENTIAL; }

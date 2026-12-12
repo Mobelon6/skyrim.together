@@ -32,4 +32,6 @@ struct RemoteComponent
     uint64_t LastCombatTick{}, LastCombatArrival{};
     uint8_t CombatMode{};
     bool BleedingOut{}, AppliedBleedout{}, HasLifeSample{};
+    bool Drawn{}, DrawPending{}, ConfirmedDead{}, DeathRetried{};
+    uint64_t BleedRetryAt{}, FirstDeathArrival{};
 };

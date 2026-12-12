@@ -30,6 +30,8 @@ struct Movement
     // Native combat observation: unknown, idle, fighting a player, other combat.
     uint8_t CombatMode{};
     bool BleedingOut{};
+    bool Drawn{};
+    bool ConfirmedDead{}; // NPC only, requires agreement of simulator and server
     bool NativeBrawl{};
     bool NativeFollower{};
     bool NativeGuard{}; // current native guard interaction, not a copied bounty

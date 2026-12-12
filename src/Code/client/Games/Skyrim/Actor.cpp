@@ -1,4 +1,5 @@
 #include <Services/QuestRewardClient.h>
+#include <Games/ReplicaTransition.h>
 #include <DiagnosticSession.h>
 #include <Services/LiveDropClient.h>
 #include <Services/PendingInventorySave.h>
@@ -743,7 +744,7 @@ void Actor::SetActorValues(const ActorValues& acActorValues) noexcept
 
     for (auto& value : acActorValues.ActorValuesList)
     {
-        if (value.first==ActorValueInfo::kHealth && GetExtension() && !GetExtension()->IsPlayer() &&
+        if (value.first==ActorValueInfo::kHealth && GetExtension() && (GetExtension()->IsRemote() || !GetExtension()->IsPlayer()) &&
             (!std::isfinite(value.second) || value.second<=0.f)) continue;
         ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, value.first, value.second);
     }
@@ -850,6 +851,7 @@ void Actor::Kill() noexcept
         CharacterService::IsNativeBrawlOpponent(formID)) return;
 
     // TODO: these args are kind of bogus of course
+    ScopedReplicaTransition transition(this);
     KillImpl(nullptr, 100.f, true, true);
 
     // Papyrus kill will not go through if it is queued by a kill move
@@ -903,10 +905,12 @@ bool Actor::ApplyReplicaBleedout(bool down) noexcept
     if (!GetExtension() || !GetExtension()->IsRemote() || IsDead() ||
         !GetNiNode() || !animationGraphHolder.IsReady() || !currentProcess) return false;
     // Do not resurrect or reset a reference to make it kneel.
+    ScopedReplicaTransition transition(this);
+    if(GetExtension()->IsRemotePlayer())SetNoBleedoutRecovery(down);
     if (actorState.IsBleedingOut()!=down && !SetNativeLifeState(down?7u:0u)) return false;
     static BSFixedString start("bleedOutStart"),stop("bleedOutStop");
     if (IsInRagdollState()) PotentiallyFixRagdollState();
-    SendAnimationEvent(down?&start:&stop);
+    if(!SendAnimationEvent(down?&start:&stop))return false;
     if (!down) InitiateGetUpPackage();
     return true;
 }
@@ -915,6 +919,7 @@ void Actor::RestoreRemoteLife() noexcept
 {
     // A confirmed life transition is not a native cell/reference reset.
     if (!IsDead()) return;
+    ScopedReplicaTransition transition(this);
     Resurrect(false);
     if (GetNiNode() && !IsDead()) Update3DPosition(true);
 }

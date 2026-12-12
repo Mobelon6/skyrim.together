@@ -93,7 +93,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     aInterpolationComponent.Position = position + positionError;
 
     // Don't try to move a null actor
-    if (!apActor || (apActor->GetExtension()->IsRemote() && !apActor->GetExtension()->IsPlayer() && apActor->IsDead()))
+    if (!apActor || (apActor->GetExtension()->IsRemote() && apActor->IsDead()))
         return;
 
     apActor->ForcePosition(aInterpolationComponent.Position);

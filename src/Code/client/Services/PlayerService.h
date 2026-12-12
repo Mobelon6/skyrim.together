@@ -52,6 +52,7 @@ private:
      * @brief Run the respawn timer, and if it hits 0, respawn the player.
      */
     void RunRespawnUpdates() noexcept;
+    mutable uint32_t m_rescueBlocker{};
     bool InRescueCombat(PlayerCharacter&) const noexcept;
     bool RiseFromBleedout(PlayerCharacter&,float health) noexcept;
     bool InPlaceRescue(PlayerCharacter&) noexcept;

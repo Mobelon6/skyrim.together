@@ -16,6 +16,7 @@
 #include <Structs/Movement.h>
 
 #include <Components.h>
+#include <Games/ReplicaTransition.h>
 #include <World.h>
 
 #include <Forms/TESObjectCELL.h>
@@ -26,7 +27,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
     auto& actions = aAnimationComponent.TimePoints;
     if (!apActor || apActor->IsDeleted() || apActor->IsDisabled() || apActor->IsStillLoading() ||
         !apActor->GetExtension()) return;
-    if (apActor->GetExtension()->IsRemote() && ((!apActor->GetExtension()->IsPlayer() && apActor->IsDead()) || apActor->actorState.IsBleedingOut()))
+    if (apActor->GetExtension()->IsRemote() && (apActor->IsDead() || apActor->actorState.IsBleedingOut()))
     {
         actions.clear();
         aAnimationComponent.ReplayCount=0;
@@ -55,6 +56,14 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         if (!mediator) return;
         // A native action event has a concrete BGSAction. Never install
         // flags or replay a missing action; consume it rather than retry.
+        if (apActor->GetExtension()->IsRemote() &&
+            ReplicaTransition::RejectAction(actionId,first.Tick,aAnimationComponent.LifeBarrier))
+        {
+            if(aAnimationComponent.ReplayCount && !--aAnimationComponent.ReplayCount)
+                aAnimationComponent.ResetAnimationGraphForReplay=false;
+            actions.pop_front();
+            return;
+        }
         if (!pAction)
         {
             if (aAnimationComponent.ReplayCount>0) --aAnimationComponent.ReplayCount;
@@ -70,12 +79,14 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
 
 
         // Life bits belong to native life transitions, never to old action history.
-        constexpr uint32_t lifeMask=0xFu<<21;
-        apActor->actorState.flags1 = apActor->GetExtension()->IsRemote() && (!apActor->GetExtension()->IsPlayer() || apActor->actorState.IsBleedingOut())
-            ? (apActor->actorState.flags1&lifeMask)|(first.State1&~lifeMask) : first.State1;
-        apActor->actorState.flags2 = first.State2;
+        const bool stale=aAnimationComponent.LifeBarrier && first.Tick<=aAnimationComponent.LifeBarrier;
+        apActor->actorState.flags1 = apActor->GetExtension()->IsRemote()
+            ? ReplicaTransition::MergeState(apActor->actorState.flags1,first.State1,stale) : first.State1;
+        // Actions carry pre-action stance. The current movement sample owns it.
+        constexpr uint32_t stanceMask=7u<<5;
+        apActor->actorState.flags2 = (apActor->actorState.flags2&stanceMask)|(first.State2&~stanceMask);
 
-        if (!apActor->actorState.IsBleedingOut()) apActor->LoadAnimationVariables(first.Variables);
+        if (!stale && !apActor->actorState.IsBleedingOut()) apActor->LoadAnimationVariables(first.Variables);
 
         aAnimationComponent.LastRanAction = first;
 

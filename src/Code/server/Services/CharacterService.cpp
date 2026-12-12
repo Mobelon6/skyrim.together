@@ -744,6 +744,8 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             relay.Tick = message.Tick;
             auto& outgoing=relay.Updates[id];
             outgoing=movement;
+            outgoing.ConfirmedDead=!historical && !characterComponent.IsPlayer() &&
+                characterComponent.IsDead() && movement.ConfirmedDead && !movement.BleedingOut;
             CopyNativePriorities(owner,outgoing);
         }
     }
@@ -961,6 +963,35 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
     auto* player=event.pPlayer;
     const auto id=player->GetId();
     UpdateFollowerRights();
+    if (req.Kind==RequestFollowerState::Teammate)
+    {
+        if(!req.Npc || req.Npc.ModId==0xffffffffu || req.Token>1)return;
+        auto it=m_followerRights.find(req.Npc.LogFormat());
+        if(!req.Token)
+        {
+            if(it==m_followerRights.end() || it->second.Owner!=id || !it->second.Extra)return;
+            m_followerRights.erase(it);
+            for(auto entity:m_world.view<FormIdComponent,OwnerComponent>())
+                if(m_world.get<FormIdComponent>(entity).Id==req.Npc)
+                    m_world.get<OwnerComponent>(entity).NativeFollower=false;
+            BroadcastFollower(req.Npc,0,false);
+        }
+        else
+        {
+            if(it!=m_followerRights.end() && (!it->second.Confirmed ||
+               (it->second.Owner && it->second.Owner!=id)))
+            {
+                NotifyFollowerState busy{};busy.Npc=req.Npc;busy.Kind=NotifyFollowerState::Busy;
+                player->Send(busy);
+                return;
+            }
+            m_followerRights.insert_or_assign(req.Npc.LogFormat(),FollowerRight{req.Npc,id,0,true,{},true});
+            BroadcastFollower(req.Npc,id,true);
+        }
+        RuntimeDiagnostics::RecordLazy("follower_teammate_right",[&]{return fmt::format(
+            "player={} mod={} form={} active={}",id,req.Npc.ModId,req.Npc.BaseId,req.Token);});
+        return;
+    }
     if (req.Kind==RequestFollowerState::Report)
     {
         if (req.Token) return;
@@ -969,7 +1000,7 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
         for (auto it=m_followerRights.begin();it!=m_followerRights.end();)
         {
             const auto& right=it->second;
-            if (right.Owner==id && right.Confirmed && right.Npc!=req.Npc)
+            if (right.Owner==id && right.Confirmed && !right.Extra && right.Npc!=req.Npc)
             {
                 // The native alias report removes this right now, not
                 // after the simulator's next unreliable movement sample.
@@ -987,7 +1018,7 @@ void CharacterService::OnFollowerState(const PacketEvent<RequestFollowerState>& 
             auto& right=it->second;
             if (inserted || right.Owner==id || (!right.Owner && right.Confirmed))
             {
-                right.Owner=id; right.Confirmed=true; right.Token=0;
+                right.Owner=id; right.Confirmed=true; right.Token=0; right.Extra=false;
                 BroadcastFollower(req.Npc,id,true);
             }
         }

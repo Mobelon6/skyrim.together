@@ -7,7 +7,7 @@ using TiltedPhoques::Serialization;
 
 bool Movement::operator==(const Movement& acRhs) const noexcept
 {
-    return OwnershipEpoch == acRhs.OwnershipEpoch && CombatMode == acRhs.CombatMode && BleedingOut == acRhs.BleedingOut && NativeBrawl == acRhs.NativeBrawl && NativeFollower == acRhs.NativeFollower && NativeGuard == acRhs.NativeGuard && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
+    return OwnershipEpoch == acRhs.OwnershipEpoch && CombatMode == acRhs.CombatMode && BleedingOut == acRhs.BleedingOut && Drawn == acRhs.Drawn && ConfirmedDead == acRhs.ConfirmedDead && NativeBrawl == acRhs.NativeBrawl && NativeFollower == acRhs.NativeFollower && NativeGuard == acRhs.NativeGuard && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
 }
 
 bool Movement::operator!=(const Movement& acRhs) const noexcept
@@ -27,6 +27,8 @@ void Movement::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 
     aWriter.WriteBits(CombatMode,2);
     Serialization::WriteBool(aWriter,BleedingOut);
+    Serialization::WriteBool(aWriter,Drawn);
+    Serialization::WriteBool(aWriter,ConfirmedDead);
     Serialization::WriteBool(aWriter,NativeBrawl);
     Serialization::WriteBool(aWriter,NativeFollower);
     Serialization::WriteBool(aWriter,NativeGuard);
@@ -45,7 +47,7 @@ bool Movement::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
     Position.Unpack(position);Rotation.Unpack(rotation);
     Variables=AnimationVariables{};
     if (!Variables.ApplyDiff(aReader)||!Bits(aReader,direction,32)||
-        !Bits(aReader,CombatMode,2)||!Bits(aReader,BleedingOut,1)||
+        !Bits(aReader,CombatMode,2)||!Bits(aReader,BleedingOut,1)||!Bits(aReader,Drawn,1)||!Bits(aReader,ConfirmedDead,1)||
         !Bits(aReader,NativeBrawl,1)||!Bits(aReader,NativeFollower,1)||
         !Bits(aReader,NativeGuard,1)||!Bits(aReader,HasLookAt,1)) return false;
     Direction=std::bit_cast<float>(direction);

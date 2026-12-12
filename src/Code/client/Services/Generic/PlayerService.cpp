@@ -370,27 +370,37 @@ void PlayerService::RequestRescueReturn() noexcept
 
 bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
 {
-    if (player.IsInCombat(true)) return true;
+    const auto observe=[&](uint32_t form)
+    {
+        if(form!=m_rescueBlocker)
+        {
+            m_rescueBlocker=form;
+            RuntimeDiagnostics::RecordLazy("rescue_combat_source",[&]{return fmt::format(
+                "player={} form={}",m_transport.GetLocalPlayerId(),form);});
+        }
+        return form!=0;
+    };
+    if (player.IsInCombat(true)) return observe(player.formID);
     const auto& party=m_world.GetPartyService().GetPartyMembers();
-    if (party.size()!=2) return false;
+    if (party.size()!=2) return observe(0);
     const auto* cell=player.GetParentCellEx();
-    if (!cell) return false;
+    if (!cell) return observe(0);
     auto* space=player.GetWorldSpace();
     const auto now=m_world.GetTick();
     auto view=m_world.view<RemoteComponent,FormIdComponent>();
     for (auto entity:view)
     {
         const auto& remote=view.get<RemoteComponent>(entity);
-        if (!remote.HasLifeSample || remote.CombatMode!=2 || remote.BleedingOut ||
+        if (!remote.HasLifeSample || remote.CombatMode!=2 || remote.BleedingOut || remote.ConfirmedDead ||
             (now>remote.LastCombatArrival && now-remote.LastCombatArrival>3000)) continue;
         const auto* peer=m_world.try_get<PlayerComponent>(entity);
         if (peer && std::find(party.begin(),party.end(),peer->Id)==party.end()) continue;
         auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(entity).Id));
-        if (!actor || actor->IsDead() || actor->IsDisabled() || !actor->GetNiNode()) continue;
-        if (actor->GetParentCellEx()==cell) return true;
+        if (!actor || actor->IsDeleted() || actor->IsStillLoading() || actor->IsDead() || actor->IsDisabled() || !actor->GetNiNode()) continue;
+        if (actor->GetParentCellEx()==cell) return observe(actor->formID);
         if (!space || actor->GetWorldSpace()!=space) continue;
         const auto delta=glm::vec3(actor->position)-glm::vec3(player.position);
-        if (glm::dot(delta,delta)<=4096.f*4096.f) return true;
+        if (glm::dot(delta,delta)<=4096.f*4096.f) return observe(actor->formID);
     }
     // Local simulator's hostile NPCs also count even when the downed
     // player's own combat flag has already been cleared.
@@ -398,15 +408,15 @@ bool PlayerService::InRescueCombat(PlayerCharacter& player) const noexcept
     for (auto entity:locals)
     {
         auto* actor=Cast<Actor>(TESForm::GetById(locals.get<FormIdComponent>(entity).Id));
-        if (!actor || actor==&player || actor->IsDead() || !actor->GetNiNode() || !actor->IsInCombat()) continue;
+        if (!actor || actor==&player || actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() || actor->actorState.IsBleedingOut() || actor->IsDead() || !actor->GetNiNode() || !actor->IsInCombat()) continue;
         auto* target=actor->GetCombatTarget();
         if (!target || !target->GetExtension() || !target->GetExtension()->IsPlayer()) continue;
-        if (actor->GetParentCellEx()==cell) return true;
+        if (actor->GetParentCellEx()==cell) return observe(actor->formID);
         if (!space || actor->GetWorldSpace()!=space) continue;
         const auto delta=glm::vec3(actor->position)-glm::vec3(player.position);
-        if (glm::dot(delta,delta)<=4096.f*4096.f) return true;
+        if (glm::dot(delta,delta)<=4096.f*4096.f) return observe(actor->formID);
     }
-    return false;
+    return observe(0);
 }
 
 float PlayerService::RescueMaxHealth(const PlayerCharacter& player) noexcept

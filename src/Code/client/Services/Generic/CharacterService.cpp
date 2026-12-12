@@ -652,6 +652,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_cachedExperience=0.f;
     s_nativeBrawlOpponent.store(0,std::memory_order_release);
     m_brawlClaimId=m_brawlClaimEpoch=0;
+    m_modTeammates.clear();
     m_nativeFollower=m_followerClaimId=m_followerClaimEpoch=0;
     m_followerPoll={};
     m_followerReportKnown=false;
@@ -1329,8 +1330,22 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         {
             remote.LastCombatTick=acMessage.Tick;
             remote.LastCombatArrival=m_world.GetTick();
-            // Targetless combat can be a temporary state during a fight.
-            if (movement.CombatMode!=3 || remote.CombatMode!=2) remote.CombatMode=movement.CombatMode;
+            // A new sample of unrelated combat must not refresh an old
+            // attack on the party forever.
+            remote.CombatMode=movement.CombatMode;
+            if(!remote.HasLifeSample || remote.Drawn!=movement.Drawn)
+            {
+                remote.Drawn=movement.Drawn;
+                remote.DrawPending=true;
+            }
+            if(!remote.HasLifeSample || remote.ConfirmedDead!=movement.ConfirmedDead)
+            {
+                remote.ConfirmedDead=movement.ConfirmedDead;
+                remote.FirstDeathArrival=remote.LastCombatArrival;
+                remote.DeathRetried=false;
+            }
+            if(!remote.HasLifeSample || remote.BleedingOut!=movement.BleedingOut)
+                remote.BleedRetryAt=0;
             remote.BleedingOut=movement.BleedingOut;
             remote.HasLifeSample=true;
             const bool priority=movement.NativeGuard||movement.NativeBrawl||movement.NativeFollower;
@@ -1716,11 +1731,13 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
     // this actor was still a replica. Let native AI select its own current
     // follow/wait/command package now that this client actually simulates it.
     // Do not bind a foreign follower to PlayerRef or replay a hire.
-    if(m_followerReportKnown&&m_nativeFollower==actor->formID&&
+    if(m_followerReportKnown&&(m_nativeFollower==actor->formID||m_modTeammates.count(actor->formID))&&
        !IsForeignFollower(actor->formID)&&!actor->IsDead()&&actor->currentProcess)
     {
         auto* quest=Cast<TESQuest>(TESForm::GetById(0x750BA));
-        if(quest&&quest->GetAliasedRef(0)==actor&&EvaluateNativeFollowerPackage(actor))
+        if(((quest&&quest->GetAliasedRef(0)==actor) ||
+            (m_modTeammates.count(actor->formID)&&actor->IsPlayerTeammate())) &&
+           EvaluateNativeFollowerPackage(actor))
         {
             RuntimeDiagnostics::RecordLazy("follower_native_evaluate",[&]{return fmt::format(
                 "entity={} epoch={} form={}",grant.ServerId,grant.OwnershipEpoch,formId);});
@@ -3282,6 +3299,7 @@ void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
         // An earlier native alias report may have been rejected because
         // a peer still owned the follower. Once that right is no longer
         // foreign, re-observe and report the actual alias, not a hire.
+        if(msg.Kind==NotifyFollowerState::Busy)m_modTeammates.erase(form);
         if(released&&form==m_nativeFollower)
         {
             m_followerReportKnown=false;
@@ -3319,6 +3337,55 @@ void CharacterService::OnFollowerState(const NotifyFollowerState& msg) noexcept
         m_transport.Send(cancel);
     }
     Utils::ShowHudMessage("Найм спутника сейчас недоступен.");
+}
+
+// Scripted companions can use their own quest instead of DialogueFollower.
+// Observe only loaded placed plugin actors, never alter aliases, factions or AI.
+void CharacterService::ObserveModTeammates(uint32_t aliasForm) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    if(!m_world.GetPartyService().IsInParty())return;
+    if(aliasForm)m_modTeammates.erase(aliasForm); // now covered by the alias report
+    auto view=m_world.view<FormIdComponent>(entt::exclude<ObjectComponent,WaitingFor3D>);
+    for(auto entity:view)
+    {
+        const auto form=view.get<FormIdComponent>(entity).Id;
+        if(form<0x05000000u || form>=0xff000000u || form==aliasForm ||
+           !m_world.any_of<LocalComponent,RemoteComponent>(entity))continue;
+        auto* actor=Cast<Actor>(TESForm::GetById(form));
+        if(!actor || (!actor->IsPlayerTeammate() && !m_modTeammates.count(form)) ||
+           actor->IsDeleted() || actor->IsDisabled() || actor->IsStillLoading() ||
+           !actor->GetExtension() || actor->GetExtension()->IsPlayer() || actor->IsMount() ||
+           actor->IsPlayerSummon() || actor->IsCommandedActor() || !actor->GetNiNode() ||
+           actor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)continue;
+        auto it=m_modTeammates.find(form);
+        const bool active=actor->IsPlayerTeammate();
+        if(active!=(it!=m_modTeammates.end()))
+        {
+            if(IsForeignFollower(form))continue;
+            RequestFollowerState report{};
+            report.Kind=RequestFollowerState::Teammate;
+            report.Token=active?1:0;
+            if(!m_world.GetModSystem().GetServerModId(form,report.Npc) || !report.Npc ||
+               !m_transport.Send(report))continue;
+            RuntimeDiagnostics::RecordLazy("follower_teammate_report",[&]{return fmt::format(
+                "form={} active={}",form,active);});
+            if(!active){m_modTeammates.erase(it);continue;}
+            it=m_modTeammates.try_emplace(form).first;
+        }
+        if(!active || actor->IsDead())continue;
+        const auto* remote=m_world.try_get<RemoteComponent>(entity);
+        auto& claim=it->second;
+        if(!remote || !remote->OwnershipEpoch || remote->FailedLeveledPick ||
+           (remote->HasLifeSample && remote->NativeBrawlPriority)){claim={};continue;}
+        if(claim.Entity==remote->Id && claim.Epoch==remote->OwnershipEpoch)continue;
+        RequestOwnershipClaim request{};
+        request.ServerId=remote->Id;
+        request.ExpectedOwnershipEpoch=remote->OwnershipEpoch;
+        request.NativeFollower=true;
+        if(m_transport.Send(request))claim={remote->Id,remote->OwnershipEpoch};
+    }
+#endif
 }
 
 void CharacterService::RunNativeFollowerUpdates() noexcept
@@ -3367,6 +3434,7 @@ void CharacterService::RunNativeFollowerUpdates() noexcept
         m_reportedFollower=native;
         m_followerReportKnown=true;
     }
+    ObserveModTeammates(form);
     if (form!=m_nativeFollower)
     {
         m_nativeFollower=form;
@@ -3467,8 +3535,10 @@ void CharacterService::RunLocalUpdates() const noexcept
         movement.OwnershipEpoch = localComponent.OwnershipEpoch;
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
         movement.BleedingOut=pActor->actorState.IsBleedingOut();
+        movement.ConfirmedDead=pActor!=pPlayer && pActor->IsDead() && !movement.BleedingOut;
+        movement.Drawn=!movement.BleedingOut && !movement.ConfirmedDead && pActor->actorState.IsWeaponDrawn();
         movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
-        movement.NativeFollower=m_nativeFollower && pActor->formID==m_nativeFollower && !IsForeignFollower(pActor->formID);
+        movement.NativeFollower=(pActor->formID==m_nativeFollower || m_modTeammates.count(pActor->formID)) && !IsForeignFollower(pActor->formID);
         movement.NativeGuard=!movement.NativeBrawl&&!movement.NativeFollower&&
             HasNativeGuardReaction(m_world,pActor);
         if (pActor==pPlayer)
@@ -3551,19 +3621,66 @@ void CharacterService::RunRemoteUpdates() noexcept
             m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
-        if (replica.PendingDeath) ApplyPendingReplicaDeath(entity,pActor);
+        // One repair after independent later confirmations, never infer a
+        // resurrection from an unreliable packet or force a scripted death.
+        if(replica.HasLifeSample && replica.ConfirmedDead && !replica.DeathRetried &&
+           replica.LastCombatArrival>=replica.FirstDeathArrival+500 &&
+           !pActor->GetExtension()->IsPlayer() && !replica.BleedingOut && !replica.PendingDeath)
+        {
+            replica.DeathRetried=true;
+            if(!pActor->IsDead() && !pActor->IsEssential() && !IsNativeBrawlOpponent(pActor->formID))
+            {
+                replica.PendingDeath=RemoteComponent::DeferredDeath{replica.OwnershipEpoch,true};
+                RuntimeDiagnostics::RecordLazy("npc_death_retry",[&]{return fmt::format(
+                    "entity={} epoch={} form={}",replica.Id,replica.OwnershipEpoch,pActor->formID);});
+            }
+        }
+        if (replica.PendingDeath)
+        {
+            ApplyPendingReplicaDeath(entity,pActor);
+            continue; // native transition may have replaced the actor or its graph
+        }
+        if(replica.HasLifeSample && replica.DrawPending)
+        {
+            replica.DrawPending=false;
+            m_weaponDrawUpdates.erase(pActor->formID);
+            if(!pActor->IsDead() && !replica.BleedingOut && !pActor->actorState.IsBleedingOut() &&
+               pActor->actorState.IsWeaponDrawn()!=replica.Drawn)
+                m_weaponDrawUpdates[pActor->formID]={replica.Drawn};
+        }
 
         // A confirmed native bleedout transition is independent of death and of
         // the transient action queue. Only correct the replica after 3D is ready.
-        if (replica.HasLifeSample && (replica.BleedingOut!=replica.AppliedBleedout || replica.BleedingOut!=pActor->actorState.IsBleedingOut()) && !pActor->IsDead() && pActor->animationGraphHolder.IsReady())
+        if (replica.HasLifeSample && m_world.GetTick()>=replica.BleedRetryAt &&
+            (replica.BleedingOut || replica.AppliedBleedout || pActor->actorState.IsBleedingOut()) &&
+            !pActor->IsDead() && pActor->animationGraphHolder.IsReady())
         {
-            if (pActor->ApplyReplicaBleedout(replica.BleedingOut))
+            if(replica.BleedingOut && replica.AppliedBleedout && pActor->actorState.IsBleedingOut())
             {
-                replica.AppliedBleedout=replica.BleedingOut;
-                animationComponent.TimePoints.clear();
-                animationComponent.ReplayCount=0;
-                animationComponent.ResetAnimationGraphForReplay=false;
+                static BSFixedString variable("IsBleedingOut");
+                bool down=false;
+                const bool known=pActor->animationGraphHolder.GetVariableBool(&variable,&down);
+                if((!known || down) && !pActor->IsInRagdollState())
+                {
+                    replica.BleedRetryAt=m_world.GetTick()+500;
+                    continue;
+                }
             }
+            animationComponent.LifeBarrier=replica.LastCombatTick;
+            const auto id=replica.Id,epoch=replica.OwnershipEpoch,form=pActor->formID;
+            const bool down=replica.BleedingOut;
+            replica.BleedRetryAt=m_world.GetTick()+500;
+            animationComponent.TimePoints.clear();
+            animationComponent.ReplayCount=0;
+            animationComponent.ResetAnimationGraphForReplay=false;
+            const bool applied=pActor->ApplyReplicaBleedout(down);
+            RuntimeDiagnostics::RecordLazy("replica_bleedout",[&]{return fmt::format(
+                "entity={} epoch={} form={} down={} applied={}",id,epoch,form,down,applied);});
+            if(applied && m_world.valid(entity))
+                if(auto* current=m_world.try_get<RemoteComponent>(entity);
+                   current && current->Id==id && current->OwnershipEpoch==epoch)
+                    current->AppliedBleedout=down;
+            continue;
         }
         // Actions run on the clock the interpolation pass above just advanced, so the body and its animations stay in step
         const auto cTick = InterpolationSystem::GetPlaybackTick(animatedView.get<InterpolationComponent>(entity));
@@ -3625,7 +3742,8 @@ void CharacterService::RunRemoteUpdates() noexcept
             if(!placedCorpse)InventoryService::ApplyEquipmentChange(pActor, change);
         }
 
-        if (!waitingFor3D.SpawnRequest.ActionsToReplay.Actions.empty())
+        if (!waitingFor3D.SpawnRequest.IsDead && !pActor->actorState.IsBleedingOut() &&
+            !waitingFor3D.SpawnRequest.ActionsToReplay.Actions.empty())
         {
             pActor->LoadAnimationVariables(waitingFor3D.SpawnRequest.ActionsToReplay.Actions[0].Variables);
         }
@@ -3889,7 +4007,9 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
             continue;
         }
 
-        pActor->SetWeaponDrawnEx(data.m_drawWeapon);
+        if(!pActor->IsDead() && !pActor->actorState.IsBleedingOut() &&
+           pActor->actorState.IsWeaponDrawn()!=data.m_drawWeapon)
+            pActor->SetWeaponDrawnEx(data.m_drawWeapon);
 
         if (!data.m_isFirstPass)
             toRemove.push_back(cId);

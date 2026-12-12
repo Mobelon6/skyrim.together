@@ -185,6 +185,9 @@ private:
     mutable std::map<uint32_t,uint32_t> m_localQuestActors;
     float m_cachedExperience = 0.f;
     uint32_t m_brawlClaimId{},m_brawlClaimEpoch{};
+    struct TeammateClaim { uint32_t Entity{},Epoch{}; };
+    std::map<uint32_t,TeammateClaim> m_modTeammates;
+    void ObserveModTeammates(uint32_t aliasForm) noexcept;
     uint32_t m_nativeFollower{},m_followerClaimId{},m_followerClaimEpoch{};
     std::chrono::steady_clock::time_point m_followerPoll{};
     bool m_followerReportKnown{};
