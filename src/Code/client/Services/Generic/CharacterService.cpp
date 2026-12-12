@@ -422,6 +422,7 @@ void CharacterService::ReconcileActorData(
         pWaitingFor3D->SpawnRequest.OwnershipEpoch = aOwnershipEpoch;
         // The server's inventory already contains them.
         pWaitingFor3D->PendingEquipmentChanges.clear();
+        pWaitingFor3D->PendingDrops.clear();
         // NPC state is applied once to the finished native reference by
         // RunRemoteUpdates. Players retain their existing immediate value path.
         if (!pWaitingFor3D->SpawnRequest.IsPlayer) return;
@@ -1082,6 +1083,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             // into the native materialization of the new owner.
             pWaitingFor3D->SpawnRequest=acMessage;
             pWaitingFor3D->PendingEquipmentChanges.clear();
+            pWaitingFor3D->PendingDrops.clear();
             if (const auto* form=m_world.try_get<FormIdComponent>(*remoteItor))
                 if (auto* actor=Cast<Actor>(TESForm::GetById(form->Id))) ApplyLeveledNpcPick(actor,acMessage.LeveledNpcPickId);
         }
@@ -1521,6 +1523,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
                 {
                     ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage);
                     waiting->PendingEquipmentChanges.clear();
+                    waiting->PendingDrops.clear();
                 }
                 if (auto* remote=m_world.try_get<RemoteComponent>(*entity))
                 {
@@ -3656,7 +3659,20 @@ void CharacterService::RunRemoteUpdates() noexcept
 
     for (auto entity : readyEntities)
     {
+        if(!m_world.valid(entity))continue;
+        auto* waiting=m_world.try_get<WaitingFor3D>(entity);
+        if(!waiting)continue;
+        auto drops=std::move(waiting->PendingDrops);
         m_world.remove<WaitingFor3D>(entity);
+        for(const auto& drop:drops)
+        {
+            if(!m_world.valid(entity))break;
+            const auto* remote=m_world.try_get<RemoteComponent>(entity);
+            if(!remote || remote->Id!=drop.ServerId || remote->OwnershipEpoch!=drop.OwnershipEpoch ||
+               remote->FailedLeveledPick || !m_transport.IsOnline() || m_world.IsLoadingSave())break;
+            m_world.ctx().at<InventoryService>().OnNotifyInventoryChanges(drop);
+        }
+        if(!m_world.valid(entity))continue;
 
         // Reprocess the remote actor now that an ownership grant can be accepted without immediately declining it.
         ProcessNewEntity(entity);

@@ -2,6 +2,7 @@
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
 #include <Services/LiveDropClient.h>
+#include <Services/RunnerService.h>
 #include <Services/ObjectService.h>
 #include <Services/NativeTrade.h>
 #include <Services/PendingInventorySave.h>
@@ -188,6 +189,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     }
     if (acMessage.Ground.Token&&!acMessage.Drop&&!acMessage.ServerId&&!acMessage.OwnershipEpoch&&!acMessage.Item.Count)
     {
+        auto loading=m_world.view<WaitingFor3D>();
+        for(auto entity:loading)
+            if(loading.get<WaitingFor3D>(entity).UpdatePendingDrop(acMessage.Ground))return;
         if (acMessage.Ground.Motion!=LiveDropWire::None)
             LiveDropClient::ReceiveMotion(acMessage.Ground);
         else if(acMessage.Ground.PreviousRemaining)
@@ -205,9 +209,10 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             // The spawn request's inventory replaces the actor's once its 3D loads, so the change has to go there too
             if (auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(*remoteEntity))
             {
-                pWaitingFor3D->SpawnRequest.InventoryContent.AddOrRemoveEntry(acMessage.Item);
-                // The native actor is not ready. Preserve the inventory
-                // snapshot, not an unsafe ground spawn at an unknown actor.
+                pWaitingFor3D->ApplyInventoryChange(acMessage);
+                if(acMessage.Drop && acMessage.Ground.Token)
+                    RuntimeDiagnostics::RecordLazy("drop_waiting_3d",[&]{return fmt::format(
+                        "token={} entity={} pending={}",acMessage.Ground.Token,acMessage.ServerId,pWaitingFor3D->PendingDrops.size());});
                 return;
             }
 
@@ -247,10 +252,14 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             {
                 NiPoint3 position(static_cast<const glm::vec3&>(ground.Position));
                 NiPoint3 rotation(glm::vec3(ground.X,ground.Y,ground.Z));
+                const auto ticket=m_world.GetRunner().WorldTicket();
+                const auto baseForm=base->formID;
                 const auto actorForm=pActor->formID;
                 const auto before=pActor->GetItemCountInInventory(base);
                 const auto handle=pActor->DropOrPickUpObject(acMessage.Item,&position,&rotation);
-                if (LiveDropClient::BindRemote(ground,handle,base->formID,ground.Remaining,acMessage.Item)) return;
+                if(!m_world.GetRunner().AllowsWorldTicket(ticket)||m_world.IsLoadingSave()||
+                   !m_transport.IsOnline()||TESForm::GetById(baseForm)!=base)return;
+                if (LiveDropClient::BindRemote(ground,handle,baseForm,ground.Remaining,acMessage.Item)) return;
                 RuntimeDiagnostics::RecordLazy("drop_bind_failed",[&]{return fmt::format(
                     "token={} count_before={} handle={}",ground.Token,before,handle);});
                 // Do not retry native drop or double debit.
@@ -407,6 +416,7 @@ void InventoryService::ApplyRemoteInventory(World& aWorld, const entt::entity aE
     {
         pWaitingFor3D->SpawnRequest.InventoryContent = acInventory;
         pWaitingFor3D->PendingEquipmentChanges.clear();
+        pWaitingFor3D->PendingDrops.clear();
         return;
     }
 

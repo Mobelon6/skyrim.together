@@ -378,3 +378,57 @@ assert "Count(ref)==s.Count?s.Wire:LiveDropWire{}" in pickup
 assert restore.index("ReconcileSavedBinding(ref,d)")<restore.index("BindSaved(world,ref,d)")
 assert "if(!online&&d.Target==STMCoSave::NoDropTarget)return true; // target already present" in restore
 print("PASS drop recovery routing: already applied exact target finalized before restored reporting or pickup")
+
+# Compile the production waiting component with deterministic inventory and wire types.
+waiting=(Path(sys.argv[1])/"Code/client/Components/WaitingFor3D.h").read_text()
+queue_fixture=r"""
+#include <cassert>
+#include <vector>
+#include <cstdint>
+template<class T>using Vector=std::vector<T>;
+struct Entry{int Count=-3;int base=1;bool CanBeMerged(const Entry& e)const{return base==e.base;}};
+struct Inventory{
+    Vector<Entry> Entries{{6}};
+    void AddOrRemoveEntry(Entry item){Entries.front().Count+=item.Count;}
+};
+struct CharacterSpawnRequest{bool IsPlayer=true;Inventory InventoryContent;};
+struct NotifyEquipmentChanges{};
+struct LiveDropWire{
+    uint64_t Token=1;
+    unsigned Remaining=3,PreviousRemaining=0,Cell=1,World=0;
+    enum{None,Held,Settling,Released};int Motion=None,x=0;
+    bool ValidPlacement()const{return Token && Cell;}
+};
+struct NotifyInventoryChanges{bool Drop=true;LiveDropWire Ground;Entry Item;};
+""" + waiting[waiting.index("struct WaitingFor3D"):] + r"""
+int main(){
+    WaitingFor3D state(CharacterSpawnRequest{});
+    auto& count=state.SpawnRequest.InventoryContent.Entries.front().Count;
+    auto& queue=state.PendingDrops;
+    NotifyInventoryChanges drop;
+    state.ApplyInventoryChange(drop);
+    state.ApplyInventoryChange(drop);
+    assert(queue.size()==1 && count==6);
+    auto pose=drop.Ground;pose.Motion=LiveDropWire::Released;pose.x=42;
+    assert(state.UpdatePendingDrop(pose) && queue.front().Ground.x==42);
+    auto pickup=drop.Ground;pickup.PreviousRemaining=3;pickup.Remaining=2;
+    assert(state.UpdatePendingDrop(pickup) && count==5 && queue.front().Item.Count==-2);
+    assert(state.UpdatePendingDrop(pickup) && count==5);
+    assert(count+queue.front().Item.Count==3);
+    pickup.PreviousRemaining=2;pickup.Remaining=0;
+    assert(state.UpdatePendingDrop(pickup) && count==3 && queue.empty());
+    assert(!state.UpdatePendingDrop(pose));
+    state.ApplyInventoryChange(drop);
+    NotifyInventoryChanges debit;debit.Drop=false;debit.Item.Count=-1;
+    count=6;state.ApplyInventoryChange(debit);
+    assert(queue.empty() && count==2);
+    count=6;state.SpawnRequest.IsPlayer=false;state.ApplyInventoryChange(drop);
+    assert(queue.empty() && count==3);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    cpp=Path(tmp,"waiting.cpp");exe=Path(tmp,"waiting")
+    cpp.write_text(queue_fixture)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS loading player drop reservation, duplicate, release, partial/full pickup and conflicting debit")

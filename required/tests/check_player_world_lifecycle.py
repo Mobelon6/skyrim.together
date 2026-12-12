@@ -1040,7 +1040,7 @@ struct CharacterSpawnRequest{
  ActorValues InitialActorValues;Inventory InventoryContent;Factions FactionsContent;
  bool IsDead{},IsWeaponDrawn{},IsPlayer{};uint32_t OwnershipEpoch{};
 };
-struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;std::vector<int> PendingEquipmentChanges;};
+struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;std::vector<int> PendingEquipmentChanges,PendingDrops;};
 struct CacheComponent{Factions FactionsContent;};
 struct Extension{bool player{},remote=true;bool IsPlayer(){return player;}bool IsRemote(){return remote;}};
 struct Actor{
