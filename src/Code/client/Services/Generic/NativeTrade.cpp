@@ -261,7 +261,7 @@ uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr,bool allowFal
         const auto id=view.get<PlayerComponent>(e).Id;
         if (!id || id==world.GetTransport().GetLocalPlayerId() || (!target && id!=trade.Peer)) continue;
         auto* actor=Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(e).Id));
-        if (!actor || actor==player || (target && actor!=target) || actor->IsDead() ||
+        if (!actor || actor==player || (target && actor!=target) || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead() ||
             (!allowFallen && actor->actorState.IsBleedingOut()) || actor->IsStillLoading() || !actor->GetNiNode()) continue;
         auto* a=player->GetParentCellEx();auto* b=actor->GetParentCellEx();
         if (!a || !b || !a->IsAttached() || !b->IsAttached() ||
@@ -780,7 +780,8 @@ bool TryActivate(TESObjectREFR* target) noexcept
     const auto* actor=Cast<Actor>(target);
     const bool healing=actor && actor->actorState.IsBleedingOut();
     if(healing && !PartyPeer(world,peer))return false;
-    if(!ReadyPlayer() || trade.Closing)return true;
+    if(!ReadyPlayer() || trade.Closing)
+    {Utils::ShowHudMessage("Обмен пока недоступен.");return true;}
     if(trade.Session)
     {
         if(trade.Incoming && !trade.Open && trade.Peer==peer)
@@ -788,7 +789,8 @@ bool TryActivate(TESObjectREFR* target) noexcept
             if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
             {Finish(true);Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
             trade.Incoming=false;
-            if(!Send({Accept,trade.Session}))Finish(true);
+            if(!Send({Accept,trade.Session}))
+            {Finish(true);Utils::ShowHudMessage("Не удалось отправить согласие на обмен.");}
         }
         return true;
     }
@@ -797,8 +799,16 @@ bool TryActivate(TESObjectREFR* target) noexcept
     {Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
     if(Send({static_cast<uint8_t>(healing?RescueInvite:Invite),0,peer}))
     {trade.Peer=peer;trade.Healing=healing;trade.RequestPending=true;trade.Deadline=Clock::now()+20s;}
+    else Utils::ShowHudMessage("Не удалось отправить запрос.");
     return true;
 }
+static bool CanStartInvitation(const TradeWire::Event& e) noexcept
+{
+    if(!e.Session || !e.Peer || trade.Open || trade.Session || trade.Closing)return false;
+    if(e.Op==Invited)return trade.RequestPending && !trade.Healing && trade.Peer==e.Peer;
+    return e.Op==Offer && (!trade.RequestPending || (!trade.Healing && trade.Peer==e.Peer));
+}
+
 void OnMessage(const NotifyTrade& message) noexcept
 {
     if(!World::Exists())return;
@@ -811,8 +821,12 @@ void OnMessage(const NotifyTrade& message) noexcept
         e.Item.BaseId.BaseId,e.Item.BaseId.ModId,e.Item.Count);});
     if(e.Op==Close)
     {
-        if(e.Session==trade.Session || (!e.Session && trade.RequestPending && !trade.Session))
+        if(e.Session && e.Session==trade.Session)Finish(false);
+        else if(!e.Session && trade.RequestPending && !trade.Session)
+        {
             Finish(false);
+            Utils::ShowHudMessage("Сервер отклонил запрос.");
+        }
         return;
     }
     if(e.Op==RescueOpen)
@@ -832,8 +846,8 @@ void OnMessage(const NotifyTrade& message) noexcept
     }
     if(e.Op==Invited || e.Op==Offer)
     {
-        if(!e.Session || !e.Peer || trade.Open || trade.Session ||
-            (trade.RequestPending && trade.Peer!=e.Peer))
+        if(e.Session && e.Session==trade.Session)return;
+        if(!CanStartInvitation(e))
         {if(e.Session)Send({Close,e.Session});return;}
         trade={};trade.Session=e.Session;trade.Peer=e.Peer;trade.Incoming=e.Op==Offer;
         trade.Deadline=Clock::now()+20s;

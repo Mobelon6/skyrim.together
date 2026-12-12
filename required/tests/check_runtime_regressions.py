@@ -135,7 +135,7 @@ code = r"""
 #include <vector>
 #include <cstdint>
 using namespace std::chrono_literals;
-namespace TradeWire{enum Op{Close,Grant,Stock,Debit};
+namespace TradeWire{enum Op{Close,Grant,Stock,Debit,Invited,Offer};
 struct Item{struct{unsigned BaseId,ModId;}BaseId;int Count;};
 struct Event{TradeWire::Op Op;unsigned Session,Peer,Nonce;Item item;};}
 using namespace TradeWire;
@@ -173,14 +173,24 @@ for name in ('bool TradeService::Send(', 'void TradeService::Publish(',
              'void TradeService::Finish(', 'void TradeService::NextGrant('):
     code += function(server,name)
 code += """
-struct Local{unsigned Session{};bool Closing{};Clock::time_point Deadline,RetryClose;}trade;
+struct Local{unsigned Session{},Peer{};bool Closing{},Open{},RequestPending{},Healing{};Clock::time_point Deadline,RetryClose;}trade;
 bool recoverIdle=false;int attempts=0;
 void Hide(){}
 bool Send(Event e){assert(e.Op==Close && e.Session==7);return ++attempts==2;}
 """
+code += function(trade,"static bool CanStartInvitation(")
 code += function(trade,"void QueueClose(")+function(trade,"void Finish(bool notify)")
 code += """
 int main(){
+ Event ack{Invited,9,2},incoming{Offer,9,2};
+ assert(!CanStartInvitation(ack) && CanStartInvitation(incoming));
+ trade.RequestPending=true;trade.Peer=2;
+ assert(CanStartInvitation(ack) && CanStartInvitation(incoming));
+ trade.Healing=true;
+ assert(!CanStartInvitation(ack) && !CanStartInvitation(incoming));
+ trade.Healing=false;trade.Peer=3;
+ assert(!CanStartInvitation(ack) && !CanStartInvitation(incoming));
+ trade={};
  TradeService s;
  auto& p=s.m_world.peers[1];p.reject=true;
  s.Publish(1,s.m_sessions[1]);assert(s.m_sessions.empty());

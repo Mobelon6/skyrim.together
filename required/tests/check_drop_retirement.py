@@ -16,6 +16,7 @@ fixture = r"""
 #include <climits>
 #include <map>
 #include <mutex>
+#include <optional>
 struct Base {uint32_t formID=7;};
 struct Cell {uint32_t formID=9;bool IsAttached() const{return true;}};
 enum class ExtraDataType{Count};
@@ -31,6 +32,10 @@ struct TESObjectREFR {
     Extra extra;
     static inline TESObjectREFR* byHandle{};
     static TESObjectREFR* GetByHandle(uint32_t h){return h==1?byHandle:nullptr;}
+    unsigned rotations{};
+    bool GetNiNode(){return true;}
+    int GetWorldSpace(){return 0;}
+    void SetRotation(float,float,float){++rotations;}
     bool IsTemporary()const{return formID>=0xff000000;}
     bool IsDeleted()const{return deleted;}
     bool IsDisabled()const{return disabled;}
@@ -40,9 +45,13 @@ struct TESObjectREFR {
     void DisableImpl(){++disableCalls;if(disableWorks)disabled=true;}
     bool MarkChanged(uint32_t){++changes;if(loseWrite)extra.entry.count=3;return true;}
 };
-struct TESForm { static inline TESObjectREFR* byId{}; static TESObjectREFR* GetById(uint32_t id){return byId&&byId->formID==id?byId:nullptr;} };
+struct TESForm {static TESObjectREFR* Get(){return byId;} static inline TESObjectREFR* byId{}; static TESObjectREFR* GetById(uint32_t id){return byId&&byId->formID==id?byId:nullptr;} };
 template<class T>T* Cast(TESObjectREFR* r){return r;}
-struct Stack{struct {uint32_t Remaining=3;} Wire;uint32_t Handle=1,Form=0xff000001,Base=7,Count=3;};
+struct LiveDropWire{
+    enum{None,Held};uint32_t Remaining=3,Cell=9,World=0,Motion=Held;
+    uint64_t Token=1;struct {float x{},y{},z{};} Position;float X{},Y{},Z{};
+};
+struct Stack{LiveDropWire Wire;uint32_t Handle=1,Form=0xff000001,Base=7,Count=3;};
 struct DropBinding{uint32_t Form=0xff000001,Base=7,Cell=9,Count=3,Target=UINT32_MAX;};
 namespace STMCoSave{constexpr uint32_t NoDropTarget=UINT32_MAX;}
 bool putWorks=true;
@@ -51,9 +60,25 @@ DropBinding persisted{};
 bool PutBinding(const DropBinding* d){++bindingPutCalls;if(!putWorks)return false;persisted=*d;return true;}
 template<class T>T API(const char*){return &PutBinding;}
 struct PapyrusService { bool available{};bool Get(const char*,const char*){return available;} };
-struct World { PapyrusService service;static World& Get(){static World w;return w;}World& ctx(){return *this;}template<class T>T& at(){return service;} };
+using PlayerCharacter=TESForm;
+uint32_t grabbed{};
+uint32_t GrabbedHandle(TESObjectREFR&){return grabbed;}
+struct World {
+    unsigned epoch=1;
+    World& GetRunner(){return *this;}
+    unsigned WorldTicket(){return epoch;}
+    bool AllowsWorldTicket(unsigned ticket){return ticket==epoch;}
+    World& GetTransport(){return *this;}
+    bool IsOnline(){return true;}
+    bool IsLoadingSave(){return false;}
+    World& GetModSystem(){return *this;}
+    unsigned GetGameId(unsigned id){return id;}
+    PapyrusService service;static World& Get(){static World w;return w;}World& ctx(){return *this;}template<class T>T& at(){return service;} };
 struct GameVM {void* virtualMachine{};static inline GameVM* current{};static GameVM* Get(){return current;}};
-template<class R,class T>struct PapyrusFunction {explicit PapyrusFunction(bool b){assert(b);}void operator()(T* r){++r->deleteCalls;if(r->deleteWorks)r->deleted=true;}};
+void (*onMove)()=nullptr;
+template<class R,class T,class... Args>struct PapyrusFunction {
+void operator()(T*,float,float,float){if(onMove)onMove();}
+explicit PapyrusFunction(bool b){assert(b);}void operator()(T* r){++r->deleteCalls;if(r->deleteWorks)r->deleted=true;}};
 uint32_t Count(TESObjectREFR* r){return static_cast<uint32_t>(r->extra.entry.count);}
 bool Protected(TESObjectREFR* r){return r->protectedItem;}
 std::mutex guard;
@@ -70,6 +95,18 @@ int main(){
     TESObjectREFR::byHandle=&r;TESForm::byId=&r;
     Stack s;DropBinding d;GameVM vm;vm.virtualMachine=&vm;GameVM::current=&vm;
     stacks.emplace(1,s);restoredReports.emplace(1,false);
+    auto& world=World::Get();world.service.available=true;
+    LiveDropWire pose;
+    onMove=[](){++World::Get().epoch;};
+    assert(PositionStack(world,pose)==Applied::Conflict&&!r.rotations);
+    onMove=[](){grabbed=1;};
+    assert(PositionStack(world,pose)==Applied::Conflict&&!r.rotations);
+    grabbed=0;
+    onMove=[](){stacks.clear();};
+    assert(PositionStack(world,pose)==Applied::Conflict&&!r.rotations);
+    stacks.emplace(1,s);onMove=nullptr;
+    assert(PositionStack(world,pose)==Applied::Done&&r.rotations==1);
+    world.service.available=false;
     auto pending=[&]{assert(stacks.at(1).Count==3&&savedCount==3&&bindingUpdates==0&&restoredReports.contains(1));};
     assert(Retire(1,0)==Applied::Unavailable&&r.disableCalls==0&&r.deleteCalls==0);pending();
     World::Get().service.available=true;vm.virtualMachine=nullptr;
@@ -121,7 +158,9 @@ int main(){
 """
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp, "retire.cpp")
-    src.write_text(fixture + identity + binding + retire + main, encoding="utf-8")
+    motion=source[source.index("std::optional<Stack> FindStack("):source.index("bool CapturePose(")]
+    motion+=source[source.index("Applied PositionStack("):source.index("\n}\n}",source.index("Applied PositionStack("))+2]
+    src.write_text(fixture + identity + binding + retire + motion + main, encoding="utf-8")
     exe = Path(tmp, "retire")
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

@@ -3,6 +3,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <Services/LiveDropClient.h>
 #include <World.h>
+#include <Services/RunnerService.h>
 #include <Services/TransportService.h>
 #include <Services/PapyrusService.h>
 #include <Systems/OwnershipSystem.h>
@@ -460,25 +461,40 @@ Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
 {
     auto s=FindStack(wire.Token);
     if (!s) return Applied::Conflict;
+    const auto ticket=world.GetRunner().WorldTicket();
     auto* ref=Resolve(*s);
-    auto* cell=ref?ref->GetParentCellEx():nullptr;
-    auto* player=PlayerCharacter::Get();
-    if (!ref||!cell||!cell->IsAttached()||!player||!ref->GetNiNode()||ref->IsStillLoading())
-        return Applied::Unavailable;
-    if (ref->IsDisabled()||Protected(ref)||Count(ref)!=s->Count||wire.Remaining!=s->Count)
-        return Applied::Conflict;
-    if (GrabbedHandle(*player)==s->Handle) return Applied::Conflict;
-    auto& mods=world.GetModSystem();
-    if (mods.GetGameId(wire.Cell)!=cell->formID||wire.Cell!=s->Wire.Cell||
-        wire.World!=s->Wire.World) return Applied::Conflict;
-    if (ref->GetWorldSpace()!=player->GetWorldSpace()||
-        (!wire.World&&cell!=player->GetParentCellEx())) return Applied::Unavailable;
+    const auto validate=[&]() -> Applied
+    {
+        if(!world.GetRunner().AllowsWorldTicket(ticket)||world.IsLoadingSave()||
+           !world.GetTransport().IsOnline())return Applied::Conflict;
+        const auto current=FindStack(wire.Token);
+        if(!current||current->Handle!=s->Handle||current->Form!=s->Form||
+           current->Base!=s->Base||current->Count!=s->Count||Resolve(*current)!=ref)
+            return Applied::Conflict;
+        auto* cell=ref?ref->GetParentCellEx():nullptr;
+        auto* player=PlayerCharacter::Get();
+        if (!ref||!cell||!cell->IsAttached()||!player||!ref->GetNiNode()||ref->IsStillLoading())
+            return Applied::Unavailable;
+        if (ref->IsDisabled()||Protected(ref)||Count(ref)!=s->Count||wire.Remaining!=s->Count)
+            return Applied::Conflict;
+        if (GrabbedHandle(*player)==s->Handle) return Applied::Conflict;
+        auto& mods=world.GetModSystem();
+        if (mods.GetGameId(wire.Cell)!=cell->formID||wire.Cell!=s->Wire.Cell||
+            wire.World!=s->Wire.World) return Applied::Conflict;
+        if (ref->GetWorldSpace()!=player->GetWorldSpace()||
+            (!wire.World&&cell!=player->GetParentCellEx())) return Applied::Unavailable;
+        return Applied::Done;
+    };
+    if(const auto result=validate();result!=Applied::Done)return result;
     const auto setPosition=world.ctx().at<PapyrusService>().Get("ObjectReference","SetPosition");
     if (!setPosition||!GameVM::Get()||!GameVM::Get()->virtualMachine) return Applied::Unavailable;
     // Existing native setter; no raw NiNode/physics writes, no teleport or
     // forcibly loaded cell. Final pose is sent by the actual grabbing client.
     PapyrusFunction<void,TESObjectREFR,float,float,float>{setPosition}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
+    // Native callbacks can retire the stack or change the loaded world.
+    if(const auto result=validate();result!=Applied::Done)return result;
     ref->SetRotation(wire.X,wire.Y,wire.Z);
+    if(const auto result=validate();result!=Applied::Done)return result;
     // Keep the most recent pose, without changing the stack's identity.
     {
         std::scoped_lock lock(guard);
