@@ -1,5 +1,6 @@
 #include <Services/PartyService.h>
 #include <Components.h>
+#include <DiagnosticSession.h>
 #include <GameServer.h>
 
 #include <Events/PlayerJoinEvent.h>
@@ -49,7 +50,10 @@ const PartyService::Party* PartyService::GetById(uint32_t aId) const noexcept
 
 bool PartyService::IsPlayerInParty(Player* const apPlayer) const noexcept
 {
-    return apPlayer->GetParty().JoinedPartyId.has_value();
+    if (!apPlayer) return false;
+    const auto id=apPlayer->GetParty().JoinedPartyId;
+    const auto* party=id?GetById(*id):nullptr;
+    return party && std::find(party->Members.begin(),party->Members.end(),apPlayer)!=party->Members.end();
 }
 
 bool PartyService::IsPlayerLeader(const Player* const apPlayer) const noexcept
@@ -66,13 +70,8 @@ bool PartyService::IsPlayerLeader(const Player* const apPlayer) const noexcept
 
 PartyService::Party* PartyService::GetPlayerParty(Player* const apPlayer) noexcept
 {
-    auto& inviterPartyComponent = apPlayer->GetParty();
-    if (inviterPartyComponent.JoinedPartyId)
-    {
-        return &m_parties[*inviterPartyComponent.JoinedPartyId];
-    }
-
-    return nullptr;
+    if (!IsPlayerInParty(apPlayer)) return nullptr;
+    return &m_parties[*apPlayer->GetParty().JoinedPartyId];
 }
 
 void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
@@ -118,14 +117,14 @@ void PartyService::OnUpdate(const UpdateEvent& acEvent) noexcept
     // Only expire once every 10 seconds
     m_nextInvitationExpire = cCurrentTick + 10000;
 
-    auto view = m_world.view<PartyComponent>();
-    for (auto entity : view)
+    // Invitations live on Player, not on the character registry.
+    for (auto* player : m_world.GetPlayerManager())
     {
-        auto& partyComponent = view.get<PartyComponent>(entity);
+        auto& partyComponent = player->GetParty();
         auto itor = std::begin(partyComponent.Invitations);
         while (itor != std::end(partyComponent.Invitations))
         {
-            if (itor->second < cCurrentTick)
+            if (itor->second <= cCurrentTick)
             {
                 itor = partyComponent.Invitations.erase(itor);
             }
@@ -159,7 +158,7 @@ void PartyService::OnPartyCreate(const PacketEvent<PartyCreateRequest>& acPacket
         {
             for (Player* otherPlayer : m_world.GetPlayerManager())
             {
-                if (otherPlayer->GetId() != player->GetId())
+                if (otherPlayer->GetId() != player->GetId() && !otherPlayer->GetParty().JoinedPartyId)
                 {
                     party.QuestStages.clear();
                     party.SelectedQuickInitiator=0;
@@ -191,7 +190,7 @@ void PartyService::OnPartyChangeLeader(const PacketEvent<PartyChangeLeaderReques
     }
 
     auto& inviterPartyComponent = player->GetParty();
-    if (inviterPartyComponent.JoinedPartyId) // Ensure not in party
+    if (IsPlayerInParty(player))
     {
         Party& party = m_parties[*inviterPartyComponent.JoinedPartyId];
         if (party.LeaderPlayerId == player->GetId())
@@ -220,14 +219,15 @@ void PartyService::OnPartyKick(const PacketEvent<PartyKickRequest>& acPacket) no
 
     spdlog::debug("[PartyService]: Received request to change party leader to {}", message.PartyMemberPlayerId);
 
-    if (!pKick)
+    if (!pKick || pKick==player || !IsPlayerInParty(player) || !IsPlayerInParty(pKick) ||
+        player->GetParty().JoinedPartyId!=pKick->GetParty().JoinedPartyId)
     {
         spdlog::error("[PartyService]: Player {} does not exist. Cannot kick", message.PartyMemberPlayerId);
         return;
     }
 
     auto& inviterPartyComponent = player->GetParty();
-    if (inviterPartyComponent.JoinedPartyId) // Ensure not in party
+    if (IsPlayerInParty(player))
     {
         Party& party = m_parties[*inviterPartyComponent.JoinedPartyId];
         if (party.LeaderPlayerId == player->GetId())
@@ -256,7 +256,7 @@ void PartyService::OnPlayerJoin(const PlayerJoinEvent& acEvent) noexcept
 
     GameServer::Get()->SendToPlayers(notify, acEvent.pPlayer);
 
-    if (m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
+    if (!acEvent.pPlayer->GetParty().JoinedPartyId && m_parties.size() == 1 && GameServer::Get()->AllowsAutoPartyJoin())
     {
         for (Player* player : m_world.GetPlayerManager())
         {
@@ -300,7 +300,7 @@ void PartyService::OnPartyInvite(const PacketEvent<PartyInviteRequest>& acPacket
 
         spdlog::debug("[PartyService]: Got party invite from {}", pInviter->GetId());
 
-        if (!inviterPartyComponent.JoinedPartyId)
+        if (!IsPlayerInParty(pInviter))
         {
             spdlog::debug("[PartyService]: Inviter not in party, cancelling invite.");
             return;
@@ -347,8 +347,11 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         auto& selfPartyComponent = pSelf->GetParty();
 
         // Check if we have this invitation so people don't invite themselves
-        if (selfPartyComponent.Invitations.count(pInviter) == 0)
-            return;
+        auto invitation=selfPartyComponent.Invitations.find(pInviter);
+        if (invitation==selfPartyComponent.Invitations.end()) return;
+        const auto expires=invitation->second;
+        selfPartyComponent.Invitations.erase(invitation);
+        if (expires<=GameServer::Get()->GetTick()) return;
 
         spdlog::debug("[PartyService]: Invite found, processing.");
         if (!inviterPartyComponent.JoinedPartyId) // Ensure inviter is in a party otherwise break
@@ -358,6 +361,7 @@ void PartyService::OnPartyAcceptInvite(const PacketEvent<PartyAcceptInviteReques
         }
 
         auto partyId = *inviterPartyComponent.JoinedPartyId;
+        if (!GetPlayerParty(pInviter)) return;
         Party& party = m_parties[partyId];
 
         if (party.LeaderPlayerId != pInviter->GetId())
@@ -400,14 +404,28 @@ void PartyService::OnPlayerLeave(const PlayerLeaveEvent& acEvent) noexcept
 
 void PartyService::RemovePlayerFromParty(Player* apPlayer) noexcept
 {
+    if (!apPlayer) return;
+    // The key is a Player pointer. Retire invitations before its address
+    // can be reused, including when a leader leaves and creates a new party.
+    for (auto* other:m_world.GetPlayerManager())
+        other->GetParty().Invitations.erase(apPlayer);
     auto* pPartyComponent = &apPlayer->GetParty();
+    pPartyComponent->Invitations.clear();
     spdlog::debug("[PartyService]: Removing player from party.");
 
     if (pPartyComponent->JoinedPartyId)
     {
         auto id = *pPartyComponent->JoinedPartyId;
 
-        Party& party = m_parties[id];
+        auto* current=GetPlayerParty(apPlayer);
+        if (!current)
+        {
+            pPartyComponent->JoinedPartyId.reset();
+            apPlayer->Send(NotifyPartyLeft{});
+            GameServer::Get()->SendGameplaySettings(apPlayer->GetConnectionId());
+            return;
+        }
+        Party& party=*current;
         auto& members = party.Members;
         if(party.Save.Token)SendPairedSave(party,party.Save.Stage==PairedSave::Write?PairedSave::Partial:PairedSave::Cancelled);
         party.Save={};party.NextSave=0;
@@ -511,8 +529,22 @@ void PartyService::SendPairedSave(Party& party,PairedSave::Phase phase) noexcept
 {
     NotifyPairedSave message;message.Token=party.Save.Token;message.Phase=phase;
     message.Quick=party.Save.Quick;message.Initiator=party.Save.Quick?party.Save.First:0;
+    unsigned delivered=0;
     for(auto* player:party.Members)
-        if(player&&(player->GetId()==party.Save.First||player->GetId()==party.Save.Second))player->Send(message);
+    {
+        if(!player||(player->GetId()!=party.Save.First&&player->GetId()!=party.Save.Second))continue;
+        if(player->Send(message))++delivered;
+        else if(phase==PairedSave::Write)break; // no reason to start the other write after refusal
+    }
+    RuntimeDiagnostics::RecordLazy("paired_save_dispatch",[&]{return
+        "token="+std::to_string(message.Token)+" phase="+std::to_string(static_cast<unsigned>(phase))+
+        " quick="+std::to_string(message.Quick)+" queued="+std::to_string(delivered);});
+    if(delivered!=2 && (phase==PairedSave::Prepare || phase==PairedSave::Write))
+    {
+        // A refused enqueue cannot yield two replies. Never retry a write.
+        SendPairedSave(party,phase==PairedSave::Prepare?PairedSave::Cancelled:PairedSave::Partial);
+        party.Save={};
+    }
 }
 
 void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noexcept
@@ -530,7 +562,7 @@ void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noe
         };
         const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
-        if(!PairedSave::ValidQuickToken(msg.Token,m_lastSaveToken,wall)||!msg.Success||!party||party->Members.size()!=2||
+        if(!PairedSave::ValidQuickToken(msg.Token,party?party->LastSaveToken:0,wall)||!msg.Success||!party||party->Members.size()!=2||
             !server->PairQuickSavesEnabled()||
             !player->GetCharacter())
         {reject();return;}
@@ -543,7 +575,7 @@ void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noe
         if(party->Save.Token)SendPairedSave(*party,PairedSave::Cancelled);
         // Host's native quicksave already exists. Never wait for the guest
         // before preserving it, and do not write the host twice.
-        m_lastSaveToken=msg.Token;
+        party->LastSaveToken=msg.Token;
         party->Save.Start(msg.Token,player->GetId(),peer->GetId(),server->GetTick(),true);
         SendPairedSave(*party,PairedSave::Prepare);
         return;
@@ -582,8 +614,8 @@ void PartyService::UpdatePairedSave(Party& party,uint64_t now) noexcept
     party.NextSave=now+interval;
     const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
-    m_lastSaveToken=(std::max)(m_lastSaveToken+1,wall);
-    party.Save.Start(m_lastSaveToken,party.Members[0]->GetId(),party.Members[1]->GetId(),now);
+    party.LastSaveToken=(std::max)(party.LastSaveToken+1,wall);
+    party.Save.Start(party.LastSaveToken,party.Members[0]->GetId(),party.Members[1]->GetId(),now);
     SendPairedSave(party,PairedSave::Prepare);
 }
 

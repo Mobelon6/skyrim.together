@@ -55,7 +55,7 @@ struct PartyService
         uint32_t NextRewardToken{};
         LumberSync::Pool Lumber{};
         PairedSave::Round Save{};
-        uint64_t NextSave{};
+        uint64_t NextSave{},LastSaveToken{};
         uint32_t SaveMinutes{};
         uint32_t SelectedQuickInitiator{}; // current duo only, zero = unique local host
     };
@@ -107,7 +107,6 @@ private:
     entt::scoped_connection m_partyCreateConnection;
     entt::scoped_connection m_partyChangeLeaderConnection;
     entt::scoped_connection m_partyKickConnection,m_pairedSaveConnection;
-    uint64_t m_lastSaveToken{};
 
     void SendPartyJoinedEvent(Party& aParty, Player* aPlayer) noexcept;
 };

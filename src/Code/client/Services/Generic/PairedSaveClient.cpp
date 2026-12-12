@@ -91,6 +91,7 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
         return;
     }
     if(msg.Token!=active||msg.Quick!=activeQuick||initiator!=activeInitiator)return;
+    if(msg.Phase==PairedSave::Complete && stage!=PairedSave::Write)return;
     if(msg.Phase==PairedSave::Write&&stage==PairedSave::Prepare)
     {
         stage=PairedSave::Write;
@@ -99,7 +100,8 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
         World::Get().GetRunner().Queue([token,quick,host]{
             if(token!=active||stage!=PairedSave::Write||!InDuo())return;
             const bool ok=host?NativeSave::HasQuick(token):quick?NativeSave::WriteQuick(token):NativeSave::WritePeriodic(token);
-            Reply(token,PairedSave::Write,ok);
+            // The native save can dispatch a roster or world reset synchronously.
+            if(token==active&&stage==PairedSave::Write&&InDuo())Reply(token,PairedSave::Write,ok);
         });
     }
     else if(msg.Phase==PairedSave::Complete||msg.Phase==PairedSave::Partial||msg.Phase==PairedSave::Cancelled)

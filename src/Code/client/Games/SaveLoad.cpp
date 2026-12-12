@@ -218,18 +218,19 @@ BGSSaveLoadManager* SaveManager() noexcept
 
 std::filesystem::path NativeSavePath(const std::string& filename)
 {
-    // Same native path utility already established in the donor, without
-    // Documents-directory guesses, alternate paths or save-content parsing.
-    auto& db=VersionDb::Get();
+    // AE 1.6.1170: Save_Internal calls this singleton. The constructor
+    // installs BSWin32SaveDataSystemUtility, whose slot 2 adds .ess once.
+    auto* base=reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if(!base||!realSaveRequest)return {};
     using GetUtility=void*();
     using PreparePath=int(void*,const char*,char*,bool,bool);
-    auto* get=reinterpret_cast<GetUtility*>(db.FindAddressById(109278));
-    if(!ExecutableAddress(reinterpret_cast<const void*>(get)))return {};
+    auto* get=reinterpret_cast<GetUtility*>(base+0x152E130);
+    if(!ExecutableAddress(base+0x152E130))return {};
     auto* utility=get();
     if(!utility)return {};
     auto** table=*reinterpret_cast<void***>(utility);
-    if(!table||table!=reinterpret_cast<void**>(db.FindAddressById(255912))||
-        !ExecutableAddress(table[2]))return {};
+    if(table!=reinterpret_cast<void**>(base+0x1AC8CB8)||
+        table[2]!=base+0x15302A0||!ExecutableAddress(table[2]))return {};
     std::array<char,MAX_PATH> buffer{};
     if(reinterpret_cast<PreparePath*>(table[2])(utility,filename.c_str(),buffer.data(),false,false)||buffer.back()!=0)return {};
     std::filesystem::path path(buffer.data());
@@ -335,6 +336,11 @@ uint32_t PoolLimit(SavePool::Kind kind)
 // disabled movement and death must not turn a named F9 into a save gate.
 // AE 1.6.1170 QuickSaveLoadHandler::ProcessButton checks UI +0x160
 // and calls the load predicate at RVA 610860 before queuing F9.
+// QuickSaveLoadHandler checks the pause count then calls this with true.
+using CanQuickSave=bool(BGSSaveLoadManager*,bool);
+CanQuickSave* canQuickSave{};
+bool SaveReady(bool paired) noexcept;
+bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired=true) noexcept;
 using CanQuickLoad=bool(BGSSaveLoadManager*);
 CanQuickLoad* canQuickLoad{};
 bool QuickLoadReady() noexcept
@@ -411,20 +417,33 @@ bool HookQuickButton(void* handler,const SaveButton* event)
     if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
         !_stricmp(event->UserEvent,"Quicksave"))
     {
-        const bool ready=NativeSave::Ready();
-        RuntimeDiagnostics::RecordLazy("quick_button",[&]{return fmt::format("ready={}",ready);});
+        const bool ready=SaveReady(false);
+        RuntimeDiagnostics::RecordLazy("quick_button",[&]{
+            const auto* settings=World::Exists()?&World::Get().GetServerSettings():nullptr;
+            return fmt::format("ready={} enabled={} allowed={} peer={}",ready,settings&&settings->PairQuickSaves,
+                settings&&settings->CanStartPairedQuick,settings?settings->QuickSavePeer:0);});
         if (!ready) return originalQuickButton(handler,event);
         try
         {
-            if(PoolLimit(SavePool::Kind::Quick))
+            if(!PoolLimit(SavePool::Kind::Quick))
+                RuntimeDiagnostics::RecordLazy("quick_local_only",[]{return "reason=pool_disabled";});
+            else
             {
                 const auto token=PairedSaveClient::NextQuickToken();
-                if(NativeSave::WriteQuick(token))
+                const bool pairReady=NativeSave::Ready();
+                if(WriteNamed(token,SavePool::Kind::Quick,false))
                 {
-                    if(!PairedSaveClient::RequestQuick(token))
+                    if(!pairReady||!PairedSaveClient::RequestQuick(token))
                     {
                         World::Get().GetRunner().Queue([token]{NativeSave::RotateQuick(token);});
-                        Utils::ShowHudMessage("Быстрое сохранение создано.");
+                        const auto& settings=World::Get().GetServerSettings();
+                        if(settings.PairQuickSaves && settings.QuickSavePeer && !settings.CanStartPairedQuick)
+                            Utils::ShowHudMessage(settings.QuickSaveChoice==2?
+                                "Игра сохранена локально. Совместное F5 запускает напарник.":
+                                "Игра сохранена локально. Проверьте инициатора F5 в MCM.");
+                        else if(settings.PairQuickSaves && settings.QuickSavePeer)
+                            Utils::ShowHudMessage("Игра сохранена локально. Совместное сохранение не начато.");
+                        else Utils::ShowHudMessage("Быстрое сохранение создано.");
                     }
                     return true; // only suppress the original after a verified new save
                 }
@@ -436,8 +455,10 @@ bool HookQuickButton(void* handler,const SaveButton* event)
 }
 void InstallQuickButton(VersionDb& db)
 {
-    auto** table=reinterpret_cast<void**>(db.FindAddressById(215789));
-    if(!table||!ExecutableAddress(table[5]))return;
+    auto* base=reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    if(!base||db.GetLoadedVersionString()!="1.6.1170.0")return;
+    auto** table=reinterpret_cast<void**>(base+0x18FD710);
+    if(table[5]!=base+0x94AA60||!ExecutableAddress(table[5]))return;
     DWORD protection{};
     if(!VirtualProtect(&table[5],sizeof(void*),PAGE_READWRITE,&protection))return;
     originalQuickButton=reinterpret_cast<QuickButtonHandler*>(table[5]);
@@ -470,13 +491,16 @@ TiltedPhoques::Initializer s_worldLoadHooks([]()
     if(save!=base+saveOffset||!ExecutableAddress(save))return;
     realSaveRequest=reinterpret_cast<SaveRequest*>(save);
     TP_HOOK(&realSaveRequest,ObserveSave);
+    if(ExecutableAddress(base+0x610740))canQuickSave=reinterpret_cast<CanQuickSave*>(base+0x610740);
     auto* predicate=base+0x610860;
     if(ExecutableAddress(predicate))canQuickLoad=reinterpret_cast<CanQuickLoad*>(predicate);
     InstallQuickButton(db);
 });
 }
 
-bool NativeSave::Ready() noexcept
+namespace
+{
+bool SaveReady(bool paired) noexcept
 {
     const auto blocked=[](const char* reason){
         RuntimeDiagnostics::RecordLazy("save_not_ready",[&]{return fmt::format("reason={}",reason);});
@@ -487,35 +511,41 @@ bool NativeSave::Ready() noexcept
     if(!world.IsGameThread()||world.IsLoadingSave()||world.GetTransport().AtTitle())return blocked("thread_or_loading");
     auto* p=PlayerCharacter::Get();auto* ui=UI::Get();
     if(!p||!ui||!p->GetNiNode()||!p->GetParentCellEx()||!p->GetParentCellEx()->IsAttached())return blocked("player_or_cell");
-    if(p->IsDead()||p->actorState.IsBleedingOut()||p->IsInCombat())return blocked("life_or_combat");
-    if(ui->numPausesGame||ui->numDisablePauseMenu||ui->IsUnpausedMenuOpen())return blocked("pause_or_menu");
-    if(!BSInputEnableManager::IsMovementControlsEnabled()||world.GetOverlayService().GetActive())return blocked("controls_or_overlay");
+    if(p->IsDead()||p->actorState.IsBleedingOut())return blocked("life");
+    if(paired&&p->IsInCombat())return blocked("combat");
+    if(ui->numPausesGame||ui->IsUnpausedMenuOpen())return blocked("pause_or_menu");
+    if(paired&&ui->numDisablePauseMenu)return blocked("pause_disabled");
+    if(world.GetOverlayService().GetActive())return blocked("overlay");
+    if(paired&&!BSInputEnableManager::IsMovementControlsEnabled())return blocked("movement_disabled");
     for(const char* menu:{"Main Menu","Loading Menu","Dialogue Menu","Journal Menu","Sleep/Wait Menu",
         "MapMenu","ContainerMenu","BarterMenu","Crafting Menu","RaceSex Menu","Lockpicking Menu"})
         if(ui->GetMenuOpen(BSFixedString(menu)))return blocked(menu);
+    if(!canQuickSave||!canQuickSave(SaveManager(),true))return blocked("native");
     return true;
 }
 
-namespace
+bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
 {
-bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
-{
+    const auto fail=[&](const char* reason){
+        RuntimeDiagnostics::RecordLazy("named_save_skipped",[&]{return fmt::format("token={} reason={}",token,reason);});
+        return false;
+    };
     auto& evidence=Evidence(kind);evidence={};
-    if(!token||!NativeSave::Ready())return false;
+    if(!token||!SaveReady(paired))return false;
     try
     {
         auto* manager=SaveManager();auto* player=PlayerCharacter::Get();
         if(!manager||!player)return false;
         // CommonLibSSE-NG BGSSaveLoadManager::currentPlayerID at 0xD0.
         const auto owner=SaveOwner(manager,player);
-        if(owner.empty())return false;
+        if(owner.empty())return fail("owner");
         const auto stampSeconds=static_cast<std::time_t>(token/1000);
         std::tm tm{};char stamp[16]{};
         if(gmtime_s(&tm,&stampSeconds)||!std::strftime(stamp,sizeof(stamp),"%Y%m%d%H%M%S",&tm))return false;
         // Use the effective native save folder to choose an ordinary save
         // number. No removal or overwrite of existing saves.
         auto probe=NativeSavePath("STMPathProbe.ess");
-        if(probe.empty())return false;
+        if(probe.empty())return fail("path_probe");
         uint32_t highest{};
         for(const auto& item:std::filesystem::directory_iterator(probe.parent_path()))
         {
@@ -527,13 +557,14 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
             uint32_t n{};const auto parsed=std::from_chars(stem.data()+4,stem.data()+sep,n);
             if(parsed.ec==std::errc{}&&parsed.ptr==stem.data()+sep)highest=(std::max)(highest,n);
         }
-        if(highest>=999999999u)return false;
+        if(highest>=999999999u)return fail("number_range");
         const auto name=fmt::format("Save{}_{}_{}{}_000000_{}_{}_1",
             highest+1,owner,SavePool::Marker(kind),token,stamp,player->GetLevel());
         const auto path=NativeSavePath(name+".ess");
-        if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return false;
+        if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return fail("ess_path");
         auto cosave=path;cosave.replace_extension(".skse");
-        if(std::filesystem::exists(cosave)||HasFailureMarker(path)||!NativeSave::Ready())return false;
+        if(std::filesystem::exists(cosave)||HasFailureMarker(path))return fail("companion_or_marker");
+        if(!SaveReady(paired))return false;
         // Invoke the original engine save with the same full-save arguments
         // used by SKSE. Its refusal is respected; SKSE's call-site remains.
         using CoSaveStamp=uint64_t(*)();
@@ -561,14 +592,14 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         evidence={token,path,owner};
         return true;
     }
-    catch(...) {return false;}
+    catch(...) {return fail("filesystem_or_format");}
 }
 
 void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
 {
     auto& evidence=Evidence(kind);
     // Only after a confirmed pair, or an explicitly local quicksave.
-    if(!token||evidence.Token!=token||!NativeSave::Ready())return;
+    if(!token||evidence.Token!=token||!SaveReady(kind==SavePool::Kind::Periodic))return;
     try
     {
         const auto limit=PoolLimit(kind);
@@ -636,6 +667,8 @@ void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
 
 }
 
+bool NativeSave::Ready() noexcept
+{return SaveReady(true);}
 bool NativeSave::WritePeriodic(uint64_t token) noexcept
 {return WriteNamed(token,SavePool::Kind::Periodic);}
 bool NativeSave::QuickReady() noexcept

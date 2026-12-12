@@ -702,6 +702,7 @@ struct ServerSettings{
 };
 std::atomic<uint64_t> snapshot{};
 unsigned refresh{};
+namespace Utils{int failed=0;void ShowHudMessage(const char*){++failed;}}
 void RefreshOpenMenu(){++refresh;}
 namespace McmGameplaySettings{
  void Publish(const ServerSettings&)noexcept;void Reset()noexcept;
@@ -711,7 +712,7 @@ struct RequestGameplaySetting{uint32_t Key{},Value{};};
 struct Transport{
  bool online=true;uint32_t self=10;std::vector<RequestGameplaySetting> sent;
  bool IsOnline(){return online;}uint32_t GetLocalPlayerId(){return self;}
- bool Send(RequestGameplaySetting r){sent.push_back(r);return true;}
+ bool refuse=false;bool Send(RequestGameplaySetting r){if(refuse)return false;sent.push_back(r);return true;}
 };
 struct Runner{
  WorldTaskEpoch epoch;
@@ -765,6 +766,12 @@ int main(){
  Reset();assert(Read(0)==0&&!Submit(GameplaySetting::Difficulty,5));
  Publish(w.settings);assert(Submit(GameplaySetting::Difficulty,5));r.Drain();
  assert(t.sent.size()==4&&t.sent.back().Value==5);
+ w.settings.PairQuickSaves=false;Publish(w.settings);
+ t.refuse=true;assert(Submit(GameplaySetting::PairQuickSaves,1));r.Drain();
+ assert(Utils::failed==1 && t.sent.size()==4 && Read(9)==0);
+ t.refuse=false;assert(Submit(GameplaySetting::PairQuickSaves,1));r.Drain();
+ assert(t.sent.size()==5 && t.sent.back().Key==9 && t.sent.back().Value==1 && Read(9)==0);
+ w.settings.PairQuickSaves=true;Publish(w.settings);assert(Read(9)==1);
 }
 """
 with tempfile.TemporaryDirectory() as d:

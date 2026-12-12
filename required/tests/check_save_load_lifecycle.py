@@ -460,6 +460,7 @@ int main(){
  NativeSave::evidence=100;
  assert(PairedSaveClient::RequestQuick(100)&&r.back().Phase==QuickStart);
  notice(100,Prepare,true,1);assert(r.back().Success&&r.back().Phase==Prepare);
+ notice(100,Complete,true,1);w.runner.Drain();assert(!NativeSave::rotations);
  notice(100,Write,true,1);w.runner.Drain();
  assert(r.back().Success&&r.back().Phase==Write&&NativeSave::writes==0);
  notice(100,Complete,true,1);w.runner.Drain();assert(NativeSave::rotations==1);
@@ -539,7 +540,7 @@ WrittenSave proof;
 WrittenSave& Evidence(SavePool::Kind){return proof;}
 fs::path dir;
 const std::string owner="00000001_0_41";
-namespace NativeSave {bool Ready(){return true;}}
+bool SaveReady(bool){return true;}
 int SaveManager(){return 0;}
 struct PlayerCharacter {static int Get(){return 0;}};
 std::string SaveOwner(int,int){return owner;}
@@ -715,7 +716,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)],check=True)
 # Compile the full named-save function, including timestamp construction
 # and adapter export lookup, rather than only asserting source order.
-named=function("bool WriteNamed(",engine)
+named=function("bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept",engine)
 named_code=r"""
 #include <SavePool.h>
 #include <cassert>
@@ -741,6 +742,8 @@ struct PlayerCharacter {
 int* SaveManager(){static int m;return &m;}
 std::string SaveOwner(int*,PlayerCharacter*){return owner;}
 namespace NativeSave {bool Ready(){return true;}}
+bool SaveReady(bool){return true;}
+bool WriteNamed(uint64_t,SavePool::Kind,bool=true) noexcept;
 fs::path NativeSavePath(const std::string& name){return dir/name;}
 """ + file_checks + r"""
 namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
@@ -753,6 +756,7 @@ namespace fmt {
  // Exact diagnostic overload only: a generic variadic overload would
  // win over the filename overload for the mutable char stamp[16].
  std::string format(const char*,uint64_t,unsigned,bool,bool,bool){return {};}
+ std::string format(const char*,uint64_t,const char*){return {};}
 }
 unsigned nativeCalls{};
 bool exportPresent=true,callback=true,success=true,accepted=true;
@@ -889,3 +893,121 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(path.with_suffix(''))],check=True)
 assert function('bool RequestLatestQuickLoad()',engine).count('QuickLoadReady()')==2
 print("PASS F9: native admission, paused menu, queued readiness recheck")
+
+# Compare local F5 with the extra restrictions for cooperative requests.
+# Exercise the exact predicate and the actual server membership lookup.
+code=r"""
+#include <algorithm>
+#include <cassert>
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+namespace RuntimeDiagnostics {template<class F> void RecordLazy(const char*,F&& f){f();}}
+namespace fmt {std::string format(const char*,const char* reason){return reason;}}
+std::atomic<unsigned> nativeSaveDepth{};
+int* SaveManager(){static int m;return &m;}
+bool allowed=true;
+bool predicateSave(int* m,bool quick){assert(m==SaveManager()&&quick);return allowed;}
+auto* canQuickSave=&predicateSave;
+struct World{
+ bool loading{};
+ static World& Get(){static World w;return w;}
+ static bool Exists(){return true;}
+ bool IsGameThread(){return true;}bool IsLoadingSave(){return loading;}
+ World& GetTransport(){return *this;}bool AtTitle(){return false;}
+ World& GetOverlayService(){return *this;}bool GetActive(){return false;}
+};
+struct PlayerCharacter{
+ bool combat{};
+ static PlayerCharacter* Get(){static PlayerCharacter p;return &p;}
+ bool GetNiNode(){return true;}PlayerCharacter* GetParentCellEx(){return this;}
+ bool IsAttached(){return true;}bool IsDead(){return false;}bool IsInCombat(){return combat;}
+ struct State{bool IsBleedingOut(){return false;}} actorState;
+};
+using BSFixedString=const char*;
+struct UI{
+ unsigned numPausesGame{},numDisablePauseMenu{};
+ static UI* Get(){static UI u;return &u;}bool IsUnpausedMenuOpen(){return false;}
+ bool GetMenuOpen(const char*){return false;}
+};
+namespace BSInputEnableManager{bool move=true;bool IsMovementControlsEnabled(){return move;}}
+struct Player {std::optional<uint32_t> JoinedPartyId;Player& GetParty(){return *this;}};
+struct PartyService{
+ struct Party{std::vector<Player*> Members;};
+ std::map<uint32_t,Party> m_parties;
+ const Party* GetById(uint32_t id)const noexcept{return m_parties.count(id)?&m_parties.at(id):nullptr;}
+ bool IsPlayerInParty(Player*)const noexcept;
+ Party* GetPlayerParty(Player*)noexcept;
+};
+"""+function("bool SaveReady(bool paired) noexcept\n{",engine)+function("bool PartyService::IsPlayerInParty(",server_party)+function("PartyService::Party* PartyService::GetPlayerParty(",server_party)+r"""
+int main(){
+ assert(SaveReady(false)&&SaveReady(true));
+ canQuickSave=nullptr;assert(!SaveReady(false)&&!SaveReady(true));canQuickSave=&predicateSave;
+ PlayerCharacter::Get()->combat=true;assert(SaveReady(false)&&!SaveReady(true));
+ PlayerCharacter::Get()->combat=false;
+ BSInputEnableManager::move=false;assert(SaveReady(false)&&!SaveReady(true));
+ BSInputEnableManager::move=true;
+ allowed=false;assert(!SaveReady(false)&&!SaveReady(true));allowed=true;
+ UI::Get()->numPausesGame=1;assert(!SaveReady(false)&&!SaveReady(true));UI::Get()->numPausesGame=0;
+ World::Get().loading=true;assert(!SaveReady(false)&&!SaveReady(true));World::Get().loading=false;
+ nativeSaveDepth=1;assert(!SaveReady(false)&&!SaveReady(true));
+ PartyService svc; Player p{1},other{1};
+ assert(!svc.GetPlayerParty(nullptr)&&!svc.GetPlayerParty(&p)&&svc.m_parties.empty());
+ svc.m_parties[1].Members.push_back(&p);
+ assert(svc.GetPlayerParty(&p)&&!svc.GetPlayerParty(&other));
+ svc.m_parties[1].Members.clear();assert(!svc.GetPlayerParty(&p));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"admission.cpp";src.write_text(code)
+    exe=Path(d)/"admission"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS local F5 vs cooperative readiness, native denial and stale party membership")
+
+# Sender failure is terminal. Never duplicate a native write or wait for a
+# response to a packet the transport refused.
+dispatch=r"""
+#include <PairedSave.h>
+#include <vector>
+#include <string>
+#include <cassert>
+namespace RuntimeDiagnostics {template<class F> void RecordLazy(const char*,F&& f){f();}}
+struct NotifyPairedSave{uint64_t Token{};uint8_t Phase{};bool Quick{};uint32_t Initiator{};};
+struct Player {
+ uint32_t id;bool fail{};std::vector<uint8_t> sent{};
+ auto GetId(){return id;}
+ bool Send(const NotifyPairedSave& msg){
+   if(fail){fail=false;return false;}
+   sent.push_back(msg.Phase);return true;
+ }
+};
+struct PartyService{
+ struct Party{std::vector<Player*> Members;PairedSave::Round Save{};};
+ void SendPairedSave(Party&,PairedSave::Phase)noexcept;
+};
+"""+function('void PartyService::SendPairedSave(',server_party)+r"""
+int main(){
+ using namespace PairedSave;
+ PartyService s;Player a{1},b{2};PartyService::Party p{{&a,&b}};
+ p.Save.Start(1,1,2,0,true);b.fail=true;s.SendPairedSave(p,Prepare);
+ assert(!p.Save.Token&&a.sent.back()==Cancelled&&b.sent.back()==Cancelled);
+ p.Save.Start(2,1,2,1,true);s.SendPairedSave(p,Prepare);
+ assert(p.Save.Token==2&&a.sent.back()==Prepare&&b.sent.back()==Prepare);
+ auto n=b.sent.size();a.fail=true;s.SendPairedSave(p,Write);
+ assert(!p.Save.Token&&b.sent.size()==n+1&&b.sent.back()==Partial);
+ p.Save.Start(3,1,2,2,true);n=a.sent.size();b.fail=true;s.SendPairedSave(p,Write);
+ assert(!p.Save.Token&&a.sent.size()==n+2&&a.sent[n]==Write&&a.sent.back()==Partial);
+ p.Save.Start(4,1,2,3,true);a.fail=true;s.SendPairedSave(p,Complete);
+ assert(b.sent.back()==Complete);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"dispatch.cpp";src.write_text(dispatch)
+    exe=Path(d)/"dispatch"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(root.parent/"common"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS server refusal before prepare and either write, no duplicated write")

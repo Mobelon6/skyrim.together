@@ -3,6 +3,7 @@
 #include <Services/TransportService.h>
 #include <Services/RunnerService.h>
 #include <World.h>
+#include <Utils.h>
 #include <GameplaySetting.h>
 #include <Messages/RequestGameplaySetting.h>
 #include <Structs/ServerSettings.h>
@@ -115,7 +116,11 @@ int32_t McmGameplaySettings::Submit(int32_t key,int32_t value) noexcept
             request.Value=value==1?world.GetTransport().GetLocalPlayerId():value==2?peer:0;
             if(value&&!request.Value)return;
         }
-        world.GetTransport().Send(request);
+        if(!world.GetTransport().Send(request))
+        {
+            RefreshOpenMenu();
+            Utils::ShowHudMessage("Не удалось отправить настройку STM на сервер.");
+        }
     });
     return 1;
 }

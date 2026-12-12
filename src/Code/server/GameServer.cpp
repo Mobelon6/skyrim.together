@@ -1393,7 +1393,10 @@ void GameServer::SendGameplaySettings(ConnectionId_t connection) const
     notify.Settings=GetSettings();
     notify.Settings.CanEditGameplay=m_adminSessions.contains(connection);
     FillQuickSaveSettings(notify.Settings,connection);
-    Send(connection,notify);
+    const bool sent=Send(connection,notify);
+    RuntimeDiagnostics::RecordLazy("paired_save_settings",[&]{return
+        "enabled="+std::to_string(notify.Settings.PairQuickSaves)+" allowed="+std::to_string(notify.Settings.CanStartPairedQuick)+
+        " peer="+std::to_string(notify.Settings.QuickSavePeer)+" sent="+std::to_string(sent);});
 }
 
 uint32_t GameServer::GetPeriodicSaveMinutes() const noexcept
