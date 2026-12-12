@@ -116,6 +116,9 @@ ReturnResult ReturnEscrow(World& world) noexcept
         !cell || !cell->IsAttached() || !escrow || !vm || !vm->virtualMachine ||
         !ui || ui->IsUnpausedMenuOpen() || ui->GetMenuOpen(BSFixedString("ContainerMenu")))
         return ReturnResult::NotReady;
+    const auto before=ReadEscrow(*escrow);
+    if(before==EscrowRead::Empty)return ReturnResult::Complete;
+    const auto ticket=world.GetRunner().WorldTicket();
     const auto native=world.ctx().at<PapyrusService>().Get("ObjectReference","RemoveAllItems");
     if (!native) return ReturnResult::NotReady;
     // Do NOT delete/recreate items. The destination is the actual player,
@@ -123,13 +126,13 @@ ReturnResult ReturnEscrow(World& world) noexcept
     // native transfer retains extra data and ownership; never touch display.
     // The existing STR wrapper uses the same native Papyrus function.
     PapyrusFunction<void,TESObjectREFR,TESObjectREFR*,bool,bool> transfer(native);
-    const auto before=ReadEscrow(*escrow);
-    if(before==EscrowRead::Empty)return ReturnResult::Complete;
     {
         ScopedEquipOverride equip;
         ScopedInventoryOverride inventory;
         transfer(escrow,player,true,true);
     }
+    if(!world.GetRunner().AllowsWorldTicket(ticket)||world.IsLoadingSave()||
+       PlayerCharacter::Get()!=player||Escrow()!=escrow)return ReturnResult::NotReady;
     const auto after=ReadEscrow(*escrow);
     // Like a deposit or grant, this is a native transfer. Publish the
     // actual player inventory once, not nested requested item deltas.
@@ -779,24 +782,45 @@ bool TryActivate(TESObjectREFR* target) noexcept
     if(!peer)return false;
     const auto* actor=Cast<Actor>(target);
     const bool healing=actor && actor->actorState.IsBleedingOut();
-    if(healing && !PartyPeer(world,peer))return false;
+    if(healing && !trade.Session && !PartyPeer(world,peer))return false;
     if(!ReadyPlayer() || trade.Closing)
     {Utils::ShowHudMessage("Обмен пока недоступен.");return true;}
-    if(trade.Session)
+    const auto session=trade.Session;
+    if(trade.RequestPending || (session && (!trade.Incoming || trade.Open || trade.Peer!=peer)))return true;
+    if(session && healing)
     {
-        if(trade.Incoming && !trade.Open && trade.Peer==peer)
-        {
-            if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
-            {Finish(true);Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
-            trade.Incoming=false;
-            if(!Send({Accept,trade.Session}))
-            {Finish(true);Utils::ShowHudMessage("Не удалось отправить согласие на обмен.");}
-        }
+        Finish(true);
+        Utils::ShowHudMessage("Обмен прерван. Активируйте напарника снова для лечения.");
         return true;
     }
-    if(trade.RequestPending)return true;
-    if(ReturnEscrow(world)!=ReturnResult::Complete || !Escrow() || !Display())
-    {Utils::ShowHudMessage("Хранилище обмена недоступно.");return true;}
+    const auto ticket=world.GetRunner().WorldTicket();
+    const auto form=target->formID;
+    const auto returned=ReturnEscrow(world);
+    // The transfer can run scripts and publish a fresh inventory. Never
+    // accept or close a different invitation after returning from it.
+    if(!world.GetRunner().AllowsWorldTicket(ticket) || world.IsLoadingSave() ||
+       !world.GetTransport().IsOnline() || trade.Session!=session || trade.RequestPending ||
+       trade.Closing || (session && (!trade.Incoming || trade.Peer!=peer)))return true;
+    if(returned!=ReturnResult::Complete || !Escrow() || !Display())
+    {
+        if(session)Finish(true);
+        Utils::ShowHudMessage("Хранилище обмена недоступно.");
+        return true;
+    }
+    if(!ReadyPlayer() || TESForm::GetById(form)!=target || NearPeer(world,target,healing)!=peer ||
+       !actor || actor->actorState.IsBleedingOut()!=healing || (healing && !PartyPeer(world,peer)))
+    {
+        if(session)Finish(true);
+        Utils::ShowHudMessage("Взаимодействие с напарником прервано.");
+        return true;
+    }
+    if(session)
+    {
+        trade.Incoming=false;
+        if(!Send({Accept,session}))
+        {Finish(true);Utils::ShowHudMessage("Не удалось отправить согласие на обмен.");}
+        return true;
+    }
     if(Send({static_cast<uint8_t>(healing?RescueInvite:Invite),0,peer}))
     {trade.Peer=peer;trade.Healing=healing;trade.RequestPending=true;trade.Deadline=Clock::now()+20s;}
     else Utils::ShowHudMessage("Не удалось отправить запрос.");

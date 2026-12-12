@@ -216,3 +216,174 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-D_GLIBCXX_ASSERTIONS",str(path),"-o",str(path.with_suffix(""))],check=True)
     subprocess.run([str(path.with_suffix(""))],check=True)
 print("PASS trade rejected stock/grant, pending receipt, bounded close retry")
+
+actor = client/"Games/Skyrim/Actor.cpp"
+motion = root/"Code/server/Services/InventoryService.cpp"
+native = r"""
+#include <cassert>
+#include <cstdint>
+struct LiveDropWire{enum{None,Held,Settling,Released,Restore};};
+struct TESForm{
+    uint32_t formID=7;
+    static inline TESForm* found{};
+    static TESForm* GetById(uint32_t id){return id==7?found:nullptr;}
+};
+struct Actor{};
+struct PlayerCharacter{static inline Actor* active{};static Actor* Get(){return active;}};
+struct World{
+    unsigned epoch=1;bool online=true,loading=false;
+    static bool Exists(){return true;}
+    static World& Get(){static World w;return w;}
+    World& GetRunner(){return *this;}
+    World& GetTransport(){return *this;}
+    bool IsLoadingSave(){return loading;}
+    bool IsOnline(){return online;}
+    uint64_t WorldTicket(){return epoch;}
+    bool AllowsWorldTicket(uint64_t t){return epoch==t;}
+};
+""" + function(actor,"struct PlayerItemOperation") + ";\n" + function(motion,"static bool AcceptDropMotion(") + r"""
+int main(){
+    Actor p,other;TESForm base,replaced;
+    PlayerCharacter::active=&p;TESForm::found=&base;
+    auto& w=World::Get();PlayerItemOperation op(&base);
+    assert(op.Current(&p,&base));
+    TESForm::found=&replaced;assert(!op.Current(&p,&base));TESForm::found=&base;
+    PlayerCharacter::active=&other;assert(!op.Current(&p,&base));PlayerCharacter::active=&p;
+    w.loading=true;assert(!op.Current(&p,&base));w.loading=false;
+    w.online=false;assert(!op.Current(&p,&base));
+    PlayerItemOperation solo(&base);assert(solo.Current(&p,&base));
+    ++w.epoch;assert(!solo.Current(&p,&base));w.online=true;assert(!op.Current(&p,&base));
+    using D=LiveDropWire;
+    assert(AcceptDropMotion(D::Held,1,0,10,0));
+    assert(!AcceptDropMotion(D::Held,2,1,10,11));
+    assert(AcceptDropMotion(D::Held,2,1,11,11));
+    assert(!AcceptDropMotion(D::Settling,1,1,12,11));
+    assert(AcceptDropMotion(D::Released,1,1,12,11));
+    assert(!AcceptDropMotion(D::Released,1,2,12,11));
+    assert(!AcceptDropMotion(D::Released,1,0,12,11));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"native.cpp"
+    path.write_text(native)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(path),"-o",str(path.with_suffix(""))],check=True)
+    subprocess.run([str(path.with_suffix(""))],check=True)
+print("PASS player item operation lifetime and late release without stealing a new grab")
+
+activation = r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+using namespace std::chrono_literals;
+using Clock=std::chrono::steady_clock;
+struct World {
+    unsigned epoch=2;
+    static World& Get(){static World w;return w;}
+    static bool Exists(){return true;}
+    bool IsGameThread(){return true;}
+    bool IsOnline(){return true;}
+    bool IsLoadingSave(){return false;}
+    World& GetRunner(){return *this;}
+    World& GetTransport(){return *this;}
+    unsigned WorldTicket(){return epoch;}
+    bool AllowsWorldTicket(unsigned t){return epoch==t;}
+};
+struct TESObjectREFR{unsigned formID=7;};
+struct Actor:TESObjectREFR{
+    struct State{bool fallen{};bool IsBleedingOut()const{return fallen;}}actorState;
+    Actor* GetExtension(){return this;}
+    bool IsRemotePlayer(){return true;}
+} target;
+struct TESForm{static TESObjectREFR* GetById(unsigned id){return id==7?&target:nullptr;}};
+template<class T>T* Cast(TESObjectREFR* p){return static_cast<T*>(p);}
+namespace RuntimeDiagnostics{template<class F> void RecordLazy(const char*,F){}}
+namespace fmt{template<class...Args> int format(Args...){return 0;}}
+namespace Utils{void ShowHudMessage(const char*){}}
+struct State{
+    unsigned Session{},Peer{};
+    bool RequestPending{},Incoming{},Closing{},Open{},Healing{};
+    Clock::time_point Deadline{};
+}trade;
+enum {Invite=1,Accept,RescueInvite};
+enum class ReturnResult{Complete,NotReady};
+struct Message{unsigned op{},session{},peer{};};
+Message sent{};
+bool Send(Message e){assert(!sent.op);sent=e;return true;}
+bool ReadyPlayer(){return true;}
+bool SupportedRuntime(){return true;}
+bool PartyPeer(World&,unsigned){return true;}
+unsigned peer=2;
+unsigned NearPeer(World&,TESObjectREFR*,bool){return peer;}
+bool Escrow(){return true;}
+bool Display(){return true;}
+void Finish(bool){trade.Closing=true;}
+void (*duringTransfer)(){};
+ReturnResult ReturnEscrow(World&){if(duringTransfer)duringTransfer();return ReturnResult::Complete;}
+""" + function(trade,"bool TryActivate(TESObjectREFR* target)") + r"""
+int main(){
+    assert(TryActivate(&target)&&sent.op==Invite&&trade.RequestPending);
+    sent={};trade={7,2,false,true};
+    duringTransfer=[](){trade.Session=8;};
+    assert(TryActivate(&target)&&!sent.op&&!trade.Closing&&trade.Incoming);
+    duringTransfer=[](){++World::Get().epoch;};
+    assert(TryActivate(&target)&&!sent.op&&!trade.Closing);
+    duringTransfer=[](){peer=0;};
+    assert(TryActivate(&target)&&!sent.op&&trade.Closing);
+    peer=2;trade={9,2,false,true};duringTransfer=nullptr;
+    assert(TryActivate(&target)&&sent.op==Accept&&sent.session==9&&!trade.Incoming);
+    sent={};trade={};target.actorState.fallen=true;
+    assert(TryActivate(&target)&&sent.op==RescueInvite&&trade.Healing);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"activation.cpp"
+    path.write_text(activation)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(path),"-o",str(path.with_suffix(""))],check=True)
+    subprocess.run([str(path.with_suffix(""))],check=True)
+print("PASS native trade activation, replacement offer, changed world, departed peer, acceptance and rescue")
+
+# Compare base rows for the requested form only, then apply signed native changes.
+skyrim=client/"Games/Skyrim"
+counts=r"""
+#include <cassert>
+#include <cstdint>
+#include <vector>
+struct TESForm{};
+struct TESContainer{
+    struct Entry{uint32_t count;TESForm* form;};
+    Entry** entries;uint32_t count;
+    int64_t GetItemCount(TESForm*)const noexcept;
+};
+struct Row{TESForm* form;int32_t count;};
+struct Changes{std::vector<Row*>* entries;};
+struct TESObjectREFR{
+    TESContainer* base;Changes* changes;
+    TESContainer* GetContainer()const{return base;}
+    Changes* GetContainerChanges()const{return changes;}
+    int64_t GetItemCountInInventory(TESForm*)const noexcept;
+};
+""" + function(skyrim/"Components/TESContainer.cpp","int64_t TESContainer::GetItemCount(") + function(skyrim/"TESObjectREFR.cpp","int64_t TESObjectREFR::GetItemCountInInventory(") + r"""
+int main(){
+    TESForm a,b,c;TESContainer::Entry x{2,&a},y{7,&b},z{3,&a};
+    TESContainer::Entry* items[]{&x,nullptr,&y,&z};
+    TESContainer base{items,4};
+    Row taken{&a,-2},other{&b,4};std::vector<Row*> rows{nullptr,&taken,&other};
+    Changes changes{&rows};TESObjectREFR r{&base,&changes};
+    assert(r.GetItemCountInInventory(&a)==3 && r.GetItemCountInInventory(&b)==11);
+    assert(r.GetItemCountInInventory(&c)==0 && r.GetItemCountInInventory(nullptr)==-1);
+    taken.count=-6;assert(r.GetItemCountInInventory(&a)==-1);
+    rows.clear();assert(r.GetItemCountInInventory(&a)==5);
+    x.count=INT32_MAX;assert(r.GetItemCountInInventory(&a)==-1);
+    base.entries=nullptr;assert(r.GetItemCountInInventory(&a)==-1);
+    base.count=0;assert(r.GetItemCountInInventory(&a)==0);
+    changes.entries=nullptr;assert(r.GetItemCountInInventory(&a)==-1);
+    r.changes=nullptr;assert(r.GetItemCountInInventory(&a)==-1);
+    r.base=nullptr;assert(r.GetItemCountInInventory(&a)==-1);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)/"counts.cpp"
+    path.write_text(counts)
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(path),"-o",str(path.with_suffix(""))],check=True)
+    subprocess.run([str(path.with_suffix(""))],check=True)
+print("PASS requested item base count, signed adjustments, unknown inventory and overflow")

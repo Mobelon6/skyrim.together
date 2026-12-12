@@ -260,11 +260,15 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
                 if(!m_world.GetRunner().AllowsWorldTicket(ticket)||m_world.IsLoadingSave()||
                    !m_transport.IsOnline()||TESForm::GetById(baseForm)!=base)return;
                 if (LiveDropClient::BindRemote(ground,handle,baseForm,ground.Remaining,acMessage.Item)) return;
+                const bool current=TESForm::GetById(actorForm)==pActor && !pActor->IsDeleted() &&
+                    pActor->GetExtension() && pActor->GetExtension()->IsRemotePlayer();
+                const auto after=current?pActor->GetItemCountInInventory(base):-1;
                 RuntimeDiagnostics::RecordLazy("drop_bind_failed",[&]{return fmt::format(
-                    "token={} count_before={} handle={}",ground.Token,before,handle);});
-                // Do not retry native drop or double debit.
-                if (handle || TESForm::GetById(actorForm)!=pActor || pActor->IsDeleted() ||
-                    pActor->GetItemCountInInventory(base)!=before) return;
+                    "token={} count_before={} count_after={} expected={} handle={} current={}",
+                    ground.Token,before,after,ground.Remaining,handle,current);});
+                // Never repeat a debit, or remove an unrelated remainder after
+                // the native drop failed against insufficient replica stock.
+                if (handle || before<ground.Remaining || after!=before) return;
             }
             else RuntimeDiagnostics::RecordLazy("drop_placement_unready",[&]{return fmt::format(
                 "token={} expected_cell={} actual_cell={} expected_world={} actual_world={} model={} base={}",

@@ -1254,6 +1254,30 @@ QuestOriginal DescribeQuestOriginal(TESObjectREFR* ref) noexcept
     return {questId,ref->formID,ref->baseForm->formID,aliasId,quest->currentInstanceID,quest->currentStage};
 }
 
+namespace
+{
+// Keep values only. Pickup may destroy the reference and callbacks may load a save.
+struct PlayerItemOperation
+{
+    uint64_t Ticket;
+    uint32_t Base;
+    bool Online;
+
+    explicit PlayerItemOperation(const TESForm* base) noexcept
+        : Ticket(World::Get().GetRunner().WorldTicket()), Base(base->formID),
+          Online(World::Get().GetTransport().IsOnline()) {}
+
+    bool Current(const Actor* actor,const TESForm* base) const noexcept
+    {
+        if(!World::Exists())return false;
+        auto& world=World::Get();
+        return world.GetRunner().AllowsWorldTicket(Ticket) && !world.IsLoadingSave() &&
+            world.GetTransport().IsOnline()==Online && actor==PlayerCharacter::Get() &&
+            Base && TESForm::GetById(Base)==base;
+    }
+};
+}
+
 void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t aCount, bool aUnk1, float aUnk2)
 {
     if (!apObject||!apObject->baseForm||aCount<=0) return nullptr;
@@ -1284,12 +1308,14 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
             world.GetModSystem().GetServerModId(evidence.Item,notice.QuestItem)&&
             world.GetModSystem().GetServerModId(evidence.Quest,notice.QuestId)&&
             world.GetModSystem().GetServerModId(cell->formID,notice.CellId);
+        const PlayerItemOperation operation(base);
         const auto before=apThis->GetItemCountInInventory(base);
         void* result{};
         {
             OriginalPickupScope nested(apThis->formID,base->formID);
             result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
         }
+        if(before<0||!operation.Current(apThis,base))return result;
         const auto delta=apThis->GetItemCountInInventory(base)-before;
         if (mapped&&delta>0&&delta<=aCount&&delta<=INT32_MAX)
         {
@@ -1301,9 +1327,9 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
                 notice.PickupCount=static_cast<uint32_t>(delta);
                 notice.PreActivationOpenState=TESObjectREFR::kNone;
                 // Queue values, not the native reference pointer after pickup.
-                world.GetRunner().Queue([notice,evidence]() mutable {
+                world.GetRunner().Queue([notice,evidence,ticket=operation.Ticket]() mutable {
                     auto& w=World::Get();
-                    if (!w.GetTransport().IsOnline()||!w.GetPartyService().IsInParty()||w.IsLoadingSave()) return;
+                    if (!w.GetRunner().AllowsWorldTicket(ticket)||!w.GetTransport().IsOnline()||!w.GetPartyService().IsInParty()||w.IsLoadingSave()) return;
                     auto* q=Cast<TESQuest>(TESForm::GetById(evidence.Quest));
                     auto* p=PlayerCharacter::Get();
                     if (!q||!p||q->currentInstanceID!=evidence.Instance) return;
@@ -1342,14 +1368,15 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         const bool relay=cell && !item.IsQuestItem &&
             world.GetModSystem().GetServerModId(apObject->formID,notice.Id) &&
             world.GetModSystem().GetServerModId(cell->formID,notice.CellId);
-        const auto ticket=world.GetRunner().WorldTicket();
+        const PlayerItemOperation operation(base);
+        const auto ticket=operation.Ticket;
         const int64_t before=apThis->GetItemCountInInventory(base);
         void* result{};
         {
             OriginalPickupScope nested(apThis->formID,base->formID);
             result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
         }
-        if (!world.GetRunner().AllowsWorldTicket(ticket) || apThis!=PlayerCharacter::Get()) return result;
+        if(before<0||!operation.Current(apThis,base))return result;
         const auto credit=apThis->GetItemCountInInventory(base)-before;
         if (!mapped || credit<=0 || credit>aCount) return result;
         item.Count=static_cast<int32_t>(credit);
@@ -1382,8 +1409,10 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
         {
             const auto form=apObject->formID;
             auto* base=apObject->baseForm;
+            const PlayerItemOperation operation(base);
             const auto before=apThis->GetItemCountInInventory(base);
             auto* result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+            if(before<0||!operation.Current(apThis,base))return result;
             const auto credit=static_cast<int64_t>(apThis->GetItemCountInInventory(base))-before;
             if(credit>0&&credit<=INT32_MAX)LiveDropClient::ObserveSoloPickup(form,wire.Token,static_cast<uint32_t>(credit));
             return result;
@@ -1408,6 +1437,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
             !World::Get().IsLoadingSave()&&apObject->IsTemporary()&&!item.IsQuestItem)
         {
             auto* base=apObject->baseForm;
+            const PlayerItemOperation operation(base);
             const auto wire=LiveDropClient::DescribePickup(apObject);
             const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(base));
             void* result{};
@@ -1415,6 +1445,7 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
                 OriginalPickupScope nested(apThis->formID,base->formID);
                 result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
             }
+            if(before<0||!operation.Current(apThis,base))return result;
             const auto credit=static_cast<int64_t>(apThis->GetItemCountInInventory(base))-before;
             if (item.BaseId&&credit>0&&credit<=INT32_MAX)
             {
@@ -1451,13 +1482,16 @@ void* TP_MAKE_THISCALL(HookDropObject, Actor, void* apResult, TESBoundObject* ap
     item.Count=-aCount;
     if (apThis==PlayerCharacter::Get())
     {
+        const PlayerItemOperation operation(apObject);
         const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(apObject));
         void* result{};
         {
             ScopedInventoryOverride scope;
             result=TiltedPhoques::ThisCall(RealDropObject,apThis,apResult,apObject,apExtraData,aCount,apLocation,apRotation);
         }
-        const auto debit=before-static_cast<int64_t>(apThis->GetItemCountInInventory(apObject));
+        if(!operation.Current(apThis,apObject))return result;
+        const auto after=apThis->GetItemCountInInventory(apObject);
+        const auto debit=before>=0 && after>=0 ? before-after : 0;
         if (!mapped) return result;
         // The native handle and count prove the physical result even when
         // the surrounding RemoveItem call has not yet finished its debit.

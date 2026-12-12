@@ -567,6 +567,9 @@ void ReceiveMotion(const LiveDropWire& wire) noexcept
     if (world.IsLoadingSave()||!world.GetTransport().IsOnline()) return;
     const auto result=PositionStack(world,wire);
     std::scoped_lock lock(guard);
+    if(wire.Motion==LiveDropWire::Released && (result!=Applied::Unavailable || !pendingPoses.contains(wire.Token)))
+        RuntimeDiagnostics::RecordLazy("drop_motion_final",[&]{return fmt::format(
+            "token={} applied={} pending={}",wire.Token,result==Applied::Done,result==Applied::Unavailable);});
     // Only the final pose remains pending when a known reference is not
     // ready. Never accumulate a playback history or stale held samples.
     if (result==Applied::Unavailable&&wire.Motion==LiveDropWire::Released)

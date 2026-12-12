@@ -521,22 +521,17 @@ TESContainer* TESObjectREFR::GetContainer() const noexcept
 
 int64_t TESObjectREFR::GetItemCountInInventory(TESForm* apItem) const noexcept
 {
-    int64_t count = GetContainer()->GetItemCount(apItem);
-
-    auto* pContainerChanges = GetContainerChanges()->entries;
-    for (auto pChange : *pContainerChanges)
-    {
-        if (pChange && pChange->form)
-        {
-            if (pChange->form->formID == apItem->formID)
-            {
-                count += pChange->count;
-                break;
-            }
-        }
-    }
-
-    return count;
+    // A missing change list cannot prove either a debit or an empty inventory.
+    if (!apItem) return -1;
+    const auto* container = GetContainer();
+    if (!container) return -1;
+    auto count = container->GetItemCount(apItem);
+    if (count < 0) return -1;
+    const auto* changes = GetContainerChanges();
+    if (!changes || !changes->entries) return -1;
+    for (const auto* row : *changes->entries)
+        if (row && row->form == apItem) count += row->count;
+    return count < 0 || count > INT32_MAX ? -1 : count;
 }
 
 TESObjectCELL* TESObjectREFR::GetParentCellEx() const noexcept
@@ -832,7 +827,7 @@ Inventory TESObjectREFR::GetInventory(std::function<bool(TESForm&)> aFilter) con
     auto& modSystem = World::Get().GetModSystem();
     Inventory inventory{};
 
-    if (TESContainer* pBaseContainer = GetContainer())
+    if (TESContainer* pBaseContainer = GetContainer(); pBaseContainer && pBaseContainer->entries)
     {
         for (int i = 0; i < pBaseContainer->count; i++)
         {
@@ -1335,14 +1330,19 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
     if ((city||resident.Plot)&&World::Exists()&&World::Get().GetTransport().IsOnline()&&
         !World::Get().IsLoadingSave()&&!ScopedInventoryOverride::IsOverriden())
     {
-        const auto before=static_cast<int64_t>(apThis->GetItemCountInInventory(apItem));
+        ContainerIdentity identity;
+        identity.Capture(apThis,apItem);
+        const auto before=apThis->GetItemCountInInventory(apItem);
         BSPointerHandle<TESObjectREFR>* result{};
         {
             ScopedEquipOverride equip;
             ScopedInventoryOverride inventory;
             result=TiltedPhoques::ThisCall(RealRemoveInventoryItem,apThis,apResult,apItem,aCount,aReason,apExtraList,apMoveToRef,apDropLoc,apRotate);
         }
-        const auto actual=before-static_cast<int64_t>(apThis->GetItemCountInInventory(apItem));
+        if(!identity.Current(apThis,apItem)||before<0)return result;
+        const auto after=apThis->GetItemCountInInventory(apItem);
+        if(after<0)return result;
+        const auto actual=before-after;
         if (actual>0&&actual<=aCount)
         {
             Inventory::Entry entry{};

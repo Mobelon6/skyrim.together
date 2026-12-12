@@ -52,6 +52,16 @@ void InventoryService::ResetPlayerWorld(uint32_t player) noexcept
         if (stack.Mover==player) {stack.Mover=0;stack.MotionUntil=0;}
 }
 
+// A delayed final pose can finish the last grab after a stall. It cannot
+// claim an idle stack, displace another player or renew an expired lease.
+static bool AcceptDropMotion(uint8_t phase,uint32_t sender,uint32_t mover,uint64_t now,uint64_t until) noexcept
+{
+    if(!sender)return false;
+    if(phase==LiveDropWire::Held)return !mover || mover==sender || now>=until;
+    return mover==sender && (phase==LiveDropWire::Released ||
+        (phase==LiveDropWire::Settling && now<until));
+}
+
 void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChanges>& acMessage) noexcept
 {
     auto& message = acMessage.Packet;
@@ -178,12 +188,10 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
         if (!std::isfinite(distance)||distance>1536.f*1536.f) return;
         const auto now=GameServer::Get()->GetTick();
         const auto sender=acMessage.pPlayer->GetId();
-        const bool active=stack.Mover&&now<stack.MotionUntil;
-        if (ground.Motion==LiveDropWire::Held)
-        {
-            if (active&&stack.Mover!=sender) return;
-        }
-        else if (!active||stack.Mover!=sender) return;
+        if(!AcceptDropMotion(ground.Motion,sender,stack.Mover,now,stack.MotionUntil))return;
+        if(ground.Motion==LiveDropWire::Released || (ground.Motion==LiveDropWire::Held && stack.Mover!=sender))
+            RuntimeDiagnostics::RecordLazy("drop_motion_accepted",[&]{return fmt::format(
+                "token={} player={} phase={}",ground.Token,sender,static_cast<unsigned>(ground.Motion));});
         stack.Ground=ground;
         stack.Ground.Motion=LiveDropWire::None; // ordinary count state is distinct
         stack.Mover=ground.Motion==LiveDropWire::Released?0:sender;

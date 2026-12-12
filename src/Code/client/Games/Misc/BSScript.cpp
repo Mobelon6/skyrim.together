@@ -1832,8 +1832,7 @@ BSScript::CallResult TP_MAKE_THISCALL(HookRewardNativeCall, BSScript::NativeFunc
     {
         auto* chest=Cast<TESObjectREFR>(TESForm::GetById(piece.Chest));
         auto* token=Cast<TESBoundObject>(TESForm::GetById(piece.Piece.Token));
-        if (chest&&token&&chest->GetContainer()&&chest->GetContainerChanges()&&
-            chest->GetContainerChanges()->entries&&chest->GetItemCountInInventory(token)==1)
+        if (chest&&token&&chest->GetItemCountInInventory(token)==1)
             NativeHomePurchase::ObservedStewardPiece(piece.Piece);
     }
     if (build.Plot&&(result==BSScript::CallResult::kCompleted||result==BSScript::CallResult::kInProgress))

@@ -1679,7 +1679,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         if (!evidence||evidence.Quest!=mods.GetGameId(acMessage.QuestId)||
             evidence.Item!=mods.GetGameId(acMessage.QuestItem)||evidence.Alias!=acMessage.QuestAlias||
             evidence.Stage!=acMessage.QuestStage||
-            player->GetItemCountInInventory(pObject->baseForm)>0) return;
+            player->GetItemCountInInventory(pObject->baseForm)!=0) return;
         // Retain STR's native placed-object path, but the actor here is
         // the actual recipient's replica, never the local player. Do not
         // re-emit its inventory change. Do not force Disable/RemoveItem.
