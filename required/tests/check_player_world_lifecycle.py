@@ -1044,7 +1044,7 @@ struct WaitingFor3D{CharacterSpawnRequest SpawnRequest;std::vector<int> PendingE
 struct CacheComponent{Factions FactionsContent;};
 struct Extension{bool player{},remote=true;bool IsPlayer(){return player;}bool IsRemote(){return remote;}};
 struct Actor{
- uint32_t formID=10;bool dead{},deleted{},temporary{},node=true;
+ uint32_t formID=10;bool dead{},deleted{},temporary{},node=true;bool retire=false;
  unsigned values{},inventory{},kills{},restores{},factions{},draws{};
  Extension ext;ActorValues lastValues;Inventory stock;Factions lastFactions;
  struct State{bool drawn{};bool IsWeaponDrawn(){return drawn;}} actorState;
@@ -1052,7 +1052,7 @@ struct Actor{
  bool GetNiNode(){return node;}Extension* GetExtension(){return &ext;}
  void SetActorValues(ActorValues x){++values;lastValues=x;}
  Inventory GetActorInventory(){return stock;}
- void SetActorInventory(Inventory x){++inventory;stock=x;}
+ void SetActorInventory(Inventory x){++inventory;stock=x;if(retire)deleted=true;}
  void Kill(){++kills;dead=true;}void RestoreRemoteLife(){++restores;dead=false;}
  void SetFactions(Factions x){++factions;lastFactions=x;}
  void SetWeaponDrawnEx(bool x){++draws;actorState.drawn=x;}
@@ -1062,9 +1062,11 @@ struct ObjectService{unsigned corpse{};void RestorePendingCorpse(Actor*){++corps
  void ApplySharedCorpseInventory(Actor*,const Inventory&){++corpse;}};
 struct World{
  bool waiting=true;WaitingFor3D wait;CacheComponent cache;ObjectService objects;
+ bool valid(int){return true;}bool IsWorldResetPending(){return false;}
  template<class T>T* try_get(int){if constexpr(std::is_same_v<T,WaitingFor3D>)return waiting?&wait:nullptr;else return &cache;}
  World& ctx(){return *this;}template<class T>T& at(){return objects;}
 };
+struct TESForm{static inline Actor* ref{};static Actor* GetById(unsigned){return ref;}};
 struct DrawData{bool drawn{};};
 struct CharacterService{
  World& m_world;std::map<uint32_t,DrawData> m_weaponDrawUpdates;
@@ -1073,7 +1075,7 @@ struct CharacterService{
 };
 """ + reconcile + faction + r"""
 int main(){
- World world;CharacterService service{world,{}};Actor actor;
+ World world;CharacterService service{world,{}};Actor actor;TESForm::ref=&actor;
  ActorData snapshot{{42},{{1,2},3},true,true};
  world.wait.PendingEquipmentChanges={99};
  service.ApplyFactionSnapshot(0,&actor,{4});
@@ -1099,6 +1101,9 @@ int main(){
  world.waiting=true;world.wait.SpawnRequest.IsPlayer=true;actor.ext.player=true;
  service.ReconcileActorData(0,&actor,7,snapshot,false,false);
  assert(actor.values==2);
+ world.waiting=false;actor.retire=true;snapshot.IsDead=true;snapshot.InitialInventory.Entries={4};
+ service.ReconcileActorData(0,&actor,8,snapshot,true,true);
+ assert(actor.deleted&&!actor.kills&&!actor.draws);
 }
 """
 with tempfile.TemporaryDirectory() as d:
@@ -1239,6 +1244,7 @@ struct Entry{bool local{},waiting{},remote=true,form=true,cache=true;RemoteCompo
 namespace Utils{static std::map<uint32_t,unsigned> known;std::optional<unsigned> FindEntityByServerId(uint32_t id){auto it=known.find(id);if(it!=known.end())return it->second;return {};}}
 struct World{
  std::map<unsigned,Entry> entries;
+ bool valid(unsigned id){return entries.contains(id);}bool IsWorldResetPending(){return false;}
  template<class T>T* try_get(unsigned id){auto& e=entries.at(id);
   if constexpr(std::is_same_v<T,RemoteComponent>)return e.remote?&e.replica:nullptr;
   else if constexpr(std::is_same_v<T,FormIdComponent>)return e.form?&e.id:nullptr;
@@ -1590,3 +1596,141 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-no-pie",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS leveled cancellation: reentrant deletion, superseding operation and absent extension")
+
+# Execute production handoff, assignment retry and release with a refusing queue.
+srv=root.parent/"server"
+server=(srv/"Services/CharacterService.cpp").read_text()
+sh=(srv/"Services/CharacterService.h").read_text()
+cc=(root/"Services/CharacterService.h").read_text()
+assert "ForgetCharacterMessages(player.GetId())" in (srv/"GameServer.cpp").read_text()
+assert "queued && transferToLeader" in function(server,"void CharacterService::OnAssignCharacterRequest(")
+assert "m_pendingReleases.clear()" in function(character,"void CharacterService::OnDisconnected(")
+assert "SendRelease(request)" in function(character,"void CharacterService::CancelServerAssignment(")
+code=r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <type_traits>
+#include <vector>
+namespace entt{using entity=unsigned;}
+namespace spdlog{template<class...T>void debug(T...){}template<class...T>void warn(T...){}}
+namespace fmt{template<class...T>int format(T...){return 1;}}
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+using Inventory=int;
+struct CharacterSpawnRequest{};
+struct AssignCharacterResponse{
+ unsigned ServerId{},Cookie{},OwnershipEpoch{};bool Owner{},RestoredCorpseInventory{},IsDead{};int CurrentInventory{};
+};
+struct NotifyOwnershipTransfer{
+ unsigned ServerId{},OwnerPlayerId{},OwnershipEpoch{},CurrentActorData{},LeveledNpcPickId{},LeveledGeneration{},FactionsContent{};
+ struct Location{int CellId,WorldSpaceId,Position;};std::optional<Location> FinalPosition;
+};
+struct Player{
+ unsigned id;bool snapshotOK=true,grantOK=true,assignOK=true;
+ unsigned grants{},snapshots{};AssignCharacterResponse received{};
+ unsigned GetId(){return id;}bool GetCharacter(){return true;}int GetCellComponent(){return 0;}
+ bool Send(CharacterSpawnRequest){++snapshots;return snapshotOK;}
+ bool Send(const NotifyOwnershipTransfer& n){assert(n.ServerId==7);++grants;return grantOK;}
+ bool Send(const AssignCharacterResponse& r){received=r;return assignOK;}
+};
+struct OwnerComponent{
+ Player* owner{};unsigned OwnershipEpoch=4;bool NativeBrawl{},NativeFollower{},NativeGuard{};
+ std::vector<int> InvalidOwners{2};
+ Player* GetOwner()const{return owner;}void SetOwner(Player* p){owner=p;}
+};
+struct CharacterComponent{
+ bool IsPlayer()const{return false;}bool IsPlayerSummon()const{return false;}bool IsDragon()const{return false;}
+ struct{unsigned Id{};}LeveledNpcPickId;
+ unsigned LeveledGeneration{},FactionsContent{};
+};
+struct CellIdComponent{int Cell=1,WorldSpaceId=0;bool IsInRange(int,bool)const{return false;}};
+struct AnimationComponent{struct{int cleared{};void Clear(){++cleared;}}ActionsReplayCache;};
+struct MovementComponent{int Position=1;};
+struct Players:std::vector<Player*>{
+ Player* GetById(unsigned id){for(auto* p:*this)if(p->id==id)return p;return nullptr;}
+};
+struct World{
+ Players peers;unsigned id=7;OwnerComponent owner;CharacterComponent actor;CellIdComponent cell;
+ AnimationComponent animation;MovementComponent movement;
+ Players& GetPlayerManager(){return peers;}
+ static unsigned ToInteger(unsigned e){return e;}
+ bool valid(unsigned e){return e==id;}
+ template<class...T>bool all_of(unsigned e){return valid(e);}
+ template<class T>T& get(unsigned e){assert(valid(e));
+ if constexpr(std::is_same_v<T,OwnerComponent>)return owner;
+ else if constexpr(std::is_same_v<T,CharacterComponent>)return actor;
+ else return cell;}
+ template<class T>T* try_get(unsigned){
+ if constexpr(std::is_same_v<T,MovementComponent>)return &movement;
+ else return &animation;}
+ struct View{World& w;const unsigned* find(unsigned e)const{return w.valid(e)?&w.id:nullptr;}
+ const unsigned* end()const{return nullptr;}template<class T>T& get(unsigned e)const{return w.get<T>(e);}};
+ template<class...T>View view(){return {*this};}
+};
+struct CharacterService {
+ World& m_world;
+ explicit CharacterService(World& w):m_world(w){}
+ enum class OwnershipTransferReason{Relinquish,OwnerUnavailable,NativeBrawl,NativeFollower,NativeGuard,LeaderClaim};
+ static const char* GetOwnershipTransferReasonName(OwnershipTransferReason){return "transfer";}
+ static void Serialize(World&,unsigned,CharacterSpawnRequest*){}
+ unsigned BuildActorData(unsigned)const{return 1;}
+ void PopulateAssignmentResponse(unsigned id,AssignCharacterResponse& r)const{
+ r.ServerId=id;r.OwnershipEpoch=m_world.owner.OwnershipEpoch;r.CurrentInventory=88;r.IsDead=true;}
+ void ForgetCharacterMessages(unsigned)const noexcept;
+ bool TransferOwnership(Player*,unsigned,OwnershipTransferReason,bool=true)const noexcept;
+""" + sh[sh.index('    struct PendingAssignment'):sh.index('    void PopulateAssignmentResponse')]+ "};\n"
+for kind,name in [('bool','TransferOwnership'),('bool','SendOwnerCorrection'),('bool','SendAssignment'),('void','ForgetCharacterMessages'),('void','RetryCharacterMessages')]:
+    code+=function(server,kind+" CharacterService::"+name+"(")+"\n"
+code+=r"""
+namespace client{
+enum class OwnershipReleaseReason{DeclineGrant,Relinquish};
+struct RequestOwnershipTransfer{unsigned ServerId{},OwnershipEpoch{};OwnershipReleaseReason Reason{};};
+struct Transport{bool ok=false;unsigned calls{};bool IsOnline(){return true;}
+ bool Send(const RequestOwnershipTransfer&){++calls;return ok;}};
+struct CharacterService{
+ Transport& m_transport;
+ explicit CharacterService(Transport& t):m_transport(t){}
+""" + cc[cc.index("    void SendRelease("):cc.index("    void ReconcileActorData(")]+"};\n"
+for name in ['SendRelease','DeclineOwnership','RetryReleases']:
+    code+=function(character,"void CharacterService::"+name+"(")+"\n"
+code+=r"""
+}
+int main(){
+ World w;CharacterService s(w);Player a{1},b{2},c{3};w.peers.assign({&a,&b,&c});w.owner.owner=&a;
+ using R=CharacterService::OwnershipTransferReason;
+ b.snapshotOK=false;assert(!s.TransferOwnership(&b,7,R::Relinquish));
+ assert(w.owner.owner==&a&&w.owner.OwnershipEpoch==4&&!b.grants&&!a.grants);
+ b.snapshotOK=true;b.grantOK=false;assert(!s.TransferOwnership(&b,7,R::Relinquish));
+ assert(w.owner.owner==&a&&w.owner.OwnershipEpoch==4&&!w.animation.ActionsReplayCache.cleared);
+ assert(!w.owner.InvalidOwners.empty()&&!a.grants);
+ b.grantOK=true;a.grantOK=false;assert(s.TransferOwnership(&b,7,R::Relinquish));
+ assert(w.owner.owner==&b&&w.owner.OwnershipEpoch==5&&w.animation.ActionsReplayCache.cleared==1);
+ assert(b.grants==2&&a.grants==1&&!c.grants&&s.m_pendingOwnershipNotices.size()==1);
+ auto retry=[&]{s.m_retryCharacters={};s.RetryCharacterMessages();};
+ a.grantOK=true;retry();retry();assert(a.grants==2&&s.m_pendingOwnershipNotices.empty());
+ s.m_pendingOwnershipNotices[{1,7}]=4;retry();assert(a.grants==2);
+ AssignCharacterResponse r{};r.ServerId=7;r.Cookie=42;r.CurrentInventory=13;r.RestoredCorpseInventory=true;
+ a.assignOK=false;assert(!s.SendAssignment(a,r,true));retry();assert(s.m_pendingAssignments.size()==1);
+ a.assignOK=true;retry();assert(a.received.Cookie==42&&a.received.CurrentInventory==13&&!a.received.Owner);
+ b.assignOK=false;assert(!s.SendAssignment(b,r,false));b.assignOK=true;retry();
+ assert(b.received.CurrentInventory==88&&b.received.Owner&&b.received.OwnershipEpoch==5);
+ b.assignOK=false;assert(!s.SendAssignment(b,r,false));w.id=8;b.assignOK=true;retry();
+ assert(!b.received.OwnershipEpoch&&b.received.Cookie==42);
+ b.assignOK=false;assert(!s.SendAssignment(b,r,false));s.ForgetCharacterMessages(2);
+ assert(s.m_pendingAssignments.empty());
+ client::Transport t;client::CharacterService svc(t);svc.DeclineOwnership(7,5);svc.RetryReleases();
+ assert(t.calls==1&&svc.m_pendingReleases.size()==1);
+ svc.DeclineOwnership(7,4);assert(t.calls==1);
+ svc.m_releaseRetry={};svc.RetryReleases();assert(t.calls==2);
+ t.ok=true;svc.m_releaseRetry={};svc.RetryReleases();svc.RetryReleases();
+ assert(t.calls==3&&svc.m_pendingReleases.empty());
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"ownership.cpp";src.write_text(code)
+    exe=Path(d)/"ownership"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS ownership grant order, refusal, missed notice, reloaded player, retired entity, disputed inventory and release retry")

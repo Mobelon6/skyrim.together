@@ -383,7 +383,29 @@ void CharacterService::DeclineOwnership(const uint32_t aServerId, const uint32_t
     request.ServerId = aServerId;
     request.OwnershipEpoch = aOwnershipEpoch;
     request.Reason = OwnershipReleaseReason::DeclineGrant;
-    m_transport.Send(request);
+    SendRelease(request);
+}
+
+void CharacterService::SendRelease(const RequestOwnershipTransfer& request) const noexcept
+{
+    if (!m_transport.IsOnline() || !request.OwnershipEpoch) return;
+    if (const auto it=m_pendingReleases.find(request.ServerId);
+        it!=m_pendingReleases.end() && it->second.OwnershipEpoch>request.OwnershipEpoch) return;
+    if (m_transport.Send(request)) m_pendingReleases.erase(request.ServerId);
+    else
+    {
+        if (m_pendingReleases.empty()) m_releaseRetry=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        m_pendingReleases.insert_or_assign(request.ServerId,request);
+    }
+}
+
+void CharacterService::RetryReleases() const noexcept
+{
+    if (m_pendingReleases.empty() || !m_transport.IsOnline()) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_releaseRetry) return;
+    m_releaseRetry=now+std::chrono::seconds(1);
+    std::erase_if(m_pendingReleases,[this](const auto& entry){return m_transport.Send(entry.second);});
 }
 
 void CharacterService::ReconcileActorData(
@@ -406,7 +428,13 @@ void CharacterService::ReconcileActorData(
     if (!apActor || apActor->IsDeleted() || !apActor->GetExtension())
         return;
 
+    const auto formId=apActor->formID;
+    const auto current=[&]{
+        return !m_world.IsWorldResetPending() && m_world.valid(aEntity) &&
+            TESForm::GetById(formId)==apActor && !apActor->IsDeleted() && apActor->GetExtension();
+    };
     apActor->SetActorValues(acActorData.InitialActorValues);
+    if (!current()) return;
 
     const bool placedCorpse=!apActor->IsTemporary()&&!apActor->GetExtension()->IsPlayer()&&
         acActorData.IsDead;
@@ -414,7 +442,10 @@ void CharacterService::ReconcileActorData(
     {
         const Inventory currentInventory = apActor->GetActorInventory();
         if (currentInventory.Entries != acActorData.InitialInventory.Entries || currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
+        {
             apActor->SetActorInventory(acActorData.InitialInventory);
+            if (!current()) return;
+        }
     }
 
     if (apActor->IsDead() != acActorData.IsDead)
@@ -429,6 +460,7 @@ void CharacterService::ReconcileActorData(
             spdlog::info("Applying confirmed live state without resetting actor {:X}",apActor->formID);
             apActor->RestoreRemoteLife();
         }
+        if (!current()) return;
     }
 
     if(aApplyInventory&&placedCorpse&&apActor->IsDead())
@@ -436,6 +468,7 @@ void CharacterService::ReconcileActorData(
         auto& objects=m_world.ctx().at<ObjectService>();
         if(PendingInventorySave::Has(apActor->formID))objects.RestorePendingCorpse(apActor);
         else objects.ApplySharedCorpseInventory(apActor,acActorData.InitialInventory);
+        if (!current()) return;
     }
     if (aIsLocalOwner)
     {
@@ -459,7 +492,7 @@ bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t a
     }
 
     ActorExtension* pExtension = pActor->GetExtension();
-    if (pExtension->IsRemotePlayer())
+    if (!pExtension || pExtension->IsRemotePlayer())
     {
         spdlog::warn("Cannot request ownership of remote player actor {:X}", aServerId);
         return false;
@@ -576,6 +609,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunNativeFollowerUpdates();
     ObserveNativeDialogue();
     RunDialogueOutcomeUpdates();
+    RetryReleases();
     RunPendingOwnershipGrants();
     RunLocalUpdates();
     RunFactionsUpdates();
@@ -625,6 +659,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     m_weaponDrawUpdates.clear();
     m_pendingCellSpawns.clear();
     m_pendingOwnershipGrants.clear();
+    m_pendingReleases.clear();
     m_replicaRequests.clear();
     m_deferredAssignments.clear();
     m_localQuestActors.clear();
@@ -734,7 +769,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
     if (acMessage.OwnershipEpoch == 0)
     {
-        spdlog::warn("Ignored assignment for actor {:X} because the server returned an invalid ownership epoch", acMessage.ServerId);
+        // The entity retired before its queued response could be sent.
+        if (m_world.all_of<FormIdComponent>(cEntity)) m_deferredAssignments.insert(cEntity);
         return;
     }
 
@@ -773,6 +809,10 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         return;
     }
 
+    // A newly accepted assignment supersedes an unsent unload for this actor.
+    if (const auto it=m_pendingReleases.find(acMessage.ServerId);
+        it!=m_pendingReleases.end() && it->second.OwnershipEpoch<=acMessage.OwnershipEpoch)
+        m_pendingReleases.erase(it);
     const auto seen=m_seenLeveled.find(pActor->formID);
     const bool unreportedReset=seen!=m_seenLeveled.end()&&UnreportedOwnedReset(
         acMessage.Owner,seen->second.Reset,seen->second.Generation,reportedReset,acMessage.LeveledGeneration);
@@ -848,9 +888,9 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             // older locally saved copy. Never resurrect/kill/reset here.
             if (!SameInventory(currentInventory,acMessage.CurrentInventory))
             {
+                const auto actorId=pActor->formID;
                 if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(pActor,acMessage.CurrentInventory))
-                    spdlog::warn("STM corpse {:X}: native inventory recovery remains unresolved",pActor->formID);
-                currentInventory=pActor->GetActorInventory();
+                    spdlog::warn("STM corpse {:X}: native inventory recovery remains unresolved",actorId);
             }
         }
         else if (acMessage.RestoredCorpseInventory)
@@ -908,12 +948,19 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         }
         else
         {
+            const auto actorId=pActor->formID;
             const bool corpseRecovery=acMessage.RestoredCorpseInventory;
             if (corpseRecovery && corpseAtRequest && pActor->IsDead() && acMessage.IsDead &&
                 SameInventory(pActor->GetActorInventory(),*corpseAtRequest))
+            {
                 if (!m_world.ctx().at<ObjectService>().ApplySharedCorpseInventory(pActor,acMessage.CurrentInventory))
-                    spdlog::warn("STM corpse {:X}: saved reconciliation remains unresolved",pActor->formID);
+                    spdlog::warn("STM corpse {:X}: saved reconciliation remains unresolved",actorId);
+                if (m_world.IsWorldResetPending() || !m_world.valid(cEntity) ||
+                    TESForm::GetById(actorId)!=pActor || pActor->IsDeleted()) return;
+            }
             ReconcileActorData(cEntity,pActor,acMessage.OwnershipEpoch,actorData,!corpseRecovery,false);
+            if (m_world.IsWorldResetPending() || !m_world.valid(cEntity) ||
+                TESForm::GetById(actorId)!=pActor || pActor->IsDeleted()) return;
         }
 
         if (auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
@@ -1450,10 +1497,14 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         pending!=m_pendingCellSpawns.end()&&acMessage.OwnershipEpoch>pending->second.Request.OwnershipEpoch)
         ApplyHandoffToSpawn(pending->second.Request,acMessage);
 
+    if (const auto it=m_pendingReleases.find(acMessage.ServerId);
+        it!=m_pendingReleases.end() && it->second.OwnershipEpoch<acMessage.OwnershipEpoch)
+        m_pendingReleases.erase(it);
     const bool isLocalOwner = acMessage.OwnerPlayerId == m_transport.GetLocalPlayerId();
     if (isLocalOwner)
     {
-        if (TryAdoptOwnership(acMessage)) return;
+        if (TryAdoptOwnership(acMessage) || m_world.IsWorldResetPending()) return;
+        if (entity && !m_world.valid(*entity)) entity.reset();
         // Only wait on the snapshot already sent by STR or on an existing replica.
         // Never run AI on a missing or unfinished 3D reference.
         if ((entity || m_pendingCellSpawns.count(acMessage.ServerId)) && m_pendingOwnershipGrants.size()<512)
@@ -1496,8 +1547,8 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
     if (waiting) ApplyHandoffToSpawn(waiting->SpawnRequest,acMessage);
     if (pFormIdComponent) RememberLeveledGeneration(pFormIdComponent->Id,acMessage.LeveledGeneration);
 
-    if (pActor)
-        pActor->GetExtension()->SetRemote(true);
+    if (pActor && (pActor->IsDeleted() || !pActor->GetExtension())) pActor=nullptr;
+    if (pActor) pActor->GetExtension()->SetRemote(true);
 
     m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
 
@@ -1562,7 +1613,10 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         if (m_world.any_of<WaitingFor3D>(cEntity))
             m_weaponDrawUpdates.erase(pActor->formID);
     }
+    const auto actorId=pActor?pActor->formID:0;
     ApplyFactionSnapshot(cEntity,pActor,acMessage.FactionsContent);
+    if (m_world.IsWorldResetPending() || !m_world.valid(cEntity) ||
+        (pActor && (TESForm::GetById(actorId)!=pActor || pActor->IsDeleted()))) return;
     ReconcileActorData(cEntity, pActor, acMessage.OwnershipEpoch, acMessage.CurrentActorData, pActor && pActor->GetNiNode(), false);
 
     spdlog::info("Actor {:X} is now owned by player {:X} at epoch {}", acMessage.ServerId, acMessage.OwnerPlayerId, acMessage.OwnershipEpoch);
@@ -1580,6 +1634,7 @@ void CharacterService::ApplyFactionSnapshot(entt::entity entity,Actor* actor,con
     }
     if (!actor || actor->IsDeleted() || !actor->GetNiNode()) return;
     actor->SetFactions(factions);
+    if (!m_world.valid(entity) || m_world.IsWorldResetPending()) return;
     if (auto* cache=m_world.try_get<CacheComponent>(entity)) cache->FactionsContent=factions;
 }
 
@@ -1613,16 +1668,32 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
         if (!target) return false;
         if (actor->GetParentCellEx()!=target ||
             glm::distance(static_cast<const glm::vec3&>(actor->position),static_cast<const glm::vec3&>(location.Position))>1.f)
+        {
+            const auto id=form->Id;
             actor->MoveTo(target,location.Position);
+            if (!m_world.valid(*entity) || m_world.IsWorldResetPending()) return false;
+            form=m_world.try_get<FormIdComponent>(*entity);
+            if (!form || form->Id!=id || TESForm::GetById(id)!=actor ||
+                actor->IsDeleted() || actor->IsDisabled() || !actor->GetExtension()) return false;
+        }
         if (actor->GetParentCellEx()!=target || !actor->GetNiNode() || actor->IsStillLoading()) return false;
     }
-    RememberLeveledGeneration(form->Id,grant.LeveledGeneration);
+    const auto formId=form->Id;
+    const auto current=[&]{
+        if (m_world.IsWorldResetPending() || !m_world.valid(*entity)) return false;
+        const auto* replica=m_world.try_get<RemoteComponent>(*entity);
+        return replica && replica->Id==grant.ServerId && replica->OwnershipEpoch==grant.OwnershipEpoch &&
+            TESForm::GetById(formId)==actor && !actor->IsDeleted() && actor->GetExtension();
+    };
+    RememberLeveledGeneration(formId,grant.LeveledGeneration);
     // Existing STR reconciliation executes while the actor is still remote.
     actor->GetExtension()->SetRemote(true);
     m_world.remove<LocalAnimationComponent,LocalComponent>(*entity);
     m_world.emplace_or_replace<RemoteComponent>(*entity,grant.ServerId,form->Id,grant.OwnershipEpoch);
     ApplyFactionSnapshot(*entity,actor,grant.FactionsContent);
+    if (!current()) return false;
     ReconcileActorData(*entity,actor,grant.OwnershipEpoch,grant.CurrentActorData,true,true);
+    if (!current()) return false;
     DeleteRemoteEntityComponents(*entity);
     CacheSystem::Setup(m_world,*entity,actor);
     m_world.emplace_or_replace<LocalAnimationComponent>(*entity);
@@ -1643,12 +1714,12 @@ bool CharacterService::TryAdoptOwnership(const NotifyOwnershipTransfer& grant) n
         if(quest&&quest->GetAliasedRef(0)==actor&&EvaluateNativeFollowerPackage(actor))
         {
             RuntimeDiagnostics::RecordLazy("follower_native_evaluate",[&]{return fmt::format(
-                "entity={} epoch={} form={}",grant.ServerId,grant.OwnershipEpoch,actor->formID);});
+                "entity={} epoch={} form={}",grant.ServerId,grant.OwnershipEpoch,formId);});
         }
     }
     RuntimeDiagnostics::RecordLazy("npc_owner_adopted",[&]{return fmt::format(
         "player={} entity={} epoch={} form={} generation={} dead={}",m_transport.GetLocalPlayerId(),
-        grant.ServerId,grant.OwnershipEpoch,form->Id,grant.LeveledGeneration,local.IsDead);});
+        grant.ServerId,grant.OwnershipEpoch,formId,grant.LeveledGeneration,grant.CurrentActorData.IsDead);});
     return true;
 }
 
@@ -1687,6 +1758,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
         if (id==acMessage.ServerId) id=0;
     m_pendingCellSpawns.erase(acMessage.ServerId);
     m_pendingOwnershipGrants.erase(acMessage.ServerId);
+    if (!acMessage.OutOfRange) m_pendingReleases.erase(acMessage.ServerId);
     m_replicaRequests.erase(acMessage.ServerId);
     const auto entity = Utils::FindEntityByServerId(acMessage.ServerId);
     if (!entity || !m_world.any_of<LocalComponent, RemoteComponent>(*entity))
@@ -2707,7 +2779,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
             "({}, {}, {})",
             request.ServerId, request.OwnershipEpoch, request.WorldSpaceId.BaseId, request.CellId.BaseId, request.Position.x, request.Position.y, request.Position.z);
 
-        m_transport.Send(request);
+        SendRelease(request);
 
         m_world.remove<LocalAnimationComponent, LocalComponent>(aEntity);
     }

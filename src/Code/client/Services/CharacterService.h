@@ -3,6 +3,7 @@
 #include "Structs/ActorData.h"
 #include <Messages/CharacterSpawnRequest.h>
 #include <Messages/NotifyOwnershipTransfer.h>
+#include <Messages/RequestOwnershipTransfer.h>
 #include <map>
 #include <set>
 #include <mutex>
@@ -136,6 +137,10 @@ private:
     void RunDeferredAssignments() const noexcept;
     void CancelServerAssignment(entt::entity aEntity, uint32_t aFormId) const noexcept;
     void DeleteRemoteEntityComponents(entt::entity aEntity) const noexcept;
+    void SendRelease(const RequestOwnershipTransfer&) const noexcept;
+    void RetryReleases() const noexcept;
+    mutable std::map<uint32_t,RequestOwnershipTransfer> m_pendingReleases;
+    mutable std::chrono::steady_clock::time_point m_releaseRetry{};
     void DeclineOwnership(uint32_t aServerId, uint32_t aOwnershipEpoch) const noexcept;
     void ReconcileActorData(entt::entity aEntity, Actor* apActor, uint32_t aOwnershipEpoch, const ActorData& acActorData, bool aApplyInventory, bool aIsLocalOwner) noexcept;
 

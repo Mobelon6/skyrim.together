@@ -174,6 +174,7 @@ void CharacterService::Serialize(World& aRegistry, entt::entity aEntity, Charact
 
 void CharacterService::OnUpdate(const UpdateEvent&) const noexcept
 {
+    RetryCharacterMessages();
     ProcessFactionsChanges();
     UpdateFollowerRights();
     // ESS is authoritative when a new session starts after all players left.
@@ -336,7 +337,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
                 if (unresolved || !inventory.NativeInventoryKnown)
                     response.CurrentInventory=message.CurrentActorData.InitialInventory;
             }
-            acMessage.pPlayer->Send(response);
+            const bool queued=SendAssignment(*acMessage.pPlayer,response,unresolved||!inventory.NativeInventoryKnown);
             if(!unresolved)PublishCorpseInventory(*itor,nullptr,acMessage.pPlayer);
             if (changed)
             {
@@ -344,7 +345,7 @@ void CharacterService::OnAssignCharacterRequest(const PacketEvent<AssignCharacte
             }
 
             // The assignment response establishes a remote component before the grant arrives.
-            if (transferToLeader && !unresolved)
+            if (queued && transferToLeader && !unresolved)
                 TransferOwnership(acMessage.pPlayer, *itor, OwnershipTransferReason::LeaderAssignment);
 
             return;
@@ -551,19 +552,80 @@ void CharacterService::OnOwnershipClaimRequest(const PacketEvent<RequestOwnershi
         if (!pOwner || pOwner == acMessage.pPlayer || message.ExpectedOwnershipEpoch >= ownerComponent.OwnershipEpoch)
             return;
 
-        NotifyOwnershipTransfer notify{};
-        notify.ServerId = message.ServerId;
-        notify.OwnerPlayerId = pOwner->GetId();
-        notify.OwnershipEpoch = ownerComponent.OwnershipEpoch;
-        notify.CurrentActorData = BuildActorData(cEntity);
-        notify.LeveledNpcPickId = view.get<CharacterComponent>(*it).LeveledNpcPickId.Id;
-        notify.LeveledGeneration=view.get<CharacterComponent>(*it).LeveledGeneration;
-        notify.FactionsContent = view.get<CharacterComponent>(*it).FactionsContent;
-        acMessage.pPlayer->Send(notify);
+        SendOwnerCorrection(*acMessage.pPlayer,cEntity,ownerComponent);
         return;
     }
 
     TransferOwnership(acMessage.pPlayer, cEntity, reason);
+}
+
+bool CharacterService::SendOwnerCorrection(Player& player,entt::entity entity,const OwnerComponent& owner) const noexcept
+{
+    const auto& character=m_world.get<CharacterComponent>(entity);
+    NotifyOwnershipTransfer notify{};
+    notify.ServerId=World::ToInteger(entity);
+    notify.OwnerPlayerId=owner.GetOwner()->GetId();
+    notify.OwnershipEpoch=owner.OwnershipEpoch;
+    notify.CurrentActorData=BuildActorData(entity);
+    notify.LeveledNpcPickId=character.LeveledNpcPickId.Id;
+    notify.LeveledGeneration=character.LeveledGeneration;
+    notify.FactionsContent=character.FactionsContent;
+    return player.Send(notify);
+}
+
+bool CharacterService::SendAssignment(Player& player,const AssignCharacterResponse& response,bool preserve) const noexcept
+{
+    if (player.Send(response)) return true;
+    // Keep only the identity and the exceptional unresolved inventory.
+    // Rebuild normal replies from live data, never recreate the actor.
+    auto& retry=m_pendingAssignments[{player.GetId(),response.Cookie}];
+    retry={response.ServerId,response.RestoredCorpseInventory,{}};
+    if (preserve && response.RestoredCorpseInventory) retry.InventoryFallback=response.CurrentInventory;
+    return false;
+}
+
+void CharacterService::ForgetCharacterMessages(uint32_t player) const noexcept
+{
+    const auto matches=[player](const auto& entry){return entry.first.first==player;};
+    std::erase_if(m_pendingAssignments,matches);
+    std::erase_if(m_pendingOwnershipNotices,matches);
+}
+
+void CharacterService::RetryCharacterMessages() const noexcept
+{
+    if (m_pendingAssignments.empty() && m_pendingOwnershipNotices.empty()) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_retryCharacters) return;
+    m_retryCharacters=now+std::chrono::seconds(1);
+    std::erase_if(m_pendingAssignments,[this](const auto& entry){
+        const auto [playerId,cookie]=entry.first;
+        auto* player=m_world.GetPlayerManager().GetById(playerId);
+        if (!player) return true;
+        const auto& retry=entry.second;
+        const auto entity=static_cast<entt::entity>(retry.ServerId);
+        AssignCharacterResponse response{};
+        response.Cookie=cookie;
+        // A retired entity returns an empty cookie reply (epoch zero).
+        // The client can then rediscover a still-loaded placed actor.
+        if (m_world.valid(entity) && m_world.all_of<OwnerComponent,CharacterComponent>(entity))
+        {
+            response.Owner=m_world.get<OwnerComponent>(entity).GetOwner()==player;
+            PopulateAssignmentResponse(entity,response);
+            response.RestoredCorpseInventory=retry.Restored && response.IsDead;
+            if (response.RestoredCorpseInventory && retry.InventoryFallback)
+                response.CurrentInventory=*retry.InventoryFallback;
+        }
+        return player->Send(response);
+    });
+    std::erase_if(m_pendingOwnershipNotices,[this](const auto& entry){
+        const auto [playerId,id]=entry.first;
+        auto* player=m_world.GetPlayerManager().GetById(playerId);
+        const auto entity=static_cast<entt::entity>(id);
+        if (!player || !m_world.valid(entity) || !m_world.all_of<OwnerComponent,CharacterComponent>(entity)) return true;
+        const auto& owner=m_world.get<OwnerComponent>(entity);
+        return !owner.GetOwner() || owner.GetOwner()==player || owner.OwnershipEpoch!=entry.second ||
+            SendOwnerCorrection(*player,entity,owner);
+    });
 }
 
 void CharacterService::OnCharacterSpawned(const CharacterSpawnedEvent& acEvent) const noexcept
@@ -1204,7 +1266,7 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     if (unresolvedSavedCorpse)
         response.CurrentInventory=message.CurrentActorData.InitialInventory;
 
-    pServer->Send(acMessage.pPlayer->GetConnectionId(), response);
+    SendAssignment(*acMessage.pPlayer,response,unresolvedSavedCorpse);
 
     auto& dispatcher = m_world.GetDispatcher();
     dispatcher.trigger(CharacterSpawnedEvent(cEntity));
@@ -1380,7 +1442,7 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     {
         CharacterSpawnRequest snapshot{};
         Serialize(m_world, aEntity, &snapshot);
-        apPlayer->Send(snapshot);
+        if (!apPlayer->Send(snapshot)) return false;
     }
     const uint32_t oldOwnerId = pOldOwner ? pOldOwner->GetId() : 0;
     const uint32_t oldEpoch = ownerComponent.OwnershipEpoch;
@@ -1405,6 +1467,9 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
             target.Position = movement->Position;
         }
 
+    // The target must have its snapshot and reliable grant queued before
+    // the server changes epoch or tells the previous simulator to stop.
+    if (!apPlayer->Send(notify)) return false;
     ownerComponent.SetOwner(apPlayer);
     ownerComponent.OwnershipEpoch = newEpoch;
     RuntimeDiagnostics::RecordLazy("npc_owner_server_transfer",[&]{return fmt::format(
@@ -1418,12 +1483,15 @@ bool CharacterService::TransferOwnership(Player* apPlayer, const entt::entity aE
     if (aResetInvalidOwners)
         ownerComponent.InvalidOwners.clear();
 
-    if (!GameServer::Get()->SendToPlayersInRange(notify, aEntity, pOldOwner))
-        spdlog::error("Failed to broadcast ownership transfer for actor {:X}", notify.ServerId);
-
-    // The former owner may already be out of range, so notify it directly as well.
-    if (pOldOwner)
-        pOldOwner->Send(notify);
+    // The recipient already got the grant. Include the old owner even
+    // outside the cell, except when its world has already been torn down.
+    for (auto* peer:m_world.GetPlayerManager())
+    {
+        if (peer==apPlayer || !peer->GetCharacter()) continue;
+        if (peer!=pOldOwner && !location.IsInRange(peer->GetCellComponent(),character.IsDragon())) continue;
+        if (!peer->Send(notify))
+            m_pendingOwnershipNotices.insert_or_assign({peer->GetId(),notify.ServerId},newEpoch);
+    }
 
     spdlog::debug(
         "Transferred ownership of actor {:X} from player {:X} to player {:X} for {} (epoch {} to {})",

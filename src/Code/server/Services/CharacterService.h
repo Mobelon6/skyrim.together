@@ -32,6 +32,7 @@ struct SyncExperienceRequest;
 struct DialogueRequest;
 struct SubtitleRequest;
 struct Player;
+struct OwnerComponent;
 
 /**
  * @brief Manages player and actor state.
@@ -45,6 +46,7 @@ struct CharacterService
 
     static void Serialize(World& aRegistry, entt::entity aEntity, CharacterSpawnRequest* apSpawnRequest) noexcept;
     bool PublishCorpseInventory(entt::entity,Player* origin=nullptr,Player* only=nullptr) const noexcept;
+    void ForgetCharacterMessages(uint32_t player) const noexcept;
     void RefreshCorpseInventories(Player&) const noexcept;
 
 protected:
@@ -83,6 +85,13 @@ protected:
     void OnSubtitleRequest(const PacketEvent<SubtitleRequest>& acMessage) const noexcept;
 
     void CreateCharacter(const PacketEvent<AssignCharacterRequest>& acMessage) const noexcept;
+    struct PendingAssignment { uint32_t ServerId{}; bool Restored{}; std::optional<Inventory> InventoryFallback; };
+    mutable std::map<std::pair<uint32_t,uint32_t>,PendingAssignment> m_pendingAssignments;
+    mutable std::map<std::pair<uint32_t,uint32_t>,uint32_t> m_pendingOwnershipNotices;
+    mutable std::chrono::steady_clock::time_point m_retryCharacters{};
+    bool SendAssignment(Player&,const AssignCharacterResponse&,bool preserve) const noexcept;
+    bool SendOwnerCorrection(Player&,entt::entity,const OwnerComponent&) const noexcept;
+    void RetryCharacterMessages() const noexcept;
     void PopulateAssignmentResponse(entt::entity aEntity, AssignCharacterResponse& aResponse) const noexcept;
     static const char* GetOwnershipTransferReasonName(OwnershipTransferReason aReason) noexcept;
     bool CanClaimOwnership(Player* apPlayer, entt::entity aEntity, uint32_t aExpectedOwnershipEpoch, OwnershipTransferReason aReason) const noexcept;

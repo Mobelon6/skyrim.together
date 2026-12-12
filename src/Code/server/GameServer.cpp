@@ -1,5 +1,6 @@
 ﻿#include <Components.h>
 #include <GameServer.h>
+#include <Services/CharacterService.h>
 #include <Packet.hpp>
 
 #include <Events/CharacterRemoveEvent.h>
@@ -975,10 +976,14 @@ void GameServer::ReleasePlayerActors(Player& player)
             m_pWorld->GetDispatcher().enqueue(CharacterRemoveEvent(World::ToInteger(entity)));
             continue;
         }
-        if(ownerView.get<OwnerComponent>(entity).GetOwner()==&player)
+        auto& owner=ownerView.get<OwnerComponent>(entity);
+        auto& declined=owner.InvalidOwners;
+        declined.erase(std::remove(declined.begin(),declined.end(),&player),declined.end());
+        if(owner.GetOwner()==&player)
             m_pWorld->GetDispatcher().enqueue(OwnershipTransferEvent(entity));
     }
     m_pWorld->GetDispatcher().update();
+    m_pWorld->GetCharacterService().ForgetCharacterMessages(player.GetId());
     player.ClearCharacter();
 }
 
