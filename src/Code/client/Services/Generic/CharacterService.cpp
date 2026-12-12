@@ -297,14 +297,16 @@ TESObjectCELL* ReplicaCell(World& world,const GameId& id,const GameId& space,con
     if (!cell)
     {
         const auto coords=GridCellCoords::CalculateGridCellCoords(position.x,position.y);
-        cell=ModManager::Get()->GetCellFromCoordinates(coords.X,coords.Y,current->worldspace,false);
+        auto* mods=ModManager::Get();
+        if (!mods) return nullptr;
+        cell=mods->GetCellFromCoordinates(coords.X,coords.Y,current->worldspace,false);
     }
     return cell && cell->worldspace==current->worldspace && cell->IsAttached()?cell:nullptr;
 }
 Actor* ReadyPlacedReplica(World& world,const GameId& form) noexcept
 {
     auto* actor=Cast<Actor>(TESForm::GetById(world.GetModSystem().GetGameId(form)));
-    return actor && !actor->IsDeleted() && !actor->IsDisabled() && !actor->IsStillLoading()?actor:nullptr;
+    return actor && !actor->IsDeleted() && actor->GetExtension() && !actor->IsDisabled() && !actor->IsStillLoading()?actor:nullptr;
 }
 }
 
@@ -532,7 +534,7 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 {
     Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId));
 
-    if (!pActor || !pActor->GetExtension())
+    if (!pActor || pActor->IsDeleted() || !pActor->GetExtension())
     {
         m_world.ctx().at<DiscoveryService>().ForgetUnresolvedActor(acEvent.FormId);
         return;
@@ -547,10 +549,11 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
     const auto view = m_world.view<RemoteComponent>();
     const auto it = std::find_if(
         std::begin(view), std::end(view),
-        [&acEvent, view](entt::entity entity)
+        [&acEvent, view, pActor](entt::entity entity)
         {
             auto& remoteComponent = view.get<RemoteComponent>(entity);
-            return remoteComponent.CachedRefId == acEvent.FormId;
+            return remoteComponent.CachedRefId == acEvent.FormId &&
+                (!remoteComponent.SpawnHandle || remoteComponent.SpawnHandle==pActor->GetHandle().handle.iBits);
         });
 
     if (it != std::end(view))
@@ -1106,6 +1109,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
+    GamePtr<Actor> created;
     Actor* pActor = nullptr;
 
     std::optional<entt::entity> entity;
@@ -1142,7 +1146,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             FaceGenSystem::Setup(m_world, *entity, acMessage.FaceTints);
         }
 
-        pActor = Actor::Create(pNpc);
+        created = Actor::Create(pNpc);
+        pActor = created;
     }
     else
     {
@@ -1244,7 +1249,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         pActor->SetCommandingActor(PlayerCharacter::Get()->GetHandle());
     }
 
-    m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
+    auto& spawned=m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
+    if (!acMessage.FormId) spawned.SpawnHandle=pActor->GetHandle().handle.iBits;
 
     auto& interpolationComponent = InterpolationSystem::Setup(m_world, *entity);
     interpolationComponent.Position = acMessage.Position;
@@ -1750,6 +1756,17 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
     }
 }
 
+// A custom clone can leave interest before discovery attaches FormIdComponent.
+static Actor* PendingClone(const RemoteComponent* remote) noexcept
+{
+    if (!remote || !remote->SpawnHandle || !remote->CachedRefId) return nullptr;
+    auto* actor=Cast<Actor>(TESForm::GetById(remote->CachedRefId));
+    if (!actor || actor==PlayerCharacter::Get() || actor->IsDeleted() || !actor->IsTemporary() ||
+        !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
+        actor->GetHandle().handle.iBits!=remote->SpawnHandle) return nullptr;
+    return actor;
+}
+
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
     // Server ids are transient. Preserve the local native exception, not
@@ -1769,6 +1786,8 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
 
     const auto* remote=m_world.try_get<RemoteComponent>(cEntity);
+    if (!pFormIdComponent && !m_world.all_of<LocalComponent>(cEntity))
+        pActor=PendingClone(remote);
     const bool failedConform=(remote && remote->FailedLeveledPick) || (pActor && m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end());
     if (pActor && failedConform)
     {
@@ -1796,7 +1815,13 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
         else if (pActor)
             pActor->GetExtension()->SetRemote(false);
 
+        if (!m_world.valid(cEntity)) return;
         DeleteRemoteEntityComponents(cEntity);
+        if (!m_world.all_of<FormIdComponent>(cEntity))
+        {
+            if (m_world.orphan(cEntity)) m_world.destroy(cEntity);
+            return;
+        }
     }
 
     // Nobody owns the actor on the server anymore, so if it is still loaded here, ask for it instead of running it unsynced.
@@ -2785,7 +2810,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
     }
 }
 
-Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const noexcept
+void CharacterService::CreateCharacterForEntity(entt::entity aEntity) const noexcept
 {
     auto* pWaitingFor3D = m_world.try_get<WaitingFor3D>(aEntity);
     auto* pInterpolationComponent = m_world.try_get<InterpolationComponent>(aEntity);
@@ -2793,14 +2818,21 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
     if (!pWaitingFor3D || !pInterpolationComponent)
     {
         spdlog::error(__FUNCTION__ ": could not find WaitingFor3D or InterpolationComponent");
-        return nullptr;
+        return;
     }
 
-    auto& acMessage = pWaitingFor3D->SpawnRequest;
+    const auto acMessage = pWaitingFor3D->SpawnRequest;
+    const auto position=pInterpolationComponent->Position;
     auto* spawnCell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,pInterpolationComponent->Position);
-    if (!spawnCell) return nullptr;
+    if (!spawnCell) return;
 
-    Actor* pActor = nullptr;
+    const auto epoch=m_world.get<RemoteComponent>(aEntity).OwnershipEpoch;
+    const auto current=[&]() -> RemoteComponent* {
+        if (!m_world.valid(aEntity) || !m_world.all_of<WaitingFor3D>(aEntity)) return nullptr;
+        auto* remote=m_world.try_get<RemoteComponent>(aEntity);
+        return remote && remote->Id==acMessage.ServerId && remote->OwnershipEpoch==epoch?remote:nullptr;
+    };
+    GamePtr<Actor> pActor;
 
     // Custom forms
     if (acMessage.FormId == GameId{})
@@ -2819,7 +2851,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
             if (!pNpc)
             {
                 spdlog::error("Failed to retrieve NPC, it will not be spawned, possibly missing mod");
-                return nullptr;
+                return;
             }
 
             pNpc->Deserialize(acMessage.AppearanceBuffer, acMessage.ChangeFlags);
@@ -2833,34 +2865,43 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
         pActor = Actor::Create(pNpc);
     }
 
-    auto& remoteComponent = m_world.get<RemoteComponent>(aEntity);
 
     if (!pActor)
     {
-        spdlog::error(__FUNCTION__ ": could not spawn actor for remote server id {:X}.", remoteComponent.Id);
-        return nullptr;
+        spdlog::error(__FUNCTION__ ": could not spawn actor for remote server id {:X}.", acMessage.ServerId);
+        return;
     }
 
+    auto* remote=current();
+    if (!remote || m_world.any_of<FormIdComponent>(aEntity))
+    {
+        if (!pActor->IsDeleted() && pActor->IsTemporary()) pActor->Delete();
+        return;
+    }
+    remote->CachedRefId=pActor->formID;
+    remote->SpawnHandle=pActor->GetHandle().handle.iBits;
     pActor->GetExtension()->SetRemote(true);
     pActor->rotation.x = acMessage.Rotation.x;
     pActor->rotation.z = acMessage.Rotation.y;
-    pActor->MoveTo(spawnCell,pInterpolationComponent->Position);
+    pActor->MoveTo(spawnCell,position);
+    if (!current() || pActor->IsDeleted()) return;
     pActor->SetActorValues(acMessage.InitialActorValues);
+    if (!current() || pActor->IsDeleted()) return;
 
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     if (acMessage.IsPlayer)
     {
         pActor->SetIgnoreFriendlyHit(true);
         pActor->SetPlayerRespawnMode();
+        if (!current() || pActor->IsDeleted()) return;
         m_world.emplace_or_replace<PlayerComponent>(aEntity, acMessage.PlayerId);
     }
 
     if (pActor->IsDead() != acMessage.IsDead)
         acMessage.IsDead ? pActor->Kill() : pActor->RestoreRemoteLife();
 
-    spdlog::info("Spawned character for entity, server id: {:X}", remoteComponent.Id);
+    spdlog::info("Spawned character for entity, server id: {:X}", acMessage.ServerId);
 
-    return pActor;
 }
 
 ActorData CharacterService::BuildActorData(Actor* apActor) const noexcept
@@ -3777,20 +3818,22 @@ void CharacterService::RunSpawnUpdates() const noexcept
     Vector<entt::entity> entities(invisibleView.begin(),invisibleView.end());
     for (const auto entity:entities)
     {
-        auto& remote=m_world.get<RemoteComponent>(entity);
-        auto& interpolation=m_world.get<InterpolationComponent>(entity);
+        if (!m_world.valid(entity) || !invisibleView.contains(entity)) continue;
+        const auto& remote=m_world.get<RemoteComponent>(entity);
+        const auto position=m_world.get<InterpolationComponent>(entity).Position;
         const auto& spawn=m_world.get<WaitingFor3D>(entity).SpawnRequest;
-        auto* cell=ReplicaCell(m_world,spawn.CellId,spawn.WorldSpaceId,interpolation.Position);
+        auto* cell=ReplicaCell(m_world,spawn.CellId,spawn.WorldSpaceId,position);
         if (!cell) continue;
         auto* actor=Cast<Actor>(TESForm::GetById(remote.CachedRefId));
         if (!actor)
         {
-            actor=CreateCharacterForEntity(entity);
-            if (!actor) continue;
-            remote.CachedRefId=actor->formID;
+            if (!spawn.FormId) CreateCharacterForEntity(entity);
+            continue;
         }
+        if (actor->IsDeleted() || !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
+            (remote.SpawnHandle && actor->GetHandle().handle.iBits!=remote.SpawnHandle)) continue;
         if (actor->GetParentCellEx()!=cell && !actor->IsStillLoading())
-            actor->MoveTo(cell,interpolation.Position);
+            actor->MoveTo(cell,position);
     }
 }
 

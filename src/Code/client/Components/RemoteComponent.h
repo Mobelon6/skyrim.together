@@ -18,6 +18,7 @@ struct RemoteComponent
 
     uint32_t Id;
     uint32_t CachedRefId;
+    uint32_t SpawnHandle{}; // Generation of the custom clone before discovery binds its form.
     uint32_t OwnershipEpoch;
     std::optional<float> LastHealth{};
     // Only a received life transition waiting for native 3D; never persisted.

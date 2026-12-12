@@ -1734,3 +1734,56 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS ownership grant order, refusal, missed notice, reloaded player, retired entity, disputed inventory and release retry")
+
+# Poison destination storage so an uninitialised swap cannot pass by chance.
+ptr=function((root/"Games/Primitives.h").read_text(),"template <class T> struct GamePtr")
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"clone.cpp"
+    src.write_text("""
+#include <cassert>
+#include <cstdint>
+#include <new>
+#include <utility>
+#include <cstring>
+struct Actor {
+    int refs=0;
+    struct Ref { int count=0; void IncRef(){++count;} void DecRefHandle(){--count;} } handleRefObject;
+    bool dead=false,temp=true,remote=true;
+    bool IsDeleted(){return dead;}
+    bool IsTemporary(){return temp;}
+    Actor* GetExtension(){return this;}
+    bool IsRemote(){return remote;}
+    struct Handle { struct Bits { unsigned iBits; } handle; };
+    Handle GetHandle(){return {{77}};}
+} npc;
+struct TESForm { static Actor* GetById(unsigned id){return id==3?&npc:nullptr;} };
+template<class T> T* Cast(Actor* a){return a;}
+struct PlayerCharacter { static inline Actor* self=nullptr; static Actor* Get(){return self;} };
+struct RemoteComponent { unsigned SpawnHandle,CachedRefId; };
+"""+ptr+";\n"+function(character,"static Actor* PendingClone(")+"""
+int main(){
+    using P=GamePtr<Actor>;
+    alignas(P) unsigned char storage[sizeof(P)];
+    std::memset(storage,0xaa,sizeof(storage));
+    P first(&npc);
+    auto* second=new(storage) P(std::move(first));
+    assert(!first && *(*second)==&npc && npc.handleRefObject.count==1);
+    second->~P();
+    assert(npc.handleRefObject.count==0);
+    RemoteComponent r{77,3};
+    assert(PendingClone(&r)==&npc && !PendingClone(nullptr));
+    r.SpawnHandle=78; assert(!PendingClone(&r));
+    r.SpawnHandle=77; r.CachedRefId=4; assert(!PendingClone(&r));
+    r.CachedRefId=3; npc.remote=false; assert(!PendingClone(&r));
+    npc.remote=true; npc.temp=false; assert(!PendingClone(&r));
+    npc.temp=true; npc.dead=true; assert(!PendingClone(&r));
+    npc.dead=false; PlayerCharacter::self=&npc; assert(!PendingClone(&r));
+}
+""")
+    exe=Path(d)/"clone"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+remove=function(character,"void CharacterService::OnRemoveCharacter(")
+assert remove.index("PendingClone(remote)") < remove.index("DeleteTempActor(") < remove.index("m_world.orphan(cEntity)")
+assert "spawned.SpawnHandle=" in spawn and "remote->SpawnHandle=" in function(character,"void CharacterService::CreateCharacterForEntity(")
+print("PASS custom clone identity before discovery and GamePtr move lifetime")

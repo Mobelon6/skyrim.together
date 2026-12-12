@@ -218,12 +218,15 @@ void Actor::QueueUpdate() noexcept
 
 GamePtr<Actor> Actor::Create(TESNPC* apBaseForm) noexcept
 {
+    const auto pPlayer = static_cast<Actor*>(GetById(0x14));
+    auto* mods = ModManager::Get();
+    if (!apBaseForm || !pPlayer || !pPlayer->parentCell || !mods) return {};
     auto pActor = New();
+    if (!pActor || !pActor->GetExtension()) return {};
     // Prevent saving
     pActor->SetSkipSaveFlag(true);
     pActor->GetExtension()->SetRemote(true);
 
-    const auto pPlayer = static_cast<Actor*>(GetById(0x14));
     auto pCell = pPlayer->parentCell;
     const auto pWorldSpace = pPlayer->GetWorldSpace();
 
@@ -238,7 +241,7 @@ GamePtr<Actor> Actor::Create(TESNPC* apBaseForm) noexcept
     if (pCell && !(pCell->cellFlags & 1))
         pCell = nullptr;
 
-    ModManager::Get()->Spawn(position, rotation, pCell, pWorldSpace, pActor);
+    mods->Spawn(position, rotation, pCell, pWorldSpace, pActor);
 
     pActor->ForcePosition(position);
 
@@ -483,6 +486,7 @@ Actor* TP_MAKE_THISCALL(HookCharacterDestructor, Actor)
 GamePtr<Actor> Actor::New() noexcept
 {
     auto* const pActor = Memory::Allocate<Actor>();
+    if (!pActor) return {};
 
     TiltedPhoques::ThisCall(RealCharacterConstructor, pActor);
 
