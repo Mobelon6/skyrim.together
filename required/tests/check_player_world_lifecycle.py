@@ -1360,7 +1360,15 @@ int main(){
  assert(!HookDamageActor(&victim,50,&hitter,false)&&damageCalls==count);
  hitter.ext={true,false};victim.ext={false,true};victim.hp=100;
  actualDamage=0;HookDamageActor(&victim,50,&hitter,false);assert(events.size()==1);
- actualDamage=5;HookDamageActor(&victim,50,&hitter,false);assert(events.back().delta==-5&&events.size()==2);
+ nativeResult=false;actualDamage=5;HookDamageActor(&victim,50,&hitter,false);
+ assert(events.back().delta==-5&&events.size()==2&&!events.back().keepAlive);
+ count=damageCalls;victim.actorState.down=true;
+ HookDamageActor(&victim,7,&hitter,false);
+ assert(events.back().delta==-7&&!events.back().keepAlive&&damageCalls==count);
+ victim.actorState.down=false;CharacterService::brawl=true;
+ HookDamageActor(&victim,200,&hitter,false);
+ assert(events.back().keepAlive&&damageCalls==count);
+ CharacterService::brawl=false;nativeResult=true;
  count=damageCalls;assert(!HookDamageActor(&victim,200,&hitter,false)&&damageCalls==count&&events.back().delta==-200);
  victim.ext.remote=false;actualDamage=8;HookDamageActor(&victim,50,&hitter,false);assert(events.back().sample&&events.back().delta==0);
  victim.ext.player=true;actualRegen=0;auto num=events.size();
@@ -1787,3 +1795,7 @@ remove=function(character,"void CharacterService::OnRemoveCharacter(")
 assert remove.index("PendingClone(remote)") < remove.index("DeleteTempActor(") < remove.index("m_world.orphan(cEntity)")
 assert "spawned.SpawnHandle=" in spawn and "remote->SpawnHandle=" in function(character,"void CharacterService::CreateCharacterForEntity(")
 print("PASS custom clone identity before discovery and GamePtr move lifetime")
+
+# Run the matching simulator handler on the same overlaid source in CI.
+import runpy
+runpy.run_path(str(Path(__file__).with_name("check_remote_hit.py")))

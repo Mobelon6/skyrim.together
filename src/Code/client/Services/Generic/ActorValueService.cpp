@@ -1,4 +1,5 @@
 #include <cmath>
+#include <DiagnosticSession.h>
 #include <TiltedOnlinePCH.h>
 
 #include <Services/ActorValueService.h>
@@ -382,7 +383,9 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         PublishNpcLife(*actor,acMessage.Id,acMessage.OwnershipEpoch);
         return;
     }
-    const bool keepAlive=acMessage.KeepAlive || actor->IsEssential() || actor->actorState.IsBleedingOut() ||
+    // Ordinary enemies can bleed out before dying. Only a native duel
+    // or the simulator's essential flag can protect them from a finisher.
+    const bool keepAlive=acMessage.KeepAlive || actor->IsEssential() ||
         CharacterService::IsNativeBrawlOpponent(actor->formID);
     if (keepAlive)
         next=std::max(std::min(current,1.f),next);
@@ -391,6 +394,11 @@ void ActorValueService::OnHealthChangeBroadcast(const NotifyHealthChangeBroadcas
         actor->GetActorValue(ActorValueInfo::kHealth)<=0.f)
         actor->Kill();
     PublishNpcLife(*actor,acMessage.Id,acMessage.OwnershipEpoch);
+    if (acMessage.DeltaHealth<0.f && current<=-acMessage.DeltaHealth)
+        RuntimeDiagnostics::RecordLazy("npc_finisher",[&]{return fmt::format(
+            "entity={} epoch={} hp={} delta={} duelHint={} protected={} after={} dead={}",
+            acMessage.Id,acMessage.OwnershipEpoch,current,acMessage.DeltaHealth,acMessage.KeepAlive,
+            keepAlive,actor->GetActorValue(ActorValueInfo::kHealth),actor->IsDead());});
 }
 
 void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMessage) const noexcept

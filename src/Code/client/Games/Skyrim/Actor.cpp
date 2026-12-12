@@ -1072,21 +1072,21 @@ bool TP_MAKE_THISCALL(HookDamageActor, Actor, float aDamage, Actor* apHitter, bo
         // A projected lethal hit on a remote copy cannot determine its death.
         // The current simulator applies the hit; the native brawl participant
         // gets the actual engine defeat after the normal ownership handoff.
-        if (wouldKill || nativeBrawl)
+        if (wouldKill || nativeBrawl || apThis->actorState.IsBleedingOut())
         {
             if (std::isfinite(realDamage) && realDamage>0.f)
                 World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,-realDamage,false,
-                    nativeBrawl || apThis->IsEssential() || apThis->actorState.IsBleedingOut()));
+                    nativeBrawl));
             return false;
         }
         const bool result=TiltedPhoques::ThisCall(RealDamageActor,apThis,aDamage,apHitter,aKillMove);
         const float after=apThis->GetActorValue(ActorValueInfo::kHealth);
-        const bool keepAlive=apThis->actorState.IsBleedingOut() || apThis->IsEssential() || (!result && after>0.f);
+        // The native return value is not a nonlethal contract. Owner HP can be lower.
         // This branch actually executed the native hit. Its observed
         // health loss, not the pre-hit prediction, is the owner's delta.
         const float delta=after-currentHealth;
         if (std::isfinite(delta) && delta<0.f)
-            World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,delta,false,keepAlive));
+            World::Get().GetRunner().Trigger(HealthChangeEvent(apThis->formID,delta,false,false));
         return result;
     }
     return false;

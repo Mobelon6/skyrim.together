@@ -3534,10 +3534,12 @@ void CharacterService::RunLocalUpdates() const noexcept
         auto& movement = movementMessage.Updates[localComponent.Id];
         movement.OwnershipEpoch = localComponent.OwnershipEpoch;
         AnimationSystem::SerializeMovement(m_world, pActor, movement);
-        movement.BleedingOut=pActor->actorState.IsBleedingOut();
-        movement.ConfirmedDead=pActor!=pPlayer && pActor->IsDead() && !movement.BleedingOut;
-        movement.Drawn=!movement.BleedingOut && !movement.ConfirmedDead && pActor->actorState.IsWeaponDrawn();
         movement.NativeBrawl=IsNativeBrawlOpponent(pActor->formID);
+        movement.ConfirmedDead=pActor!=pPlayer && pActor->IsDead();
+        // Ordinary low-health NPC animation never grants a forced life state.
+        movement.BleedingOut=!movement.ConfirmedDead && pActor->actorState.IsBleedingOut() &&
+            (pActor==pPlayer || movement.NativeBrawl || pActor->IsEssential());
+        movement.Drawn=!movement.BleedingOut && !movement.ConfirmedDead && pActor->actorState.IsWeaponDrawn();
         movement.NativeFollower=(pActor->formID==m_nativeFollower || m_modTeammates.count(pActor->formID)) && !IsForeignFollower(pActor->formID);
         movement.NativeGuard=!movement.NativeBrawl&&!movement.NativeFollower&&
             HasNativeGuardReaction(m_world,pActor);
@@ -3602,7 +3604,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             m_pendingLeveledConforms.count(pActor->formID)==0 &&
             pActor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None;
         const auto& remote=interpolatedEntities.get<RemoteComponent>(entity);
-        InterpolationSystem::Update(ready?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick);
+        InterpolationSystem::Update(ready?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick && !(remote.HasLifeSample && remote.BleedingOut));
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
@@ -3652,7 +3654,8 @@ void CharacterService::RunRemoteUpdates() noexcept
         // A confirmed native bleedout transition is independent of death and of
         // the transient action queue. Only correct the replica after 3D is ready.
         if (replica.HasLifeSample && m_world.GetTick()>=replica.BleedRetryAt &&
-            (replica.BleedingOut || replica.AppliedBleedout || pActor->actorState.IsBleedingOut()) &&
+            (replica.BleedingOut || replica.AppliedBleedout ||
+             (pActor->GetExtension()->IsRemotePlayer() && pActor->actorState.IsBleedingOut())) &&
             !pActor->IsDead() && pActor->animationGraphHolder.IsReady())
         {
             if(replica.BleedingOut && replica.AppliedBleedout && pActor->actorState.IsBleedingOut())
@@ -3676,10 +3679,23 @@ void CharacterService::RunRemoteUpdates() noexcept
             const bool applied=pActor->ApplyReplicaBleedout(down);
             RuntimeDiagnostics::RecordLazy("replica_bleedout",[&]{return fmt::format(
                 "entity={} epoch={} form={} down={} applied={}",id,epoch,form,down,applied);});
-            if(applied && m_world.valid(entity))
+            // Stop retrying an unsupported stop event once the native state
+            // has already recovered. Keep track of partially applied starts.
+            if(m_world.valid(entity))
                 if(auto* current=m_world.try_get<RemoteComponent>(entity);
                    current && current->Id==id && current->OwnershipEpoch==epoch)
-                    current->AppliedBleedout=down;
+                {
+                    if(applied) current->AppliedBleedout=down;
+                    else if(TESForm::GetById(form)==pActor)
+                        current->AppliedBleedout=pActor->actorState.IsBleedingOut();
+                }
+            continue;
+        }
+        if (replica.HasLifeSample && replica.BleedingOut)
+        {
+            animationComponent.TimePoints.clear();
+            animationComponent.ReplayCount=0;
+            animationComponent.ResetAnimationGraphForReplay=false;
             continue;
         }
         // Actions run on the clock the interpolation pass above just advanced, so the body and its animations stay in step

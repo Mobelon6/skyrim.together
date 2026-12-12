@@ -27,7 +27,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
     auto& actions = aAnimationComponent.TimePoints;
     if (!apActor || apActor->IsDeleted() || apActor->IsDisabled() || apActor->IsStillLoading() ||
         !apActor->GetExtension()) return;
-    if (apActor->GetExtension()->IsRemote() && (apActor->IsDead() || apActor->actorState.IsBleedingOut()))
+    if (apActor->GetExtension()->IsRemote() && apActor->IsDead())
     {
         actions.clear();
         aAnimationComponent.ReplayCount=0;
@@ -86,7 +86,7 @@ void AnimationSystem::Update(World& aWorld, Actor* apActor, RemoteAnimationCompo
         constexpr uint32_t stanceMask=7u<<5;
         apActor->actorState.flags2 = (apActor->actorState.flags2&stanceMask)|(first.State2&~stanceMask);
 
-        if (!stale && !apActor->actorState.IsBleedingOut()) apActor->LoadAnimationVariables(first.Variables);
+        if (!stale) apActor->LoadAnimationVariables(first.Variables);
 
         aAnimationComponent.LastRanAction = first;
 
