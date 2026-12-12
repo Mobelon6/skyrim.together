@@ -61,6 +61,9 @@ PlayerService::PlayerService(World& aWorld, entt::dispatcher& aDispatcher, Trans
 
 void PlayerService::OnUpdate(const UpdateEvent&) noexcept
 {
+    if (m_pendingDeathMode && m_transport.IsOnline() && !m_world.IsLoadingSave())
+        ToggleDeathSystem(*m_pendingDeathMode);
+    RetryLocation();
     RunRespawnUpdates();
     RunPostDeathUpdates();
     RunDifficultyUpdates();
@@ -84,13 +87,17 @@ void PlayerService::OnConnected(const ConnectedEvent& acEvent) noexcept
 void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 {
     ResetPlayerObservations();
+    m_pendingGrid.reset();
+    m_pendingCell.reset();
+    if (m_returnNotified) ShowRescueReturn(false);
     if (m_godmodeStart) PlayerCharacter::SetGodMode(false);
+    m_godmodeStart=false;
     if (!acEvent.WorldReplaced&&!acEvent.KeepSession)
     {
         if (auto* player=PlayerCharacter::Get())
         {
-            if (m_previousDifficulty!=6) player->SetDifficulty(m_previousDifficulty);
-            if (m_isDeathSystemEnabled) ToggleDeathSystem(false);
+            if (m_previousDifficulty!=6 && Settings::GetDifficulty()) player->SetDifficulty(m_previousDifficulty);
+            if (m_isDeathSystemEnabled) player->SetPlayerRespawnMode(false);
             if (m_respawnTimerStarted || m_knockdownStart)
                 FadeOutGame(false,true,0.5f,true,2.f);
         }
@@ -104,6 +111,7 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
             if (auto* greetDistance=Settings::GetGreetDistance()) *greetDistance=*m_previousGreetDistance;
         m_previousGreetDistance.reset();
     }
+    m_pendingDeathMode.reset();
     m_isDeathSystemEnabled=false;
     m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
     m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=m_nativeBrawl=false;
@@ -116,9 +124,8 @@ void PlayerService::OnDisconnected(const DisconnectedEvent& acEvent) noexcept
 
 void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) noexcept
 {
-    if (m_previousDifficulty==6) m_previousDifficulty = *Settings::GetDifficulty();
-    PlayerCharacter::Get()->SetDifficulty(acSettings.Difficulty);
     m_serverDifficulty = acSettings.Difficulty;
+    RunDifficultyUpdates();
 
     if (auto* greetDistance=Settings::GetGreetDistance())
     {
@@ -134,32 +141,33 @@ void PlayerService::OnServerSettingsReceived(const ServerSettings& acSettings) n
         }
     }
 
-    if(m_isDeathSystemEnabled!=acSettings.DeathSystemEnabled)
+    if(m_pendingDeathMode || m_isDeathSystemEnabled!=acSettings.DeathSystemEnabled)
         ToggleDeathSystem(acSettings.DeathSystemEnabled);
 }
 
 void PlayerService::OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept
 {
-    PlayerCharacter::Get()->PayGold(acMessage.GoldLost);
+    auto* player=PlayerCharacter::Get();
+    if (!player) return;
+    player->PayGold(acMessage.GoldLost);
 
     std::string message = fmt::format("You died and lost {} gold.", acMessage.GoldLost);
     Utils::ShowHudMessage(String(message));
 }
 
-void PlayerService::OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) const noexcept
+void PlayerService::OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) noexcept
 {
-    uint32_t baseId = 0;
-    uint32_t modId = 0;
-
-    if (m_world.GetModSystem().GetServerModId(acEvent.WorldSpaceId, modId, baseId))
+    m_pendingGrid.reset();
+    if (!m_transport.IsOnline()) return;
+    ShiftGridCellRequest request{};
+    if (!m_world.GetModSystem().GetServerModId(acEvent.WorldSpaceId, request.WorldSpaceId)) return;
+    request.PlayerCell=acEvent.PlayerCell;
+    request.CenterCoords=acEvent.CenterCoords;
+    request.Cells=acEvent.Cells;
+    if (!m_transport.Send(request))
     {
-        ShiftGridCellRequest request;
-        request.WorldSpaceId = GameId(modId, baseId);
-        request.PlayerCell = acEvent.PlayerCell;
-        request.CenterCoords = acEvent.CenterCoords;
-        request.Cells = acEvent.Cells;
-
-        m_transport.Send(request);
+        m_pendingGrid=request;
+        m_locationRetry=std::chrono::steady_clock::now()+std::chrono::seconds(1);
     }
 }
 
@@ -171,22 +179,56 @@ void PlayerService::OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept
             m_entryCell=cell->formID;
             m_entryX=player->position.x; m_entryY=player->position.y; m_entryZ=player->position.z;
         }
-    if (acEvent.WorldSpaceId)
+    m_pendingCell.reset();
+    if (!m_transport.IsOnline()) return;
+    if (m_pendingGrid)
     {
-        EnterExteriorCellRequest message;
-        message.CellId = acEvent.CellId;
-        message.WorldSpaceId = acEvent.WorldSpaceId;
-        message.CurrentCoords = acEvent.CurrentCoords;
-
-        m_transport.Send(message);
+        if (!acEvent.WorldSpaceId || m_pendingGrid->WorldSpaceId!=acEvent.WorldSpaceId)
+            m_pendingGrid.reset();
+        else m_pendingGrid->PlayerCell=acEvent.CellId;
     }
-    else
+    // Preserve the grid-before-cell order, including a move during retry.
+    if (m_pendingGrid || !SendCell(acEvent))
     {
-        EnterInteriorCellRequest message;
-        message.CellId = acEvent.CellId;
-
-        m_transport.Send(message);
+        m_pendingCell=acEvent;
+        if (!m_pendingGrid) m_locationRetry=std::chrono::steady_clock::now()+std::chrono::seconds(1);
     }
+}
+
+bool PlayerService::SendCell(const CellChangeEvent& cell) noexcept
+{
+    if (cell.WorldSpaceId)
+    {
+        EnterExteriorCellRequest message{};
+        message.CellId=cell.CellId;
+        message.WorldSpaceId=cell.WorldSpaceId;
+        message.CurrentCoords=cell.CurrentCoords;
+        return m_transport.Send(message);
+    }
+    EnterInteriorCellRequest message{};
+    message.CellId=cell.CellId;
+    return m_transport.Send(message);
+}
+
+void PlayerService::RetryLocation() noexcept
+{
+    if ((!m_pendingGrid&&!m_pendingCell)||!m_transport.IsOnline()||m_world.IsLoadingSave()) return;
+    const auto now=std::chrono::steady_clock::now();
+    if (now<m_locationRetry) return;
+    m_locationRetry=now+std::chrono::seconds(1);
+    auto* player=PlayerCharacter::Get();
+    auto* cell=player?player->GetParentCellEx():nullptr;
+    GameId current{};
+    if (!cell||!m_world.GetModSystem().GetServerModId(cell->formID,current)) return;
+    // Discovery may still be waiting for a newly entered cell to resolve.
+    // Retry only the transport, never the local object scan or entry position.
+    if (m_pendingGrid)
+    {
+        if (m_pendingGrid->PlayerCell!=current || !m_transport.Send(*m_pendingGrid)) return;
+        m_pendingGrid.reset();
+    }
+    if (m_pendingCell && m_pendingCell->CellId==current && SendCell(*m_pendingCell))
+        m_pendingCell.reset();
 }
 
 void PlayerService::OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) const noexcept
@@ -509,6 +551,7 @@ void PlayerService::RunPostDeathUpdates() noexcept
     {
         PlayerCharacter* pPlayer = PlayerCharacter::Get();
 
+        if (!pPlayer) return;
         PlayerCharacter::SetGodMode(true);
         m_godmodeStart = true;
 
@@ -528,12 +571,14 @@ void PlayerService::RunPostDeathUpdates() noexcept
     }
 }
 
-void PlayerService::RunDifficultyUpdates() const noexcept
+void PlayerService::RunDifficultyUpdates() noexcept
 {
-    if (!m_transport.IsConnected())
-        return;
-
-    PlayerCharacter::Get()->SetDifficulty(m_serverDifficulty);
+    if (!m_transport.IsConnected() || m_serverDifficulty<0 || m_serverDifficulty>5) return;
+    auto* player=PlayerCharacter::Get();
+    auto* setting=Settings::GetDifficulty();
+    if (!player || !setting) return;
+    if (m_previousDifficulty==6) m_previousDifficulty=*setting;
+    player->SetDifficulty(m_serverDifficulty);
 }
 
 void PlayerService::ResetPlayerObservations() noexcept
@@ -590,7 +635,23 @@ void PlayerService::RunBeastFormDetection() noexcept
 
 void PlayerService::ToggleDeathSystem(bool aSet) noexcept
 {
-    m_isDeathSystemEnabled = aSet;
-
-    PlayerCharacter::Get()->SetPlayerRespawnMode(aSet);
+    if (!aSet)
+    {
+        if (m_godmodeStart) PlayerCharacter::SetGodMode(false);
+        if (m_respawnTimerStarted || m_knockdownStart) FadeOutGame(false,true,0.5f,true,2.f);
+        if (m_returnNotified) ShowRescueReturn(false);
+        m_respawnTimerStarted=m_knockdownStart=m_godmodeStart=false;
+        m_rescueActive=m_rescueHeal=m_rescueReturn=m_returnNotified=m_nativeBrawl=false;
+        m_peaceSince={};
+        m_isDeathSystemEnabled=false;
+    }
+    auto* player=PlayerCharacter::Get();
+    if (!player)
+    {
+        m_pendingDeathMode=aSet;
+        return;
+    }
+    m_pendingDeathMode.reset();
+    player->SetPlayerRespawnMode(aSet);
+    m_isDeathSystemEnabled=aSet;
 }

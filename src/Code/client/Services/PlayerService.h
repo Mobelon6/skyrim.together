@@ -1,6 +1,8 @@
 #pragma once
 
 #include <optional>
+#include <Messages/ShiftGridCellRequest.h>
+#include <Events/CellChangeEvent.h>
 
 struct World;
 struct PlayerCharacter;
@@ -38,7 +40,7 @@ protected:
     void OnDisconnected(const DisconnectedEvent& acEvent) noexcept;
     void OnServerSettingsReceived(const ServerSettings& acSettings) noexcept;
     void OnNotifyPlayerRespawn(const NotifyPlayerRespawn& acMessage) const noexcept;
-    void OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) const noexcept;
+    void OnGridCellChangeEvent(const GridCellChangeEvent& acEvent) noexcept;
     void OnCellChangeEvent(const CellChangeEvent& acEvent) noexcept;
     void OnPlayerDialogueEvent(const PlayerDialogueEvent& acEvent) const noexcept;
     void OnPlayerLevelEvent(const PlayerLevelEvent& acEvent) noexcept;
@@ -61,9 +63,14 @@ private:
     /**
      * @brief Make sure difficulty doesn't get changed while connected
      */
-    void RunDifficultyUpdates() const noexcept;
+    void RunDifficultyUpdates() noexcept;
     void RunLevelUpdates() noexcept;
     void RunBeastFormDetection() noexcept;
+    bool SendCell(const CellChangeEvent& cell) noexcept;
+    void RetryLocation() noexcept;
+    std::optional<ShiftGridCellRequest> m_pendingGrid;
+    std::optional<CellChangeEvent> m_pendingCell;
+    std::chrono::steady_clock::time_point m_locationRetry{};
     void ReportLevel() noexcept;
     void ResetPlayerObservations() noexcept;
 
@@ -79,6 +86,7 @@ private:
     std::optional<float> m_previousGreetDistance;
 
     bool m_isDeathSystemEnabled = false;
+    std::optional<bool> m_pendingDeathMode;
     bool m_respawnTimerStarted=false;
     bool m_rescueActive{},m_rescueHeal{},m_rescueReturn{},m_returnNotified{},m_nativeBrawl{};
     std::chrono::steady_clock::time_point m_peaceSince{};

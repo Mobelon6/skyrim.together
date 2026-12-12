@@ -1427,3 +1427,166 @@ assert "const Movement& movement" in normalize
 server_death=function((root.parent/"server/Services/ActorValueService.cpp").read_text(),"void ActorValueService::OnDeathStateChange(")
 assert "owner.NativeBrawl=owner.NativeFollower=owner.NativeGuard=false;" in server_death
 print("PASS native priority: canonical relay, historical points, confirmed follower and living actor eligibility, death release")
+
+# Isolate transport refusal from discovery and local OnCellChange consumers.
+code=r"""
+#include <cassert>
+#include <chrono>
+#include <optional>
+#include <vector>
+#include <cstdint>
+using namespace std::chrono_literals;
+using GameId=uint32_t;
+struct CellChangeEvent{GameId CellId{},WorldSpaceId{};int CurrentCoords{};};
+struct GridCellChangeEvent{GameId WorldSpaceId{},PlayerCell{};int CenterCoords{};std::vector<GameId> Cells;};
+using ShiftGridCellRequest=GridCellChangeEvent;
+using EnterExteriorCellRequest=CellChangeEvent;
+struct EnterInteriorCellRequest{GameId CellId{};};
+struct PlayerCharacter{
+    static inline PlayerCharacter* current{};
+    static PlayerCharacter* Get(){return current;}
+    static inline bool god{};
+    static void SetGodMode(bool v){god=v;}
+    bool mode{};void SetPlayerRespawnMode(bool v){mode=v;}
+    int difficulty{};void SetDifficulty(int v){difficulty=v;}
+    unsigned formID=12;
+    bool outside=true;bool GetWorldSpace()const{return outside;}
+    const PlayerCharacter* GetParentCellEx()const{return this;}
+    struct State{bool IsBleedingOut()const{return false;}} actorState;
+    struct Position{float x=1,y=2,z=3;} position;
+    struct Process{void KnockExplosion(PlayerCharacter*,Position*,float){}} *currentProcess{};
+};
+namespace Settings{int* setting{};int* GetDifficulty(){return setting;}}
+struct Transport{
+    bool online=true,gridOK=false,cellOK=false;
+    bool IsOnline(){return online;}bool IsConnected(){return online;}
+    std::vector<unsigned> sent;
+    bool Send(const ShiftGridCellRequest& r){sent.push_back(100+r.PlayerCell);return gridOK;}
+    bool Send(const EnterExteriorCellRequest& r){sent.push_back(200+r.CellId);return cellOK;}
+    bool Send(const EnterInteriorCellRequest& r){sent.push_back(300+r.CellId);return cellOK;}
+};
+struct World{
+    bool loading=false;bool IsLoadingSave(){return loading;}
+    World& GetModSystem(){return *this;}
+    bool GetServerModId(unsigned id,unsigned& mapped){mapped=id;return true;}
+};
+int fades=0;
+void FadeOutGame(bool,bool,float,bool,float){++fades;}
+struct PlayerService {
+    World m_world;Transport m_transport;
+    unsigned m_entryCell{};float m_entryX{},m_entryY{},m_entryZ{};
+    int m_serverDifficulty=6,m_previousDifficulty=6;
+    bool m_godmodeStart{},m_knockdownStart{},m_respawnTimerStarted{},m_isDeathSystemEnabled{};
+    bool m_rescueActive{},m_rescueHeal{},m_rescueReturn{},m_returnNotified{},m_nativeBrawl{};
+    std::optional<bool> m_pendingDeathMode;
+    std::chrono::steady_clock::time_point m_peaceSince{},m_godmodeDeadline{},m_knockdownDeadline{};
+    void ShowRescueReturn(bool visible){m_returnNotified=visible;}
+    void OnGridCellChangeEvent(const GridCellChangeEvent&) noexcept;
+    void OnCellChangeEvent(const CellChangeEvent&) noexcept;
+    void RunDifficultyUpdates() noexcept;
+    void ToggleDeathSystem(bool) noexcept;
+    void RunPostDeathUpdates() noexcept;
+""" + header[header.index('    bool SendCell('):header.index('    void ReportLevel(')] + "};\n"
+for name in ['OnGridCellChangeEvent','OnCellChangeEvent','SendCell','RetryLocation','RunDifficultyUpdates','RunPostDeathUpdates','ToggleDeathSystem']:
+    code+=function(player,('bool ' if name=='SendCell' else 'void ')+'PlayerService::'+name+'(')+'\n'
+code+=r"""
+int main(){
+    PlayerService svc;auto& t=svc.m_transport;
+    PlayerCharacter player;PlayerCharacter::current=&player;
+    auto retry=[&]{svc.m_locationRetry={};svc.RetryLocation();};
+    svc.OnGridCellChangeEvent({1,12,8,{12}});
+    svc.OnCellChangeEvent({12,1,8});
+    svc.RetryLocation();assert(t.sent==std::vector<unsigned>{112});
+    player.formID=13;retry();assert(t.sent.size()==1);
+    svc.OnCellChangeEvent({13,1,9});
+    t.gridOK=true;retry();assert((t.sent==std::vector<unsigned>{112,113,213}));
+    t.cellOK=true;svc.m_world.loading=true;retry();assert(t.sent.size()==3);
+    svc.m_world.loading=false;retry();retry();assert(t.sent.size()==4&&t.sent.back()==213);
+    t.gridOK=t.cellOK=false;
+    svc.OnGridCellChangeEvent({1,13,9,{13}});svc.OnCellChangeEvent({13,1,9});
+    player.outside=false;player.formID=14;svc.OnCellChangeEvent({14,0,0});
+    player.position.x=9;t.cellOK=true;retry();retry();
+    assert(!svc.m_pendingGrid&&!svc.m_pendingCell&&t.sent.size()==7&&t.sent.back()==314);
+    assert(svc.m_entryX==1);
+    svc.m_serverDifficulty=4;svc.RunDifficultyUpdates();assert(svc.m_previousDifficulty==6);
+    int setting=2;Settings::setting=&setting;PlayerCharacter::current=nullptr;
+    svc.RunDifficultyUpdates();svc.ToggleDeathSystem(true);
+    assert(svc.m_pendingDeathMode&&!svc.m_isDeathSystemEnabled);
+    PlayerCharacter::current=&player;svc.RunDifficultyUpdates();svc.ToggleDeathSystem(*svc.m_pendingDeathMode);
+    assert(svc.m_previousDifficulty==2&&player.difficulty==4&&player.mode);
+    svc.m_knockdownStart=true;PlayerCharacter::current=nullptr;svc.RunPostDeathUpdates();
+    assert(svc.m_knockdownStart&&!PlayerCharacter::god);
+    PlayerCharacter::current=&player;svc.RunPostDeathUpdates();assert(PlayerCharacter::god);
+    svc.m_rescueActive=svc.m_returnNotified=true;
+    svc.ToggleDeathSystem(false);assert(!PlayerCharacter::god&&!svc.m_godmodeStart&&!player.mode);
+    assert(!svc.m_rescueActive&&!svc.m_returnNotified&&fades==1);
+    svc.ToggleDeathSystem(true);svc.m_respawnTimerStarted=true;svc.ToggleDeathSystem(false);
+    assert(fades==2&&!svc.m_respawnTimerStarted);
+}
+"""
+disconnect=function(player,"void PlayerService::OnDisconnected(")
+assert "m_pendingGrid.reset();" in disconnect and "m_pendingCell.reset();" in disconnect
+assert "m_pendingDeathMode.reset();" in disconnect
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"player_retry.cpp";src.write_text(code)
+    exe=Path(d)/"player_retry"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS grid and cell refusal, superseded locations, deferred difficulty, respawn and interrupted death mode")
+
+# Native enable may retire the actor while canceling its pending pick.
+finish=function(character,"void CharacterService::FinishLeveledConform(")
+code=r"""
+#include <cassert>
+#include <map>
+#include <cstdint>
+#include <functional>
+struct ActorExtension {
+ enum class ReconciliationStage{None,WaitingForDisable,WaitingFor3D};
+ ReconciliationStage Reconciliation=ReconciliationStage::WaitingForDisable;
+};
+struct Actor {
+ static inline std::function<void()> callback;
+ bool ext=true;ActorExtension extension;
+ bool IsDeleted(){return false;}bool IsDisabled(){return false;}
+ ActorExtension* GetExtension(){return ext?&extension:nullptr;}
+ void EnableImpl(){callback();}
+};
+struct TESForm{static inline Actor* ref{};static Actor* GetById(unsigned){return ref;}};
+template<class T>T* Cast(Actor* a){return a;}
+struct CharacterService{
+ struct Op{unsigned Pick;};
+ mutable std::map<unsigned,Op> m_pendingLeveledConforms;
+ mutable int completed{};
+ void FinishLeveledConform(uint32_t,bool)const noexcept;
+};
+""" + finish[:finish.index('    for (auto entity:m_world.view<RemoteComponent,FormIdComponent>')] + r"""
+    assert(pick==9);assert(actor==TESForm::ref);++completed;
+}
+int main(){
+ CharacterService s;
+ for(int mode=0;mode<3;++mode){
+    auto* a=TESForm::ref=new Actor;
+    s.m_pendingLeveledConforms[1]={9};
+    a->ext=mode!=2;
+    Actor::callback=[&]{
+       assert(!s.m_pendingLeveledConforms.contains(1));
+       assert(a->extension.Reconciliation==ActorExtension::ReconciliationStage::None);
+       delete a;TESForm::ref=nullptr;
+       s.FinishLeveledConform(1,true);
+       if(mode==1)s.m_pendingLeveledConforms[1]={11};
+    };
+    s.FinishLeveledConform(1,true);
+    if(mode==1)assert(s.m_pendingLeveledConforms.at(1).Pick==11);
+    else assert(s.m_pendingLeveledConforms.empty());
+    delete TESForm::ref;TESForm::ref=nullptr;
+ }
+ assert(s.completed==2);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"cancel.cpp";src.write_text(code)
+    exe=Path(d)/"cancel"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-no-pie",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS leveled cancellation: reentrant deletion, superseding operation and absent extension")

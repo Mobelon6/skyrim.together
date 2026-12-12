@@ -499,7 +499,7 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 {
     Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId));
 
-    if (!pActor)
+    if (!pActor || !pActor->GetExtension())
     {
         m_world.ctx().at<DiscoveryService>().ForgetUnresolvedActor(acEvent.FormId);
         return;
@@ -554,7 +554,10 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
     auto& formIdComponent = view.get<FormIdComponent>(cId);
     CancelServerAssignment(*entityIt, formIdComponent.Id);
 
-    m_world.remove<EarlyAnimationBufferComponent>(cId);
+    // Cancel can delete a native actor. Keep a pending assignment cookie
+    // for a late reply, but no detached faction cache or player identity.
+    if (!m_world.valid(cId)) return;
+    m_world.remove<EarlyAnimationBufferComponent,CacheComponent,PlayerComponent>(cId);
 
     if (m_world.all_of<FormIdComponent>(cId))
         m_world.remove<FormIdComponent>(cId);
@@ -590,7 +593,8 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
 
     for (auto entity : entities)
     {
-        auto& formIdComponent = m_world.get<FormIdComponent>(entity);
+        if (!m_world.valid(entity) || !m_world.all_of<FormIdComponent>(entity)) continue;
+        const auto formIdComponent = m_world.get<FormIdComponent>(entity);
         // Delete all temporary actors on connect
         if (formIdComponent.Id > 0xFF000000)
         {
@@ -637,7 +641,7 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     {
         const auto& remote=remoteView.get<RemoteComponent>(entity);
         auto pActor=Cast<Actor>(TESForm::GetById(remote.CachedRefId));
-        if (!pActor || !pActor->GetExtension()->IsRemote())
+        if (!pActor || !pActor->GetExtension() || !pActor->GetExtension()->IsRemote())
             continue;
 
         if (pActor->IsTemporary())
@@ -748,7 +752,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
     }
 
     Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent->Id));
-    if (!pActor)
+    if (!pActor || !pActor->GetExtension())
     {
         if (acMessage.Owner)
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -1694,7 +1698,14 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
 
     const auto* remote=m_world.try_get<RemoteComponent>(cEntity);
     const bool failedConform=(remote && remote->FailedLeveledPick) || (pActor && m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end());
-    if (pActor) FinishLeveledConform(pActor->formID,true);
+    if (pActor && failedConform)
+    {
+        const auto form=pActor->formID;
+        FinishLeveledConform(form,true);
+        if (!m_world.valid(cEntity)) return;
+        pActor=Cast<Actor>(TESForm::GetById(form));
+    }
+    if (pActor && (!pActor->GetExtension() || pActor->IsDeleted())) pActor=nullptr;
 
     if (m_world.all_of<LocalComponent>(cEntity))
     {
@@ -2641,9 +2652,9 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                 spdlog::info("Temporary Remote Deleted {:X}", aFormId);
                 pActor->Delete();
             }
-            else
+            else if (auto* extension=pActor->GetExtension())
             {
-                pActor->GetExtension()->SetRemote(false);
+                extension->SetRemote(false);
             }
         }
 
@@ -2896,18 +2907,24 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
     const auto pending=m_pendingLeveledConforms.find(formId);
     if (pending==m_pendingLeveledConforms.end()) return;
     const auto pick=pending->second.Pick;
+    m_pendingLeveledConforms.erase(pending); // complete before native callbacks can re-enter
     auto* actor=Cast<Actor>(TESForm::GetById(formId));
-    if (actor && !actor->IsDeleted())
+    if (actor && !actor->IsDeleted() && actor->GetExtension())
     {
         using Stage=ActorExtension::ReconciliationStage;
         auto& stage=actor->GetExtension()->Reconciliation;
         // Only undo a disable initiated by this operation. EnableImpl(false)
         // does not reset inventory. Submit the paired enable even if the
         // asynchronous disable has not yet removed the old 3D.
-        if (failed && (stage==Stage::WaitingForDisable ||
-            (stage==Stage::WaitingFor3D && actor->IsDisabled())))
-            actor->EnableImpl();
+        const bool enable=failed && (stage==Stage::WaitingForDisable ||
+            (stage==Stage::WaitingFor3D && actor->IsDisabled()));
         stage=Stage::None;
+        if (enable)
+        {
+            actor->EnableImpl();
+            if (m_pendingLeveledConforms.contains(formId)) return;
+            actor=Cast<Actor>(TESForm::GetById(formId));
+        }
     }
     for (auto entity:m_world.view<RemoteComponent,FormIdComponent>())
     {
@@ -2931,7 +2948,7 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
     }
     // When the first simulator re-enters an unloaded encounter, it may
     // also have needed the same rebuild. Return native AI on every exit.
-    if (actor && !actor->IsDeleted())
+    if (actor && !actor->IsDeleted() && actor->GetExtension())
         for (auto entity:m_world.view<LocalComponent,FormIdComponent>())
         {
             if (m_world.get<FormIdComponent>(entity).Id!=formId) continue;
@@ -2949,7 +2966,6 @@ void CharacterService::FinishLeveledConform(uint32_t formId,bool failed) const n
             }
             break;
         }
-    m_pendingLeveledConforms.erase(pending);
     RuntimeDiagnostics::RecordLazy("npc_leveled_finished",[&]{
         const auto* actual=actor&&!actor->IsDeleted()?actor->GetLeveledPick():nullptr;
         return fmt::format("form={} expected_pick={} actual_pick={} cancelled={}",formId,pick,actual?actual->formID:0,failed);});
@@ -2964,14 +2980,17 @@ void CharacterService::ProcessLeveledConforms() noexcept
     // The original deadline is retained, so the first safe frame cancels overdue work.
     if (UI* ui=UI::Get(); ui && ui->GetMenuOpen(BSFixedString("Loading Menu"))) return;
     const auto now=std::chrono::steady_clock::now();
-    for (auto it=m_pendingLeveledConforms.begin();it!=m_pendingLeveledConforms.end();)
+    // Native work may cancel other entries too. Do not retain the next
+    // iterator across EnableImpl/DisableImpl or process a replacement twice.
+    uint32_t formId{};
+    for (auto it=m_pendingLeveledConforms.begin();it!=m_pendingLeveledConforms.end();
+         it=m_pendingLeveledConforms.upper_bound(formId))
     {
-        const auto formId=it->first;
+        formId=it->first;
         const auto pending=it->second;
-        ++it; // Finish erases only this entry.
         auto* actor=Cast<Actor>(TESForm::GetById(formId));
         auto* pick=Cast<TESNPC>(TESForm::GetById(pending.Pick));
-        if (!actor || actor->IsDeleted() || !pick)
+        if (!actor || actor->IsDeleted() || !actor->GetExtension() || !pick)
         {
             FinishLeveledConform(formId,true);
             continue;
@@ -2996,10 +3015,10 @@ void CharacterService::ProcessLeveledConforms() noexcept
         {
             if (stage==Stage::WaitingForDisable && !actor->IsDisabled())
             {
-                actor->EnableImpl();
                 auto& operation=m_pendingLeveledConforms.at(formId);
                 operation.Cancelling=true;
                 operation.Deadline=now+1s;
+                actor->EnableImpl();
                 continue;
             }
             FinishLeveledConform(formId,true);
