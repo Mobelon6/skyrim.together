@@ -548,6 +548,16 @@ uint32_t PoolLimit(SavePool::Kind){return 2;}
 """
 file_checks=r"""
 #include <unordered_set>
+#include <cstdio>
+namespace spdlog {void warn(const char*){}}
+constexpr int GENERIC_WRITE=1,FILE_SHARE_READ=2,CREATE_NEW=3,FILE_ATTRIBUTE_NORMAL=4;
+constexpr auto INVALID_HANDLE_VALUE=nullptr;
+bool denyMarker=false;
+auto CreateFileW(const char* path,int,int,void*,int mode,int,void*){
+ assert(mode==CREATE_NEW);
+ return denyMarker?nullptr:std::fopen(path,"wx");
+}
+void CloseHandle(std::FILE* file){std::fclose(file);}
 bool OrdinaryFile(const fs::path& p){return fs::is_regular_file(p)&&fs::file_size(p)>0;}
 bool IsScriptExtenderLoaded(){return true;}
 """ + engine[engine.index('std::filesystem::path Companion('):engine.index('uint32_t PoolLimit(')]
@@ -577,7 +587,9 @@ int main(int argc,char** argv){
  assert(ConfirmedFiles(first)&&fs::exists(incomplete)&&ConfirmedFiles(fresh));
  reset(argv[1],"rejected");
  first=add(1,101);second=add(2,102);fresh=add(3,103);
- rejectedNamedSaves.insert(second);
+ assert(MarkFailedWrite(second));
+ assert(!MarkFailedWrite(second));
+ rejectedNamedSaves.clear();
  proof={103,fresh,owner};RotateNamed(103,Kind::Quick);
  assert(ConfirmedFiles(first)&&CompleteFiles(second)&&!ConfirmedFiles(second)&&ConfirmedFiles(fresh));
  reset(argv[1],"ambiguous-number");
@@ -766,6 +778,12 @@ int main(int argc,char** argv){
  auto first=proof.Ess;assert(ConfirmedFiles(first));
  success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token&&nativeCalls==2);
  assert(ConfirmedFiles(first));
+ assert(!HasFailureMarker(first));
+ assert(rejectedNamedSaves.size()==1&&CompleteFiles(*rejectedNamedSaves.begin()));
+ auto failed=*rejectedNamedSaves.begin();
+ assert(fs::file_size(FailureMarker(failed))==0);
+ rejectedNamedSaves.clear();
+ assert(!ConfirmedFiles(failed));
  SavePool::LatestQuick latest;
  for(const auto& item:fs::directory_iterator(dir)){
    auto path=item.path();
@@ -774,8 +792,12 @@ int main(int argc,char** argv){
    if(entry && ConfirmedFiles(path))latest.Consider(*entry);
  }
  assert(latest.Ready() && latest.Number==1);
- assert(rejectedNamedSaves.size()==1&&CompleteFiles(*rejectedNamedSaves.begin()));
+ denyMarker=true;
  success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token&&nativeCalls==3);
+ assert(rejectedNamedSaves.size()==1);
+ auto denied=*rejectedNamedSaves.begin();
+ assert(!ConfirmedFiles(denied)&&!HasFailureMarker(denied));
+ denyMarker=false;
  callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token&&nativeCalls==4);
  accepted=true;exportPresent=false;callback=false;
  assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000&&nativeCalls==5);

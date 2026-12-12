@@ -280,6 +280,24 @@ std::filesystem::path Companion(std::filesystem::path path)
 // Game-thread only. A failed adapter callback can leave two nonempty
 // files. Keep this evidence across world changes, scoped to the full path.
 std::unordered_set<std::filesystem::path> rejectedNamedSaves;
+std::filesystem::path FailureMarker(std::filesystem::path ess)
+{
+    ess+=".stm-incomplete";
+    return ess;
+}
+bool HasFailureMarker(const std::filesystem::path& ess)
+{
+    // An inaccessible marker is not evidence that the slot is safe.
+    return std::filesystem::symlink_status(FailureMarker(ess)).type()!=std::filesystem::file_type::not_found;
+}
+bool MarkFailedWrite(const std::filesystem::path& ess)
+{
+    const auto marker=FailureMarker(ess);
+    auto file=CreateFileW(marker.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return false;
+    CloseHandle(file);
+    return true;
+}
 bool CompleteFiles(const std::filesystem::path& ess)
 {
     if(!OrdinaryFile(ess))return false;
@@ -291,7 +309,7 @@ bool CompleteFiles(const std::filesystem::path& ess)
 }
 bool ConfirmedFiles(const std::filesystem::path& ess)
 {
-    return !rejectedNamedSaves.count(ess)&&CompleteFiles(ess);
+    return !rejectedNamedSaves.count(ess)&&CompleteFiles(ess)&&!HasFailureMarker(ess);
 }
 uint32_t PoolLimit(SavePool::Kind kind)
 {
@@ -508,7 +526,7 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         const auto path=NativeSavePath(name+".ess");
         if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return false;
         auto cosave=path;cosave.replace_extension(".skse");
-        if(std::filesystem::exists(cosave)||!NativeSave::Ready())return false;
+        if(std::filesystem::exists(cosave)||HasFailureMarker(path)||!NativeSave::Ready())return false;
         // Invoke the original engine save with the same full-save arguments
         // used by SKSE. Its refusal is respected; SKSE's call-site remains.
         using CoSaveStamp=uint64_t(*)();
@@ -527,6 +545,8 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind) noexcept
         const bool confirmed=ok&&adapterConfirmed&&CompleteFiles(path);
         if(confirmed||(!std::filesystem::exists(path)&&!std::filesystem::exists(cosave)))
             rejectedNamedSaves.erase(path);
+        else if(!MarkFailedWrite(path))
+            spdlog::warn("STM named save failure marker unavailable, excluded for this session only");
         RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
             "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",
             token,static_cast<unsigned>(kind),ok,confirmed,adapterConfirmed);});
