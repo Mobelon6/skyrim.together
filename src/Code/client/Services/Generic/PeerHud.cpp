@@ -343,15 +343,18 @@ void OverlayService::DrawPeerHud() noexcept
         auto* font=ImGui::GetFont();
         if (font&&size.x>80.f&&size.y>80.f)
         {
-            const char* label=mode==Personal?"Сделать общим":"Сделать личным";
+            const char* label=mode==Personal?"[F6]  Сделать общим":"[F6]  Сделать личным";
             const float scale=std::clamp(size.y/1080.f,.65f,3.f);
-            float pixels=20.f*scale;
+            float pixels=23.f*scale;
             auto text=font->CalcTextSizeA(pixels,FLT_MAX,0.f,label);
             if (text.x>hi.x-lo.x-12.f*scale)
             {pixels*=(hi.x-lo.x-12.f*scale)/text.x;text=font->CalcTextSizeA(pixels,FLT_MAX,0.f,label);}
-            draw->AddRectFilled(lo,hi,IM_COL32(19,20,23,245),4.f*scale);
-            draw->AddRect(lo,hi,IM_COL32(224,220,206,230),4.f*scale);
-            draw->AddText(font,pixels,{(lo.x+hi.x-text.x)/2.f,(lo.y+hi.y-text.y)/2.f},IM_COL32(249,248,239,255),label);
+            // Leave the native footer and Skyrim's software cursor visible.
+            if (NativePersonalStorage::Hovered())
+            {
+                draw->AddLine({lo.x,hi.y},hi,IM_COL32(249,248,239,225),scale);
+            }
+            draw->AddText(font,pixels,{(lo.x+hi.x-text.x)/2.f,(lo.y+hi.y-text.y)/2.f},IM_COL32(249,248,239,NativePersonalStorage::Hovered()?140:255),label);
         }
     }
     // Separate read-only indicator, including automatic rental access.

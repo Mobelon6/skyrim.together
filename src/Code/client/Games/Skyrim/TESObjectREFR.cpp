@@ -221,7 +221,7 @@ void TESObjectREFR::SaveAnimationVariables(AnimationVariables& aVariables) const
         if (pManager->animationGraphIndex < pManager->animationGraphs.size)
         {
             auto* pActor = Cast<Actor>(this);
-            if (!pActor)
+            if (!pActor || !pActor->GetExtension())
                 return;
 
             const BShkbAnimationGraph* pGraph = nullptr;
@@ -252,7 +252,7 @@ void TESObjectREFR::SaveAnimationVariables(AnimationVariables& aVariables) const
 
             const auto* pVariableSet = pGraph->behaviorGraph->animationVariables;
 
-            if (!pVariableSet)
+            if (!pVariableSet || !pVariableSet->data)
                 return;
 
             aVariables.Booleans.assign(pDescriptor->BooleanLookUpTable.size(), false);
@@ -305,7 +305,7 @@ void TESObjectREFR::LoadAnimationVariables(const AnimationVariables& aVariables)
                 return;
 
             auto* pActor = Cast<Actor>(this);
-            if (!pActor)
+            if (!pActor || !pActor->GetExtension())
                 return;
 
             UpdateGraphDescriptorHash(pActor, pManager, -1);
@@ -323,8 +323,14 @@ void TESObjectREFR::LoadAnimationVariables(const AnimationVariables& aVariables)
             const auto* pBehaviorGraph = pGraph->behaviorGraph;
             const auto* pVariableSet = pBehaviorGraph->animationVariables;
 
-            if (!pVariableSet)
+            if (!pVariableSet || !pVariableSet->data)
                 return;
+
+            // A missing graph sample is not a request to stop locomotion.
+            // Tables are positional. Never mix two incompatible graph layouts.
+            if (aVariables.Booleans.size()!=pDescriptor->BooleanLookUpTable.size() ||
+                aVariables.Floats.size()!=pDescriptor->FloatLookupTable.size() ||
+                aVariables.Integers.size()!=pDescriptor->IntegerLookupTable.size()) return;
 
             // Never write into a variable whose word is an index: a wrong descriptor would turn the synced value into an
             // out-of-bounds index that Havok reads later, when it copies the variable to a bound node.
@@ -334,7 +340,7 @@ void TESObjectREFR::LoadAnimationVariables(const AnimationVariables& aVariables)
 
                 if (pVariableSet->size > idx && pBehaviorGraph->IsWordVariable(idx))
                 {
-                    pVariableSet->data[idx] = aVariables.Booleans.size() > i ? aVariables.Booleans[i] : false;
+                    pVariableSet->data[idx] = aVariables.Booleans[i];
                 }
             }
 
@@ -344,7 +350,7 @@ void TESObjectREFR::LoadAnimationVariables(const AnimationVariables& aVariables)
 
                 if (pVariableSet->size > idx && pBehaviorGraph->IsWordVariable(idx))
                 {
-                    *reinterpret_cast<float*>(&pVariableSet->data[idx]) = aVariables.Floats.size() > i ? aVariables.Floats[i] : 0.f;
+                    *reinterpret_cast<float*>(&pVariableSet->data[idx]) = aVariables.Floats[i];
                 }
             }
 
@@ -354,7 +360,7 @@ void TESObjectREFR::LoadAnimationVariables(const AnimationVariables& aVariables)
 
                 if (pVariableSet->size > idx && pBehaviorGraph->IsWordVariable(idx))
                 {
-                    *reinterpret_cast<uint32_t*>(&pVariableSet->data[idx]) = aVariables.Integers.size() > i ? aVariables.Integers[i] : 0;
+                    *reinterpret_cast<uint32_t*>(&pVariableSet->data[idx]) = aVariables.Integers[i];
                 }
             }
         }
@@ -1122,7 +1128,7 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
     if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
-        !apObjectToGet && aCount==1 && NativeTrade::TryActivate(apThis)) return true;
+        !apObjectToGet && (aCount==0 || aCount==1) && NativeTrade::TryActivate(apThis)) return true;
     if(!ScopedActivateOverride::IsOverriden()&&localPlayer&&
        !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
         World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);
@@ -1135,11 +1141,17 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
     const bool protectedOriginal=localPlayer&&!apThis->IsTemporary()&&
         apThis->baseForm&&IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType))&&
         apThis->GetExtraDataList()&&apThis->GetExtraDataList()->HasQuestObjectAlias();
+    // A placed pickup can already be deleted when ActivateEvent runs.
+    // The local pickup hook relays its identity only after native credit.
+    const bool placedPickup=localPlayer && !apThis->IsTemporary() && apThis->baseForm &&
+        IsInventoryPickupFormType(static_cast<uint8_t>(apThis->baseForm->formType)) &&
+        World::Exists() && World::Get().GetPartyService().IsInParty() &&
+        !ScopedInventoryOverride::IsOverriden();
     // Offline/native loading must not require a multiplayer door snapshot
     // or enqueue a redundant activation. Local workbench/trade/pending paths
     // above are unchanged and the original activation always runs below.
     if (!ScopedActivateOverride::IsOverriden() && pActivator && apThis->baseForm &&
-        apThis->baseForm->formType != FormType::Book && !protectedOriginal &&
+        apThis->baseForm->formType != FormType::Book && !protectedOriginal && !placedPickup &&
         World::Exists() && !World::Get().IsLoadingSave() && World::Get().GetTransport().IsOnline() &&
         !LiveDropClient::DescribePickup(apThis).Token)
     {

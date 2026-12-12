@@ -1,4 +1,5 @@
 #include <Services/QuestRewardClient.h>
+#include <DiagnosticSession.h>
 #include <Services/LiveDropClient.h>
 #include <Services/PendingInventorySave.h>
 #include <Services/NativeTrade.h>
@@ -1318,6 +1319,57 @@ void* TP_MAKE_THISCALL(HookPickUpObject, Actor, TESObjectREFR* apObject, int32_t
                 });
             }
         }
+        return result;
+    }
+    // Ordinary placed items use STR's existing activation packet. Capture
+    // stable values before the local pickup can remove the reference.
+    if (apThis==PlayerCharacter::Get() && !apObject->IsTemporary() &&
+        apObject->baseForm->formType!=FormType::Book &&
+        IsInventoryPickupFormType(static_cast<uint8_t>(apObject->baseForm->formType)) &&
+        !ScopedActivateOverride::IsOverriden() && !ScopedInventoryOverride::IsOverriden() &&
+        World::Exists() && !World::Get().IsLoadingSave() && World::Get().GetTransport().IsOnline() &&
+        World::Get().GetPartyService().IsInParty() && !QuestService::IsLocalPassageActivation(apObject))
+    {
+        auto& world=World::Get();
+        auto* base=apObject->baseForm;
+        auto* cell=apObject->GetParentCellEx();
+        Inventory::Entry item{};
+        item.Count=aCount;
+        const bool mapped=world.GetModSystem().GetServerModId(base->formID,item.BaseId);
+        if (auto* extra=apObject->GetExtraDataList()) apThis->GetItemFromExtraData(item,extra);
+        ActivateRequest notice{};
+        notice.PreActivationOpenState=TESObjectREFR::kNone;
+        const bool relay=cell && !item.IsQuestItem &&
+            world.GetModSystem().GetServerModId(apObject->formID,notice.Id) &&
+            world.GetModSystem().GetServerModId(cell->formID,notice.CellId);
+        const auto ticket=world.GetRunner().WorldTicket();
+        const int64_t before=apThis->GetItemCountInInventory(base);
+        void* result{};
+        {
+            OriginalPickupScope nested(apThis->formID,base->formID);
+            result=TiltedPhoques::ThisCall(RealPickUpObject,apThis,apObject,aCount,aUnk1,aUnk2);
+        }
+        if (!world.GetRunner().AllowsWorldTicket(ticket) || apThis!=PlayerCharacter::Get()) return result;
+        const auto credit=apThis->GetItemCountInInventory(base)-before;
+        if (!mapped || credit<=0 || credit>aCount) return result;
+        item.Count=static_cast<int32_t>(credit);
+        QueueActorInventoryChange(InventoryChangeEvent(apThis->formID,std::move(item),false,false));
+        if (relay) world.GetRunner().Queue([ticket,notice]() mutable {
+            auto& w=World::Get();
+            if (!w.GetRunner().AllowsWorldTicket(ticket) || !w.GetTransport().IsOnline() ||
+                !w.GetPartyService().IsInParty() || w.IsLoadingSave()) return;
+            for (auto entity:w.view<FormIdComponent>())
+            {
+                if (w.get<FormIdComponent>(entity).Id!=0x14) continue;
+                const auto server=Utils::GetServerId(entity);
+                if (!server) return;
+                notice.ActivatorId=*server;
+                const bool sent=w.GetTransport().Send(notice);
+                RuntimeDiagnostics::RecordLazy("placed_pickup_send",[&]{return fmt::format(
+                    "form={} cell={} sent={}",notice.Id.BaseId,notice.CellId.BaseId,sent);});
+                return;
+            }
+        });
         return result;
     }
     // A native solo pickup must retire the matching saved drop binding as

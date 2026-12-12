@@ -1884,7 +1884,8 @@ TEST_CASE("STM personal chest HUD only captures its own complete click","[stm.ho
     using namespace PersonalStorageHud;
     const uint64_t common=(uint64_t(1)<<32)|Common;
     const uint64_t personal=(uint64_t(2)<<32)|Personal;
-    const Point inside{.9f,.95f},outside{.5f,.5f};
+    const Point inside{.54f,.9375f},outside{.5f,.5f};
+    REQUIRE_FALSE(Hit({.9f,.95f}));
     Press press;bool toggle=false;
     REQUIRE_FALSE(press.Down(common,outside));
     REQUIRE_FALSE(press.Up(common,inside,toggle));

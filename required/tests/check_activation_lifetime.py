@@ -263,3 +263,37 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-fsanitize=undefined,address","-no-pie",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS observed container removal, deleted flag, item replacement and world change")
+
+# The ordinary pickup must not borrow a consumed reference on the runner.
+pick=(root/"Games/Skyrim/Actor.cpp").read_text().split("// Ordinary placed items",1)[1].split("// A native solo pickup",1)[0]
+assert pick.index("GetServerModId(apObject->formID") < pick.index("ThisCall(RealPickUpObject") < pick.index("credit<=0") < pick.index("Send(notice)")
+assert "apObject" not in pick.split("ThisCall(RealPickUpObject",1)[1].split(";",1)[1]
+assert "!placedPickup" in source and "AllowsWorldTicket(ticket)" in pick
+guard=source[source.index("if (aVariables.Booleans.size()!="):source.index("// Never write into a variable")]
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"graph.cpp"
+    src.write_text("""
+#include <cassert>
+#include <vector>
+struct Sample { std::vector<int> Booleans,Floats,Integers; };
+struct Layout { std::vector<int> BooleanLookUpTable,FloatLookupTable,IntegerLookupTable; };
+int writes=0;
+void apply(const Sample& aVariables,const Layout* pDescriptor){
+"""+guard+"""
+    ++writes;
+}
+int main(){
+    Layout horse{{1,2},{3},{4}};
+    apply({},&horse);
+    apply({{1},{3},{4}},&horse);
+    apply({{1,2},{},{4}},&horse);
+    apply({{1,2},{3},{4,5}},&horse);
+    assert(writes==0);
+    apply({{0,0},{0},{0}},&horse);
+    assert(writes==1);
+}
+""")
+    exe=Path(d)/"graph"
+    subprocess.run(["g++","-std=c++20",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS placed pickup ordering and missing/mismatched vs complete graph samples")

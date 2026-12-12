@@ -771,7 +771,11 @@ bool TryActivate(TESObjectREFR* target) noexcept
     if(!World::Exists() || !target || !World::Get().IsGameThread())return false;
     auto& world=World::Get();
     if(!world.GetTransport().IsOnline() || world.IsLoadingSave() || !SupportedRuntime())return false;
-    const auto peer=NearPeer(world,target,true);if(!peer)return false;
+    const auto peer=NearPeer(world,target,true);
+    if (auto* candidate=Cast<Actor>(target);candidate && candidate->GetExtension() && candidate->GetExtension()->IsRemotePlayer())
+        RuntimeDiagnostics::RecordLazy("trade_activation",[&]{return fmt::format(
+            "form={} peer={} ready={} closing={}",candidate->formID,peer,ReadyPlayer(),trade.Closing);});
+    if(!peer)return false;
     const auto* actor=Cast<Actor>(target);
     const bool healing=actor && actor->actorState.IsBleedingOut();
     if(healing && !PartyPeer(world,peer))return false;
@@ -982,6 +986,7 @@ uint32_t rentalBed{}; // exact native bed for this transient automatic rental vi
 std::atomic<uint64_t> hudFrame{}; // high word: menu generation, low word: mode
 uint32_t hudPoint{},hudGeneration{}; // game thread only
 std::atomic<uint32_t> indicatorMode{};
+std::atomic<bool> hovered{};
 struct PendingAccess
 {
     uint32_t Point{},Cell{};
@@ -1553,10 +1558,18 @@ void UpdateHud() noexcept
         ReportPersonalHud(point,Cursor()?"visible":"visible_cursor_unavailable");
     const auto mode=*assigned?Personal:Common;
     const auto last=hudFrame.load();
+    hovered.store(Hit(Cursor().value_or(Point{-1,-1})));
     if (hudPoint==point->formID&&last&&static_cast<uint32_t>(last)==mode) return;
     hudPoint=point->formID;
     if (!++hudGeneration) ++hudGeneration;
     hudFrame.store((uint64_t(hudGeneration)<<32)|mode);
+}
+bool Hovered() noexcept {return hovered.load();}
+void QueueToggle() noexcept
+{
+    const auto frame=hudFrame.load();
+    if (frame && World::Exists())
+        World::Get().GetRunner().Queue([frame]{if (ClickFrame(frame)) Toggle(frame);});
 }
 uint32_t HudMode() noexcept {return static_cast<uint32_t>(hudFrame.load());}
 uint32_t IndicatorMode() noexcept {return indicatorMode.load();}

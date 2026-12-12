@@ -409,8 +409,11 @@ bool HookQuickButton(void* handler,const SaveButton* event)
         catch(...) {} // no usable exact pool entry: native F9 remains available
     }
     if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
-        !_stricmp(event->UserEvent,"Quicksave")&&NativeSave::Ready())
+        !_stricmp(event->UserEvent,"Quicksave"))
     {
+        const bool ready=NativeSave::Ready();
+        RuntimeDiagnostics::RecordLazy("quick_button",[&]{return fmt::format("ready={}",ready);});
+        if (!ready) return originalQuickButton(handler,event);
         try
         {
             if(PoolLimit(SavePool::Kind::Quick))
@@ -475,17 +478,21 @@ TiltedPhoques::Initializer s_worldLoadHooks([]()
 
 bool NativeSave::Ready() noexcept
 {
-    if(!World::Exists()||!SaveManager()||nativeSaveDepth.load(std::memory_order_acquire))return false;
+    const auto blocked=[](const char* reason){
+        RuntimeDiagnostics::RecordLazy("save_not_ready",[&]{return fmt::format("reason={}",reason);});
+        return false;
+    };
+    if(!World::Exists()||!SaveManager()||nativeSaveDepth.load(std::memory_order_acquire))return blocked("manager_or_saving");
     auto& world=World::Get();
-    if(!world.IsGameThread()||world.IsLoadingSave()||world.GetTransport().AtTitle())return false;
+    if(!world.IsGameThread()||world.IsLoadingSave()||world.GetTransport().AtTitle())return blocked("thread_or_loading");
     auto* p=PlayerCharacter::Get();auto* ui=UI::Get();
-    if(!p||!ui||!p->GetNiNode()||!p->GetParentCellEx()||!p->GetParentCellEx()->IsAttached()||
-        p->IsDead()||p->actorState.IsBleedingOut()||p->IsInCombat()||
-        ui->numPausesGame||ui->numDisablePauseMenu||ui->IsUnpausedMenuOpen()||
-        !BSInputEnableManager::IsMovementControlsEnabled()||world.GetOverlayService().GetActive())return false;
+    if(!p||!ui||!p->GetNiNode()||!p->GetParentCellEx()||!p->GetParentCellEx()->IsAttached())return blocked("player_or_cell");
+    if(p->IsDead()||p->actorState.IsBleedingOut()||p->IsInCombat())return blocked("life_or_combat");
+    if(ui->numPausesGame||ui->numDisablePauseMenu||ui->IsUnpausedMenuOpen())return blocked("pause_or_menu");
+    if(!BSInputEnableManager::IsMovementControlsEnabled()||world.GetOverlayService().GetActive())return blocked("controls_or_overlay");
     for(const char* menu:{"Main Menu","Loading Menu","Dialogue Menu","Journal Menu","Sleep/Wait Menu",
         "MapMenu","ContainerMenu","BarterMenu","Crafting Menu","RaceSex Menu","Lockpicking Menu"})
-        if(ui->GetMenuOpen(BSFixedString(menu)))return false;
+        if(ui->GetMenuOpen(BSFixedString(menu)))return blocked(menu);
     return true;
 }
 

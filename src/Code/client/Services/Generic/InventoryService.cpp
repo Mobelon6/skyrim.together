@@ -231,7 +231,7 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
 
         if (acMessage.Drop&&acMessage.Ground.Token)
         {
-            if (pActor==PlayerCharacter::Get()||!pActor->GetExtension()->IsRemotePlayer()||
+            if (pActor==PlayerCharacter::Get()||pActor->IsDeleted()||!pActor->GetExtension()||!pActor->GetExtension()->IsRemotePlayer()||
                 acMessage.Item.Count>=0||acMessage.Item.Count==INT32_MIN) return;
             auto& mods=m_world.GetModSystem();
             const auto& ground=acMessage.Ground;
@@ -247,12 +247,20 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             {
                 NiPoint3 position(static_cast<const glm::vec3&>(ground.Position));
                 NiPoint3 rotation(glm::vec3(ground.X,ground.Y,ground.Z));
+                const auto actorForm=pActor->formID;
                 const auto before=pActor->GetItemCountInInventory(base);
                 const auto handle=pActor->DropOrPickUpObject(acMessage.Item,&position,&rotation);
                 if (LiveDropClient::BindRemote(ground,handle,base->formID,ground.Remaining,acMessage.Item)) return;
+                RuntimeDiagnostics::RecordLazy("drop_bind_failed",[&]{return fmt::format(
+                    "token={} count_before={} handle={}",ground.Token,before,handle);});
                 // Do not retry native drop or double debit.
-                if (handle||pActor->GetItemCountInInventory(base)!=before) return;
+                if (handle || TESForm::GetById(actorForm)!=pActor || pActor->IsDeleted() ||
+                    pActor->GetItemCountInInventory(base)!=before) return;
             }
+            else RuntimeDiagnostics::RecordLazy("drop_placement_unready",[&]{return fmt::format(
+                "token={} expected_cell={} actual_cell={} expected_world={} actual_world={} model={} base={}",
+                ground.Token,cellId,cell?cell->formID:0,worldId,space?space->formID:0,
+                pActor->GetNiNode()!=nullptr,base!=nullptr);});
             pActor->AddOrRemoveItem(acMessage.Item);
         }
         else if (!acMessage.Drop)

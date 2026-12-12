@@ -17,6 +17,8 @@ TESObjectREFR* MenuPoint() noexcept;
 void UpdateHud() noexcept;
 void ResetSession() noexcept;
 void OnOwner(const NotifyActivate&) noexcept;
+bool Hovered() noexcept;
+void QueueToggle() noexcept;
 uint32_t HudMode() noexcept;
 uint32_t IndicatorMode() noexcept;
 }

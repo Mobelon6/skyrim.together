@@ -1,5 +1,7 @@
 #include <TiltedOnlinePCH.h>
 #include <algorithm>
+#include <DiagnosticSession.h>
+#include <Services/NativePersonalStorage.h>
 #include <cstddef>
 
 #include <Services/InputService.h>
@@ -353,6 +355,10 @@ bool DecodeAnsiChar(UINT codePage,uint16_t& key) noexcept
 LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
     if (!s_pOverlay||!World::Exists()) return 0;
+    if (uMsg==WM_SETFOCUS || uMsg==WM_KILLFOCUS)
+        RuntimeDiagnostics::RecordLazy("window_focus",[&]{return std::string(uMsg==WM_SETFOCUS?"active=true":"active=false");});
+    if (uMsg==WM_KEYDOWN && wParam==VK_F6 && !(lParam & (1L<<30)) && !s_pOverlay->GetActive())
+        NativePersonalStorage::QueueToggle();
     const auto pApp = s_pOverlay->GetOverlayApp();
     if (!pApp)
         return 0;

@@ -46,7 +46,7 @@ constexpr SwitchAction DecideSwitch(SwitchPhase phase,bool valid,bool menuOpen,
     }
     return phase==SwitchPhase::Closing&&ready?SwitchAction::Open:SwitchAction::Wait;
 }
-inline constexpr float Left=.815f,Top=.937f,Right=.985f,Bottom=.982f;
+inline constexpr float Left=.445f,Top=.914f,Right=.635f,Bottom=.961f;
 struct Point {float X{},Y{};};
 inline bool Valid(Point p) noexcept
 {return std::isfinite(p.X)&&std::isfinite(p.Y)&&p.X>=0&&p.X<=1&&p.Y>=0&&p.Y<=1;}

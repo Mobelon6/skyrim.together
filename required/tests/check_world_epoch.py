@@ -773,3 +773,30 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined","-I",str(common),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS MCM confirmed settings, admin/peer checks, original world ticket across enqueue/rebind")
+
+# Compare the actual two footer layouts. A smaller Win32 client (75%) must
+# not move the control out of the Skyrim cursor's normalized rectangle.
+imgui=(client/"Services/Generic/ImguiService.cpp").read_text()
+assert imgui.index("ImGui_ImplWin32_NewFrame();") < imgui.index("io.DisplaySize=buffer;") < imgui.index("ImGui::NewFrame();")
+assert "QueueToggle()" in personal and "ClickFrame(frame)) Toggle(frame)" in personal
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"footer.cpp"
+    src.write_text(r"""
+#include <cassert>
+#include "PersonalStorageHud.h"
+using namespace PersonalStorageHud;
+int main(){
+    for (auto width:{1280,1920,2560}) {
+        const float h=width*9.f/16;
+        const Point p{width*.54f/width,h*.9375f/h};
+        assert(Hit(p)&&!Hit({.9f,.95f})&&!Hit({.4f,.9375f}));
+        assert(Left>.41f&&Right<.69f&&Top>.91f&&Bottom<.98f);
+        Press press;bool toggle=false;
+        assert(press.Down(5,p)&&press.Up(5,p,toggle)&&toggle);
+    }
+}
+""".replace("#include <cassert>","#include <cassert>\n#include <initializer_list>"))
+    exe=Path(d)/"footer"
+    subprocess.run(["g++","-std=c++20","-I",str(client.parent/"common"),str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS footer row, mouse capture and shared HUD viewport ordering")

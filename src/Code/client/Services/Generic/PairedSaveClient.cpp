@@ -55,9 +55,15 @@ uint64_t PairedSaveClient::NextQuickToken() noexcept
 
 bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
 {
-    if(!InDuo())return false;
+    const auto local=[&](const char* reason){
+        RuntimeDiagnostics::RecordLazy("quick_local_only",[&]{return fmt::format("token={} reason={}",token,reason);});
+        return false;
+    };
+    if(!InDuo())return local("no_duo");
     const auto& settings=World::Get().GetServerSettings();
-    if(!settings.PairQuickSaves||!settings.CanStartPairedQuick||!NativeSave::HasQuick(token))return false;
+    if(!settings.PairQuickSaves)return local("disabled");
+    if(!settings.CanStartPairedQuick)return local("other_initiator");
+    if(!NativeSave::HasQuick(token))return local("no_evidence");
     if(!Reply(token,PairedSave::QuickStart,true))return false;
     pendingQuick=token;
     Utils::ShowHudMessage("Ваша игра сохранена. Запрошено сохранение напарника.");
