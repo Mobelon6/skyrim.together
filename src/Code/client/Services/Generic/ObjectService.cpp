@@ -24,6 +24,7 @@
 #include <climits>
 
 #include <World.h>
+#include <Services/RunnerService.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/UpdateEvent.h>
 #include <Events/InventoryChangeEvent.h>
@@ -394,6 +395,7 @@ void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
     // Preserve unapplied native results independently of the network namespace.
     PendingInventorySave::Detach();
     ResetWorldTracking();
+    m_workbench={}; // never retry an old nonce on a new connection
     const auto view=m_world.view<ObjectComponent>();
     Vector<entt::entity> objects(view.begin(),view.end());
     for (auto entity:objects) if (m_world.valid(entity)) m_world.destroy(entity);
@@ -882,6 +884,7 @@ bool ObjectService::TryBeginWorkbench(TESObjectREFR* ref,uint8_t unk,bool proces
     if (!construction&&!IsNativeWorkbench(ref)) return false;
     auto* player=PlayerCharacter::Get();
     if (!WorkbenchContext(player,ref,construction)) return false; // native game owns normal admission
+    if (m_workbench.Releasing && !construction) return false; // allow ordinary native use during network failure
     if (m_workbench.Nonce) return true;
     auto& mods=m_world.GetModSystem();
     GameId id{},cell{};
@@ -926,7 +929,12 @@ void ObjectService::ReleaseWorkbench() noexcept
         request.CellId=m_workbench.Cell;
         request.WorkbenchOp=ActivateRequest::ReleaseWorkbench;
         request.WorkbenchNonce=m_workbench.Nonce;
-        m_transport.Send(request);
+        if (!m_transport.Send(request))
+        {
+            m_workbench.Releasing=true;
+            m_workbench.Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+            return;
+        }
     }
     m_workbench={};
 }
@@ -950,13 +958,21 @@ void ObjectService::StartWorkbench(bool coordinated) noexcept
     }
     // Existing native wrapper bypasses HookActivate. Replicate the ordinary
     // activation once after success; no custom crafting/menu/material logic.
-    if (!ref->Activate(player,use.Unk,nullptr,1,use.Processing))
-    {ReleaseWorkbench();return;}
-    OnActivate(ActivateEvent(ref,player,nullptr,1,use.Processing,use.Unk,TESObjectREFR::kNone));
+    auto& runner=m_world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    const ActivateEvent event(ref,player,nullptr,1,use.Processing,use.Unk,TESObjectREFR::kNone);
+    const bool activated=ref->Activate(player,use.Unk,nullptr,1,use.Processing);
+    if (!runner.AllowsWorldTicket(ticket)) return;
+    if (!activated)
+    {
+        if (coordinated && m_workbench.Nonce==use.Nonce) ReleaseWorkbench();
+        return;
+    }
+    OnActivate(event);
 }
 void ObjectService::OnWorkbenchReply(const NotifyActivate& reply) noexcept
 {
-    if (!m_workbench.Nonce || m_workbench.Started ||
+    if (!m_workbench.Nonce || m_workbench.Releasing || m_workbench.Started ||
         reply.Id!=m_workbench.Id || reply.WorkbenchNonce!=m_workbench.Nonce) return;
     if (reply.WorkbenchOp==NotifyActivate::WorkbenchBusy)
     {
@@ -970,6 +986,12 @@ void ObjectService::OnWorkbenchReply(const NotifyActivate& reply) noexcept
 void ObjectService::UpdateWorkbench() noexcept
 {
     if (!m_workbench.Nonce) return;
+    if (m_workbench.Releasing)
+    {
+        if (!m_transport.IsOnline() || std::chrono::steady_clock::now()>=m_workbench.Deadline)
+            ReleaseWorkbench();
+        return;
+    }
     auto* player=PlayerCharacter::Get();
     auto* ref=Cast<TESObjectREFR>(TESForm::GetById(m_workbench.Form));
     if (!m_transport.IsOnline() || !m_world.GetPartyService().IsInParty() || m_world.IsLoadingSave() ||

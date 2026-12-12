@@ -85,7 +85,7 @@ private:
         GameId Id{},Cell{};
         uint32_t Form{},PlayerCell{},Nonce{},Peer{};
         uint8_t Unk{};
-        bool Processing{},Started{},Observed{},Construction{};
+        bool Processing{},Started{},Observed{},Construction{},Releasing{};
         std::chrono::steady_clock::time_point Deadline{};
     };
     WorkbenchUse m_workbench{};

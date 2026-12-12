@@ -56,16 +56,6 @@ extern const AnimationGraphDescriptor* BehaviorVarPatch(BSAnimationGraphManager*
 
 namespace
 {
-// AI updates run on job threads, so ownership is resolved when the runner hands the event to the main thread
-void ObserveNativeContainer(TESObjectREFR* ref) noexcept
-{
-    if (ref && ref->baseForm && ref->baseForm->formType==FormType::Container &&
-        !ref->IsTemporary() && !NativeTrade::IsServiceContainer(ref) && !ScopedInventoryOverride::IsOverriden() &&
-        World::Exists() && !World::Get().IsLoadingSave()&&
-        (World::Get().GetTransport().IsOnline()||PendingInventorySave::Has(ref->formID)))
-        World::Get().GetRunner().Trigger(NativeContainerObservedEvent{ref->formID});
-}
-
 // Inventory identity must survive the existing forward/reverse mapping.
 // A missing standard plugin can otherwise map through the zero slot as
 // though it were a Skyrim.esm form. Temporary IDs are local observations;
@@ -1184,6 +1174,24 @@ std::optional<int64_t> NativeContainerCount(TESObjectREFR* ref,TESBoundObject* i
     if (count<0) return {};
     return count;
 }
+// Save identities only for observed placed containers. Native inventory
+// calls may run scripts that unload the container or replace the world.
+struct ContainerIdentity
+{
+    uint64_t Ticket{};
+    uint32_t Form{},ItemForm{};
+    void Capture(TESObjectREFR* ref,TESBoundObject* base) noexcept
+    {
+        Ticket=World::Get().GetRunner().WorldTicket();
+        Form=ref->formID;
+        ItemForm=base->formID;
+    }
+    bool Current(TESObjectREFR* ref,TESBoundObject* base) const noexcept
+    {
+        return Form&&World::Exists()&&World::Get().GetRunner().AllowsWorldTicket(Ticket)&&
+            TESForm::GetById(Form)==ref&&!ref->IsDeleted()&&ItemForm&&TESForm::GetById(ItemForm)==base;
+    }
+};
 // Nested native wrappers for the same object/item must not report twice.
 struct ContainerCountObservation
 {
@@ -1194,6 +1202,7 @@ struct ContainerCountObservation
     bool Outer{},Network{},Pending{},Vendor{},BaseOnly{},ProtectedBaseBefore{};
     std::optional<int64_t> Before;
     Inventory::Entry Item{};
+    ContainerIdentity Identity{};
     ContainerCountObservation(TESObjectREFR* ref,TESBoundObject* base,ExtraDataList* extra) noexcept
         : Previous(Active),Ref(ref),Base(base)
     {
@@ -1204,6 +1213,7 @@ struct ContainerCountObservation
         if(!Network&&!Pending)return;
         for (auto* p=Previous;p;p=p->Previous)
             if (p->Ref==ref && p->Base==base && p->Outer) return;
+        Identity.Capture(ref,base);
         Outer=true;
         Active=this;
         Before=NativeContainerCount(ref,base);
@@ -1221,7 +1231,14 @@ struct ContainerCountObservation
     ~ContainerCountObservation(){if (Outer) Active=Previous;}
     void Publish(bool added,TESObjectREFR* other,int32_t requested) noexcept
     {
-        if(!Outer)return;
+        if(!Outer||!Identity.Current(Ref,Base))return;
+        const bool observe=!NativeTrade::IsServiceContainer(Ref);
+        PublishDelta(added,other,requested);
+        if(observe)
+            World::Get().GetRunner().TriggerAt(Identity.Ticket,NativeContainerObservedEvent{Identity.Form});
+    }
+    void PublishDelta(bool added,TESObjectREFR* other,int32_t requested) noexcept
+    {
         const auto after=NativeContainerCount(Ref,Base);
         // A confirmed solo mutation loses exact-cycle authority. An
         // addition or withdrawal of a base absent from the pending record
@@ -1280,12 +1297,9 @@ void TP_MAKE_THISCALL(HookAddInventoryItem, TESObjectREFR, TESBoundObject* apIte
         QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apOldOwner);
     }
 
-    spdlog::debug("Adding inventory item {:X} to {:X}", apItem->formID, apThis->formID);
-
     TiltedPhoques::ThisCall(RealAddInventoryItem, apThis, apItem, apExtraData, aCount, apOldOwner);
     if (lumber) NativeHomePurchase::LumberChanged();
     observed.Publish(true,apOldOwner,aCount);
-    ObserveNativeContainer(apThis);
 }
 
 BSPointerHandle<TESObjectREFR>*
@@ -1359,15 +1373,13 @@ TP_MAKE_THISCALL(HookRemoveInventoryItem, TESObjectREFR, BSPointerHandle<TESObje
         QueueReferenceInventoryChange(InventoryChangeEvent(apThis->formID, std::move(item)), apMoveToRef);
     }
 
-    spdlog::debug("Removing inventory item {:X} from {:X}", apItem->formID, apThis->formID);
+    const bool lumber=apThis==PlayerCharacter::Get()&&apItem&&NativeHomePurchase::IsLumberForm(apItem->formID);
 
     ScopedEquipOverride _;
 
     auto* result=TiltedPhoques::ThisCall(RealRemoveInventoryItem, apThis, apResult, apItem, aCount, aReason, apExtraList, apMoveToRef, apDropLoc, apRotate);
     observed.Publish(false,apMoveToRef,aCount);
-    if (apThis==PlayerCharacter::Get()&&apItem&&NativeHomePurchase::IsLumberForm(apItem->formID))
-        NativeHomePurchase::LumberChanged();
-    ObserveNativeContainer(apThis);
+    if (lumber) NativeHomePurchase::LumberChanged();
     return result;
 }
 

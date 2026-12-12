@@ -130,3 +130,136 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS spell cast snapshot: original casting state, expired caster, missing/reused/deleted/wrong-type actor")
+
+# Execute the actual post-admission activation and release paths. Native
+# activation can delete the reference, or enter another world synchronously.
+server=(root.parent/"server/Services/ObjectService.cpp").read_text()
+start=obj[obj.index("void ObjectService::StartWorkbench("):obj.index("void ObjectService::OnWorkbenchReply(")]
+release=obj[obj.index("void ObjectService::ReleaseWorkbench("):obj.index("void ObjectService::StartWorkbench(")]
+update=obj[obj.index("void ObjectService::UpdateWorkbench("):obj.index("void ObjectService::ObserveLocalCell(")]
+reply=obj[obj.index("void ObjectService::OnWorkbenchReply("):obj.index("void ObjectService::UpdateWorkbench(")]
+bench=(root/"Services/ObjectService.h").read_text()
+test=fixture[:fixture.index("int main()")].replace("    bool deleted{};", """
+    bool deleted{};
+    bool Activate(TESObjectREFR*,uint8_t,void*,int,bool);
+""")+r"""
+#include <chrono>
+#include <string>
+using GameId=unsigned;
+struct ActivateRequest {unsigned Id,CellId,WorkbenchOp,WorkbenchNonce;enum{ReleaseWorkbench=1};};
+struct NotifyActivate {unsigned Id,WorkbenchNonce,WorkbenchOp;enum{WorkbenchBusy=1,WorkbenchGranted=2};};
+namespace Utils{void ShowHudMessage(const char*){}}
+struct {
+ unsigned epoch=1;
+ auto& GetRunner(){return *this;}
+ unsigned WorldTicket(){return epoch;}
+ bool AllowsWorldTicket(unsigned t){return epoch==t;}
+} m_world;
+int mode=0,nativeCalls=0,relayed=0;
+bool TESObjectREFR::Activate(TESObjectREFR*,uint8_t,void*,int,bool){
+ ++nativeCalls;
+ if(mode==1){refs.erase(handleValue);delete this;}
+ if(mode==2)++m_world.epoch;
+ return mode!=3;
+}
+struct {
+ bool online=true,ok=false;
+ unsigned calls=0;
+ bool IsOnline(){return online;}
+ bool Send(const ActivateRequest& r){assert(r.WorkbenchNonce==7);++calls;return ok;}
+} m_transport;
+struct ObjectService {
+""" + bench[bench.index("    struct WorkbenchUse"):bench.index("    uint32_t m_pendingLocalCell")] + r"""
+ void OnActivate(const ActivateEvent& e){if(e.ResolveObject()&&e.ResolveActivator())++relayed;}
+ void ReleaseWorkbench() noexcept;
+ void OnWorkbenchReply(const NotifyActivate&) noexcept;
+ void StartWorkbench(bool coordinated) noexcept{
+    auto* ref=TESObjectREFR::GetByHandle(10);
+    auto* player=Cast<Actor>(TESObjectREFR::GetByHandle(20));
+""" + start[start.index("    const auto use="):]+r"""
+ void Update(){
+""" + update[update.index("    if (!m_workbench.Nonce)"):update.index("    auto* player")]+r"""
+    assert(false);
+ }
+};
+""" + release+reply+r"""
+void respond(bool busy,bool accepted){
+ std::map<unsigned,int> m_workbenches{{1,2}};
+ struct {unsigned Id=1;} request;
+ struct Sender {bool accepted;bool Send(int){return accepted;}} peer{accepted};
+ auto* sender=&peer; int reply=1;
+""" + server[server.index("        if (!sender->Send(reply) && !busy)"):server.index("        return; // reservation packets")]+r"""
+ assert(m_workbenches.size()==unsigned(busy||accepted));
+}
+int main(){
+ Actor player;player.formID=200;player.handleValue=20;TESObjectREFR::refs[20]=&player;
+ for(mode=0;mode<=3;++mode){
+    ObjectService svc;svc.m_workbench.Nonce=7;
+    auto* ref=new TESObjectREFR;ref->formID=100;ref->handleValue=10;TESObjectREFR::refs[10]=ref;
+    svc.StartWorkbench(true);
+    assert(relayed==1&&nativeCalls==mode+1);
+    if(mode!=1)delete ref;
+    if(mode==3){
+      assert(svc.m_workbench.Releasing&&m_transport.calls==1);
+      svc.m_workbench.Started=false; // timeout before grant
+      TESObjectREFR::refs.erase(10);
+      svc.OnWorkbenchReply({0,7,NotifyActivate::WorkbenchGranted});
+      assert(nativeCalls==4);
+      svc.Update();assert(m_transport.calls==1);
+      m_transport.ok=true;svc.m_workbench.Deadline={};svc.Update();
+      assert(m_transport.calls==2&&!svc.m_workbench.Nonce);
+    }
+ }
+ respond(true,false);respond(false,false);respond(false,true);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"bench.cpp";src.write_text(test)
+    exe=Path(d)/"bench"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined,address","-no-pie",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS workbench reference deletion, world replacement, refused grant, busy and release retry")
+
+identity=source[source.index('struct ContainerIdentity'):source.index('struct ContainerCountObservation')]
+publish=source[source.index('    void Publish(bool added'):source.index('    void PublishDelta(bool added')]
+assert publish.index('Identity.Current')<publish.index('PublishDelta(')<publish.index('TriggerAt(Identity.Ticket')
+test=r"""
+#include <cassert>
+#include <cstdint>
+#include <map>
+struct TESForm{
+ uint32_t formID;
+ static inline std::map<uint32_t,TESForm*> forms;
+ static TESForm* GetById(uint32_t id){return forms[id];}
+};
+struct TESObjectREFR:TESForm{bool deleted=false;bool IsDeleted(){return deleted;}};
+struct TESBoundObject:TESForm{};
+struct World{
+ static bool Exists(){return true;}
+ static World& Get(){static World w;return w;}
+ World& GetRunner(){return *this;}
+ uint64_t epoch=1;
+ uint64_t WorldTicket(){return epoch;}
+ bool AllowsWorldTicket(uint64_t t){return epoch==t;}
+};
+""" + identity + r"""
+int main(){
+ auto* ref=new TESObjectREFR{{10}};
+ TESBoundObject item{{20}},other{{20}};
+ TESForm::forms={{10,ref},{20,&item}};
+ ContainerIdentity id;id.Capture(ref,&item);
+ assert(id.Current(ref,&item));
+ TESForm::forms[20]=&other;assert(!id.Current(ref,&item));TESForm::forms[20]=&item;
+ ref->deleted=true;assert(!id.Current(ref,&item));ref->deleted=false;
+ ++World::Get().epoch;assert(!id.Current(ref,&item));
+ id.Capture(ref,&item);
+ TESForm::forms.erase(10);delete ref;
+ assert(!id.Current(ref,&item));
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"container.cpp";src.write_text(test)
+    exe=Path(d)/"container"
+    subprocess.run(["g++","-std=c++20","-fsanitize=undefined,address","-no-pie",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS observed container removal, deleted flag, item replacement and world change")

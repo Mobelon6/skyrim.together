@@ -433,7 +433,9 @@ void ObjectService::OnActivate(const PacketEvent<ActivateRequest>& acMessage) co
                 sender->GetId(),*party,request.WorkbenchNonce,request.CellId,construction});
             reply.WorkbenchOp=NotifyActivate::WorkbenchGranted;
         }
-        sender->Send(reply);
+        // A refused grant cannot be acted on. Never remove another player's
+        // reservation when the refused reply was WorkbenchBusy.
+        if (!sender->Send(reply) && !busy) m_workbenches.erase(request.Id);
         return; // reservation packets are not native activation replays
     }
     NotifyActivate notifyActivate;
