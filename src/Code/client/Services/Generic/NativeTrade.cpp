@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <Games/ActorExtension.h>
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
 #include <Services/NativeTrade.h>

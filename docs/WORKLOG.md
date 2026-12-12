@@ -2501,3 +2501,4 @@ CI [076b5d1 / 46222591142](https://github.com/Mobelon6/skyrim.together/actions/r
 8. Пять native_save_return без named_save_result. Две периодические Prepare отклонены этим клиентом, Cancelled. Парный F5 по умолчанию выключен, фактическое значение неизвестно. Добавлены quick_button, quick_local_only и save_not_ready. F9 сохраняет соединение по отзыву.
 
 Локально 16/16 с ASAN_OPTIONS=detect_leaks=0, дополнительно проверены порядок подбора, неполный и нулевой полный снимки, границы кнопки и клик при ширине 1280/1920/2560. Игру не запускали.
+- 3da3dd9, CI 48981969216. Check прошёл. В Windows C2027 на обращении к ActorExtension в trade_activation. Добавлен прямой include Games/ActorExtension.h, требуется повторная сборка.
