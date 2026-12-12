@@ -1158,6 +1158,7 @@ bool GameServer::ValidateAuthParams(ConnectionId_t aConnectionId, const UniquePt
 
 void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId, const UniquePtr<AuthenticationRequest>& acRequest)
 {
+    if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId)) return; // already joined
     const auto info = GetConnectionInfo(aConnectionId);
 
     char remoteAddress[48]{};
@@ -1296,6 +1297,7 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         }
 
         Player* pPlayer = m_pWorld->GetPlayerManager().Create(aConnectionId);
+        if (!pPlayer) { Kick(aConnectionId); return; }
         pPlayer->SetEndpoint(remoteAddress);
         pPlayer->SetDiscordId(acRequest->DiscordId);
         pPlayer->SetUsername(std::move(acRequest->Username));
@@ -1305,11 +1307,12 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
         // this event is shit, needs to be fixed, i know
         auto [canceled, reason] = m_pWorld->GetScriptService().HandlePlayerJoin(aConnectionId);
+        // The script may already have disconnected this player.
+        if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId)!=pPlayer) return;
         if (canceled)
         {
             spdlog::info("New player {:x} has a been rejected because \"{}\".", aConnectionId, reason.c_str());
-            Kick(aConnectionId);
-            m_pWorld->GetPlayerManager().Remove(pPlayer);
+            Kick(aConnectionId); // synchronous OnDisconnection owns removal
             return;
         }
 
@@ -1323,14 +1326,22 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         FillQuickSaveSettings(serverResponse.Settings,aConnectionId);
 
         serverResponse.Type = AuthenticationResponse::ResponseType::kAccepted;
-        Send(aConnectionId, serverResponse);
+        if (!Send(aConnectionId, serverResponse))
+        {
+            Kick(aConnectionId);
+            return;
+        }
 
         uint32_t startId = 0;
         auto initStringCache = StringCache::Get().Serialize(startId);
 
+        if (!Send(aConnectionId, initStringCache))
+        {
+            Kick(aConnectionId);
+            return;
+        }
         pPlayer->SetStringCacheId(startId);
-
-        Send(aConnectionId, initStringCache);
+        bool rosterQueued=true;
 
         for (auto* pOtherPlayer : m_pWorld->GetPlayerManager())
         {
@@ -1349,7 +1360,17 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
 
             spdlog::debug("[GameServer] New notify player {:x} {}", notify.PlayerId, notify.Username.c_str());
 
-            Send(pPlayer->GetConnectionId(), notify);
+            if (!Send(aConnectionId, notify))
+            {
+                rosterQueued=false;
+                break;
+            }
+        }
+        // Kick removes from the player map. Leave the loop first.
+        if (!rosterQueued)
+        {
+            Kick(aConnectionId);
+            return;
         }
 
         m_pWorld->GetDispatcher().trigger(PlayerJoinEvent(pPlayer, acRequest->WorldSpaceId, acRequest->CellId, acRequest->PlayerTime));

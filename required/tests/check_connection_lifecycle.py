@@ -803,3 +803,81 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS authentication/settings/mod lists/ownership/equipment/teleport/remove/cell/respawn, valid zero/false fields and all truncated prefixes")
+
+# Kick synchronously calls GameServer::OnDisconnection, which owns removal.
+srv=Path(sys.argv[2],"Code/server")
+game=(srv/"GameServer.cpp").read_text()
+steam=Path(sys.argv[1],"Code/connect/src/Server.cpp").read_text()
+assert "OnDisconnection(aConnectionId," in section(steam,"void Server::Kick(","uint16_t Server::GetPort(")
+assert "GetPlayerManager().Remove(pPlayer)" in section(game,"void GameServer::OnDisconnection(","void GameServer::ReleasePlayerActors(")
+duplicate=section(game,"    if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId)) return;","    const auto info = GetConnectionInfo")
+admit=section(game,"        if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId)!=pPlayer)", "        serverResponse.PlayerId = pPlayer")
+send=section(game,"        if (!Send(aConnectionId, serverResponse))","        m_pWorld->GetDispatcher().trigger(PlayerJoinEvent")
+retry=(srv/"Services/StringCacheService.cpp").read_text()
+retry=retry[retry.index("    auto& stringCache = StringCache::Get();"):]
+fixture=r"""
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#include <string>
+namespace spdlog {template<class...T> void info(T...){ } template<class...T> void debug(T...){}}
+struct Cell {int WorldSpaceId=0,Cell=0;};
+struct Player {
+ unsigned cursor=0,calls=0;bool ok=true;
+ int GetId(){return 1;} std::string GetUsername(){return "player";} int GetLevel(){return 3;}
+ Cell cell;Cell& GetCellComponent(){return cell;}
+ unsigned GetStringCacheId(){return cursor;}void SetStringCacheId(unsigned i){cursor=i;}
+ bool Send(unsigned i){assert(i==cursor);++calls;return ok;}
+};
+struct NotifyPlayerJoined{int PlayerId,WorldSpaceId,CellId,Level;std::string Username;};
+struct StringCache {
+ static StringCache& Get(){static StringCache cache;return cache;}
+ bool ProcessDirty(){return false;}
+ unsigned Size(){return 3;}
+ unsigned Serialize(unsigned& start){auto previous=start;start=Size();return previous;}
+};
+struct World:std::vector<Player*>{
+ World& GetPlayerManager(){return *this;}
+ Player* GetByConnectionId(int){return at(0);}
+} m_world;
+auto* m_pWorld=&m_world;
+void update(){
+""" + retry + r"""
+int kicks=0,queued=0,failAt=0,joins=0;
+void Kick(int){assert(m_world[0]);m_world[0]=nullptr;++kicks;}
+template<class T>bool Send(int,T){return ++queued!=failAt;}
+bool admitted=false;
+void beginLogin(int aConnectionId){
+""" + duplicate + r"""
+ admitted=true;
+}
+void login(Player* pPlayer,bool canceled){
+ int aConnectionId=1,serverResponse=0;std::string reason;
+""" + admit + send + r"""
+ ++joins;
+}
+int main(){
+ Player a,b;m_world={};m_world.push_back(&a);m_world.push_back(&b);
+ beginLogin(1);assert(!admitted);
+ login(&a,true);assert(kicks==1&&!joins&&!queued);
+ beginLogin(1);assert(admitted);
+ login(&a,false);assert(kicks==1&&!joins&&!queued);
+ for(failAt=1;failAt<=3;++failAt){
+    m_world[0]=&a;queued=0;login(&a,false);
+    assert(kicks==failAt+1&&!joins&&queued==failAt);
+    assert(a.cursor==(failAt==3?3u:0u));
+ }
+ m_world[0]=&a;queued=failAt=0;login(&a,false);
+ assert(joins==1&&queued==3&&a.cursor==3);
+ a.cursor=0;a.ok=false;update();
+ assert(!a.cursor&&a.calls==1&&b.cursor==3&&b.calls==1);
+ a.ok=true;update();update();
+ assert(a.cursor==3&&a.calls==2&&b.calls==1);
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp,"join.cpp");src.write_text(fixture)
+    exe=Path(tmp,"join")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS server join veto, script disconnect, refused authentication/cache/roster and per-peer dictionary retry")
