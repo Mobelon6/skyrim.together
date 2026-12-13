@@ -194,6 +194,12 @@ void World::Update() noexcept
     m_inWorldFrame=true;
     struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
 
+    struct SaveFrameGuard
+    {
+        const World*& Slot;
+        ~SaveFrameGuard(){Slot=nullptr;}
+    } saveFrame{s_saveFrame};
+    s_saveFrame=this;
     DiagnosticFrameWork work;
     if (m_lateReset.exchange(false,std::memory_order_acq_rel))
     {

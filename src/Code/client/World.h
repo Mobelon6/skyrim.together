@@ -26,6 +26,9 @@ struct World : entt::registry
     void EndSaveLoad() noexcept;
     void NoteWorldLoaded() noexcept;
     void MarkTrackingReset() noexcept { m_trackingReset.store(true,std::memory_order_release); }
+    // VM frames can be dispatched to a different worker. Only the current
+    // serialized World::Update scope may admit deferred save commands.
+    bool IsSaveFrame() const noexcept {return s_saveFrame==this||IsGameThread();}
     bool IsGameThread() const noexcept {return GetCurrentThreadId()==m_gameThreadId;}
     bool IsLoadingSave() const noexcept { return m_loadDepth.load(std::memory_order_acquire)!=0; }
     bool IsWorldResetPending() const noexcept { return IsLoadingSave() || m_lateReset.load(std::memory_order_acquire); }
@@ -60,6 +63,7 @@ private:
     std::recursive_mutex m_frameMutex;
     std::atomic<unsigned> m_loadDepth{};
     std::atomic<bool> m_lateReset{},m_trackingReset{};
+    inline static thread_local const World* s_saveFrame{};
     std::atomic<uint32_t> m_gameThreadId{};
     bool m_inWorldFrame{};
     entt::dispatcher m_dispatcher;

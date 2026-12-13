@@ -38,7 +38,7 @@ void PairedSaveClient::PartyChanged() noexcept
     const bool hostPending=pendingQuick||(active&&activeInitiator);
     const bool partial=active&&stage==PairedSave::Write;
     active=pendingQuick=0;activeQuick=activeInitiator=false;stage=PairedSave::Idle;
-    if(hostPending)Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+    if(hostPending)Utils::ShowHudMessage("Совместное сохранение не подтверждено. Проверьте локальные сохранения.");
     else if(partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
 }
 
@@ -53,7 +53,7 @@ uint64_t PairedSaveClient::NextQuickToken() noexcept
     return lastLocalQuick;
 }
 
-bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
+bool PairedSaveClient::RequestQuick(uint64_t token,bool filesMissing) noexcept
 {
     const auto local=[&](const char* reason){
         RuntimeDiagnostics::RecordLazy("quick_local_only",[&]{return fmt::format("token={} reason={}",token,reason);});
@@ -63,10 +63,11 @@ bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
     const auto& settings=World::Get().GetServerSettings();
     if(!settings.PairQuickSaves)return local("disabled");
     if(!settings.CanStartPairedQuick)return local("other_initiator");
-    if(!NativeSave::HasQuick(token))return local("no_evidence");
+    if(!filesMissing&&!NativeSave::HasQuick(token))return local("no_evidence");
     if(!Reply(token,PairedSave::QuickStart,true))return false;
     pendingQuick=token;
-    Utils::ShowHudMessage("Ваша игра сохранена. Запрошено сохранение напарника.");
+    if(filesMissing)Utils::ShowHudMessage("Ваши файлы не подтверждены. Запрошено сохранение напарника.");
+    else Utils::ShowHudMessage("Ваша игра сохранена. Запрошено сохранение напарника.");
     return true;
 }
 
@@ -86,13 +87,13 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
         if(msg.Token<=lastToken)return;
         lastToken=active=msg.Token;stage=PairedSave::Prepare;
         activeQuick=msg.Quick;activeInitiator=initiator;
-        Reply(active,stage,initiator?NativeSave::HasQuick(active):msg.Quick?NativeSave::QuickReady():NativeSave::Ready());
+        Reply(active,stage,initiator?(pendingQuick==active||NativeSave::HasQuick(active)):msg.Quick?NativeSave::QuickReady():NativeSave::Ready());
         return;
     }
     if(initiator&&msg.Token==pendingQuick&&msg.Token!=active&&msg.Phase==PairedSave::Cancelled)
     {
         pendingQuick=0;
-        Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+        Utils::ShowHudMessage("Совместное сохранение не подтверждено. Проверьте локальные сохранения.");
         return;
     }
     if(msg.Token!=active||msg.Quick!=activeQuick||initiator!=activeInitiator)return;
@@ -120,7 +121,7 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
             const auto token=msg.Token;const bool quick=msg.Quick;
             World::Get().GetRunner().Queue([token,quick]{if(InDuo()){if(quick)NativeSave::RotateQuick(token);else NativeSave::RotatePeriodic(token);}});
         }
-        else if(initiator)Utils::ShowHudMessage("Совместное сохранение не удалось; ваша игра сохранена.");
+        else if(initiator)Utils::ShowHudMessage("Совместное сохранение не подтверждено. Проверьте локальные сохранения.");
         else if(msg.Phase==PairedSave::Partial)Utils::ShowHudMessage("Совместное сохранение: запись на обоих ПК не подтверждена.");
         // Failed/partial pairs keep all files. Proof is per kind/token;
         // it must not clear a newer quicksave on cancellation of periodic work.

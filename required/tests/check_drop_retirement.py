@@ -30,6 +30,7 @@ using NiPoint3=glm::vec3;
 struct GridCellCoords{int X,Y;static GridCellCoords CalculateGridCellCoords(float,float){return {};}};
 struct ModManager{static ModManager* Get(){static ModManager m;return &m;}
  Cell* GetCellFromCoordinates(int,int,int*,bool){return nullptr;}};
+extern void (*onMove)();
 struct TESObjectREFR {
     uint32_t formID=0xff000001; Base* baseForm{}; Cell* cell{};
     bool deleted{},disabled{},disableWorks=true,deleteWorks=true,loading{},protectedItem{},loseWrite{};
@@ -38,6 +39,8 @@ struct TESObjectREFR {
     static inline TESObjectREFR* byHandle{};
     static TESObjectREFR* GetByHandle(uint32_t h){return h==1?byHandle:nullptr;}
     unsigned rotations{};
+    NiPoint3 position{},rotation{};unsigned updates{};
+    void Update3DPosition(bool warp){assert(warp);++updates;worldPosition=position;if(onMove)onMove();}
     NiPoint3 worldPosition{};unsigned moves{};int* space{};
     TESObjectREFR* GetNiNode(){return this;}
     int* GetWorldSpace(){return space;}
@@ -112,12 +115,12 @@ int main(){
     onMove=[](){stacks.clear();};
     assert(PositionStack(world,pose)==Applied::Conflict&&!r.rotations);
     stacks.emplace(1,s);onMove=nullptr;
-    assert(PositionStack(world,pose)==Applied::Done&&r.rotations==1);
+    assert(PositionStack(world,pose)==Applied::Done&&!r.rotations&&r.updates==4);
     assert(!r.moves);pose.Position.x=100;
-    assert(PositionStack(world,pose)==Applied::Done&&r.moves==1&&r.worldPosition.x==100);
+    assert(PositionStack(world,pose)==Applied::Done&&!r.moves&&r.worldPosition.x==100);
     pose.Motion=LiveDropWire::PlacedReleased;pose.Position.x=104;
     int space=1;r.space=&space;assert(!CorrectLoosePose(&r,pose));r.space=nullptr;
-    assert(CorrectLoosePose(&r,pose)&&r.moves==2&&!CorrectLoosePose(&r,pose));
+    assert(CorrectLoosePose(&r,pose)&&r.moves==1&&r.worldPosition.x==104);
     world.service.available=false;
     auto pending=[&]{assert(stacks.at(1).Count==3&&savedCount==3&&bindingUpdates==0&&restoredReports.contains(1));};
     assert(Retire(1,0)==Applied::Unavailable&&r.disableCalls==0&&r.deleteCalls==0);pending();
@@ -260,6 +263,7 @@ void RestoreSavedCell(World&,PlayerCharacter& player,bool,bool){
 }
 unsigned countRetries{};
 void ApplyRemaining(uint64_t,uint32_t){++countRetries;}
+void AdvanceHand(World&,Clock::time_point){}
 void ReceiveMotion(const LiveDropWire&){}
 void TrackPlaced(World&,PlayerCharacter&,TESObjectREFR*,uint32_t,Clock::time_point){}
 uint32_t GrabbedHandle(PlayerCharacter&){return 0;}
@@ -490,3 +494,43 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-x","c++","-std=c++20","-Wall","-Werror","-","-o",str(exe)],input=probe,text=True,check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS corpse settling, placed ID, phase isolation, native placed item scope")
+
+# Use the actual interpolation code with the same phase values as on the wire.
+blend=r"""
+#include <cassert>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+using Clock=std::chrono::steady_clock;
+struct GameId{uint32_t a{},b{};bool operator==(const GameId&)const=default;};
+struct LiveDropWire {
+    uint64_t Token{};unsigned Cell{},World{},Remaining{};
+    struct {float x{},y{},z{};}Position;
+    float X{},Y{},Z{};
+"""+wire[wire.index('    enum Phase'):wire.index('    bool operator==')]+r"""
+};
+"""
+blend+=source[source.index('struct HandMotion'):source.index('HandMotion hand;')]+r"""
+int main(){
+ using namespace std::chrono_literals;
+ Clock::time_point now{};HandMotion h;
+ LiveDropWire a{};a.Motion=LiveDropWire::PlacedHeld;a.Token=77;a.Z=3.1f;
+ h.Push(a,{},1,now);auto b=a;b.Position.x=100;b.Z=-3.1f;
+ h.Push(b,{},1,now+50ms);
+ auto c=h.Sample(now+75ms);
+ assert(std::abs(c.Position.x-50)<.01f&&std::abs(c.Z)>3);
+ assert(h.Sample(now+101ms).Position.x==100);
+ LiveDropWire drop=b;drop.Motion=LiveDropWire::Released;h.Release(drop);assert(h.Pending);
+ h.Release(b);assert(!h.Pending);
+ h.Push(a,{},1,now);h.Push(b,{},2,now+10ms);
+ assert(h.Sample(now+11ms).Position.x==100);
+ h.Push(a,{},2,now+300ms);assert(h.Sample(now+301ms).Position.x==0);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"hand.cpp";src.write_text(blend)
+    exe=Path(d)/"hand"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS remote hand interpolation, shortest rotation, stale world, release and no extrapolation")

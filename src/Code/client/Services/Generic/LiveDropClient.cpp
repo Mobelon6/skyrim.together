@@ -14,6 +14,7 @@
 #include <NetImmerse/NiNode.h>
 #include <PlayerCharacter.h>
 #include <chrono>
+#include <cmath>
 #include <optional>
 #include <vector>
 #include <Actor.h>
@@ -527,8 +528,11 @@ bool SendPose(World& world,PlayerCharacter& player,uint64_t token,uint8_t phase)
     return false;
 }
 
-// A successful Papyrus call does not prove that the loaded 3D followed.
-// Reposition only the same reference in the same attached cell.
+// SetPosition enqueues a latent MoveTo. Do not mix it with another
+// teleport on every packet. Warp the existing loaded 3D while moving,
+// then let Skyrim commit the final pose once on release.
+static_assert(offsetof(TESObjectREFR,position)==0x54);
+static_assert(offsetof(TESObjectREFR,rotation)==0x48);
 bool CorrectLoosePose(TESObjectREFR* ref,const LiveDropWire& wire) noexcept
 {
     const auto* node=ref->GetNiNode();
@@ -536,8 +540,7 @@ bool CorrectLoosePose(TESObjectREFR* ref,const LiveDropWire& wire) noexcept
     const auto& p=node->worldPosition;
     const float x=p.x-wire.Position.x,y=p.y-wire.Position.y,z=p.z-wire.Position.z;
     const float distance2=x*x+y*y+z*z;
-    const float tolerance=(wire.Motion==LiveDropWire::PlacedReleased||wire.Motion==LiveDropWire::Released)?2.f:12.f;
-    if(!(distance2>tolerance*tolerance&&distance2<16384.f*16384.f))return false;
+    if(!(distance2<16384.f*16384.f))return false;
     auto* cell=ref->GetParentCellEx();
     if(!cell||!cell->IsAttached())return false;
     if(auto* space=ref->GetWorldSpace())
@@ -546,7 +549,15 @@ bool CorrectLoosePose(TESObjectREFR* ref,const LiveDropWire& wire) noexcept
         auto* mods=ModManager::Get();
         if(!mods||mods->GetCellFromCoordinates(coords.X,coords.Y,space,false)!=cell)return false;
     }
-    ref->MoveTo(cell,NiPoint3(glm::vec3(wire.Position.x,wire.Position.y,wire.Position.z)));
+    const NiPoint3 target(glm::vec3(wire.Position.x,wire.Position.y,wire.Position.z));
+    if(wire.Motion==LiveDropWire::PlacedReleased||wire.Motion==LiveDropWire::Released)
+        ref->MoveTo(cell,target);
+    else
+    {
+        ref->position=target;
+        ref->rotation=NiPoint3(glm::vec3(wire.X,wire.Y,wire.Z));
+        ref->Update3DPosition(true);
+    }
     return true;
 }
 
@@ -579,17 +590,13 @@ Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
         return Applied::Done;
     };
     if(const auto result=validate();result!=Applied::Done)return result;
-    const auto setPosition=world.ctx().at<PapyrusService>().Get("ObjectReference","SetPosition");
-    if (!setPosition||!GameVM::Get()||!GameVM::Get()->virtualMachine) return Applied::Unavailable;
-    // Existing native setter; no raw NiNode/physics writes, no teleport or
-    // forcibly loaded cell. Final pose is sent by the actual grabbing client.
-    PapyrusFunction<void,TESObjectREFR,float,float,float>{setPosition}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
-    // Native callbacks can retire the stack or change the loaded world.
+    if(!CorrectLoosePose(ref,wire))return Applied::Unavailable;
     if(const auto result=validate();result!=Applied::Done)return result;
-    if(CorrectLoosePose(ref,wire))
+    if(wire.Motion==LiveDropWire::Released)
+    {
+        ref->SetRotation(wire.X,wire.Y,wire.Z);
         if(const auto result=validate();result!=Applied::Done)return result;
-    ref->SetRotation(wire.X,wire.Y,wire.Z);
-    if(const auto result=validate();result!=Applied::Done)return result;
+    }
     // Keep the most recent pose, without changing the stack's identity.
     {
         std::scoped_lock lock(guard);
@@ -648,7 +655,7 @@ void ApplyRemaining(uint64_t token,uint32_t remaining,uint32_t previous) noexcep
     }
 }
 
-void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noexcept
+static void ApplyPlaced(World& world,const LiveDropWire& wire,const GameId& base) noexcept
 {
     if(!wire.IsPlaced()||!wire.ValidPlacement()||!base||!wire.Remaining||wire.PreviousRemaining||
        wire.PlacedId().ModId==0xffffffffu)return;
@@ -669,12 +676,8 @@ void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noe
             GrabbedHandle(*player)!=ref->GetHandle().handle.iBits;
     };
     if(!ready())return;
-    const auto setter=PapyrusService::Get("ObjectReference","SetPosition");
-    if(!setter||!GameVM::Get()||!GameVM::Get()->virtualMachine)return;
-    PapyrusFunction<void,TESObjectREFR,float,float,float>{setter}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
-    if(!ready())return;
     const bool corrected=CorrectLoosePose(ref,wire);
-    if(corrected&&!ready())return;
+    if(!corrected||!ready()||wire.Motion!=LiveDropWire::PlacedReleased)return;
     ref->SetRotation(wire.X,wire.Y,wire.Z);
     if(wire.Motion==LiveDropWire::PlacedReleased && ready())
     {
@@ -683,6 +686,79 @@ void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noe
             "token={} form={} xyz={},{},{} model={},{},{} corrected={}",wire.Token,id,
             wire.Position.x,wire.Position.y,wire.Position.z,p.x,p.y,p.z,corrected);});
     }
+}
+
+namespace
+{
+// One remote hand in a duo. Only value snapshots survive a frame.
+// Interpolate for one sender interval and never extrapolate past it.
+struct HandMotion
+{
+    LiveDropWire From{},To{};
+    GameId Base{};
+    Clock::time_point Start{};
+    uint64_t Ticket{};
+    bool Pending{};
+    unsigned Packets{},Frames{};
+
+    LiveDropWire Sample(Clock::time_point now) const noexcept
+    {
+        auto result=To;
+        const float t=std::clamp(std::chrono::duration<float>(now-Start).count()*20.f,0.f,1.f);
+        if(t>=1.f)return result;
+        result.Position.x=std::lerp(From.Position.x,To.Position.x,t);
+        result.Position.y=std::lerp(From.Position.y,To.Position.y,t);
+        result.Position.z=std::lerp(From.Position.z,To.Position.z,t);
+        const auto angle=[t](float a,float b){return a+t*std::remainder(b-a,6.283185307f);};
+        result.X=angle(From.X,To.X);result.Y=angle(From.Y,To.Y);result.Z=angle(From.Z,To.Z);
+        return result;
+    }
+    void Push(const LiveDropWire& wire,GameId base,uint64_t ticket,Clock::time_point now) noexcept
+    {
+        const bool same=To.Token==wire.Token&&To.IsPlaced()==wire.IsPlaced()&&Ticket==ticket&&
+            Base==base&&To.Cell==wire.Cell&&To.World==wire.World&&To.Remaining==wire.Remaining&&
+            now-Start<std::chrono::milliseconds(250);
+        if(!same){Packets=0;Frames=0;}
+        ++Packets;
+        From=same?Sample(now):wire;
+        To=wire;Start=now;Ticket=ticket;Base=base;Pending=true;
+    }
+    void Release(const LiveDropWire& wire) noexcept
+    {
+        if(To.Token==wire.Token&&To.IsPlaced()==wire.IsPlaced())*this={};
+    }
+};
+HandMotion hand;
+void EndHand(const LiveDropWire& wire) noexcept
+{
+    if(hand.To.Token==wire.Token&&hand.To.IsPlaced()==wire.IsPlaced())
+        RuntimeDiagnostics::RecordLazy("hand_motion",[&]{return fmt::format(
+            "token={} placed={} packets={} samples={}",wire.Token,wire.IsPlaced(),hand.Packets,hand.Frames);});
+    hand.Release(wire);
+}
+void AdvanceHand(World& world,Clock::time_point now) noexcept
+{
+    if(!hand.Pending)return;
+    if(!world.GetRunner().AllowsWorldTicket(hand.Ticket)){hand={};return;}
+    ++hand.Frames;
+    auto wire=hand.Sample(now);
+    const auto base=hand.Base;
+    if(now-hand.Start>=std::chrono::milliseconds(50))hand.Pending=false;
+    if(!wire.ValidPlacement())return;
+    if(wire.IsPlaced())ApplyPlaced(world,wire,base);
+    else PositionStack(world,wire);
+}
+}
+void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noexcept
+{
+    if(!wire.IsPlaced()||!wire.ValidPlacement()||!base||!wire.Remaining||wire.PreviousRemaining)return;
+    if(wire.Motion!=LiveDropWire::PlacedReleased)
+    {
+        hand.Push(wire,base,world.GetRunner().WorldTicket(),Clock::now());
+        return;
+    }
+    EndHand(wire);
+    ApplyPlaced(world,wire,base);
 }
 
 void ReceiveMotion(const LiveDropWire& wire) noexcept
@@ -697,6 +773,13 @@ void ReceiveMotion(const LiveDropWire& wire) noexcept
     }
     auto& world=World::Get();
     if (world.IsLoadingSave()||!world.GetTransport().IsOnline()) return;
+    if(wire.Motion!=LiveDropWire::Released)
+    {
+        {std::scoped_lock lock(guard);pendingPoses.erase(wire.Token);}
+        hand.Push(wire,{},world.GetRunner().WorldTicket(),Clock::now());
+        return;
+    }
+    EndHand(wire);
     const auto result=PositionStack(world,wire);
     std::scoped_lock lock(guard);
     if(wire.Motion==LiveDropWire::Released && (result!=Applied::Unavailable || !pendingPoses.contains(wire.Token)))
@@ -846,6 +929,8 @@ void Update(World& world) noexcept
     const auto previousCell=restoredCell;
     RestoreSavedCell(world,*player,online,pendingTick);
     if(!online)return;
+    AdvanceHand(world,now);
+    if(world.IsLoadingSave()||!world.GetTransport().IsOnline()||PlayerCharacter::Get()!=player)return;
     // Recovery reports describe previously saved references, not live drops.
     // Retry on the existing pending cadence, immediately on entering a cell.
     if (pendingTick||restoredCell!=previousCell) ReportRestoredDrops(world,*player);
@@ -904,7 +989,7 @@ void Clear() noexcept
 {
     std::scoped_lock lock(guard);
     stacks.clear();pendingCounts.clear();pendingPoses.clear();restoredReports.clear();restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=false;
-    placedGrab={};
+    placedGrab={};hand={};
     moving=0;nextMotion={};settleUntil={};nextPending={}; // never delete native references on disconnect/load
 }
 }

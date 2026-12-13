@@ -216,6 +216,8 @@ struct PendingSave
     uint64_t (*Stamp)(){};
     uint64_t Before{},After{};
     std::function<void(bool)> Finish;
+    std::function<bool()> Visible;
+    std::chrono::steady_clock::time_point CheckUntil{},NextCheck{};
 };
 std::atomic<std::shared_ptr<PendingSave>> pendingSave{};
 bool CurrentSave(const PendingSave& save) noexcept
@@ -388,7 +390,7 @@ bool QuickLoadReady() noexcept
         nativeSaveDepth.load(std::memory_order_acquire))return false;
     auto& world=World::Get();
     auto* ui=UI::Get();
-    return world.IsGameThread()&&!world.IsLoadingSave()&&!world.GetTransport().AtTitle()&&
+    return world.IsSaveFrame()&&!world.IsLoadingSave()&&!world.GetTransport().AtTitle()&&
         PlayerCharacter::Get()&&ui&&!ui->numPausesGame&&!world.GetOverlayService().GetActive()&&
         !ui->GetMenuOpen(BSFixedString("Main Menu"))&&!ui->GetMenuOpen(BSFixedString("Loading Menu"))&&
         canQuickLoad&&canQuickLoad(SaveManager());
@@ -447,7 +449,7 @@ using QuickButtonHandler=bool(void*,const SaveButton*);
 QuickButtonHandler* originalQuickButton{};
 using QueueNativeQuick=void(BGSSaveLoadManager*,uint32_t);
 QueueNativeQuick* queueNativeQuick{};
-bool QueueNamed(const std::string& name,uint64_t (*stamp)(),std::function<void(bool,bool)> finish)
+bool QueueNamed(const std::string& name,uint64_t (*stamp)(),std::function<void(bool,bool)> finish,std::function<bool()> visible=nullptr)
 {
     if(!queueNativeQuick)return false;
     auto& runner=World::Get().GetRunner();
@@ -457,6 +459,7 @@ bool QueueNamed(const std::string& name,uint64_t (*stamp)(),std::function<void(b
     request->Name=name;
     request->Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
     request->Stamp=stamp;
+    request->Visible=std::move(visible);
     request->Finish=[raw=request.get(),finish=std::move(finish)](bool ok){
         finish(ok,!raw->Stamp||(raw->After!=raw->Before&&(raw->After&1u)!=0));
     };
@@ -524,7 +527,7 @@ bool HookQuickButton(void* handler,const SaveButton* event)
     const bool load=!_stricmp(event->UserEvent,"Quickload");
     if(!load&&_stricmp(event->UserEvent,"Quicksave"))return originalQuickButton(handler,event);
     auto& world=World::Get();
-    if(world.IsGameThread())return TryPoolCommand(load)||originalQuickButton(handler,event);
+    if(world.IsSaveFrame())return TryPoolCommand(load)||originalQuickButton(handler,event);
 
     auto& runner=world.GetRunner();
     const auto ticket=runner.WorldTicket();
@@ -535,7 +538,7 @@ bool HookQuickButton(void* handler,const SaveButton* event)
     RuntimeDiagnostics::RecordLazy("quick_deferred",[load]{return load?"F9":"F5";});
     runner.Queue([load,ticket]{
         auto& current=World::Get();
-        if(!current.GetRunner().AllowsWorldTicket(ticket)||!current.IsGameThread()||
+        if(!current.GetRunner().AllowsWorldTicket(ticket)||!current.IsSaveFrame()||
            current.IsLoadingSave()||current.GetTransport().AtTitle()||nativeSaveDepth)return;
         if(TryPoolCommand(load))return;
         auto* manager=SaveManager();
@@ -607,7 +610,7 @@ bool SaveReady(bool paired) noexcept
     };
     if(!World::Exists()||!SaveManager()||nativeSaveDepth.load(std::memory_order_acquire))return blocked("manager_or_saving");
     auto& world=World::Get();
-    if(!world.IsGameThread())return blocked("not_game_thread");
+    if(!world.IsSaveFrame())return blocked("not_game_thread");
     if(world.IsLoadingSave())return blocked("loading");
     if(world.GetTransport().AtTitle())return blocked("title");
     auto* p=PlayerCharacter::Get();auto* ui=UI::Get();
@@ -679,7 +682,7 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
             GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
         // Exclude the pending path even during a reentrant native callback.
         rejectedNamedSaves.insert(path);
-        const bool queued=QueueNamed(name,writeStamp,[token,kind,paired,path,cosave,owner,slot](bool ok,bool adapterConfirmed){
+        const bool queued=QueueNamed(name,writeStamp,[token,kind,paired,path,cosave,owner,slot,writeStamp](bool ok,bool adapterConfirmed){
             bool saved=false;
             try
             {
@@ -687,6 +690,9 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
                 // written. Require fresh successful callback evidence if supported.
                 // Older/absent optional adapters retain the existing file check.
                 const bool confirmed=ok&&adapterConfirmed&&CompleteFiles(path);
+                if(!confirmed)RuntimeDiagnostics::RecordLazy("named_save_files",[&]{
+                    return fmt::format("ess={} skse={} adapter={} required={}",
+                        OrdinaryFile(path),OrdinaryFile(cosave),writeStamp!=nullptr,IsScriptExtenderLoaded());});
                 if(confirmed||(!std::filesystem::exists(path)&&!std::filesystem::exists(cosave)))
                     rejectedNamedSaves.erase(path);
                 else if(!MarkFailedWrite(path))
@@ -701,8 +707,9 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
             else spdlog::warn("STM save: files unconfirmed");
             if(paired)PairedSaveClient::WriteFinished(token,saved);
             else if(saved)FinishLocalQuick(token,slot);
-            else Utils::ShowHudMessage("Запись быстрого сохранения не подтверждена. Сохранитесь через меню.");
-        });
+            else if(!(ok&&adapterConfirmed&&NativeSave::Ready()&&PairedSaveClient::RequestQuick(token,true)))
+                Utils::ShowHudMessage("Запись быстрого сохранения не подтверждена. Сохранитесь через меню.");
+        },[path]{return CompleteFiles(path);});
         if(!queued)rejectedNamedSaves.erase(path);
         return queued;
     }
@@ -791,6 +798,24 @@ void NativeSave::Poll() noexcept
         if(CurrentSave(*request)&&std::chrono::steady_clock::now()<request->Deadline)return;
         if(!request->State.compare_exchange_strong(state,PendingSave::Failed))return;
         state=PendingSave::Failed;
+    }
+    // The manager can return before the ESS and SKSE files are visible.
+    // Probe on later frames, never sleep, rewrite, or mark an in-flight pair.
+    if(state==PendingSave::Accepted&&request->Visible&&CurrentSave(*request)&&
+       (!request->Stamp||(request->Before!=request->After&&(request->After&1u))))
+    {
+        using namespace std::chrono;
+        const auto now=steady_clock::now();
+        if(request->CheckUntil==steady_clock::time_point{})
+            request->CheckUntil=now+seconds(3);
+        if(now<request->NextCheck)return;
+        bool visible=false;
+        try{visible=request->Visible();}catch(...){}
+        if(!visible&&now<request->CheckUntil)
+        {
+            request->NextCheck=now+milliseconds(100);
+            return;
+        }
     }
     if(state==PendingSave::Writing||!pendingSave.compare_exchange_strong(request,{}))return;
     spdlog::info("STM save: processing result");

@@ -108,6 +108,14 @@ int main(int argc,char** argv){
     assert(QueueNamed("stale",nullptr,finish));++w.epoch;NativeSave::Poll();assert(done==1&&!pendingSave.load());
     assert(QueueNamed("timeout",nullptr,finish));pendingSave.load()->Deadline={};
     NativeSave::Poll();assert(done==2&&!pendingSave.load()&&calls==11);
+    bool visible=false;int checks=0;
+    realSaveRequest=+[](BGSSaveLoadManager*,int32_t,uint32_t,const char*){return true;};
+    assert(QueueNamed("delayed",nullptr,[&](bool ok,bool adapter){assert(ok&&adapter);++done;},
+        [&]{++checks;return visible;}));
+    assert(ObserveSave(&manager,5,0,nullptr));
+    NativeSave::Poll();NativeSave::Poll();assert(done==2&&checks==1&&pendingSave.load());
+    visible=true;pendingSave.load()->NextCheck={};NativeSave::Poll();
+    assert(done==3&&checks==2&&!pendingSave.load());
     recorder.Stop();recorder.Wait();
     assert(recorder.GetState()==RuntimeDiagnostics::State::Complete);
     std::ifstream in(recorder.Path());
@@ -478,7 +486,7 @@ struct World{
 namespace PairedSaveClient{
  void Reset()noexcept;void PartyChanged()noexcept;void WriteFinished(uint64_t,bool)noexcept;
  uint64_t NextQuickToken()noexcept;
- bool RequestQuick(uint64_t)noexcept;
+ bool RequestQuick(uint64_t,bool=false)noexcept;
  void OnMessage(const NotifyPairedSave&)noexcept;
 }
 """
@@ -524,6 +532,11 @@ int main(){
  PairedSaveClient::WriteFinished(103,true);assert(r.back().Phase==Prepare);
  PairedSaveClient::WriteFinished(104,true);assert(r.back().Phase==Write&&r.back().Success);
  notice(104,Complete);w.runner.Drain();assert(NativeSave::rotations==2);
+ // Native write accepted, files missing. Allow peer write but never report pair success.
+ assert(PairedSaveClient::RequestQuick(105,true));
+ notice(105,Prepare,true,1);assert(r.back().Success);
+ notice(105,Write,true,1);w.runner.Drain();assert(!r.back().Success);
+ notice(105,Partial,true,1);w.runner.Drain();assert(NativeSave::rotations==2);
  auto resets=NativeSave::resets;PairedSaveClient::Reset();
  assert(NativeSave::resets==resets+1&&!NativeSave::evidence);
  // Existing server Round result/deadline/duplicate contracts.
@@ -826,6 +839,7 @@ namespace fmt {
  }
  // Exact diagnostic overload only: a generic variadic overload would
  // win over the filename overload for the mutable char stamp[16].
+ std::string format(const char*,bool,bool,bool,bool){return {};}
  std::string format(const char*,uint64_t,unsigned,bool,bool,bool){return {};}
  std::string format(const char*,uint64_t,const char*){return {};}
 }
@@ -847,10 +861,11 @@ bool ObserveSave(int*,int,uint32_t,const char* name){
 }
 """
 named_code+=r"""
-namespace PairedSaveClient {void WriteFinished(uint64_t,bool){}}
+namespace PairedSaveClient {void WriteFinished(uint64_t,bool){} bool RequestQuick(uint64_t,bool){return false;}}
 namespace Utils {void ShowHudMessage(const char*){}}
 void FinishLocalQuick(uint64_t,uint32_t){}
-template<class F>bool QueueNamed(const std::string& name,uint64_t (*stamp)(),F finish){
+template<class F,class V>bool QueueNamed(const std::string& name,uint64_t (*stamp)(),F finish,V visible){
+ (void)visible;
  auto before=stamp?stamp():0;
  bool ok=ObserveSave(nullptr,2,0,name.c_str());
  auto after=stamp?stamp():0;
@@ -948,7 +963,7 @@ std::atomic<unsigned> nativeSaveDepth{};
 struct World{
  static bool Exists(){return true;}
  static World& Get(){static World w;return w;}
- bool IsGameThread(){return true;}
+ bool IsSaveFrame(){return true;}
  bool IsLoadingSave(){return false;}
  World& GetTransport(){return *this;}
  World& GetOverlayService(){return *this;}
@@ -1009,7 +1024,7 @@ struct World{
  bool loading{};
  static World& Get(){static World w;return w;}
  static bool Exists(){return true;}
- bool IsGameThread(){return true;}bool IsLoadingSave(){return loading;}
+ bool IsSaveFrame(){return true;}bool IsLoadingSave(){return loading;}
  World& GetTransport(){return *this;}bool AtTitle(){return false;}
  World& GetOverlayService(){return *this;}bool GetActive(){return false;}
 };
@@ -1114,7 +1129,7 @@ struct SaveButton{const char* UserEvent;float Value,Held;};
 struct World{
  bool frame=false; unsigned epoch=1; std::function<void()> pending;
  static World& Get(){static World w;return w;}static bool Exists(){return true;}
- bool IsGameThread(){return frame;}bool IsLoadingSave(){return false;}
+ bool IsSaveFrame(){return frame;}bool IsLoadingSave(){return false;}
  World& GetRunner(){return *this;}World& GetTransport(){return *this;}
  bool AtTitle(){return false;}unsigned WorldTicket(){return epoch;}
  bool AllowsWorldTicket(unsigned id){return id==epoch;}
