@@ -14,7 +14,10 @@ struct LiveDropWire
     float X{},Y{},Z{}; // actual native rotation in radians
     uint32_t Remaining{}; // server status; zero is a consumed stack
     uint32_t PreviousRemaining{}; // actual pre-pickup count in status only
-    enum Phase : uint8_t { None, Held, Settling, Released, Restore };
+    enum Phase : uint8_t { None, Held, Settling, Released, Restore, PlacedHeld, PlacedSettling, PlacedReleased };
+    // Placed phases use the mapped REFR identity, never a drop binding.
+    bool IsPlaced() const noexcept {return Motion>=PlacedHeld && Motion<=PlacedReleased;}
+    GameId PlacedId() const noexcept {return {uint32_t(Token>>32),uint32_t(Token)};}
     uint8_t Motion{}; // zero for inventory/drop/pickup events
     bool operator==(const LiveDropWire& rhs) const noexcept
     {
@@ -48,7 +51,7 @@ struct LiveDropWire
         uint64_t packed{};uint32_t phase{};
         if (!Id(r,Cell)||!Id(r,World)||!Bits(r,packed,64)||
             !Float(r,X)||!Float(r,Y)||!Float(r,Z)||
-            !UInt32(r,Remaining)||!UInt32(r,phase)||phase>Restore||
+            !UInt32(r,Remaining)||!UInt32(r,phase)||phase>PlacedReleased||
             !UInt32(r,PreviousRemaining)) return false;
         Position.Unpack(packed);Motion=static_cast<uint8_t>(phase);
         return true;

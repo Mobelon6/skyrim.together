@@ -189,6 +189,11 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
     }
     if (acMessage.Ground.Token&&!acMessage.Drop&&!acMessage.ServerId&&!acMessage.OwnershipEpoch&&!acMessage.Item.Count)
     {
+        if(acMessage.Ground.IsPlaced())
+        {
+            LiveDropClient::ReceivePlaced(m_world,acMessage.Ground,acMessage.Item.BaseId);
+            return;
+        }
         auto loading=m_world.view<WaitingFor3D>();
         for(auto entity:loading)
             if(loading.get<WaitingFor3D>(entity).UpdatePendingDrop(acMessage.Ground))return;

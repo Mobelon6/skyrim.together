@@ -1,3 +1,4 @@
+#include <Games/GrabbedReference.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
@@ -1326,8 +1327,10 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
             continue;
 
-        if (!remote.HasLifeSample || acMessage.Tick>remote.LastCombatTick)
+        const bool freshLife=!remote.HasLifeSample || acMessage.Tick>remote.LastCombatTick;
+        if (freshLife)
         {
+            if (!remote.HasLifeSample || !movement.ConfirmedDead) remote.Corpse={};
             remote.LastCombatTick=acMessage.Tick;
             remote.LastCombatArrival=m_world.GetTick();
             // A new sample of unrelated combat must not refresh an old
@@ -1392,6 +1395,33 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         point.LookOffset = movement.LookOffset;
 
         InterpolationSystem::AddPoint(m_world.get<InterpolationComponent>(*itor), std::move(point), cArrivalTime);
+
+        // Movement already carries the owner's reference position. Use a
+        // settled sample only after native death on both sides, in this cell.
+        if (!freshLife || !movement.ConfirmedDead) continue;
+        auto* body=m_world.try_get<RemoteComponent>(*itor);
+        if (!body || body->Id!=serverId || !body->ConfirmedDead || !body->HasLifeSample ||
+            body->LastCombatTick!=acMessage.Tick || body->OwnershipEpoch!=movement.OwnershipEpoch ||
+            body->PendingDeath || body->FailedLeveledPick || m_world.any_of<WaitingFor3D,LocalComponent>(*itor)) continue;
+        const auto* form=m_world.try_get<FormIdComponent>(*itor);
+        auto* corpse=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
+        auto* player=PlayerCharacter::Get();
+        if (!corpse || !player || corpse->IsDeleted() || corpse->IsDisabled() || corpse->IsStillLoading() ||
+            !corpse->GetNiNode() || !corpse->GetExtension() || !corpse->GetExtension()->IsRemote() ||
+            corpse->GetExtension()->IsPlayer() || !corpse->IsDead() || corpse->GetParentCellEx()!=target ||
+            !target->IsAttached() || corpse->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
+            m_pendingLeveledConforms.count(corpse->formID)) continue;
+        const auto grabbed=GrabbedHandle(*player);
+        if (grabbed && TESObjectREFR::GetByHandle(grabbed)==corpse) continue;
+        const auto& pos=static_cast<const glm::vec3&>(movement.Position);
+        if (!body->Corpse.Observe(body->LastCombatArrival,pos.x,pos.y,pos.z)) continue;
+        const float gap=glm::distance(static_cast<const glm::vec3&>(corpse->position),pos);
+        if (!std::isfinite(gap) || gap>4096.f) continue;
+        RuntimeDiagnostics::RecordLazy("corpse_settled",[&]{return fmt::format(
+            "entity={} epoch={} form={} gap={} x={} y={} z={}",serverId,movement.OwnershipEpoch,
+            corpse->formID,gap,pos.x,pos.y,pos.z);});
+        if (gap>16.f) corpse->MoveTo(target,movement.Position);
+        else corpse->Update3DPosition(true);
     }
 }
 

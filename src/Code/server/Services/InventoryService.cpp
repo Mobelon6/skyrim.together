@@ -42,12 +42,14 @@ void InventoryService::OnPlayerLeave(const PlayerLeaveEvent& event) noexcept
 {
     bool another=false;
     for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=event.pPlayer) {another=true;break;}
-    if (!another) m_liveDrops.clear();
+    if (!another) {m_liveDrops.clear();m_placedMotion.clear();}
     else if (event.pPlayer) ResetPlayerWorld(event.pPlayer->GetId());
 }
 
 void InventoryService::ResetPlayerWorld(uint32_t player) noexcept
 {
+    for(auto it=m_placedMotion.begin();it!=m_placedMotion.end();)
+        if(it->second.Mover==player) it=m_placedMotion.erase(it);else ++it;
     for (auto& [id,stack]:m_liveDrops)
         if (stack.Mover==player) {stack.Mover=0;stack.MotionUntil=0;}
 }
@@ -174,32 +176,48 @@ void InventoryService::OnInventoryChanges(const PacketEvent<RequestInventoryChan
     }
     if (ground.Motion!=LiveDropWire::None)
     {
+        const bool placed=ground.IsPlaced();
         if (!bEnableItemDrops||!ownPlayer||message.Drop||message.Item.Count||!ground.ValidPlacement()||
-            !ground.Remaining||ground.PreviousRemaining||ground.Motion>LiveDropWire::Released||!sameSpace(ground)) return;
-        const auto it=m_liveDrops.find(ground.Token);
-        // Look up the actor movement through the existing inventory entity.
-        if (it==m_liveDrops.end()) return;
-        auto& stack=it->second;
+            !ground.Remaining||ground.PreviousRemaining||(!placed&&ground.Motion>LiveDropWire::Released)||!sameSpace(ground)) return;
         const auto* actorMove=m_world.try_get<MovementComponent>(static_cast<entt::entity>(message.ServerId));
-        if (!actorMove||stack.Ambiguous||stack.Base!=message.Item.BaseId||stack.Ground.Remaining!=ground.Remaining||
-            stack.Ground.Cell!=ground.Cell||stack.Ground.World!=ground.World) return;
+        if(!actorMove)return;
         const auto delta=static_cast<const glm::vec3&>(ground.Position)-actorMove->Position;
         const auto distance=glm::dot(delta,delta);
         if (!std::isfinite(distance)||distance>1536.f*1536.f) return;
+        const auto phase=placed?uint8_t(ground.Motion-LiveDropWire::PlacedHeld+LiveDropWire::Held):ground.Motion;
         const auto now=GameServer::Get()->GetTick();
+        auto& motions=placed?m_placedMotion:m_liveDrops;
+        if(placed)
+        {
+            if(ground.PlacedId().ModId==0xffffffffu || !ground.PlacedId().BaseId || ground.Remaining>32767)return;
+            if(phase==LiveDropWire::Held&&!motions.contains(ground.Token))
+            {
+                for(auto old=motions.begin();old!=motions.end();)
+                    if(now>=old->second.MotionUntil)old=motions.erase(old);else ++old;
+                if(motions.size()>=64)return;
+                motions.emplace(ground.Token,LiveStack{message.Item.BaseId,ground});
+            }
+        }
+        auto motionIt=motions.find(ground.Token);
+        if(motionIt==motions.end())return;
+        auto& stack=motionIt->second;
+        if (stack.Ambiguous||stack.Base!=message.Item.BaseId||stack.Ground.Remaining!=ground.Remaining||
+            stack.Ground.Cell!=ground.Cell||stack.Ground.World!=ground.World) return;
         const auto sender=acMessage.pPlayer->GetId();
-        if(!AcceptDropMotion(ground.Motion,sender,stack.Mover,now,stack.MotionUntil))return;
-        if(ground.Motion==LiveDropWire::Released || (ground.Motion==LiveDropWire::Held && stack.Mover!=sender))
+        if(!AcceptDropMotion(phase,sender,stack.Mover,now,stack.MotionUntil))return;
+        if(phase==LiveDropWire::Released || (phase==LiveDropWire::Held && stack.Mover!=sender))
             RuntimeDiagnostics::RecordLazy("drop_motion_accepted",[&]{return fmt::format(
-                "token={} player={} phase={}",ground.Token,sender,static_cast<unsigned>(ground.Motion));});
+                "token={} player={} phase={}",ground.Token,sender,static_cast<unsigned>(phase));});
         stack.Ground=ground;
         stack.Ground.Motion=LiveDropWire::None; // ordinary count state is distinct
-        stack.Mover=ground.Motion==LiveDropWire::Released?0:sender;
+        stack.Mover=phase==LiveDropWire::Released?0:sender;
         stack.MotionUntil=stack.Mover?now+1500:0;
         NotifyInventoryChanges notice{};
         notice.Ground=ground;
-        if (ground.Motion==LiveDropWire::Released)
+        if(placed)notice.Item.BaseId=message.Item.BaseId;
+        if (phase==LiveDropWire::Released)
         {
+            if(placed)motions.erase(motionIt);
             for (auto* peer:m_world.GetPlayerManager()) if (peer&&peer!=acMessage.pPlayer) peer->Send(notice);
         }
         else GameServer::Get()->SendToPlayersInRange(notice,static_cast<entt::entity>(message.ServerId),acMessage.GetSender());

@@ -249,6 +249,7 @@ void RestoreSavedCell(World&,PlayerCharacter& player,bool,bool){
 unsigned countRetries{};
 void ApplyRemaining(uint64_t,uint32_t){++countRetries;}
 void ReceiveMotion(const LiveDropWire&){}
+void TrackPlaced(World&,PlayerCharacter&,TESObjectREFR*,uint32_t,Clock::time_point){}
 uint32_t GrabbedHandle(PlayerCharacter&){return 0;}
 LiveDropWire DescribePickup(TESObjectREFR*){return {};}
 bool SendPose(World&,PlayerCharacter&,uint64_t,unsigned){return true;}
@@ -432,3 +433,48 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(cpp),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS loading player drop reservation, duplicate, release, partial/full pickup and conflicting debit")
+
+# Actual settling and phase/identity code, with engine and network types stubbed.
+tree=Path(sys.argv[1])/"Code"
+wire=(tree/"encoding/Structs/LiveDropWire.h").read_text()
+motion=(tree/"client/Components/CorpseMotion.h").read_text()
+loose=source[source.index('bool Loose('):source.index('void TrackPlaced(')]
+probe=motion.replace('#pragma once','')+r"""
+#include <cassert>
+struct GameId{uint32_t ModId,BaseId;};
+struct Wire{
+ uint64_t Token{};
+"""+wire[wire.index('    enum Phase'):wire.index('    bool operator==')]+r"""
+};
+struct Base{unsigned formType=46;};
+struct TESObjectREFR{
+ Base* baseForm;bool temp{},quest{};
+ bool IsTemporary(){return temp;}bool IsDeleted(){return false;}
+ bool IsDisabled(){return false;}bool IsStillLoading(){return false;}
+ bool GetNiNode(){return true;}
+};
+bool Protected(TESObjectREFR* r){return r->quest;}
+"""+loose+r"""
+int main(){
+ CorpseMotion m;
+ assert(!m.Observe(100,0,0,120));
+ assert(!m.Observe(600,0,0,40));
+ assert(!m.Observe(800,0,0,41));
+ assert(m.Observe(1000,0,0,40));
+ assert(!m.Observe(3000,0,0,40));
+ assert(!m.Observe(3500,20,0,40));
+ assert(m.Observe(3900,20,0,40));
+ assert(!m.Observe(5000,NAN,0,0));
+ Wire w;w.Token=(uint64_t(312)<<32)|0x1234;
+ assert(w.PlacedId().ModId==312&&w.PlacedId().BaseId==0x1234);
+ for(unsigned i=0;i<256;++i){w.Motion=i;assert(w.IsPlaced()==(i>=5&&i<=7));}
+ Base b;TESObjectREFR r{&b};assert(Loose(&r));r.temp=true;assert(!Loose(&r));
+ r.temp=false;r.quest=true;assert(!Loose(&r));r.quest=false;
+ b.formType=43;assert(!Loose(&r));b.formType=28;assert(!Loose(&r));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    exe=Path(tmp)/"motion"
+    subprocess.run(["g++","-x","c++","-std=c++20","-Wall","-Werror","-","-o",str(exe)],input=probe,text=True,check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS corpse settling, placed ID, phase isolation, native placed item scope")

@@ -434,6 +434,74 @@ bool CapturePose(World& world,TESObjectREFR* ref,LiveDropWire& wire) noexcept
     return wire.ValidPlacement();
 }
 
+struct PlacedGrab
+{
+    uint32_t handle{},form{};
+    Clock::time_point next{},until{};
+} placedGrab;
+
+bool Loose(TESObjectREFR* ref) noexcept
+{
+    if(!ref || ref->IsTemporary() || ref->IsDeleted() || ref->IsDisabled() ||
+       !ref->baseForm || ref->IsStillLoading() || !ref->GetNiNode() || Protected(ref))return false;
+    switch(static_cast<unsigned>(ref->baseForm->formType))
+    {
+    case 23: case 26: case 27: case 30: case 32: // scroll, armor, book, ingredient, misc
+    case 41: case 42: case 45: case 46: case 52: // weapon, ammo, key, alchemy, soul gem
+        return true;
+    default:return false;
+    }
+}
+
+void TrackPlaced(World& world,PlayerCharacter& player,TESObjectREFR* held,uint32_t handle,Clock::time_point now) noexcept
+{
+    if(held && handle!=placedGrab.handle && Loose(held))
+    {
+        if(placedGrab.handle)
+        {
+            // Complete the previous reference before switching targets.
+            placedGrab.next={};placedGrab.until=now;
+            TrackPlaced(world,player,nullptr,0,now);
+            if(TESObjectREFR::GetByHandle(handle)!=held)return;
+        }
+        placedGrab={handle,held->formID,{},{}};
+    }
+    auto& track=placedGrab;
+    if(!track.handle || now<track.next)return;
+    const bool active=handle==track.handle && held;
+    if(active)track.until={};
+    else if(track.until==Clock::time_point{})track.until=now+std::chrono::milliseconds(1200);
+    const bool final=!active && (now>=track.until || held);
+    auto* ref=TESObjectREFR::GetByHandle(track.handle);
+    if(!Loose(ref)||ref->formID!=track.form){track={};return;}
+    track.next=now+std::chrono::milliseconds(50);
+    if(final)track={};
+    auto* cell=ref->GetParentCellEx();
+    auto* space=ref->GetWorldSpace();
+    GameId id{};
+    auto& mods=world.GetModSystem();
+    RequestInventoryChanges request{};
+    auto& wire=request.Ground;
+    if(!cell || !mods.GetServerModId(ref->formID,id) || !id || id.ModId==0xffffffffu ||
+       !mods.GetServerModId(ref->baseForm->formID,request.Item.BaseId) ||
+       !mods.GetServerModId(cell->formID,wire.Cell) ||
+       (space&&!mods.GetServerModId(space->formID,wire.World)))return;
+    wire.Token=id.LogFormat();
+    wire.Remaining=Count(ref);
+    wire.Motion=active?LiveDropWire::PlacedHeld:final?LiveDropWire::PlacedReleased:LiveDropWire::PlacedSettling;
+    if(!wire.Remaining || !CapturePose(world,ref,wire))return;
+    for(auto entity:world.view<FormIdComponent,LocalComponent>())
+    {
+        if(world.get<FormIdComponent>(entity).Id!=player.formID)continue;
+        const auto owner=OwnershipSystem::GetOutgoingOwnership(world,entity,false);
+        if(!owner)return;
+        request.ServerId=owner->ServerId;request.OwnershipEpoch=owner->OwnershipEpoch;
+        const bool sent=world.GetTransport().Send(request);
+        if(final)RuntimeDiagnostics::RecordLazy("placed_release",[&]{return fmt::format("token={} sent={}",wire.Token,sent);});
+        return;
+    }
+}
+
 bool SendPose(World& world,PlayerCharacter& player,uint64_t token,uint8_t phase) noexcept
 {
     auto s=FindStack(token);
@@ -551,6 +619,36 @@ void ApplyRemaining(uint64_t token,uint32_t remaining,uint32_t previous) noexcep
             spdlog::warn("STM drop {}: local count or quest state differs, retaining native item",token);
         }
     }
+}
+
+void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noexcept
+{
+    if(!wire.IsPlaced()||!wire.ValidPlacement()||!base||!wire.Remaining||wire.PreviousRemaining||
+       wire.PlacedId().ModId==0xffffffffu)return;
+    const auto ticket=world.GetRunner().WorldTicket();
+    auto& mods=world.GetModSystem();
+    const auto id=mods.GetGameId(wire.PlacedId());
+    auto* ref=id?Cast<TESObjectREFR>(TESForm::GetById(id)):nullptr;
+    const auto ready=[&](){
+        if(!world.GetRunner().AllowsWorldTicket(ticket)||world.IsLoadingSave()||!world.GetTransport().IsOnline()||
+           !ref||Cast<TESObjectREFR>(TESForm::GetById(id))!=ref||!Loose(ref)||
+           ref->baseForm->formID!=mods.GetGameId(base)||Count(ref)!=wire.Remaining)return false;
+        auto* player=PlayerCharacter::Get();
+        auto* cell=ref->GetParentCellEx();
+        return player&&cell&&cell->IsAttached()&&cell->formID==mods.GetGameId(wire.Cell)&&
+            ref->GetWorldSpace()==player->GetWorldSpace()&&
+            (wire.World?(cell->worldspace&&cell->worldspace->formID==mods.GetGameId(wire.World)):
+                !cell->worldspace&&cell==player->GetParentCellEx())&&
+            GrabbedHandle(*player)!=ref->GetHandle().handle.iBits;
+    };
+    if(!ready())return;
+    const auto setter=PapyrusService::Get("ObjectReference","SetPosition");
+    if(!setter||!GameVM::Get()||!GameVM::Get()->virtualMachine)return;
+    PapyrusFunction<void,TESObjectREFR,float,float,float>{setter}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
+    if(!ready())return;
+    ref->SetRotation(wire.X,wire.Y,wire.Z);
+    if(wire.Motion==LiveDropWire::PlacedReleased && ready())
+        RuntimeDiagnostics::RecordLazy("placed_receive",[&]{return fmt::format("token={} form={}",wire.Token,id);});
 }
 
 void ReceiveMotion(const LiveDropWire& wire) noexcept
@@ -733,6 +831,7 @@ void Update(World& world) noexcept
     }
     const auto grabbed=GrabbedHandle(*player);
     auto* held=grabbed?TESObjectREFR::GetByHandle(grabbed):nullptr;
+    TrackPlaced(world,*player,held,grabbed,now);
     const auto token=held?DescribePickup(held).Token:0;
     if (token&&token!=moving)
     {
@@ -771,6 +870,7 @@ void Clear() noexcept
 {
     std::scoped_lock lock(guard);
     stacks.clear();pendingCounts.clear();pendingPoses.clear();restoredReports.clear();restoredCell=0;restoreCandidates.clear();restoreCursor=0;wasOnline=false;
+    placedGrab={};
     moving=0;nextMotion={};settleUntil={};nextPending={}; // never delete native references on disconnect/load
 }
 }

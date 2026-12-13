@@ -970,7 +970,13 @@ char TP_MAKE_THISCALL(HookSetPosition, Actor, NiPoint3& aPosition)
     const auto bIsRemote = pExtension && pExtension->IsRemote();
 
     if (bIsRemote && !ScopedReferencesOverride::IsOverriden())
+    {
+        // Living replicas are interpolated. Let native physics keep the
+        // dead reference and its activation collision with the ragdoll.
+        if (!pExtension->IsPlayer() && apThis->IsDead())
+            return TiltedPhoques::ThisCall(RealSetPosition,apThis,aPosition);
         return 1;
+    }
 
     // Don't interfere with non actor references, or the player, or if we are calling our self
     if (apThis->formType != Actor::Type || apThis == PlayerCharacter::Get() || ScopedReferencesOverride::IsOverriden())

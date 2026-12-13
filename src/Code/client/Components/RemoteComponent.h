@@ -1,4 +1,5 @@
 #pragma once
+#include <Components/CorpseMotion.h>
 
 #ifndef TP_INTERNAL_COMPONENTS_GUARD
 #error Include Components.h instead
@@ -34,4 +35,5 @@ struct RemoteComponent
     bool BleedingOut{}, AppliedBleedout{}, HasLifeSample{};
     bool Drawn{}, DrawPending{}, ConfirmedDead{}, DeathRetried{};
     uint64_t BleedRetryAt{}, FirstDeathArrival{};
+    CorpseMotion Corpse{};
 };
