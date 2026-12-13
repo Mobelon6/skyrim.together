@@ -1,3 +1,4 @@
+#include <Services/NativeTrade.h>
 #include "MenuTopicManager.h"
 
 #include <TESObjectREFR.h>
@@ -114,6 +115,19 @@ bool TP_MAKE_THISCALL(HookPlayDialogueOption, MenuTopicManager, int32_t aIndex)
                     if (const auto* npc=TESObjectREFR::GetByHandle(apThis->speaker.handle.iBits))
                     {
                         auto& service=World::Get().GetCharacterService();
+                        if (NativeTrade::IsTradeOption(option->quest->formID,option->info->formID))
+                        {
+                            const auto handle=apThis->speaker.handle.iBits;
+                            const auto form=npc->formID;
+                            service.CancelNativeHire();
+                            const bool accepted=[&]{
+                                NativeTrade::DialogueScope scope(form);
+                                return TiltedPhoques::ThisCall(RealPlayDialogueOption,apThis,aIndex);
+                            }();
+                            if (accepted && DialogueWorldTicketReady(ticket))
+                                NativeTrade::QueueDialogueTrade(handle,form);
+                            return accepted;
+                        }
                         service.ObserveNativeDialogue();
                         const bool hire=IsNativeHireOption(option->info);
                         if (service.IsForeignFollower(npc->formID) && (hire || option->quest->formID==0x750BA))

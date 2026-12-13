@@ -340,6 +340,10 @@ void Actor::SetPlayerRespawnMode(bool aSet) noexcept
     {
         auto pPlayerFaction = Cast<TESFaction>(TESForm::GetById(0xDB1));
         SetFactionRank(pPlayerFaction, 1);
+        // Only the remote player clone receives the local dialogue marker.
+        if (const auto id=NativeTrade::PeerFaction())
+            if (auto* marker=Cast<TESFaction>(TESForm::GetById(id)))
+                SetFactionRank(marker,aSet?0:-1);
     }
 }
 
@@ -589,6 +593,7 @@ Factions Actor::GetFactions() const noexcept
         }
     }
 
+    const auto peerMarker=NativeTrade::PeerFaction();
     auto* pChanges = Cast<ExtraFactionChanges>(extraData.GetByType(ExtraDataType::Faction));
     if (pChanges)
     {
@@ -596,7 +601,7 @@ Factions Actor::GetFactions() const noexcept
         {
             Faction faction;
 
-            if (!pChanges->entries[i].faction || !modSystem.GetServerModId(pChanges->entries[i].faction->formID, faction.Id)) continue;
+            if (!pChanges->entries[i].faction || pChanges->entries[i].faction->formID==peerMarker || !modSystem.GetServerModId(pChanges->entries[i].faction->formID, faction.Id)) continue;
             faction.Rank = pChanges->entries[i].rank;
 
             result.ExtraFactions.push_back(faction);
@@ -1590,7 +1595,8 @@ uint64_t TP_MAKE_THISCALL(HookProcessResponse, void, DialogueItem* apVoice, Acto
 {
     if (apTalkingActor)
     {
-        if (apTalkingActor->GetExtension()->IsRemotePlayer())
+        if (apTalkingActor->GetExtension() && apTalkingActor->GetExtension()->IsRemotePlayer() &&
+            NativeTrade::DialogueScope::Speaker!=apTalkingActor->formID)
             return 0;
     }
     return TiltedPhoques::ThisCall(RealProcessResponse, apThis, apVoice, apTalkingActor, apTalkedToActor);

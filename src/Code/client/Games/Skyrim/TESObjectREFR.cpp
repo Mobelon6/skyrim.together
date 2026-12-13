@@ -1122,9 +1122,10 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
 
     if (!ScopedActivateOverride::IsOverriden() && localPlayer &&
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
-    // An actor interaction is selected by the actual target, not a stack count.
+    // Keep Talk and other mods' dialogue. Only a fallen peer needs direct rescue.
     if (!ScopedActivateOverride::IsOverriden() && localPlayer && apThis &&
-        apThis->formType==Actor::Type && !apObjectToGet && NativeTrade::TryActivate(apThis)) return true;
+        apThis->formType==Actor::Type && !apObjectToGet &&
+        static_cast<Actor*>(apThis)->actorState.IsBleedingOut() && NativeTrade::TryActivate(apThis)) return true;
     if(!ScopedActivateOverride::IsOverriden()&&localPlayer&&
        !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
         World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);

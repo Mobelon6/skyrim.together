@@ -159,6 +159,13 @@ struct ActiveTrade
     Clock::time_point Deadline{},RetryClose{};
     Inventory Stock{};
 };
+struct DialogueRequest
+{
+    uint32_t Handle{},Form{},Peer{},Session{};
+    uint64_t Ticket{};
+    Clock::time_point Deadline{};
+};
+DialogueRequest dialogueRequest{};
 ActiveTrade trade{}; // game thread only; no saved history
 template<class T>T* Address(uint64_t id) {return reinterpret_cast<T*>(VersionDb::Get().FindAddressById(id));}
 bool SupportedRuntime(){return VersionDb::Get().GetLoadedVersionString()=="1.6.1170.0";}
@@ -252,7 +259,8 @@ bool ReadyPlayer()
     auto* cell=player?player->GetParentCellEx():nullptr;
     return player && !player->IsDead() && !player->actorState.IsBleedingOut() &&
         !player->IsStillLoading() && player->GetNiNode() && cell && cell->IsAttached() &&
-        ui && !ui->IsUnpausedMenuOpen() && !ui->GetMenuOpen(BSFixedString("ContainerMenu"));
+        ui && !ui->IsUnpausedMenuOpen() && !ui->GetMenuOpen(BSFixedString("Dialogue Menu")) &&
+        !ui->GetMenuOpen(BSFixedString("ContainerMenu"));
 }
 uint32_t NearPeer(World& world,const TESObjectREFR* target=nullptr,bool allowFallen=false)
 {
@@ -632,7 +640,7 @@ bool GuardBulk()
     return true;
 }
 // Same StandardItemData filter/enable callbacks as native ContainerMenu
-// (AE, inspected donor). Limit the hook to the helper's own item rows.
+// Apply only to the player's side of the active STM display.
 struct RescueItemRow {void* Vtable;InventoryEntry* Desc;uint32_t Owner;uint32_t Padding;};
 using RescueFlagFn=uint32_t(RescueItemRow*);
 using RescueEnabledFn=bool(RescueItemRow*);
@@ -641,7 +649,7 @@ RescueEnabledFn* oldRescueEnabled{};
 void** rescueTable{};
 bool HideRescueRow(RescueItemRow* row)
 {
-    if(!trade.Healing || trade.Patient || !trade.Open || trade.Closing || !row)return false;
+    if(trade.Patient || !trade.Open || trade.Closing || !row)return false;
     auto* player=PlayerCharacter::Get();
     if(!player || row->Owner!=player->GetHandle().handle.iBits)return false;
     // StandardItemData is shared with normal inventory menus. Do not
@@ -650,7 +658,24 @@ bool HideRescueRow(RescueItemRow* row)
     auto* ui=UI::Get();
     if(!ui || !RescuePotionPolicy::FilterTarget(DisplaySelected(),trade.MenuSeen,
         ui->GetMenuOpen(BSFixedString("ContainerMenu"))))return false;
-    return !row->Desc || !row->Desc->pObject || !HealingItem(row->Desc->pObject);
+    if(!row->Desc || !row->Desc->pObject)return true;
+    if(trade.Healing)return !HealingItem(row->Desc->pObject);
+    // Inspect only the current UI row. Capture still checks the exact
+    // selected instance and native quest state before any debit.
+    auto* base=row->Desc->pObject;
+    if(base->IsTemporary())return true;
+    if(!World::Exists() || !World::Get().IsGameThread() || World::Get().IsLoadingSave())return false;
+    auto& mods=World::Get().GetModSystem();
+    GameId id{};
+    if(!mods.GetServerModId(base->formID,id) || ResolveTradeForm(mods,id)!=base)return true;
+    if(auto* lists=row->Desc->pExtraLists)
+        for(auto* extra:*lists)
+        {
+            if(!extra)continue;
+            Inventory::Entry item{};item.BaseId=id;item.Count=1;
+            if(!ReadExtra(extra,item)||!ResolveItem(item))return true;
+        }
+    return false;
 }
 uint32_t RescueFlag(RescueItemRow* row){return HideRescueRow(row)?0:oldRescueFlag(row);}
 bool RescueEnabled(RescueItemRow* row){return !HideRescueRow(row)&&oldRescueEnabled(row);}
@@ -693,7 +718,9 @@ bool OpenNative()
     if(!open || !queue || !*queue || !Address<uint32_t>(405962) ||
         !Address<void>(13631) || !Address<void>(52849))
         return NativeOpenFailed("native menu or inventory refresh unavailable");
-    if(!GuardPlayer() || !GuardBulk() || (trade.Healing && !GuardRescueRows()))
+    // A missing cosmetic filter must not prevent ordinary exchange.
+    const bool rows=GuardRescueRows();
+    if(!GuardPlayer() || !GuardBulk() || (trade.Healing && !rows))
         return NativeOpenFailed("inventory/menu hooks unavailable");
     // A peer may have deposited while this player's UI was busy. Use
     // the latest server stock, never replace it with an assumed empty list.
@@ -713,7 +740,30 @@ void RequestNativeOpen()
 }
 }
 
-void RequestIdleRecovery() noexcept { trade={};recoverIdle=true; }
+uint32_t PeerFaction() noexcept
+{
+    auto* mod=ServiceMod();
+    return mod?mod->GetFormId(0x83b):0;
+}
+bool IsTradeOption(uint32_t quest,uint32_t info) noexcept
+{
+    if((info&0xfff)!=0x83f)return false;
+    auto* mod=ServiceMod();
+    return mod && quest==mod->GetFormId(0x83c) && info==mod->GetFormId(0x83f);
+}
+void QueueDialogueTrade(uint32_t handle,uint32_t form) noexcept
+{
+    auto& world=World::Get();
+    auto* target=handle?TESObjectREFR::GetByHandle(handle):nullptr;
+    const auto peer=target && target->formID==form?NearPeer(world,target):0;
+    if(!peer || trade.RequestPending || trade.Closing ||
+       (trade.Session && (!trade.Incoming || trade.Peer!=peer)))
+    {Utils::ShowHudMessage("Обмен сейчас недоступен.");return;}
+    dialogueRequest={handle,form,peer,trade.Session,world.GetRunner().WorldTicket(),Clock::now()+8s};
+    RuntimeDiagnostics::RecordLazy("trade_dialogue_choice",[&]{return fmt::format(
+        "peer={} session={} form={}",peer,trade.Session,form);});
+}
+void RequestIdleRecovery() noexcept { dialogueRequest={};trade={};recoverIdle=true; }
 void RecoverIdleEscrow(World& world) noexcept
 {
     if (!recoverIdle || trade.Open || trade.Session || trade.RequestPending || world.IsLoadingSave()) return;
@@ -876,7 +926,7 @@ void OnMessage(const NotifyTrade& message) noexcept
         {if(e.Session)Send({Close,e.Session});return;}
         trade={};trade.Session=e.Session;trade.Peer=e.Peer;trade.Incoming=e.Op==Offer;
         trade.Deadline=Clock::now()+20s;
-        Utils::ShowHudMessage(trade.Incoming?"Предложен обмен. Активируйте другого игрока, чтобы принять.":"Предложение обмена отправлено.");
+        Utils::ShowHudMessage(trade.Incoming?"Предложен обмен. В разговоре с напарником выберите «Обменяться».":"Предложение обмена отправлено.");
         return;
     }
     if(!trade.Session || e.Session!=trade.Session)return;
@@ -956,8 +1006,27 @@ void OnMessage(const NotifyTrade& message) noexcept
         {Utils::ShowHudMessage("Передача не полностью подтверждена; остаток сохранён.");Finish(true);}
     }
 }
+static void UpdateDialogue(World& world) noexcept
+{
+    const auto request=dialogueRequest;
+    if(!request.Handle)return;
+    if(!world.GetRunner().AllowsWorldTicket(request.Ticket) || !world.GetTransport().IsOnline() ||
+       world.IsLoadingSave() || trade.Session!=request.Session || trade.Closing || trade.RequestPending)
+    {dialogueRequest={};return;}
+    if(Clock::now()>=request.Deadline)
+    {dialogueRequest={};Utils::ShowHudMessage("Не удалось начать обмен после разговора.");return;}
+    auto* ui=UI::Get();
+    if(!ui || ui->GetMenuOpen(BSFixedString("Dialogue Menu")) || !ReadyPlayer())return;
+    dialogueRequest={};
+    auto* target=TESObjectREFR::GetByHandle(request.Handle);
+    if(!target || target->formID!=request.Form || NearPeer(world,target)!=request.Peer ||
+       (request.Session && (!trade.Incoming || trade.Peer!=request.Peer)))
+    {Utils::ShowHudMessage("Напарник уже недоступен для обмена.");return;}
+    TryActivate(target);
+}
 void Update(World& world) noexcept
 {
+    UpdateDialogue(world);
     if(world.IsLoadingSave())return;
     const auto now=Clock::now();
     if(trade.Session || trade.RequestPending)

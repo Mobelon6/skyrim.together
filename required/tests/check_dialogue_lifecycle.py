@@ -24,6 +24,12 @@ using String=std::string;
 #define TP_SKYRIM_1_6_1170
 #define TP_MAKE_THISCALL(name,type,...) name(type* apThis,__VA_ARGS__)
 namespace TiltedPhoques {template<class Fn,class... Args>auto ThisCall(Fn fn,Args... args){return fn(args...);}}
+namespace NativeTrade {
+struct DialogueScope{explicit DialogueScope(unsigned form){assert(form==12);}};
+unsigned queued{};
+bool IsTradeOption(uint32_t quest,uint32_t info){return quest==444&&info==555;}
+void QueueDialogueTrade(uint32_t handle,uint32_t form){assert(handle==22&&form==12);++queued;}
+}
 struct TESForm {uint32_t formID{};};
 struct TESObjectREFR:TESForm {
     static inline TESObjectREFR* current{};
@@ -147,6 +153,10 @@ int main(){
     // any earlier reservation instead of silently resuming it later.
     w.runner.ticket+=1;replaceWorld=false;s.pending=true;option.quest=nullptr;
     assert(HookPlayDialogueOption(&menu,0)&&calls==11&&!s.pending&&s.hireCancels==1);
+    option.quest=&quest;quest.formID=444;info.formID=555;menu.speaker.handle.iBits=22;
+    assert(HookPlayDialogueOption(&menu,0)&&NativeTrade::queued==1);
+    nativeResult=false;assert(!HookPlayDialogueOption(&menu,0)&&NativeTrade::queued==1);
+    nativeResult=true;replaceWorld=true;assert(HookPlayDialogueOption(&menu,0)&&NativeTrade::queued==1);
 }
 """
 with tempfile.TemporaryDirectory() as d:
@@ -214,3 +224,57 @@ assert guard.index("IsForeignFollower(form->Id)")<guard.index("HasNativeGuardRea
 follower=body(character,"void CharacterService::OnFollowerState(")
 assert "m_world.get<RemoteComponent>(entity).GuardClaimEpoch=0;" in follower
 print("PASS dialogue native readiness, current server actor identity, null voice/subtitle admission, guard rearm on follower release")
+
+# Exercise the deferred handoff using the actual client code.
+source=(Path(sys.argv[1])/"Code/client/Services/Generic/NativeTrade.cpp").read_text()
+queue=r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+using namespace std::chrono_literals;
+using Clock=std::chrono::steady_clock;
+struct TESObjectREFR{
+    uint32_t formID=12;
+    static TESObjectREFR* GetByHandle(unsigned);
+} target;
+TESObjectREFR* TESObjectREFR::GetByHandle(unsigned h){return h==9?&target:nullptr;}
+struct World{
+    static World& Get(){static World w;return w;}
+    unsigned ticket=1;bool online=true;
+    World& GetRunner(){return *this;} World& GetTransport(){return *this;}
+    unsigned WorldTicket(){return ticket;}bool AllowsWorldTicket(unsigned t){return ticket==t;}
+    bool IsOnline(){return online;}bool IsLoadingSave(){return false;}
+};
+using BSFixedString=const char*;
+struct UI{
+    bool dialogue=true;
+    static UI* Get(){static UI u;return &u;}
+    bool GetMenuOpen(const char*){return dialogue;}
+};
+namespace RuntimeDiagnostics{template<class F>void RecordLazy(const char*,F f){f();}}
+namespace fmt{template<class...T>int format(T...){return 1;}}
+namespace Utils{void ShowHudMessage(const char*){}}
+unsigned peer=2,activations=0;
+bool ready=true;bool ReadyPlayer(){return ready;}
+unsigned NearPeer(World&,TESObjectREFR*){return peer;}
+bool TryActivate(TESObjectREFR* p){assert(p==&target);++activations;return true;}
+struct Trade{unsigned Session{},Peer{};bool RequestPending{},Closing{},Incoming{};}trade;
+""" + extract("struct DialogueRequest") + "; DialogueRequest dialogueRequest{};\n" + extract("void QueueDialogueTrade(") + extract("static void UpdateDialogue(") + r"""
+int main(){
+    auto& w=World::Get();
+    QueueDialogueTrade(9,12);UpdateDialogue(w);assert(!activations);
+    UI::Get()->dialogue=false;ready=false;UpdateDialogue(w);assert(!activations);
+    ready=true;UpdateDialogue(w);UpdateDialogue(w);assert(activations==1);
+    QueueDialogueTrade(9,12);++w.ticket;UpdateDialogue(w);assert(activations==1);
+    QueueDialogueTrade(9,12);target.formID=13;UpdateDialogue(w);target.formID=12;assert(activations==1);
+    QueueDialogueTrade(9,12);peer=3;UpdateDialogue(w);peer=2;assert(activations==1);
+    trade={7,2,false,false,true};QueueDialogueTrade(9,12);trade.Session=8;UpdateDialogue(w);assert(activations==1);
+    QueueDialogueTrade(9,12);UpdateDialogue(w);assert(activations==2);
+    QueueDialogueTrade(9,12);dialogueRequest.Deadline={};UpdateDialogue(w);assert(activations==2);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    exe=Path(d)/"dialogue_trade"
+    subprocess.run(["g++","-x","c++","-std=c++20","-Wall","-Wextra","-Werror","-","-o",str(exe)],input=queue,text=True,check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS dialogue trade waits for native close, rechecks speaker, peer, session and world, expires and fires once")

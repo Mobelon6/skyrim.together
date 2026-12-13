@@ -26,7 +26,7 @@ REQUIRED = PLUGINS | PE | SCRIPTS | {
     RUNTIME + "UI/index.html", RUNTIME + "BUILD-REVISION.txt",
     RUNTIME + "UI/assets/i18n/en.json", RUNTIME + "UI/assets/i18n/ru.json",
     RUNTIME + "config/STServer.ini", "MCM/Config/SkyrimTogether/config.json",
-    "MCM/Config/SkyrimTogether/settings.ini", "Seq/SkyrimTogether.seq",
+    "MCM/Config/SkyrimTogether/settings.ini", "Seq/SkyrimTogether.seq", "Seq/SkyrimCoopTrade.seq",
     "INSTALL-COOP-RU.md", "GPL-3.0.txt", "TiltedEvolution-LICENSE.txt",
     "LICENSING.md",
 }
@@ -183,6 +183,8 @@ def check(archive, revision):
             raise ValueError("Duplicate SKSE serialization DLL")
         check_translations(json.loads(read(RUNTIME+"UI/assets/i18n/en.json")),
                            json.loads(read(RUNTIME+"UI/assets/i18n/ru.json")))
+        if read("Seq/SkyrimCoopTrade.seq")!=struct.pack("<I",0x0100083c) or "Обменяться".encode() not in read("SkyrimCoopTrade.esp"):
+            raise ValueError("Missing or stale trade dialogue")
         check_mcm(json.loads(read("MCM/Config/SkyrimTogether/config.json")),
                   read("MCM/Config/SkyrimTogether/settings.ini"),
                   read("scripts/STMConfigMenu.pex"), read("scripts/STMSettingsNative.pex"),
