@@ -202,8 +202,9 @@ bool ExecutableAddress(const void* address)
 using SaveRequest=bool(BGSSaveLoadManager*,int32_t,uint32_t,const char*);
 SaveRequest* realSaveRequest{};
 std::atomic<unsigned> nativeSaveDepth{};
-// AE 1.6.1170: request F0000200 advances over several frames before
-// the manager calls Save_Internal(4,0,nullptr) at 613738. Never run
+// AE 1.6.1170: the regular-save command used by Engine Fixes goes
+// through 613671 -> 613784 -> Save_Internal(5,0,nullptr) at 6137D5.
+// Preserve that type and supply only the pool filename. Never run
 // serialization from input, VM update, or network callbacks.
 struct PendingSave
 {
@@ -227,7 +228,7 @@ bool ObserveSave(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,const
     nativeSaveDepth.fetch_add(1,std::memory_order_acq_rel);
     struct Guard{~Guard(){nativeSaveDepth.fetch_sub(1,std::memory_order_acq_rel);}} guard;
     std::shared_ptr<PendingSave> request;
-    if(device==4&&!stats&&!name&&nativeSaveDepth.load()==1)
+    if(device==5&&!stats&&!name&&nativeSaveDepth.load()==1)
     {
         auto candidate=pendingSave.load();
         auto expected=PendingSave::Waiting;
@@ -237,8 +238,7 @@ bool ObserveSave(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,const
     }
     if(request)spdlog::info("STM save: native write entered");
     if(request&&request->Stamp)request->Before=request->Stamp();
-    const bool result=request?realSaveRequest(manager,2,0,request->Name.c_str()):
-                              realSaveRequest(manager,device,stats,name);
+    const bool result=realSaveRequest(manager,device,stats,request?request->Name.c_str():name);
     if(request)spdlog::info("STM save: native write returned");
     if(request&&request->Stamp)request->After=request->Stamp();
     if(request)request->State.store(result?PendingSave::Accepted:PendingSave::Failed);
@@ -464,11 +464,11 @@ bool QueueNamed(const std::string& name,uint64_t (*stamp)(),std::function<void(b
     if(!pendingSave.compare_exchange_strong(empty,request))return false;
     RuntimeDiagnostics::RecordLazy("named_save_queued",[]{return "native_quick";});
     spdlog::info("STM save: dispatching native request");
-    queueNativeQuick(SaveManager(),0xF0000200u);
+    queueNativeQuick(SaveManager(),0xF0000080u);
     spdlog::info("STM save: awaiting native pump");
     return true;
 }
-void FinishLocalQuick(uint64_t token)
+void FinishLocalQuick(uint64_t token,uint32_t slot)
 {
     const bool pairReady=NativeSave::Ready();
     if(!pairReady||!PairedSaveClient::RequestQuick(token))
@@ -483,7 +483,7 @@ void FinishLocalQuick(uint64_t token)
             Utils::ShowHudMessage("Игра сохранена локально. Совместное сохранение не начато.");
         else if(!settings.PairQuickSaves && settings.QuickSavePeer)
             Utils::ShowHudMessage("Игра сохранена локально. Совместное F5 выключено на сервере.");
-        else Utils::ShowHudMessage("Быстрое сохранение создано.");
+        else Utils::ShowHudMessage(fmt::format("Быстрое сохранение №{} создано.",slot).c_str());
     }
 }
 bool TryPoolCommand(bool load)
@@ -648,20 +648,25 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
         // number. No removal or overwrite of existing saves.
         auto probe=NativeSavePath("STMPathProbe.ess");
         if(probe.empty())return fail("path_probe");
+        SavePool::Slots slots;
         uint32_t highest{};
         for(const auto& item:std::filesystem::directory_iterator(probe.parent_path()))
         {
             if(_stricmp(item.path().extension().string().c_str(),".ess"))continue;
             const auto stem=item.path().stem().string();
             if(stem.rfind("Save",0)!=0)continue;
+            if(const auto entry=SavePool::Parse(stem,owner,kind);entry&&entry->Slot&&ConfirmedFiles(item.path()))
+                slots.Include(*entry);
             const auto sep=stem.find('_',4);
             if(sep==std::string::npos)continue;
             uint32_t n{};const auto parsed=std::from_chars(stem.data()+4,stem.data()+sep,n);
             if(parsed.ec==std::errc{}&&parsed.ptr==stem.data()+sep)highest=(std::max)(highest,n);
         }
         if(highest>=999999999u)return fail("number_range");
-        const auto name=fmt::format("Save{}_{}_{}{}_000000_{}_{}_1",
-            highest+1,owner,SavePool::Marker(kind),token,stamp,player->GetLevel());
+        const auto slot=slots.Next(PoolLimit(kind));
+        if(!slot)return fail("pool_disabled");
+        const auto name=fmt::format("Save{}_{}_{}{:02}-{}_000000_{}_{}_1",
+            highest+1,owner,SavePool::Marker(kind),slot,token,stamp,player->GetLevel());
         const auto path=NativeSavePath(name+".ess");
         if(path.empty()||path.parent_path()!=probe.parent_path()||std::filesystem::exists(path))return fail("ess_path");
         auto cosave=path;cosave.replace_extension(".skse");
@@ -674,7 +679,7 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
             GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
         // Exclude the pending path even during a reentrant native callback.
         rejectedNamedSaves.insert(path);
-        const bool queued=QueueNamed(name,writeStamp,[token,kind,paired,path,cosave,owner](bool ok,bool adapterConfirmed){
+        const bool queued=QueueNamed(name,writeStamp,[token,kind,paired,path,cosave,owner,slot](bool ok,bool adapterConfirmed){
             bool saved=false;
             try
             {
@@ -695,7 +700,7 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
             if(saved)spdlog::info("STM save: pair of files confirmed");
             else spdlog::warn("STM save: files unconfirmed");
             if(paired)PairedSaveClient::WriteFinished(token,saved);
-            else if(saved)FinishLocalQuick(token);
+            else if(saved)FinishLocalQuick(token,slot);
             else Utils::ShowHudMessage("Запись быстрого сохранения не подтверждена. Сохранитесь через меню.");
         });
         if(!queued)rejectedNamedSaves.erase(path);

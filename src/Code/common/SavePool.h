@@ -1,5 +1,6 @@
 #pragma once
 #include <charconv>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -10,7 +11,28 @@ namespace SavePool
 enum class Kind { Periodic, Quick };
 constexpr std::string_view Marker(Kind kind) noexcept
 {return kind==Kind::Periodic?"STMPeriodic-":"STMQuick-";}
-struct Entry { uint32_t Number{};uint64_t Token{}; };
+struct Entry { uint32_t Number{};uint64_t Token{};uint32_t Slot{}; };
+
+// Keep the local write sequence independent of the visible cyclic slot.
+// Deleted saves free a slot. With all slots occupied reuse the oldest.
+// A failed write never advances the cursor, even across a restart.
+struct Slots
+{
+    std::array<uint32_t,20> newest{};
+    void Include(Entry entry) noexcept
+    {
+        if(entry.Slot&&entry.Slot<=newest.size()&&newest[entry.Slot-1]<entry.Number)
+            newest[entry.Slot-1]=entry.Number;
+    }
+    uint32_t Next(uint32_t limit) const noexcept
+    {
+        if(!limit||limit>newest.size())return 0;
+        uint32_t oldest=0;
+        for(uint32_t i=1;i<limit;++i)
+            if(newest[i]<newest[oldest])oldest=i;
+        return oldest+1;
+    }
+};
 
 template<class T> bool ReadNumber(std::string_view text,T& out) noexcept
 {
@@ -34,7 +56,15 @@ inline std::optional<Entry> Parse(std::string_view stem,std::string_view owner,K
     stem.remove_prefix(sep+1);
     if(!Take(stem,owner)||!Take(stem,"_")||!Take(stem,Marker(kind)))return {};
     sep=stem.find('_');
-    if(sep==stem.npos||!ReadNumber(stem.substr(0,sep),entry.Token)||!entry.Token)return {};
+    if(sep==stem.npos)return {};
+    auto label=stem.substr(0,sep);
+    // Previous STM builds used only a token. New labels use NN-token.
+    if(label.size()>2&&label[2]=='-')
+    {
+        if(!ReadNumber(label.substr(0,2),entry.Slot)||!entry.Slot||entry.Slot>20)return {};
+        label.remove_prefix(3);
+    }
+    if(!ReadNumber(label,entry.Token)||!entry.Token)return {};
     stem.remove_prefix(sep+1);
     if(!Take(stem,"000000_")||stem.size()<17)return {};
     for(auto c:stem.substr(0,14))if(c<'0'||c>'9')return {};

@@ -55,7 +55,7 @@ wrapper += function('bool ObserveSave(',engine)
 wrapper += r"""
 BGSSaveLoadManager* SaveManager(){static BGSSaveLoadManager m;return &m;}
 unsigned queued{};
-auto queueNativeQuick=+[](BGSSaveLoadManager*,uint32_t flag){assert(flag==0xF0000200u);++queued;};
+auto queueNativeQuick=+[](BGSSaveLoadManager*,uint32_t flag){assert(flag==0xF0000080u);++queued;};
 namespace NativeSave {void Poll() noexcept;}
 namespace spdlog {void warn(const char*){}}
 """
@@ -68,8 +68,11 @@ bool NativeLoad(bool result,int argument){
     return result;
 }
 bool ThrowLoad(){++calls;throw std::runtime_error("native failure");}
-bool NativeWrite(BGSSaveLoadManager*,int32_t device,uint32_t stats,const char*){
-    ++calls;assert(nativeSaveDepth.load()==1&&device==2);
+bool NativeWrite(BGSSaveLoadManager*,int32_t device,uint32_t stats,const char* name){
+    ++calls;assert(nativeSaveDepth.load()==1);
+    if(device==5)assert(name&&std::string(name)=="private-name");
+    else if(device==4)assert(!name);
+    else assert(device==2);
     return stats!=0;
 }
 int main(int argc,char** argv){
@@ -99,10 +102,12 @@ int main(int argc,char** argv){
     NativeSave::Poll();assert(calls==8&&!done&&queued==1);
     assert(ObserveSave(&manager,2,1,"other"));
     assert(!ObserveSave(&manager,4,0,nullptr));
-    assert(!done&&calls==10);NativeSave::Poll();NativeSave::Poll();assert(done==1);
+    NativeSave::Poll();assert(!done&&calls==10);
+    assert(!ObserveSave(&manager,5,0,nullptr));
+    assert(!done&&calls==11);NativeSave::Poll();NativeSave::Poll();assert(done==1);
     assert(QueueNamed("stale",nullptr,finish));++w.epoch;NativeSave::Poll();assert(done==1&&!pendingSave.load());
     assert(QueueNamed("timeout",nullptr,finish));pendingSave.load()->Deadline={};
-    NativeSave::Poll();assert(done==2&&!pendingSave.load()&&calls==10);
+    NativeSave::Poll();assert(done==2&&!pendingSave.load()&&calls==11);
     recorder.Stop();recorder.Wait();
     assert(recorder.GetState()==RuntimeDiagnostics::State::Complete);
     std::ifstream in(recorder.Path());
@@ -612,6 +617,33 @@ fs::path add(unsigned number,uint64_t token,bool complete=true,
 void reset(const fs::path& root,const char* name){dir=root/name;fs::create_directory(dir);}
 int main(int argc,char** argv){
  assert(argc==2);using SavePool::Kind;
+ reset(argv[1],"numbered");
+ auto ordinary=dir/"Save4_manual.ess";std::ofstream(ordinary)<<"ordinary";
+ auto periodic=dir/("Save5_"+owner+"_STMPeriodic-01-300_000000_20261211194730_1_1.ess");
+ std::ofstream(periodic)<<"ESS";std::ofstream(Companion(periodic))<<"SKSE";
+ for(unsigned i=1;i<=7;++i){
+   SavePool::Slots slots;
+   for(const auto& item:fs::directory_iterator(dir)){
+     auto path=item.path();
+     if(path.extension()!=".ess")continue;
+     auto entry=SavePool::Parse(path.stem().string(),owner,Kind::Quick);
+     if(entry&&ConfirmedFiles(path))slots.Include(*entry);
+   }
+   auto slot=slots.Next(2);assert(slot==1+(i-1)%2);
+   auto token=400+i;
+   auto path=dir/("Save"+std::to_string(10+i)+"_"+owner+"_STMQuick-0"+std::to_string(slot)+"-"+
+                  std::to_string(token)+"_000000_20261211194730_1_1.ess");
+   std::ofstream(path)<<"ESS";std::ofstream(Companion(path))<<"SKSE";
+   proof={token,path,owner};RotateNamed(token,Kind::Quick);
+   unsigned count=0;SavePool::LatestQuick latest;
+   for(const auto& item:fs::directory_iterator(dir)){
+     if(item.path().extension()!=".ess")continue;
+     auto entry=SavePool::Parse(item.path().stem().string(),owner,Kind::Quick);
+     if(entry){assert(ConfirmedFiles(item.path()));++count;latest.Consider(*entry);}
+   }
+   assert(count==std::min(i,2u)&&latest.Ready()&&latest.Number==10+i);
+   assert(fs::exists(ordinary)&&ConfirmedFiles(periodic));
+ }
  reset(argv[1],"local-order");
  auto first=add(1,900),second=add(2,100),fresh=add(3,200);
  auto foreign=add(4,300,true,"00000002_0_42");
@@ -781,14 +813,15 @@ int* SaveManager(){static int m;return &m;}
 std::string SaveOwner(int*,PlayerCharacter*){return owner;}
 namespace NativeSave {bool Ready(){return true;}}
 bool SaveReady(bool){return true;}
+uint32_t PoolLimit(SavePool::Kind){return 2;}
 bool WriteNamed(uint64_t,SavePool::Kind,bool=true) noexcept;
 fs::path NativeSavePath(const std::string& name){return dir/name;}
 """ + file_checks + r"""
 namespace RuntimeDiagnostics {template<class F>void RecordLazy(const char*,F&&){}}
 namespace fmt {
  std::string format(const char*,uint32_t number,const std::string& own,std::string_view marker,
-                    uint64_t token,const char* stamp,unsigned level){
-   return "Save"+std::to_string(number)+"_"+own+"_"+std::string(marker)+std::to_string(token)+
+                    unsigned slot,uint64_t token,const char* stamp,unsigned level){
+   return "Save"+std::to_string(number)+"_"+own+"_"+std::string(marker)+"0"+std::to_string(slot)+"-"+std::to_string(token)+
      "_000000_"+stamp+"_"+std::to_string(level)+"_1";
  }
  // Exact diagnostic overload only: a generic variadic overload would
@@ -805,6 +838,7 @@ auto GetProcAddress(void*,const char*){return &AdapterStamp;}
 bool ObserveSave(int*,int,uint32_t,const char* name){
  ++nativeCalls;
  const auto entry=SavePool::Parse(name,owner,SavePool::Kind::Quick);
+ assert(entry&&entry->Slot==(nativeCalls==1?1u:2u));
  assert(entry&&entry->Number==nativeCalls&&entry->Token==1000u*nativeCalls);
  auto ess=dir/(std::string(name)+".ess");auto co=ess;co.replace_extension(".skse");
  std::ofstream(ess)<<"ESS";std::ofstream(co)<<"SKSE";
@@ -815,7 +849,7 @@ bool ObserveSave(int*,int,uint32_t,const char* name){
 named_code+=r"""
 namespace PairedSaveClient {void WriteFinished(uint64_t,bool){}}
 namespace Utils {void ShowHudMessage(const char*){}}
-void FinishLocalQuick(uint64_t){}
+void FinishLocalQuick(uint64_t,uint32_t){}
 template<class F>bool QueueNamed(const std::string& name,uint64_t (*stamp)(),F finish){
  auto before=stamp?stamp():0;
  bool ok=ObserveSave(nullptr,2,0,name.c_str());
@@ -856,6 +890,15 @@ int main(int argc,char** argv){
  accepted=true;exportPresent=false;callback=false;
  assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000&&nativeCalls==5);
  assert(ConfirmedFiles(first)&&ConfirmedFiles(proof.Ess)&&first!=proof.Ess);
+ SavePool::Slots slots;
+ assert(slots.Next(0)==0&&slots.Next(21)==0);
+ for(unsigned i=1;i<=13;++i){
+   const auto slot=slots.Next(5);assert(slot==(i-1)%5+1);
+   slots.Include({i,100+i,slot});
+ }
+ assert(slots.Next(5)==4&&slots.Next(6)==6);
+ assert(!SavePool::Parse("Save9_00000001_0_41_STMQuick-00-9_000000_20261211194730_1_1",owner,Kind::Quick));
+ assert(!SavePool::Parse("Save9_00000001_0_41_STMQuick-21-9_000000_20261211194730_1_1",owner,Kind::Quick));
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
