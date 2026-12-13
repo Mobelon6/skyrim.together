@@ -93,7 +93,6 @@ World::World()
     , m_modSystem(m_dispatcher)
     , m_lastFrameTime{std::chrono::high_resolution_clock::now()}
 {
-    m_gameThreadId=GetCurrentThreadId();
     m_runner.SuspendWorld();
     ctx().emplace<ImguiService>();
     ctx().emplace<DiscoveryService>(*this, m_dispatcher);
@@ -187,6 +186,10 @@ void World::Update() noexcept
 {
     std::unique_lock lock(m_frameMutex,std::try_to_lock);
     if (!lock.owns_lock() || m_inWorldFrame || IsLoadingSave()) return;
+    // BeginMain constructs World before the first Skyrim VM frame.
+    // Bind once under the frame lock, never from an input callback.
+    if(!m_gameThreadId.load(std::memory_order_relaxed))
+        m_gameThreadId.store(GetCurrentThreadId(),std::memory_order_release);
     m_inWorldFrame=true;
     struct FrameGuard { bool& Active; ~FrameGuard(){ Active=false; } } frame{m_inWorldFrame};
 

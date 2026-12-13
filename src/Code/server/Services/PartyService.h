@@ -57,6 +57,7 @@ struct PartyService
         PairedSave::Round Save{};
         uint64_t NextSave{},LastSaveToken{};
         uint32_t SaveMinutes{};
+        bool SaveRetried{};
         uint32_t SelectedQuickInitiator{}; // current duo only, zero = unique local host
     };
 

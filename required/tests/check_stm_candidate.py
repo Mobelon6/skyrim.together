@@ -15,7 +15,7 @@ import zipfile
 RUNTIME = "SkyrimTogetherReborn/"
 PLUGINS = {"SkyrimTogether.esp", "SkyrimTogetherQuestPatches.esp", "SkyrimCoopTrade.esp"}
 PE = {
-    RUNTIME + "SkyrimTogether.exe", RUNTIME + "SkyrimSE.exe",
+    RUNTIME + "SkyrimTogether.exe", RUNTIME + "SkyrimSE.exe", RUNTIME + "STMHost.exe",
     RUNTIME + "SkyrimTogetherServer.exe", RUNTIME + "STServer.dll",
     RUNTIME + "TPProcess.exe", "SKSE/Plugins/STMCoSave.dll",
 }

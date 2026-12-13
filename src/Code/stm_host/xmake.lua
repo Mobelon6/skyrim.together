@@ -1,0 +1,7 @@
+target("STMHost")
+    set_kind("binary")
+    set_languages("cxx20")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_files("Main.cpp")
+    add_syslinks("user32")
+    add_ldflags("/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup", {force=true})

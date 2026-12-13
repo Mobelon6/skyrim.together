@@ -60,7 +60,7 @@ private:
     std::recursive_mutex m_frameMutex;
     std::atomic<unsigned> m_loadDepth{};
     std::atomic<bool> m_lateReset{},m_trackingReset{};
-    uint32_t m_gameThreadId{};
+    std::atomic<uint32_t> m_gameThreadId{};
     bool m_inWorldFrame{};
     entt::dispatcher m_dispatcher;
     RunnerService m_runner;

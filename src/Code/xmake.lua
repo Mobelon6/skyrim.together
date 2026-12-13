@@ -4,6 +4,7 @@ if is_plat("windows") then
     includes("immersive_launcher")
     includes("tp_process")
     includes("stm_cosave")
+    includes("stm_host")
 end
 
 includes("common")

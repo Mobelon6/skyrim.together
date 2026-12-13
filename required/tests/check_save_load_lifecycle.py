@@ -489,6 +489,10 @@ int main(){
  auto resets=NativeSave::resets;PairedSaveClient::Reset();
  assert(NativeSave::resets==resets+1&&!NativeSave::evidence);
  // Existing server Round result/deadline/duplicate contracts.
+ uint64_t next=120000;bool retry=false;
+ RetryPreparation(Partial,false,1000,next,retry);RetryPreparation(Cancelled,true,1000,next,retry);
+ assert(!retry&&next==120000);RetryPreparation(Cancelled,false,1000,next,retry);
+ assert(retry&&next==31000);RetryPreparation(Cancelled,false,1100,next,retry);assert(next==31000);
  Round round;round.Start(200,1,3,1000);
  assert(round.Reply(200,1,Prepare,true,1001)==Idle);
  assert(round.Reply(200,1,Prepare,true,1002)==Idle);
@@ -1011,3 +1015,50 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(root.parent/"common"),str(src),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS server refusal before prepare and either write, no duplicated write")
+
+buttons=r"""
+#include <cassert>
+#include <functional>
+#include <strings.h>
+#define _stricmp strcasecmp
+struct SaveButton{const char* UserEvent;float Value,Held;};
+struct World{
+ bool frame=false; unsigned epoch=1; std::function<void()> pending;
+ static World& Get(){static World w;return w;}static bool Exists(){return true;}
+ bool IsGameThread(){return frame;}bool IsLoadingSave(){return false;}
+ World& GetRunner(){return *this;}World& GetTransport(){return *this;}
+ bool AtTitle(){return false;}unsigned WorldTicket(){return epoch;}
+ bool AllowsWorldTicket(unsigned id){return id==epoch;}
+ void Queue(std::function<void()> f){pending=f;}
+ void run(){frame=true;pending();frame=false;}
+};
+namespace RuntimeDiagnostics{template<class F> void RecordLazy(const char*,F f){f();}}
+struct UI{unsigned numPausesGame{};static UI* Get(){static UI u;return &u;}};
+unsigned nativeSaveDepth{},flag{},original{},calls{};
+bool ok=true,allowed=true;
+bool TryPoolCommand(bool){assert(World::Get().frame);++calls;return ok;}
+int* SaveManager(){static int m;return &m;}
+auto canQuickLoad=+[](int*){return allowed;};
+auto canQuickSave=+[](int*,bool){return allowed;};
+auto originalQuickButton=+[](void*,const SaveButton*){++original;return true;};
+auto queueNativeQuick=+[](int*,unsigned f){flag=f;};
+"""+function("bool HookQuickButton(",engine)+r"""
+int main(){
+ auto& w=World::Get();
+ SaveButton b{"Quicksave",1,0};
+ assert(HookQuickButton(nullptr,&b));b.UserEvent=nullptr;
+ assert(!original&&!calls);w.run();assert(calls==1&&!flag);
+ b.UserEvent="Quickload";ok=false;HookQuickButton(nullptr,&b);w.run();assert(flag==0xD0000400u);
+ b.UserEvent="Quicksave";HookQuickButton(nullptr,&b);w.run();assert(flag==0xF0000200u);
+ flag=0;HookQuickButton(nullptr,&b);++w.epoch;w.run();assert(!flag&&calls==3);
+ allowed=false;HookQuickButton(nullptr,&b);w.run();assert(!flag&&calls==4);
+ w.frame=true;HookQuickButton(nullptr,&b);assert(original==1&&calls==5);
+ b.Held=1;HookQuickButton(nullptr,&b);assert(original==2&&calls==5);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"buttons.cpp";src.write_text(buttons)
+    exe=Path(d)/"buttons"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS F5/F9 dispatch: borrowed input, epoch change, native fallback and refusal")

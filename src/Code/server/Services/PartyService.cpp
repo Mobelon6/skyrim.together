@@ -585,6 +585,7 @@ void PartyService::OnPairedSave(const PacketEvent<RequestPairedSave>& event) noe
     const auto phase=party->Save.Reply(msg.Token,player->GetId(),msg.Phase,msg.Success,GameServer::Get()->GetTick());
     if(phase==PairedSave::Idle)return;
     SendPairedSave(*party,phase);
+    PairedSave::RetryPreparation(phase,party->Save.Quick||party->Save.Retry,GameServer::Get()->GetTick(),party->NextSave,party->SaveRetried);
     if(phase!=PairedSave::Write)party->Save={};
 }
 
@@ -604,18 +605,28 @@ void PartyService::UpdatePairedSave(Party& party,uint64_t now) noexcept
     if(party.Save.Token)
     {
         const auto phase=party.Save.Expired(now);
+        PairedSave::RetryPreparation(phase,party.Save.Quick||party.Save.Retry,now,party.NextSave,party.SaveRetried);
         if(phase!=PairedSave::Idle){SendPairedSave(party,phase);party.Save={};}
         return;
     }
     if(!minutes)return;
     const auto interval=uint64_t(minutes)*60000;
-    if(!party.NextSave){party.NextSave=now+interval;return;}
+    if(!party.NextSave)
+    {
+        party.NextSave=now+interval;
+        party.SaveRetried=false;
+        RuntimeDiagnostics::RecordLazy("periodic_save_scheduled",[minutes]{return "minutes="+std::to_string(minutes);});
+        return;
+    }
     if(now<party.NextSave)return;
+    // After the retry, restore the normal cadence even on a second refusal.
     party.NextSave=now+interval;
     const auto wall=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
     party.LastSaveToken=(std::max)(party.LastSaveToken+1,wall);
     party.Save.Start(party.LastSaveToken,party.Members[0]->GetId(),party.Members[1]->GetId(),now);
+    party.Save.Retry=party.SaveRetried;
+    party.SaveRetried=false;
     SendPairedSave(party,PairedSave::Prepare);
 }
 

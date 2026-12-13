@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <cstring>
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
 
@@ -406,23 +407,23 @@ struct SaveButton
 static_assert(offsetof(SaveButton,UserEvent)==0x18&&offsetof(SaveButton,Value)==0x28&&sizeof(SaveButton)==0x30);
 using QuickButtonHandler=bool(void*,const SaveButton*);
 QuickButtonHandler* originalQuickButton{};
-bool HookQuickButton(void* handler,const SaveButton* event)
+using QueueNativeQuick=void(BGSSaveLoadManager*,uint32_t);
+QueueNativeQuick* queueNativeQuick{};
+bool TryPoolCommand(bool load)
 {
-    if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
-        !_stricmp(event->UserEvent,"Quickload"))
+    if(load)
     {
-        try{if(RequestLatestQuickLoad())return true;}
-        catch(...) {} // no usable exact pool entry: native F9 remains available
+        try{return RequestLatestQuickLoad();}
+        catch(...){return false;}
     }
-    if(event&&event->UserEvent&&event->Value>0.f&&event->Held==0.f&&
-        !_stricmp(event->UserEvent,"Quicksave"))
+    else
     {
         const bool ready=SaveReady(false);
         RuntimeDiagnostics::RecordLazy("quick_button",[&]{
             const auto* settings=World::Exists()?&World::Get().GetServerSettings():nullptr;
             return fmt::format("ready={} enabled={} allowed={} peer={}",ready,settings&&settings->PairQuickSaves,
                 settings&&settings->CanStartPairedQuick,settings?settings->QuickSavePeer:0);});
-        if (!ready) return originalQuickButton(handler,event);
+        if (!ready) return false;
         try
         {
             if(!PoolLimit(SavePool::Kind::Quick))
@@ -451,7 +452,36 @@ bool HookQuickButton(void* handler,const SaveButton* event)
         }
         catch(...) {} // failure never disables the ordinary quicksave
     }
-    return originalQuickButton(handler,event);
+    return false;
+}
+bool HookQuickButton(void* handler,const SaveButton* event)
+{
+    if(!event||!event->UserEvent||!(event->Value>0.f)||event->Held!=0.f||!World::Exists())
+        return originalQuickButton(handler,event);
+    const bool load=!_stricmp(event->UserEvent,"Quickload");
+    if(!load&&_stricmp(event->UserEvent,"Quicksave"))return originalQuickButton(handler,event);
+    auto& world=World::Get();
+    if(world.IsGameThread())return TryPoolCommand(load)||originalQuickButton(handler,event);
+
+    auto& runner=world.GetRunner();
+    const auto ticket=runner.WorldTicket();
+    if(!queueNativeQuick||!(load?canQuickLoad!=nullptr:canQuickSave!=nullptr)||
+       !runner.AllowsWorldTicket(ticket)||world.IsLoadingSave()||world.GetTransport().AtTitle())
+        return originalQuickButton(handler,event);
+    // Input event and handler are borrowed. Only carry the action into this world.
+    RuntimeDiagnostics::RecordLazy("quick_deferred",[load]{return load?"F9":"F5";});
+    runner.Queue([load,ticket]{
+        auto& current=World::Get();
+        if(!current.GetRunner().AllowsWorldTicket(ticket)||!current.IsGameThread()||
+           current.IsLoadingSave()||current.GetTransport().AtTitle()||nativeSaveDepth)return;
+        if(TryPoolCommand(load))return;
+        auto* manager=SaveManager();
+        auto* ui=UI::Get();
+        if(manager&&ui&&!ui->numPausesGame&&!nativeSaveDepth&&current.GetRunner().AllowsWorldTicket(ticket)&&
+           (load?canQuickLoad(manager):canQuickSave(manager,true)))
+            queueNativeQuick(manager,load?0xD0000400u:0xF0000200u);
+    });
+    return true;
 }
 void InstallQuickButton(VersionDb& db)
 {
@@ -494,6 +524,12 @@ TiltedPhoques::Initializer s_worldLoadHooks([]()
     if(ExecutableAddress(base+0x610740))canQuickSave=reinterpret_cast<CanQuickSave*>(base+0x610740);
     auto* predicate=base+0x610860;
     if(ExecutableAddress(predicate))canQuickLoad=reinterpret_cast<CanQuickLoad*>(predicate);
+    // AE 1.6.1170 QuickSaveLoadHandler common dispatch after both predicates.
+    const auto* call=base+0x94AB06;
+    int32_t displacement{};
+    std::memcpy(&displacement,call+1,sizeof(displacement));
+    if(*call==0xE8&&displacement==0x612D70-0x94AB0B&&ExecutableAddress(base+0x612D70))
+        queueNativeQuick=reinterpret_cast<QueueNativeQuick*>(base+0x612D70);
     InstallQuickButton(db);
 });
 }
@@ -508,7 +544,9 @@ bool SaveReady(bool paired) noexcept
     };
     if(!World::Exists()||!SaveManager()||nativeSaveDepth.load(std::memory_order_acquire))return blocked("manager_or_saving");
     auto& world=World::Get();
-    if(!world.IsGameThread()||world.IsLoadingSave()||world.GetTransport().AtTitle())return blocked("thread_or_loading");
+    if(!world.IsGameThread())return blocked("not_game_thread");
+    if(world.IsLoadingSave())return blocked("loading");
+    if(world.GetTransport().AtTitle())return blocked("title");
     auto* p=PlayerCharacter::Get();auto* ui=UI::Get();
     if(!p||!ui||!p->GetNiNode()||!p->GetParentCellEx()||!p->GetParentCellEx()->IsAttached())return blocked("player_or_cell");
     if(p->IsDead()||p->actorState.IsBleedingOut())return blocked("life");
