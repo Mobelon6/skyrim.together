@@ -9,6 +9,8 @@
 #include <Systems/OwnershipSystem.h>
 #include <Messages/RequestInventoryChanges.h>
 #include <Games/GrabbedReference.h>
+#include <Games/TES.h>
+#include <Structs/GridCellCoords.h>
 #include <NetImmerse/NiNode.h>
 #include <PlayerCharacter.h>
 #include <chrono>
@@ -497,7 +499,7 @@ void TrackPlaced(World& world,PlayerCharacter& player,TESObjectREFR* held,uint32
         if(!owner)return;
         request.ServerId=owner->ServerId;request.OwnershipEpoch=owner->OwnershipEpoch;
         const bool sent=world.GetTransport().Send(request);
-        if(final)RuntimeDiagnostics::RecordLazy("placed_release",[&]{return fmt::format("token={} sent={}",wire.Token,sent);});
+        if(final)RuntimeDiagnostics::RecordLazy("placed_release",[&]{return fmt::format("token={} sent={} xyz={},{},{}",wire.Token,sent,wire.Position.x,wire.Position.y,wire.Position.z);});
         return;
     }
 }
@@ -523,6 +525,29 @@ bool SendPose(World& world,PlayerCharacter& player,uint64_t token,uint8_t phase)
         return world.GetTransport().Send(request);
     }
     return false;
+}
+
+// A successful Papyrus call does not prove that the loaded 3D followed.
+// Reposition only the same reference in the same attached cell.
+bool CorrectLoosePose(TESObjectREFR* ref,const LiveDropWire& wire) noexcept
+{
+    const auto* node=ref->GetNiNode();
+    if(!node)return false;
+    const auto& p=node->worldPosition;
+    const float x=p.x-wire.Position.x,y=p.y-wire.Position.y,z=p.z-wire.Position.z;
+    const float distance2=x*x+y*y+z*z;
+    const float tolerance=(wire.Motion==LiveDropWire::PlacedReleased||wire.Motion==LiveDropWire::Released)?2.f:12.f;
+    if(!(distance2>tolerance*tolerance&&distance2<16384.f*16384.f))return false;
+    auto* cell=ref->GetParentCellEx();
+    if(!cell||!cell->IsAttached())return false;
+    if(auto* space=ref->GetWorldSpace())
+    {
+        const auto coords=GridCellCoords::CalculateGridCellCoords(wire.Position.x,wire.Position.y);
+        auto* mods=ModManager::Get();
+        if(!mods||mods->GetCellFromCoordinates(coords.X,coords.Y,space,false)!=cell)return false;
+    }
+    ref->MoveTo(cell,NiPoint3(glm::vec3(wire.Position.x,wire.Position.y,wire.Position.z)));
+    return true;
 }
 
 Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
@@ -561,6 +586,8 @@ Applied PositionStack(World& world,const LiveDropWire& wire) noexcept
     PapyrusFunction<void,TESObjectREFR,float,float,float>{setPosition}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
     // Native callbacks can retire the stack or change the loaded world.
     if(const auto result=validate();result!=Applied::Done)return result;
+    if(CorrectLoosePose(ref,wire))
+        if(const auto result=validate();result!=Applied::Done)return result;
     ref->SetRotation(wire.X,wire.Y,wire.Z);
     if(const auto result=validate();result!=Applied::Done)return result;
     // Keep the most recent pose, without changing the stack's identity.
@@ -646,9 +673,16 @@ void ReceivePlaced(World& world,const LiveDropWire& wire,const GameId& base) noe
     if(!setter||!GameVM::Get()||!GameVM::Get()->virtualMachine)return;
     PapyrusFunction<void,TESObjectREFR,float,float,float>{setter}(ref,wire.Position.x,wire.Position.y,wire.Position.z);
     if(!ready())return;
+    const bool corrected=CorrectLoosePose(ref,wire);
+    if(corrected&&!ready())return;
     ref->SetRotation(wire.X,wire.Y,wire.Z);
     if(wire.Motion==LiveDropWire::PlacedReleased && ready())
-        RuntimeDiagnostics::RecordLazy("placed_receive",[&]{return fmt::format("token={} form={}",wire.Token,id);});
+    {
+        const auto p=ref->GetNiNode()->worldPosition;
+        RuntimeDiagnostics::RecordLazy("placed_receive",[&]{return fmt::format(
+            "token={} form={} xyz={},{},{} model={},{},{} corrected={}",wire.Token,id,
+            wire.Position.x,wire.Position.y,wire.Position.z,p.x,p.y,p.z,corrected);});
+    }
 }
 
 void ReceiveMotion(const LiveDropWire& wire) noexcept

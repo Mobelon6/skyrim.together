@@ -278,3 +278,53 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(["g++","-x","c++","-std=c++20","-Wall","-Wextra","-Werror","-","-o",str(exe)],input=queue,text=True,check=True)
     subprocess.run([str(exe)],check=True)
 print("PASS dialogue trade waits for native close, rechecks speaker, peer, session and world, expires and fires once")
+
+prepare=r"""
+#include <cassert>
+#include <cstdint>
+struct World{
+ bool frame=true;
+ static World& Get(){static World w;return w;}static bool Exists(){return true;}
+ bool IsWorldResetPending(){return false;}World& GetTransport(){return *this;}
+ bool IsOnline(){return true;}bool IsGameThread(){return frame;}
+};
+struct Mod{int GetFormId(int n){return n;}}mod;
+Mod* ServiceMod(){return &mod;}
+struct TESFaction{} marker;
+struct TESForm{static int GetById(int n){return n;}};
+struct TESQuest{
+ enum class State{Stopped,WaitingPromotion};
+ enum{Completed=2,Failed=64};unsigned flags{};bool alreadyRun{},enabled{};
+ bool IsEnabled(){return enabled;}bool IsStopped(){return !enabled;}
+ State getState(){return State::Stopped;}
+ void EnsureQuestStarted(bool& ok,bool force){assert(!force);enabled=ok=true;}
+}questRecord;
+struct Actor{
+ bool remote=false;int rank=-1;unsigned formID=17;
+ Actor* GetExtension(){return this;}bool IsRemotePlayer(){return remote;}
+ void SetFactionRank(TESFaction* f,int n){assert(f==&marker);rank=n;}
+};
+using TESObjectREFR=Actor;
+template<class T>T* Cast(Actor* a){return a;}
+template<class T>T* Cast(int id){
+ if constexpr(__is_same(T,TESFaction)){assert(id==0x83b);return &marker;}
+ else{assert(id==0x83c);return &questRecord;}
+}
+struct ScopedQuestOverride{~ScopedQuestOverride(){}};
+namespace RuntimeDiagnostics{template<class F> void RecordLazy(const char*,F f){f();}}
+namespace fmt{template<class... A>int format(const char*,A...){return 0;}}
+"""+extract("void PrepareDialogue(")+r"""
+int main(){
+ Actor a;PrepareDialogue(&a);assert(a.rank==-1&&!questRecord.enabled);
+ a.remote=true;World::Get().frame=false;PrepareDialogue(&a);assert(a.rank==-1&&!questRecord.enabled);
+ World::Get().frame=true;PrepareDialogue(&a);assert(a.rank==0&&questRecord.enabled);
+ questRecord.enabled=false;questRecord.flags=TESQuest::Completed;a.rank=-1;
+ PrepareDialogue(&a);assert(a.rank==0&&!questRecord.enabled);
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"peer.cpp";src.write_text(prepare)
+    exe=Path(d)/"peer"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS dialogue marker for remote player only, stopped quest recovery and completed quest exclusion")

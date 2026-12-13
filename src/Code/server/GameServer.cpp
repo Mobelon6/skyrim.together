@@ -1396,7 +1396,7 @@ void GameServer::SendGameplaySettings(ConnectionId_t connection) const
     const bool sent=Send(connection,notify);
     RuntimeDiagnostics::RecordLazy("paired_save_settings",[&]{return
         "enabled="+std::to_string(notify.Settings.PairQuickSaves)+" allowed="+std::to_string(notify.Settings.CanStartPairedQuick)+
-        " peer="+std::to_string(notify.Settings.QuickSavePeer)+" sent="+std::to_string(sent);});
+        " minutes="+std::to_string(notify.Settings.PeriodicSaveMinutes)+" peer="+std::to_string(notify.Settings.QuickSavePeer)+" sent="+std::to_string(sent);});
 }
 
 uint32_t GameServer::GetPeriodicSaveMinutes() const noexcept

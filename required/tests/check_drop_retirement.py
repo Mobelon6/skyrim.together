@@ -25,6 +25,11 @@ struct Extra {int lock{};ExtraCount entry;void* GetByType(ExtraDataType){return 
 struct BSWriteLockGuard {explicit BSWriteLockGuard(int&){}};
 struct ScopedExtraDataOverride {~ScopedExtraDataOverride(){}};
 struct ScopedInventoryOverride {~ScopedInventoryOverride(){}};
+namespace glm{struct vec3{float x,y,z;};}
+using NiPoint3=glm::vec3;
+struct GridCellCoords{int X,Y;static GridCellCoords CalculateGridCellCoords(float,float){return {};}};
+struct ModManager{static ModManager* Get(){static ModManager m;return &m;}
+ Cell* GetCellFromCoordinates(int,int,int*,bool){return nullptr;}};
 struct TESObjectREFR {
     uint32_t formID=0xff000001; Base* baseForm{}; Cell* cell{};
     bool deleted{},disabled{},disableWorks=true,deleteWorks=true,loading{},protectedItem{},loseWrite{};
@@ -33,8 +38,10 @@ struct TESObjectREFR {
     static inline TESObjectREFR* byHandle{};
     static TESObjectREFR* GetByHandle(uint32_t h){return h==1?byHandle:nullptr;}
     unsigned rotations{};
-    bool GetNiNode(){return true;}
-    int GetWorldSpace(){return 0;}
+    NiPoint3 worldPosition{};unsigned moves{};int* space{};
+    TESObjectREFR* GetNiNode(){return this;}
+    int* GetWorldSpace(){return space;}
+    void MoveTo(Cell* c,NiPoint3 point){assert(c==cell);worldPosition=point;++moves;}
     void SetRotation(float,float,float){++rotations;}
     bool IsTemporary()const{return formID>=0xff000000;}
     bool IsDeleted()const{return deleted;}
@@ -48,7 +55,7 @@ struct TESObjectREFR {
 struct TESForm {static TESObjectREFR* Get(){return byId;} static inline TESObjectREFR* byId{}; static TESObjectREFR* GetById(uint32_t id){return byId&&byId->formID==id?byId:nullptr;} };
 template<class T>T* Cast(TESObjectREFR* r){return r;}
 struct LiveDropWire{
-    enum{None,Held};uint32_t Remaining=3,Cell=9,World=0,Motion=Held;
+    enum{None,Held,Released,PlacedReleased};uint32_t Remaining=3,Cell=9,World=0,Motion=Held;
     uint64_t Token=1;struct {float x{},y{},z{};} Position;float X{},Y{},Z{};
 };
 struct Stack{LiveDropWire Wire;uint32_t Handle=1,Form=0xff000001,Base=7,Count=3;};
@@ -106,6 +113,11 @@ int main(){
     assert(PositionStack(world,pose)==Applied::Conflict&&!r.rotations);
     stacks.emplace(1,s);onMove=nullptr;
     assert(PositionStack(world,pose)==Applied::Done&&r.rotations==1);
+    assert(!r.moves);pose.Position.x=100;
+    assert(PositionStack(world,pose)==Applied::Done&&r.moves==1&&r.worldPosition.x==100);
+    pose.Motion=LiveDropWire::PlacedReleased;pose.Position.x=104;
+    int space=1;r.space=&space;assert(!CorrectLoosePose(&r,pose));r.space=nullptr;
+    assert(CorrectLoosePose(&r,pose)&&r.moves==2&&!CorrectLoosePose(&r,pose));
     world.service.available=false;
     auto pending=[&]{assert(stacks.at(1).Count==3&&savedCount==3&&bindingUpdates==0&&restoredReports.contains(1));};
     assert(Retire(1,0)==Applied::Unavailable&&r.disableCalls==0&&r.deleteCalls==0);pending();
@@ -159,7 +171,7 @@ int main(){
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp, "retire.cpp")
     motion=source[source.index("std::optional<Stack> FindStack("):source.index("bool CapturePose(")]
-    motion+=source[source.index("Applied PositionStack("):source.index("\n}\n}",source.index("Applied PositionStack("))+2]
+    motion+=source[source.index("bool CorrectLoosePose("):source.index("\n}\n}",source.index("Applied PositionStack("))+2]
     src.write_text(fixture + identity + binding + retire + motion + main, encoding="utf-8")
     exe = Path(tmp, "retire")
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined", str(src), "-o", str(exe)], check=True)

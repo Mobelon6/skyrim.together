@@ -444,6 +444,8 @@ bool TryPoolCommand(bool load)
                                 "Игра сохранена локально. Проверьте инициатора F5 в MCM.");
                         else if(settings.PairQuickSaves && settings.QuickSavePeer)
                             Utils::ShowHudMessage("Игра сохранена локально. Совместное сохранение не начато.");
+                        else if(!settings.PairQuickSaves && settings.QuickSavePeer)
+                            Utils::ShowHudMessage("Игра сохранена локально. Совместное F5 выключено на сервере.");
                         else Utils::ShowHudMessage("Быстрое сохранение создано.");
                     }
                     return true; // only suppress the original after a verified new save

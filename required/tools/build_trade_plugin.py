@@ -14,7 +14,7 @@ def u32(value):
     return struct.pack('<I',value)
 def dialogue():
     # Skyrim SE record layouts per xEdit wbDefinitionsTES5. No vanilla overrides.
-    faction=record(b'FACT',0,PEER,sub(b'EDID',b'STMRemotePeerFaction\0')+sub(b'DATA',u32(1)))
+    faction=record(b'FACT',0,PEER,sub(b'EDID',b'STMRemotePeerFaction\0')+sub(b'DATA',u32(1))+sub(b'RNAM',u32(0)))
     quest=record(b'QUST',0,QUEST,sub(b'EDID',b'STMPeerDialogue\0')+
         sub(b'DNAM',struct.pack('<HBBII',0x8011,50,0xff,0,0))+sub(b'NEXT',b'')+sub(b'ANAM',u32(0)))
     branch=record(b'DLBR',0,BRANCH,sub(b'EDID',b'STMPeerTradeBranch\0')+
@@ -27,9 +27,10 @@ def dialogue():
     # the dialogue before either side asks Skyrim for ContainerMenu.
     condition=struct.pack('<IfIIIIII',0,1.0,71,PEER,0,0,0,0xffffffff)
     info=record(b'INFO',0,INFO,sub(b'ENAM',struct.pack('<HH',0x801,0))+
-        sub(b'PNAM',u32(0))+sub(b'CNAM',bytes(1))+
+        sub(b'TPIC',u32(TOPIC))+sub(b'PNAM',u32(0))+sub(b'CNAM',bytes(1))+
         sub(b'TRDT',bytes(12)+bytes([1])+bytes(11))+sub(b'NAM1',b'\0')+
-        sub(b'NAM2',b'\0')+sub(b'NAM3',b'\0')+sub(b'CTDA',condition))
+        sub(b'NAM2',b'\0')+sub(b'NAM3',b'\0')+sub(b'CTDA',condition)+
+        sub(b'RNAM','Обменяться'.encode()+b'\0'))
     return (group(0,b'FACT',faction),group(0,b'DIAL',topic+group(7,TOPIC,info)),
             group(0,b'QUST',quest),group(0,b'DLBR',branch))
 
@@ -125,6 +126,9 @@ def verify(data):
     assert found[TOPIC][2][b'QNAM']==found[BRANCH][2][b'QNAM']==u32(QUEST)
     assert found[TOPIC][2][b'BNAM']==u32(BRANCH)
     assert found[TOPIC][2][b'FULL']=='Обменяться'.encode()+b'\0'
+    assert found[PEER][2][b'RNAM']==u32(0)
+    assert found[INFO][2][b'TPIC']==u32(TOPIC)
+    assert found[INFO][2][b'RNAM']==found[TOPIC][2][b'FULL']
     assert found[INFO][3][-1]==(7,TOPIC)
     assert struct.unpack('<IfIIIIII',found[INFO][2][b'CTDA'])==(0,1,71,PEER,0,0,0,0xffffffff)
     assert found[INFO][2][b'ENAM'][0]&1

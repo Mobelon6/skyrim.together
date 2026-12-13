@@ -28,6 +28,7 @@ struct DialogueScope
     explicit DialogueScope(uint32_t form) noexcept {Speaker=form;}
     ~DialogueScope(){Speaker=previous;}
 };
+void PrepareDialogue(TESObjectREFR*) noexcept;
 uint32_t PeerFaction() noexcept;
 bool IsTradeOption(uint32_t quest,uint32_t info) noexcept;
 void QueueDialogueTrade(uint32_t handle,uint32_t form) noexcept;

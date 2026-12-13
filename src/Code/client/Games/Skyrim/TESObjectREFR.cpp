@@ -1124,8 +1124,14 @@ bool TP_MAKE_THISCALL(HookActivate, TESObjectREFR, TESObjectREFR* apActivator, u
         !apObjectToGet && aCount==1 && NativePersonalStorage::TryActivate(apThis)) return true;
     // Keep Talk and other mods' dialogue. Only a fallen peer needs direct rescue.
     if (!ScopedActivateOverride::IsOverriden() && localPlayer && apThis &&
-        apThis->formType==Actor::Type && !apObjectToGet &&
-        static_cast<Actor*>(apThis)->actorState.IsBleedingOut() && NativeTrade::TryActivate(apThis)) return true;
+        apThis->formType==Actor::Type && !apObjectToGet)
+    {
+        if(static_cast<Actor*>(apThis)->actorState.IsBleedingOut())
+        {
+            if(NativeTrade::TryActivate(apThis))return true;
+        }
+        else NativeTrade::PrepareDialogue(apThis);
+    }
     if(!ScopedActivateOverride::IsOverriden()&&localPlayer&&
        !apObjectToGet&&aCount==1&&World::Exists()&&World::Get().IsGameThread())
         World::Get().ctx().at<ObjectService>().PreparePendingActivation(apThis);

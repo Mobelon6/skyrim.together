@@ -15,6 +15,8 @@
 #include <PlayerCharacter.h>
 #include <Games/TES.h>
 #include <Forms/TESObjectCELL.h>
+#include <Forms/TESQuest.h>
+#include <Forms/TESFaction.h>
 #include <ExtraData/ExtraContainerChanges.h>
 #include <Interface/UI.h>
 #include <Games/Overrides.h>
@@ -744,6 +746,30 @@ uint32_t PeerFaction() noexcept
 {
     auto* mod=ServiceMod();
     return mod?mod->GetFormId(0x83b):0;
+}
+void PrepareDialogue(TESObjectREFR* target) noexcept
+{
+    if(!World::Exists()||World::Get().IsWorldResetPending()||!World::Get().GetTransport().IsOnline())return;
+    auto* actor=Cast<Actor>(target);
+    if(!actor||!actor->GetExtension()||!actor->GetExtension()->IsRemotePlayer())return;
+    auto* mod=ServiceMod();
+    if(!mod)return;
+    const auto form=actor->formID;
+    auto* marker=Cast<TESFaction>(TESForm::GetById(mod->GetFormId(0x83b)));
+    auto* quest=Cast<TESQuest>(TESForm::GetById(mod->GetFormId(0x83c)));
+    // Reassert the local condition before Skyrim builds the option list.
+    if(marker&&World::Get().IsGameThread())actor->SetFactionRank(marker,0);
+    if(quest&&quest->IsStopped()&&!quest->alreadyRun&&World::Get().IsGameThread()&&
+       !(quest->flags&(TESQuest::Completed|TESQuest::Failed))&&
+       quest->getState()!=TESQuest::State::WaitingPromotion)
+    {
+        ScopedQuestOverride guard;
+        bool started=false;
+        quest->EnsureQuestStarted(started,false);
+    }
+    RuntimeDiagnostics::RecordLazy("trade_dialogue_prepare",[&]{return fmt::format(
+        "form={} marker={} quest={} enabled={} thread={}",form,marker!=nullptr,quest!=nullptr,
+        quest&&quest->IsEnabled(),World::Get().IsGameThread());});
 }
 bool IsTradeOption(uint32_t quest,uint32_t info) noexcept
 {
