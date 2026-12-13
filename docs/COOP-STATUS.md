@@ -1,6 +1,6 @@
 # STM — текущий план и состояние чистовой разработки
 
-**Актуальность:** 14.12.2026. STM-07.1 и STM-04.1 — после теста 47005b4 исправлены преждевременный отказ F5 и двойное перемещение предмета. Нужна проверка на двух ПК.
+**Актуальность:** 14.12.2026. STM-07.1 и STM-04.1 — после теста 47005b4 исправлены преждевременный отказ F5 и двойное перемещение предмета. Нужна проверка на двух ПК. [Кандидат 8ab929b](https://github.com/Mobelon6/skyrim.together/actions/runs/49175740488/artifacts/16702572179) прошёл CI и проверку ZIP.
 
 Нормативные материалы: [AGENTS.md](../AGENTS.md), [архитектурное соглашение](architecture/README.md), [план](architecture/12-PLAN.md), [решения](architecture/13-DECISIONS.md). Хронология, конкретные SHA, исходники и промежуточные проверки — [WORKLOG.md](WORKLOG.md). Прежняя развёрнутая сводка доступна [в Git на f6e21a8](https://github.com/Mobelon6/skyrim.together/blob/f6e21a8f1b948bdc89a96cfdf83e180ffcf4ee9a/docs/COOP-STATUS.md); старый донорский реестр — [34c8d4d](https://github.com/Mobelon6/skyrim.together/blob/34c8d4de5a261d7168897191f4c99e4c8e8edfed/docs/COOP-STATUS.md). Не исполнять исторические статусы как текущий план.
 
