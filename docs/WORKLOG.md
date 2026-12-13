@@ -2562,3 +2562,4 @@ CI [076b5d1 / 46222591142](https://github.com/Mobelon6/skyrim.together/actions/r
 #### 13.12.2026 — STM-05.1 (0d4d8c3)
 
 - «Обменяться» в диалоге клона, отдельные FACT/QUST/DLBR/DIAL/INFO и SEQ (xEdit 063dd75). После выхода сверить мир, цель и приглашение. Оставлены согласие, возврат, лечение. Фильтр строк рюкзака. Локально 16/16 без LSan, ESP проверен. В игре проверить обе роли, Wearable Lanterns и вклад/возврат.
+- fdb76be, CI 49050848302 OK, ZIP 16648983935 SHA/CRC/ESP/SEQ OK, 520 entries. +2 trade tests OK. Игра открыта для QA.
