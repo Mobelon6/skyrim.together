@@ -21,12 +21,20 @@ wrapper = r"""
 #include <DiagnosticSession.h>
 #include <cassert>
 #include <iterator>
+#include <memory>
+#include <functional>
+#include <chrono>
 #include <stdexcept>
 namespace fmt {
 std::string format(const char*,bool value){return value?"accepted=true":"accepted=false";}
 }
 struct World {
     static inline World* instance{};
+    unsigned epoch=1;
+    World& GetRunner(){return *this;}
+    unsigned WorldTicket(){return epoch;}
+    bool AllowsWorldTicket(unsigned t){return epoch==t;}
+    bool IsWorldResetPending(){return false;}
     int begins{},ends{},depth{};
     static bool Exists(){return instance!=nullptr;}
     static World& Get(){return *instance;}
@@ -41,7 +49,17 @@ using SaveRequest=bool(BGSSaveLoadManager*,int32_t,uint32_t,const char*);
 SaveRequest* realSaveRequest{};
 std::atomic<unsigned> nativeSaveDepth{};
 """
+wrapper += "namespace spdlog{void info(const char*){}}\n"
+wrapper += engine[engine.index("struct PendingSave"):engine.index("bool ObserveSave(")]
 wrapper += function('bool ObserveSave(',engine)
+wrapper += r"""
+BGSSaveLoadManager* SaveManager(){static BGSSaveLoadManager m;return &m;}
+unsigned queued{};
+auto queueNativeQuick=+[](BGSSaveLoadManager*,uint32_t flag){assert(flag==0xF0000200u);++queued;};
+namespace NativeSave {void Poll() noexcept;}
+namespace spdlog {void warn(const char*){}}
+"""
+wrapper += function("bool QueueNamed(",engine)+function("void NativeSave::Poll(",engine)
 wrapper += r"""
 int calls{};
 bool NativeLoad(bool result,int argument){
@@ -73,6 +91,18 @@ int main(int argc,char** argv){
     assert(ObserveSave(&manager,2,1,"private-name"));
     assert(!ObserveSave(&manager,2,0,"private-name"));
     assert(calls==8&&!nativeSaveDepth.load());
+    World::instance=&w;
+    int done=0;
+    auto finish=[&](bool ok,bool adapter){assert(!ok&&adapter);++done;};
+    assert(QueueNamed("private-name",nullptr,finish));
+    assert(!QueueNamed("second",nullptr,finish));
+    NativeSave::Poll();assert(calls==8&&!done&&queued==1);
+    assert(ObserveSave(&manager,2,1,"other"));
+    assert(!ObserveSave(&manager,4,0,nullptr));
+    assert(!done&&calls==10);NativeSave::Poll();NativeSave::Poll();assert(done==1);
+    assert(QueueNamed("stale",nullptr,finish));++w.epoch;NativeSave::Poll();assert(done==1&&!pendingSave.load());
+    assert(QueueNamed("timeout",nullptr,finish));pendingSave.load()->Deadline={};
+    NativeSave::Poll();assert(done==2&&!pendingSave.load()&&calls==10);
     recorder.Stop();recorder.Wait();
     assert(recorder.GetState()==RuntimeDiagnostics::State::Complete);
     std::ifstream in(recorder.Path());
@@ -441,7 +471,7 @@ struct World{
  Runner& GetRunner(){return runner;}
 };
 namespace PairedSaveClient{
- void Reset()noexcept;void PartyChanged()noexcept;
+ void Reset()noexcept;void PartyChanged()noexcept;void WriteFinished(uint64_t,bool)noexcept;
  uint64_t NextQuickToken()noexcept;
  bool RequestQuick(uint64_t)noexcept;
  void OnMessage(const NotifyPairedSave&)noexcept;
@@ -485,6 +515,9 @@ int main(){
  notice(103,Partial,true,1);w.runner.Drain();assert(NativeSave::rotations==1&&NativeSave::evidence==103);
  // Another actual successful periodic round works after cancellation.
  notice(104,Prepare);notice(104,Write);w.runner.Drain();assert(NativeSave::writes==1);
+ assert(r.back().Phase==Prepare);
+ PairedSaveClient::WriteFinished(103,true);assert(r.back().Phase==Prepare);
+ PairedSaveClient::WriteFinished(104,true);assert(r.back().Phase==Write&&r.back().Success);
  notice(104,Complete);w.runner.Drain();assert(NativeSave::rotations==2);
  auto resets=NativeSave::resets;PairedSaveClient::Reset();
  assert(NativeSave::resets==resets+1&&!NativeSave::evidence);
@@ -722,6 +755,7 @@ with tempfile.TemporaryDirectory() as tmp:
 # and adapter export lookup, rather than only asserting source order.
 named=function("bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept",engine)
 named_code=r"""
+namespace spdlog{void info(const char*){}}
 #include <SavePool.h>
 #include <cassert>
 #include <algorithm>
@@ -778,13 +812,25 @@ bool ObserveSave(int*,int,uint32_t,const char* name){
  return accepted;
 }
 """
+named_code+=r"""
+namespace PairedSaveClient {void WriteFinished(uint64_t,bool){}}
+namespace Utils {void ShowHudMessage(const char*){}}
+void FinishLocalQuick(uint64_t){}
+template<class F>bool QueueNamed(const std::string& name,uint64_t (*stamp)(),F finish){
+ auto before=stamp?stamp():0;
+ bool ok=ObserveSave(nullptr,2,0,name.c_str());
+ auto after=stamp?stamp():0;
+ finish(ok,!stamp||(before!=after&&(after&1)));
+ return true;
+}
+"""
 named_code+=named
 named_code+=r"""
 int main(int argc,char** argv){
  assert(argc==2);dir=argv[1];using SavePool::Kind;
  assert(WriteNamed(1000,Kind::Quick)&&proof.Token==1000&&nativeCalls==1);
  auto first=proof.Ess;assert(ConfirmedFiles(first));
- success=false;assert(!WriteNamed(2000,Kind::Quick)&&!proof.Token&&nativeCalls==2);
+ success=false;assert(WriteNamed(2000,Kind::Quick)&&!proof.Token&&nativeCalls==2);
  assert(ConfirmedFiles(first));
  assert(!HasFailureMarker(first));
  assert(rejectedNamedSaves.size()==1&&CompleteFiles(*rejectedNamedSaves.begin()));
@@ -801,12 +847,12 @@ int main(int argc,char** argv){
  }
  assert(latest.Ready() && latest.Number==1);
  denyMarker=true;
- success=true;callback=false;assert(!WriteNamed(3000,Kind::Quick)&&!proof.Token&&nativeCalls==3);
+ success=true;callback=false;assert(WriteNamed(3000,Kind::Quick)&&!proof.Token&&nativeCalls==3);
  assert(rejectedNamedSaves.size()==1);
  auto denied=*rejectedNamedSaves.begin();
  assert(!ConfirmedFiles(denied)&&!HasFailureMarker(denied));
  denyMarker=false;
- callback=true;accepted=false;assert(!WriteNamed(4000,Kind::Quick)&&!proof.Token&&nativeCalls==4);
+ callback=true;accepted=false;assert(WriteNamed(4000,Kind::Quick)&&!proof.Token&&nativeCalls==4);
  accepted=true;exportPresent=false;callback=false;
  assert(WriteNamed(5000,Kind::Quick)&&proof.Token==5000&&nativeCalls==5);
  assert(ConfirmedFiles(first)&&ConfirmedFiles(proof.Ess)&&first!=proof.Ess);

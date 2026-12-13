@@ -28,6 +28,9 @@
 #include <AI/Movement/PlayerControls.h>
 #include <array>
 #include <atomic>
+#include <memory>
+#include <chrono>
+#include <functional>
 #include <charconv>
 #include <ctime>
 
@@ -199,11 +202,46 @@ bool ExecutableAddress(const void* address)
 using SaveRequest=bool(BGSSaveLoadManager*,int32_t,uint32_t,const char*);
 SaveRequest* realSaveRequest{};
 std::atomic<unsigned> nativeSaveDepth{};
+// AE 1.6.1170: request F0000200 advances over several frames before
+// the manager calls Save_Internal(4,0,nullptr) at 613738. Never run
+// serialization from input, VM update, or network callbacks.
+struct PendingSave
+{
+    enum Phase { Waiting, Writing, Accepted, Failed };
+    std::atomic<Phase> State{Waiting};
+    std::string Name;
+    uint64_t Ticket{};
+    std::chrono::steady_clock::time_point Deadline{};
+    uint64_t (*Stamp)(){};
+    uint64_t Before{},After{};
+    std::function<void(bool)> Finish;
+};
+std::atomic<std::shared_ptr<PendingSave>> pendingSave{};
+bool CurrentSave(const PendingSave& save) noexcept
+{
+    return World::Exists()&&!World::Get().IsWorldResetPending()&&
+        World::Get().GetRunner().AllowsWorldTicket(save.Ticket);
+}
 bool ObserveSave(BGSSaveLoadManager* manager,int32_t device,uint32_t stats,const char* name)
 {
     nativeSaveDepth.fetch_add(1,std::memory_order_acq_rel);
     struct Guard{~Guard(){nativeSaveDepth.fetch_sub(1,std::memory_order_acq_rel);}} guard;
-    const bool result=realSaveRequest(manager,device,stats,name); // ordinary saves are never gated
+    std::shared_ptr<PendingSave> request;
+    if(device==4&&!stats&&!name&&nativeSaveDepth.load()==1)
+    {
+        auto candidate=pendingSave.load();
+        auto expected=PendingSave::Waiting;
+        if(candidate&&CurrentSave(*candidate)&&std::chrono::steady_clock::now()<candidate->Deadline&&
+           candidate->State.compare_exchange_strong(expected,PendingSave::Writing))
+            request=std::move(candidate);
+    }
+    if(request)spdlog::info("STM save: native write entered");
+    if(request&&request->Stamp)request->Before=request->Stamp();
+    const bool result=request?realSaveRequest(manager,2,0,request->Name.c_str()):
+                              realSaveRequest(manager,device,stats,name);
+    if(request)spdlog::info("STM save: native write returned");
+    if(request&&request->Stamp)request->After=request->Stamp();
+    if(request)request->State.store(result?PendingSave::Accepted:PendingSave::Failed);
     RuntimeDiagnostics::RecordLazy("native_save_return",[&]{return fmt::format("accepted={}",result);});
     return result;
 }
@@ -409,6 +447,45 @@ using QuickButtonHandler=bool(void*,const SaveButton*);
 QuickButtonHandler* originalQuickButton{};
 using QueueNativeQuick=void(BGSSaveLoadManager*,uint32_t);
 QueueNativeQuick* queueNativeQuick{};
+bool QueueNamed(const std::string& name,uint64_t (*stamp)(),std::function<void(bool,bool)> finish)
+{
+    if(!queueNativeQuick)return false;
+    auto& runner=World::Get().GetRunner();
+    auto request=std::make_shared<PendingSave>();
+    request->Ticket=runner.WorldTicket();
+    if(!CurrentSave(*request))return false;
+    request->Name=name;
+    request->Deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    request->Stamp=stamp;
+    request->Finish=[raw=request.get(),finish=std::move(finish)](bool ok){
+        finish(ok,!raw->Stamp||(raw->After!=raw->Before&&(raw->After&1u)!=0));
+    };
+    std::shared_ptr<PendingSave> empty;
+    if(!pendingSave.compare_exchange_strong(empty,request))return false;
+    RuntimeDiagnostics::RecordLazy("named_save_queued",[]{return "native_quick";});
+    spdlog::info("STM save: dispatching native request");
+    queueNativeQuick(SaveManager(),0xF0000200u);
+    spdlog::info("STM save: awaiting native pump");
+    return true;
+}
+void FinishLocalQuick(uint64_t token)
+{
+    const bool pairReady=NativeSave::Ready();
+    if(!pairReady||!PairedSaveClient::RequestQuick(token))
+    {
+        World::Get().GetRunner().Queue([token]{NativeSave::RotateQuick(token);});
+        const auto& settings=World::Get().GetServerSettings();
+        if(settings.PairQuickSaves && settings.QuickSavePeer && !settings.CanStartPairedQuick)
+            Utils::ShowHudMessage(settings.QuickSaveChoice==2?
+                "Игра сохранена локально. Совместное F5 запускает напарник.":
+                "Игра сохранена локально. Проверьте инициатора F5 в MCM.");
+        else if(settings.PairQuickSaves && settings.QuickSavePeer)
+            Utils::ShowHudMessage("Игра сохранена локально. Совместное сохранение не начато.");
+        else if(!settings.PairQuickSaves && settings.QuickSavePeer)
+            Utils::ShowHudMessage("Игра сохранена локально. Совместное F5 выключено на сервере.");
+        else Utils::ShowHudMessage("Быстрое сохранение создано.");
+    }
+}
 bool TryPoolCommand(bool load)
 {
     if(load)
@@ -418,6 +495,8 @@ bool TryPoolCommand(bool load)
     }
     else
     {
+        if(pendingSave.load())return true; // coalesce key repeat until completion
+        spdlog::info("STM save: F5 admission");
         const bool ready=SaveReady(false);
         RuntimeDiagnostics::RecordLazy("quick_button",[&]{
             const auto* settings=World::Exists()?&World::Get().GetServerSettings():nullptr;
@@ -431,25 +510,7 @@ bool TryPoolCommand(bool load)
             else
             {
                 const auto token=PairedSaveClient::NextQuickToken();
-                const bool pairReady=NativeSave::Ready();
-                if(WriteNamed(token,SavePool::Kind::Quick,false))
-                {
-                    if(!pairReady||!PairedSaveClient::RequestQuick(token))
-                    {
-                        World::Get().GetRunner().Queue([token]{NativeSave::RotateQuick(token);});
-                        const auto& settings=World::Get().GetServerSettings();
-                        if(settings.PairQuickSaves && settings.QuickSavePeer && !settings.CanStartPairedQuick)
-                            Utils::ShowHudMessage(settings.QuickSaveChoice==2?
-                                "Игра сохранена локально. Совместное F5 запускает напарник.":
-                                "Игра сохранена локально. Проверьте инициатора F5 в MCM.");
-                        else if(settings.PairQuickSaves && settings.QuickSavePeer)
-                            Utils::ShowHudMessage("Игра сохранена локально. Совместное сохранение не начато.");
-                        else if(!settings.PairQuickSaves && settings.QuickSavePeer)
-                            Utils::ShowHudMessage("Игра сохранена локально. Совместное F5 выключено на сервере.");
-                        else Utils::ShowHudMessage("Быстрое сохранение создано.");
-                    }
-                    return true; // only suppress the original after a verified new save
-                }
+                return WriteNamed(token,SavePool::Kind::Quick,false);
             }
         }
         catch(...) {} // failure never disables the ordinary quicksave
@@ -570,6 +631,7 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
         RuntimeDiagnostics::RecordLazy("named_save_skipped",[&]{return fmt::format("token={} reason={}",token,reason);});
         return false;
     };
+    spdlog::info("STM save: preparing named slot");
     auto& evidence=Evidence(kind);evidence={};
     if(!token||!SaveReady(paired))return false;
     try
@@ -605,32 +667,39 @@ bool WriteNamed(uint64_t token,SavePool::Kind kind,bool paired) noexcept
         auto cosave=path;cosave.replace_extension(".skse");
         if(std::filesystem::exists(cosave)||HasFailureMarker(path))return fail("companion_or_marker");
         if(!SaveReady(paired))return false;
-        // Invoke the original engine save with the same full-save arguments
-        // used by SKSE. Its refusal is respected; SKSE's call-site remains.
+        // Arm one named request. Only the engine save pump calls the writer.
         using CoSaveStamp=uint64_t(*)();
         const auto adapter=GetModuleHandleW(L"STMCoSave.dll");
         const auto writeStamp=adapter?reinterpret_cast<CoSaveStamp>(
             GetProcAddress(adapter,"STMCoSaveWriteStamp")):nullptr;
-        const auto before=writeStamp?writeStamp():0;
         // Exclude the pending path even during a reentrant native callback.
         rejectedNamedSaves.insert(path);
-        const bool ok=ObserveSave(manager,2,0,name.c_str());
-        // A nonempty companion does not prove that the STM records were
-        // written. Require fresh successful callback evidence if supported.
-        // Older/absent optional adapters retain the existing file check.
-        const auto after=writeStamp?writeStamp():0;
-        const bool adapterConfirmed=!writeStamp||(after!=before&&(after&1u)!=0);
-        const bool confirmed=ok&&adapterConfirmed&&CompleteFiles(path);
-        if(confirmed||(!std::filesystem::exists(path)&&!std::filesystem::exists(cosave)))
-            rejectedNamedSaves.erase(path);
-        else if(!MarkFailedWrite(path))
-            spdlog::warn("STM named save failure marker unavailable, excluded for this session only");
-        RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
-            "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",
-            token,static_cast<unsigned>(kind),ok,confirmed,adapterConfirmed);});
-        if(!confirmed)return false;
-        evidence={token,path,owner};
-        return true;
+        const bool queued=QueueNamed(name,writeStamp,[token,kind,paired,path,cosave,owner](bool ok,bool adapterConfirmed){
+            bool saved=false;
+            try
+            {
+                // A nonempty companion does not prove that the STM records were
+                // written. Require fresh successful callback evidence if supported.
+                // Older/absent optional adapters retain the existing file check.
+                const bool confirmed=ok&&adapterConfirmed&&CompleteFiles(path);
+                if(confirmed||(!std::filesystem::exists(path)&&!std::filesystem::exists(cosave)))
+                    rejectedNamedSaves.erase(path);
+                else if(!MarkFailedWrite(path))
+                    spdlog::warn("STM named save failure marker unavailable, excluded for this session only");
+                RuntimeDiagnostics::RecordLazy("named_save_result",[&]{return fmt::format(
+                    "token={} kind={} accepted={} files_confirmed={} adapter_confirmed={}",
+                    token,static_cast<unsigned>(kind),ok,confirmed,adapterConfirmed);});
+                if(confirmed){Evidence(kind)={token,path,owner};saved=true;}
+            }
+            catch(...) {MarkFailedWrite(path);}
+            if(saved)spdlog::info("STM save: pair of files confirmed");
+            else spdlog::warn("STM save: files unconfirmed");
+            if(paired)PairedSaveClient::WriteFinished(token,saved);
+            else if(saved)FinishLocalQuick(token);
+            else Utils::ShowHudMessage("Запись быстрого сохранения не подтверждена. Сохранитесь через меню.");
+        });
+        if(!queued)rejectedNamedSaves.erase(path);
+        return queued;
     }
     catch(...) {return fail("filesystem_or_format");}
 }
@@ -707,8 +776,26 @@ void RotateNamed(uint64_t token,SavePool::Kind kind) noexcept
 
 }
 
+void NativeSave::Poll() noexcept
+{
+    auto request=pendingSave.load();
+    if(!request||nativeSaveDepth.load())return;
+    auto state=request->State.load();
+    if(state==PendingSave::Waiting)
+    {
+        if(CurrentSave(*request)&&std::chrono::steady_clock::now()<request->Deadline)return;
+        if(!request->State.compare_exchange_strong(state,PendingSave::Failed))return;
+        state=PendingSave::Failed;
+    }
+    if(state==PendingSave::Writing||!pendingSave.compare_exchange_strong(request,{}))return;
+    spdlog::info("STM save: processing result");
+    if(CurrentSave(*request))
+        try{request->Finish(state==PendingSave::Accepted);}
+        catch(...){spdlog::warn("STM save completion failed");}
+}
+
 bool NativeSave::Ready() noexcept
-{return SaveReady(true);}
+{return !pendingSave.load()&&SaveReady(true);}
 bool NativeSave::WritePeriodic(uint64_t token) noexcept
 {return WriteNamed(token,SavePool::Kind::Periodic);}
 bool NativeSave::QuickReady() noexcept
@@ -729,4 +816,4 @@ void NativeSave::RotatePeriodic(uint64_t token) noexcept
 void NativeSave::RotateQuick(uint64_t token) noexcept
 {RotateNamed(token,SavePool::Kind::Quick);}
 void NativeSave::ResetEvidence() noexcept
-{lastPeriodic={};lastQuick={};}
+{pendingSave.store({});lastPeriodic={};lastQuick={};}

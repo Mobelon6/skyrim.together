@@ -70,6 +70,11 @@ bool PairedSaveClient::RequestQuick(uint64_t token) noexcept
     return true;
 }
 
+void PairedSaveClient::WriteFinished(uint64_t token,bool ok) noexcept
+{
+    if(token&&token==active&&stage==PairedSave::Write&&InDuo())Reply(token,PairedSave::Write,ok);
+}
+
 void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
 {
     if(!InDuo()||!msg.Token)return;
@@ -99,9 +104,10 @@ void PairedSaveClient::OnMessage(const NotifyPairedSave& msg) noexcept
         const bool quick=activeQuick,host=activeInitiator;
         World::Get().GetRunner().Queue([token,quick,host]{
             if(token!=active||stage!=PairedSave::Write||!InDuo())return;
-            const bool ok=host?NativeSave::HasQuick(token):quick?NativeSave::WriteQuick(token):NativeSave::WritePeriodic(token);
-            // The native save can dispatch a roster or world reset synchronously.
-            if(token==active&&stage==PairedSave::Write&&InDuo())Reply(token,PairedSave::Write,ok);
+            if(host)WriteFinished(token,NativeSave::HasQuick(token));
+            else if(!(quick?NativeSave::WriteQuick(token):NativeSave::WritePeriodic(token)))
+                WriteFinished(token,false);
+            // Enqueue success is not write success. Poll reports the actual result.
         });
     }
     else if(msg.Phase==PairedSave::Complete||msg.Phase==PairedSave::Partial||msg.Phase==PairedSave::Cancelled)

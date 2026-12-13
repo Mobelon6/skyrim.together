@@ -4,6 +4,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include "World.h"
+#include <Games/NativeSave.h>
 
 #include <Services/DiscoveryService.h>
 #include <Services/InputService.h>
@@ -247,6 +248,7 @@ void World::Update() noexcept
         work.Mark(5);
         return;
     }
+    NativeSave::Poll();
     NativeTrade::Update(*this);
     work.Mark(1);
     m_dispatcher.trigger(PreUpdateEvent(cDeltaSeconds));
