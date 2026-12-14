@@ -976,9 +976,7 @@ char TP_MAKE_THISCALL(HookSetPosition, Actor, NiPoint3& aPosition)
     // locomotion for a living replica controlled by network playback.
     if (apThis && apThis->formType==Actor::Type && !ScopedReferencesOverride::IsOverriden())
     {
-        const auto* ext=apThis->GetExtension();
-        if (ext && ext->IsRemote() && (ext->IsPlayer() || !apThis->IsDead()) &&
-            !NativeFurniture::Occupied(apThis)) return 1;
+        if (NativeFurniture::SuppressLocomotion(apThis)) return 1;
     }
     return TiltedPhoques::ThisCall(RealSetPosition,apThis,aPosition);
 }
@@ -1644,8 +1642,8 @@ void Actor::SpeakSound(const char* pFile)
 
 char TP_MAKE_THISCALL(HookActorProcess, Actor, float aDeltaTime)
 {
-    // Suppress local movement for remote actors, but preserve controller timing.
-    if (apThis->GetExtension()->IsRemote())
+    // Suppress local movement for walking replicas, but preserve controller timing.
+    if (NativeFurniture::SuppressLocomotion(apThis))
     {
         if (apThis->currentProcess)
         {

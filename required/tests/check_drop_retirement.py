@@ -477,10 +477,20 @@ int main(){
  assert(!m.Observe(600,0,0,40));
  assert(!m.Observe(800,0,0,41));
  assert(m.Observe(1000,0,0,40));
+ assert(!m.RepairDue(1100,1,true));
+ assert(!m.RepairDue(1800,1,false));
+ assert(!m.RepairDue(1900,1,true));
  assert(!m.Observe(3000,0,0,40));
+ assert(!m.RepairDue(3000,1,true));
+ assert(m.RepairDue(3400,1,true));
+ assert(!m.RepairDue(3450,1,true));
  assert(!m.Observe(3500,20,0,40));
  assert(m.Observe(3900,20,0,40));
- assert(!m.Observe(5000,NAN,0,0));
+ assert(!m.RepairDue(4000,1,true));
+ assert(!m.RepairDue(4100,2,true));
+ assert(m.RepairDue(5600,2,true));
+ assert(!m.Observe(5700,NAN,0,0));
+ assert(!m.RepairDue(8000,3,true));
  Wire w;w.Token=(uint64_t(312)<<32)|0x1234;
  assert(w.PlacedId().ModId==312&&w.PlacedId().BaseId==0x1234);
  for(unsigned i=0;i<256;++i){w.Motion=i;assert(w.IsPlaced()==(i>=5&&i<=7));}

@@ -431,6 +431,8 @@ int main(){
     assert(!ScopedReplicaTransition::Current);
     assert(RejectAction(0x489ED,100,0)&&RejectAction(0x13EC9,150,0));
     assert(RejectAction(0x9BB4E,80,90)&&!RejectAction(0x9BB4E,91,90));
+    assert(MergeState(0,7u<<14,false)==0);
+    assert(MergeState(3u<<14,0,false)==(3u<<14));
     assert(MergeState(7u<<21,2u<<21,false)==(7u<<21));
     assert(MergeState(0,7u<<25,true)==0 && MergeState(0,7u<<25,false)==(7u<<25));
     Player host,leader;Id mod{55,1},standard{99,0};

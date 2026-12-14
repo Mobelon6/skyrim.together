@@ -31,6 +31,12 @@ struct InterpolationComponent
     PlaybackClock Clock;
     uint32_t Interior{}, Space{};
     bool OutsideArea{};
+    uint64_t PreviousAreaTick{};
+
+    bool Matches(uint32_t cell,uint32_t world) const noexcept
+    {
+        return !OutsideArea && (world ? Space==world : !Space && cell && Interior==cell);
+    }
 
     // Left over from correcting an extrapolation, decays over a few frames instead of popping the actor into place
     glm::vec3 PositionError{};

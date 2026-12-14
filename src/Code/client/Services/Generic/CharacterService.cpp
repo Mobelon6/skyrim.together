@@ -1,5 +1,6 @@
 #include <Games/GrabbedReference.h>
 #include <Games/NativeFurniture.h>
+#include <Games/ReplicaTransition.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
@@ -1337,6 +1338,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
             continue;
 
+        const auto previousTick=remote.HasLifeSample?remote.LastCombatTick:0;
         const bool freshLife=!remote.HasLifeSample || acMessage.Tick>remote.LastCombatTick;
         if (freshLife)
         {
@@ -1396,7 +1398,20 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             RuntimeDiagnostics::RecordLazy("replica_area",[&]{return fmt::format(
                 "entity={} epoch={} cell={} world={} resumed={}",serverId,movement.OwnershipEpoch,
                 interior,space,interpolationComponent.OutsideArea);});
+            const bool transition=interpolationComponent.OutsideArea || interpolationComponent.Interior || interpolationComponent.Space;
             auto& reset=InterpolationSystem::Setup(m_world,replicaEntity);
+            if (transition)
+            {
+                reset.PreviousAreaTick=previousTick;
+                if (auto* anim=m_world.try_get<RemoteAnimationComponent>(replicaEntity))
+                {
+                    auto& queue=anim->TimePoints;
+                    queue.erase(std::remove_if(queue.begin(),queue.end(),
+                        [previousTick](const auto& action){return action.Tick<=previousTick;}),queue.end());
+                    anim->ReplayCount=0;
+                    anim->ResetAnimationGraphForReplay=false;
+                }
+            }
             reset.Position=movement.Position;
             reset.Interior=interior;
             reset.Space=space;
@@ -1454,14 +1469,34 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         const auto grabbed=GrabbedHandle(*player);
         if (grabbed && TESObjectREFR::GetByHandle(grabbed)==corpse) continue;
         const auto& pos=static_cast<const glm::vec3&>(movement.Position);
-        if (!body->Corpse.Observe(body->LastCombatArrival,pos.x,pos.y,pos.z)) continue;
+        const bool settledNow=body->Corpse.Observe(body->LastCombatArrival,pos.x,pos.y,pos.z);
+        if (!body->Corpse.settled) continue;
         const float gap=glm::distance(static_cast<const glm::vec3&>(corpse->position),pos);
         if (!std::isfinite(gap) || gap>4096.f) continue;
+        if (!settledNow)
+        {
+            // kDead only. IsDead() alone includes dying. Never replay KillImpl,
+            // regenerate loot or disturb a legitimate kneel or a scripted pose.
+            const auto node=reinterpret_cast<uintptr_t>(corpse->GetNiNode());
+            if (body->Corpse.attempted && node==body->Corpse.model) continue;
+            const bool missing= ((corpse->actorState.flags1>>21)&15u)==2u &&
+                !body->BleedingOut && !body->NativeBrawlPriority && !corpse->IsEssential() &&
+                !IsNativeBrawlOpponent(corpse->formID) && !NativeFurniture::Occupied(corpse) &&
+                corpse->currentProcess && corpse->currentProcess->middleProcess &&
+                corpse->animationGraphHolder.IsReady() && !corpse->IsInRagdollState();
+            if (body->Corpse.RepairDue(body->LastCombatArrival,node,missing))
+            {
+                RuntimeDiagnostics::RecordLazy("corpse_ragdoll_retry",[&]{return fmt::format(
+                    "entity={} epoch={} form={} gap={}",serverId,movement.OwnershipEpoch,corpse->formID,gap);});
+                ScopedReplicaTransition transition(corpse);
+                corpse->currentProcess->KnockExplosion(corpse,&corpse->position,0.f);
+            }
+            continue;
+        }
         RuntimeDiagnostics::RecordLazy("corpse_settled",[&]{return fmt::format(
             "entity={} epoch={} form={} gap={} x={} y={} z={}",serverId,movement.OwnershipEpoch,
             corpse->formID,gap,pos.x,pos.y,pos.z);});
         if (gap>16.f) corpse->MoveTo(target,movement.Position);
-        else corpse->Update3DPosition(true);
     }
 }
 
@@ -1479,11 +1514,14 @@ void CharacterService::OnNotifyActionEvents(const NotifyActionEvents& acMessage)
         const auto epoch=acMessage.Epochs.find(serverId);
         if (epoch==acMessage.Epochs.end() || epoch->second!=view.get<RemoteComponent>(*itor).OwnershipEpoch) continue;
         if (view.get<RemoteComponent>(*itor).FailedLeveledPick) continue;
+        const auto* area=m_world.try_get<InterpolationComponent>(*itor);
+        if ((area && area->OutsideArea) || view.get<RemoteComponent>(*itor).ConfirmedDead) continue;
         auto& animationComponent = view.get<RemoteAnimationComponent>(*itor);
 
         // Played once the actor's playback clock reaches their tick, in step with its movement
         for (const auto& action : actions)
         {
+            if (area && area->PreviousAreaTick && action.Tick<=area->PreviousAreaTick) continue;
             animationComponent.TimePoints.push_back(action);
         }
     }
@@ -2130,6 +2168,11 @@ void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) con
         pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None ||
         m_pendingLeveledConforms.count(pActor->formID)) return;
 
+    const auto* area=m_world.try_get<InterpolationComponent>(*remoteIt);
+    const auto* cell=pActor->parentCell;
+    if (replica.ConfirmedDead || replica.PendingDeath || !cell || !cell->IsAttached() ||
+        (area && (area->OutsideArea || ((area->Interior || area->Space) &&
+            !area->Matches(cell->formID,cell->worldspace?cell->worldspace->formID:0))))) return;
     const uint32_t cPackageFormId = World::Get().GetModSystem().GetGameId(acMessage.PackageId);
     const TESForm* pPackageForm = TESForm::GetById(cPackageFormId);
     if (!pPackageForm)
@@ -3668,15 +3711,15 @@ void CharacterService::RunRemoteUpdates() noexcept
         }
 
         const auto* cell=pActor?pActor->parentCell:nullptr;
-        const bool inArea=cell && cell->IsAttached() && !interpolationComponent.OutsideArea &&
-            (cell->worldspace ? cell->worldspace->formID==interpolationComponent.Space :
-                               cell->formID==interpolationComponent.Interior);
+        const bool inArea=cell && cell->IsAttached() &&
+            interpolationComponent.Matches(cell->formID,cell->worldspace?cell->worldspace->formID:0);
         const bool ready=inArea && pActor && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsStillLoading() &&
             pActor->GetNiNode() && pActor->GetExtension() && pActor->GetExtension()->IsRemote() &&
             m_pendingLeveledConforms.count(pActor->formID)==0 &&
             pActor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None;
         const auto& remote=interpolatedEntities.get<RemoteComponent>(entity);
-        InterpolationSystem::Update(ready?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick && !(remote.HasLifeSample && remote.BleedingOut));
+        const bool dead=remote.ConfirmedDead || (remote.PendingDeath && remote.PendingDeath->IsDead);
+        InterpolationSystem::Update(ready && !dead?pActor:nullptr, interpolationComponent, cNow,!remote.FailedLeveledPick && !(remote.HasLifeSample && remote.BleedingOut));
     }
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, InterpolationComponent, FormIdComponent>();
@@ -3702,6 +3745,12 @@ void CharacterService::RunRemoteUpdates() noexcept
             m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end() || pActor->GetExtension()->Reconciliation!=ActorExtension::ReconciliationStage::None)
             continue;
 
+        const auto& area=animatedView.get<InterpolationComponent>(entity);
+        const auto* currentCell=pActor->parentCell;
+        if (!currentCell || !currentCell->IsAttached() ||
+            ((area.Interior || area.Space) && !area.Matches(currentCell->formID,currentCell->worldspace?currentCell->worldspace->formID:0)))
+            continue;
+
         // One repair after independent later confirmations, never infer a
         // resurrection from an unreliable packet or force a scripted death.
         if(replica.HasLifeSample && replica.ConfirmedDead && !replica.DeathRetried &&
@@ -3720,6 +3769,13 @@ void CharacterService::RunRemoteUpdates() noexcept
         {
             ApplyPendingReplicaDeath(entity,pActor);
             continue; // native transition may have replaced the actor or its graph
+        }
+        if (replica.ConfirmedDead)
+        {
+            animationComponent.TimePoints.clear();
+            animationComponent.ReplayCount=0;
+            animationComponent.ResetAnimationGraphForReplay=false;
+            continue;
         }
         if(replica.HasLifeSample && replica.DrawPending)
         {
@@ -3837,7 +3893,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             if(!placedCorpse)InventoryService::ApplyEquipmentChange(pActor, change);
         }
 
-        if (!waitingFor3D.SpawnRequest.IsDead && !pActor->actorState.IsBleedingOut() &&
+        if (!waitingFor3D.SpawnRequest.IsDead && !pActor->IsDead() && !pActor->actorState.IsBleedingOut() &&
             !waitingFor3D.SpawnRequest.ActionsToReplay.Actions.empty())
         {
             pActor->LoadAnimationVariables(waitingFor3D.SpawnRequest.ActionsToReplay.Actions[0].Variables);

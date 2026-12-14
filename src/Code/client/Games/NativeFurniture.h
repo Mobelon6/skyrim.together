@@ -1,4 +1,5 @@
 #pragma once
+#include <Games/ActorExtension.h>
 #include <Actor.h>
 #include <AI/AIProcess.h>
 #include <Misc/MiddleProcess.h>
@@ -16,5 +17,13 @@ inline uint32_t Occupied(Actor* actor) noexcept
     return ref && ref->baseForm && ref->baseForm->formType==static_cast<FormType>(40) &&
         !ref->IsDeleted() && !ref->IsDisabled() && ref->parentCell && ref->parentCell==actor->parentCell
         ?ref->formID:0;
+}
+
+// Keep all transform hooks consistent. The native solver owns ragdolls
+// and furniture markers, even when locomotion belongs to the peer.
+inline bool SuppressLocomotion(Actor* actor) noexcept
+{
+    const auto* ext=actor->GetExtension();
+    return ext && ext->IsRemote() && (ext->IsPlayer() || !actor->IsDead()) && !Occupied(actor);
 }
 }

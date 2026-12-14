@@ -17,4 +17,5 @@ struct MovementComponent
     // Owner ticks are comparable only within one ownership generation.
     uint32_t LastMovementEpoch{};
     uint64_t LastMovementTick{};
+    uint64_t LastPreviousAreaTick{};
 };

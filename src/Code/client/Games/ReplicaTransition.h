@@ -25,7 +25,9 @@ namespace ReplicaTransition
     }
     constexpr uint32_t MergeState(uint32_t current,uint32_t sample,bool stale) noexcept
     {
-        const auto mask=(0xFu<<21) | (stale?(7u<<25):0u);
+        // A pre-action sit/sleep flag cannot bind a local furniture handle.
+        // Leave the native entry/exit (including mounting) in charge of it.
+        const auto mask=(0xFu<<14) | (0xFu<<21) | (stale?(7u<<25):0u);
         return (current&mask)|(sample&~mask);
     }
 }

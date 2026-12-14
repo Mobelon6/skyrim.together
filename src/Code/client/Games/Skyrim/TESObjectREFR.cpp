@@ -14,6 +14,7 @@
 #include <TiltedOnlinePCH.h>
 
 #include <Games/References.h>
+#include <Games/NativeFurniture.h>
 #include <Games/Overrides.h>
 #include <Games/Memory.h>
 #include <VersionDb.h>
@@ -1408,8 +1409,7 @@ void TP_MAKE_THISCALL(HookRotateX, TESObjectREFR, float aAngle)
     if (apThis->formType == Actor::Type)
     {
         const auto pActor = static_cast<Actor*>(apThis);
-        // We don't allow remotes to move
-        if (pActor->GetExtension()->IsRemote())
+        if (NativeFurniture::SuppressLocomotion(pActor))
             return;
     }
 
@@ -1421,8 +1421,7 @@ void TP_MAKE_THISCALL(HookRotateY, TESObjectREFR, float aAngle)
     if (apThis->formType == Actor::Type)
     {
         const auto pActor = static_cast<Actor*>(apThis);
-        // We don't allow remotes to move
-        if (pActor->GetExtension()->IsRemote())
+        if (NativeFurniture::SuppressLocomotion(pActor))
             return;
     }
 
@@ -1434,8 +1433,7 @@ void TP_MAKE_THISCALL(HookRotateZ, TESObjectREFR, float aAngle)
     if (apThis->formType == Actor::Type)
     {
         const auto pActor = static_cast<Actor*>(apThis);
-        // We don't allow remotes to move
-        if (pActor->GetExtension()->IsRemote())
+        if (NativeFurniture::SuppressLocomotion(pActor))
             return;
     }
 

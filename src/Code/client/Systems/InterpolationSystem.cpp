@@ -70,7 +70,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
         // The next snapshot is late, keep going the way the actor was moving rather than freezing it
         position = second.Position;
 
-        if (!cIsTeleport && tickDelta > 0.0)
+        if (!cIsTeleport && !first.Furniture && !second.Furniture && tickDelta > 0.0)
         {
             const double cExtrapolationTime = std::min(cRenderTick - static_cast<double>(second.Tick), cMaxExtrapolation);
             position = TiltedPhoques::Lerp(first.Position, second.Position, static_cast<float>(1.0 + cExtrapolationTime / tickDelta));
@@ -84,7 +84,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (aInterpolationComponent.HasNewTimePoint && aInterpolationComponent.IsExtrapolating)
         positionError = aInterpolationComponent.Position - position;
 
-    if (cIsTeleport || glm::length(positionError) > cMaxPositionCorrection)
+    if (first.Furniture || second.Furniture || cIsTeleport || glm::length(positionError) > cMaxPositionCorrection)
         positionError = {};
     else
         positionError *= static_cast<float>(std::exp(-cDeltaTime / cPositionCorrectionTime));

@@ -1802,6 +1802,8 @@ runpy.run_path(str(Path(__file__).with_name("check_remote_hit.py")))
 
 # Exercise the exact focus monitor and native furniture predicate without Skyrim.
 focus_header=(Path(sys.argv[1])/"Code/client/FocusTiming.h").resolve()
+matches=function((focus_header.parent/"Components/InterpolationComponent.h").read_text(),"bool Matches(")
+assert relay.index("animation->ActionsReplayCache.Clear()")<relay.index("Serialize(m_world, entity")
 furn=(focus_header.parent/"Games/NativeFurniture.h").read_text()
 with tempfile.TemporaryDirectory() as tmp:
     source=Path(tmp)/"focus.cpp"
@@ -1821,18 +1823,33 @@ struct TESObjectREFR{
 };
 struct Mid{struct{struct{unsigned iBits;}handle;}occupiedFurniture;};
 struct Proc{Mid* middleProcess;};
-struct Actor{Proc* currentProcess;struct{unsigned flags1;}actorState;int* parentCell;};
-"""+furn[furn.index("namespace NativeFurniture"):]+r"""
+struct Actor{Proc* currentProcess;struct{unsigned flags1;}actorState;int* parentCell;
+    bool remote=true,player=false,dead=false;
+    Actor* GetExtension(){return this;} bool IsRemote()const{return remote;}
+    bool IsPlayer()const{return player;} bool IsDead()const{return dead;}
+};
+struct Area{unsigned Interior,Space;bool OutsideArea;
+"""+matches+"};\n"+furn[furn.index("namespace NativeFurniture"):]+r"""
 int main(){
+    Area area{12,0,false};
+    assert(area.Matches(12,0)&&!area.Matches(13,0)&&!area.Matches(12,42));
+    area={0,42,false};
+    assert(area.Matches(13,42)&&!area.Matches(13,43)&&!area.Matches(13,0));
+    area.OutsideArea=true;assert(!area.Matches(13,42));
     Mid mid{};Proc proc{&mid};Actor actor{&proc,{7u<<14},TESObjectREFR::GetByHandle(1)->parentCell};
     mid.occupiedFurniture.handle.iBits=1;
     assert(NativeFurniture::Occupied(&actor)==44);
+    assert(!NativeFurniture::SuppressLocomotion(&actor));
     actor.actorState.flags1=3u<<14;
     assert(NativeFurniture::Occupied(&actor)==44);
     mid.occupiedFurniture.handle.iBits=2;
     assert(!NativeFurniture::Occupied(&actor));
     actor.actorState.flags1=0;mid.occupiedFurniture.handle.iBits=1;
     assert(!NativeFurniture::Occupied(&actor));
+    assert(NativeFurniture::SuppressLocomotion(&actor));
+    actor.dead=true;assert(!NativeFurniture::SuppressLocomotion(&actor));
+    actor.player=true;assert(NativeFurniture::SuppressLocomotion(&actor));
+    actor.remote=false;assert(!NativeFurniture::SuppressLocomotion(&actor));
     using namespace FocusTiming;
     for(int test=0;test<6;++test){
         Monitor m;Events=0;

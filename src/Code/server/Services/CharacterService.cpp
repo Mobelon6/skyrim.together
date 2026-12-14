@@ -713,6 +713,17 @@ void CharacterService::OnReferencesMoveRequest(const PacketEvent<ClientReference
             right!=m_followerRights.end()&&right->second.Confirmed&&right->second.Owner==acMessage.pPlayer->GetId());
         if (!historical)
         {
+            // Door transitions invalidate the replay chain before Serialize
+            // builds a spawn for observers on the other side. Crossing an
+            // exterior grid line in the same world is continuous movement.
+            if (!sameEpoch) movementComponent.LastPreviousAreaTick=0;
+            if (previousLocation.WorldSpaceId!=movement.WorldSpaceId ||
+                (!movement.WorldSpaceId && previousLocation.Cell!=movement.CellId))
+            {
+                if (sameEpoch) movementComponent.LastPreviousAreaTick=movementComponent.LastMovementTick;
+                if (auto* animation=m_world.try_get<AnimationComponent>(entity))
+                    animation->ActionsReplayCache.Clear();
+            }
             movementComponent.LastMovementEpoch = movement.OwnershipEpoch;
             movementComponent.LastMovementTick = message.Tick;
             movementComponent.Tick = message.Tick;
@@ -792,9 +803,12 @@ void CharacterService::OnActionEventsRequest(const PacketEvent<RequestActionEven
         NotifyActionEvents notify;
         notify.Epochs[id] = epoch->second;
         auto& acceptedActions = notify.Actions[id];
+        const auto* motion=m_world.try_get<MovementComponent>(entity);
+        const auto previous=motion && motion->LastMovementEpoch==epoch->second ? motion->LastPreviousAreaTick : 0;
 
         for (auto& action : actions)
         {
+            if (previous && action.Tick<=previous) continue;
             auto [canceled, reason] = GameServer::Get()->GetWorld().GetScriptService().HandleCharacterMove(entity);
             if (!canceled)
                 acceptedActions.push_back(action);
