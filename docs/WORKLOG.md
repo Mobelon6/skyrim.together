@@ -2624,3 +2624,7 @@ InputService, World и FocusTiming. После нормального хода �
 Actor, NativeFurniture, CharacterService, AnimationSystem, InterpolationSystem и InterpolationComponent. Восстановлен штатный путь позиции локального NPC вместо подмены SetPosition(...,false). Удалённые NPC при общей занятой мебели рядом сохраняют штатную привязку. Состояние езды отделено проверкой FURN. Movement передаёт ID мебели, BuildInfo motion5 требует обновления всех процессов. При недоступной области приостановлена старая позиция и очищены действия, при переходе сбрасывается история координат. События replica_area и replica_furniture. Не запускаем принудительно чужой пакет сна, если на клиенте нет такой привязки. Открыты игровой тест разных пакетов AI, двух направлений перехода и скорости после Alt+Tab. Расширены check_connection_lifecycle и check_player_world_lifecycle.
 
 QA-01, be340d1. 16 локальных проверок прошли. Windows 49353327502 C2513 из-за макроса near. В FocusTiming.h локальная функция переименована в withinTolerance. Повторить Windows.
+
+### 14.12.2026 — QA-01 и STM-02.1, проверка 6b2cda3
+
+После переименования повторный локальный check_player_world_lifecycle прошёл. GitHub Actions 49355504338 check и Windows build успешны. Артефакт 16795075883 скачан, SHA-256 fad4c2c8a370a6e4f75e3bfcf92a7382c6f957eb896633659d8058c486c21f56 совпал. unzip -tq и check_stm_candidate.py по SHA 6b2cda3f7ae1b656c9a458028da90ba6e3be685a прошли, 521 запись. Обновлены статус и журнал. В игре Alt+Tab, переходы и привязка к мебели ещё не проверены.
