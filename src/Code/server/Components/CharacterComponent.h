@@ -81,6 +81,8 @@ struct CharacterComponent
     uint32_t ChangeFlags{0};
     String SaveBuffer{};
     FormIdComponent BaseId{};
+    // Full client-local FF reference, never a template or a cross-client ID.
+    uint32_t TransientRef{};
     FormIdComponent LeveledNpcPickId{};
     // Life of the native placed encounter, not its network ownership epoch.
     uint32_t LeveledGeneration{};

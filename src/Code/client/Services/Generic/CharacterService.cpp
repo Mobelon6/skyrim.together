@@ -634,19 +634,21 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
     for (auto entity : entities)
     {
         if (!m_world.valid(entity) || !m_world.all_of<FormIdComponent>(entity)) continue;
-        const auto formIdComponent = m_world.get<FormIdComponent>(entity);
-        // Delete all temporary actors on connect
-        if (formIdComponent.Id > 0xFF000000)
-        {
-            Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-            if (pActor)
-                pActor->Delete();
-
-            continue;
-        }
-
+        // A local FF reference can be a real encounter from the save.
+        // Discovery uses the same assignment path before and after connecting.
         ProcessNewEntity(entity);
     }
+}
+
+// A custom clone can leave interest before discovery attaches FormIdComponent.
+static Actor* PendingClone(const RemoteComponent* remote) noexcept
+{
+    if (!remote || !remote->SpawnHandle || !remote->CachedRefId) return nullptr;
+    auto* actor=Cast<Actor>(TESForm::GetById(remote->CachedRefId));
+    if (!actor || actor==PlayerCharacter::Get() || actor->IsDeleted() || !actor->IsTemporary() ||
+        !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
+        actor->GetHandle().handle.iBits!=remote->SpawnHandle) return nullptr;
+    return actor;
 }
 
 void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEvent) noexcept
@@ -687,7 +689,9 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
             continue;
 
         if (pActor->IsTemporary())
-            pActor->Delete();
+        {
+            if (PendingClone(&remote)==pActor) pActor->Delete();
+        }
         else
             pActor->GetExtension()->SetRemote(false);
     }
@@ -1842,17 +1846,6 @@ void CharacterService::RunPendingOwnershipGrants() noexcept
     }
 }
 
-// A custom clone can leave interest before discovery attaches FormIdComponent.
-static Actor* PendingClone(const RemoteComponent* remote) noexcept
-{
-    if (!remote || !remote->SpawnHandle || !remote->CachedRefId) return nullptr;
-    auto* actor=Cast<Actor>(TESForm::GetById(remote->CachedRefId));
-    if (!actor || actor==PlayerCharacter::Get() || actor->IsDeleted() || !actor->IsTemporary() ||
-        !actor->GetExtension() || !actor->GetExtension()->IsRemote() ||
-        actor->GetHandle().handle.iBits!=remote->SpawnHandle) return nullptr;
-    return actor;
-}
-
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
     // Server ids are transient. Preserve the local native exception, not
@@ -1872,7 +1865,8 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
     Actor* pActor = pFormIdComponent ? Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)) : nullptr;
 
     const auto* remote=m_world.try_get<RemoteComponent>(cEntity);
-    if (!pFormIdComponent && !m_world.all_of<LocalComponent>(cEntity))
+    if (!m_world.all_of<LocalComponent>(cEntity) &&
+        (!pFormIdComponent || (pActor && pActor->IsTemporary())))
         pActor=PendingClone(remote);
     const bool failedConform=(remote && remote->FailedLeveledPick) || (pActor && m_pendingLeveledConforms.find(pActor->formID)!=m_pendingLeveledConforms.end());
     if (pActor && failedConform)
@@ -2649,6 +2643,10 @@ CharacterService::AssignmentAttempt CharacterService::RequestServerAssignment(co
     if (!pActor||!pActor->baseForm||!pActor->GetExtension())
         return AssignmentAttempt::Deferred;
     if (pActor->IsDeleted()) return AssignmentAttempt::Ignored;
+    // A replica may still be visible to discovery while deletion is pending.
+    // It can never originate a new temporary assignment.
+    if (pActor->IsTemporary() && pActor->GetExtension()->IsRemote())
+        return AssignmentAttempt::Ignored;
 
     TESNPC* pNpc = Cast<TESNPC>(pActor->baseForm);
     if (!pNpc)
@@ -2811,6 +2809,10 @@ CharacterService::AssignmentAttempt CharacterService::RequestServerAssignment(co
     if (initial) CacheSystem::Setup(m_world,aEntity,pActor);
     if (m_transport.Send(message))
     {
+        if (isTemporary)
+            RuntimeDiagnostics::RecordLazy("temporary_assignment",[&]{return fmt::format(
+                "ref={} handle={} npc={} mod={} cookie={}",formIdComponent.Id,
+                pActor->GetHandle().handle.iBits,message.FormId.BaseId,message.FormId.ModId,sCookieSeed);});
         auto& waiting=m_world.emplace<WaitingForAssignmentComponent>(aEntity, sCookieSeed);
         waiting.ResetGenerationAtRequest=message.ResetLeveledGeneration;
         if (!isPlayer && !isTemporary && !message.IsPlayerSummon && message.CurrentActorData.IsDead && message.HasNativeInventory)
@@ -2832,8 +2834,8 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
         {
             if (pActor->IsTemporary())
             {
-                spdlog::info("Temporary Remote Deleted {:X}", aFormId);
-                pActor->Delete();
+                if (PendingClone(m_world.try_get<RemoteComponent>(aEntity))==pActor)
+                    pActor->Delete();
             }
             else if (auto* extension=pActor->GetExtension())
             {

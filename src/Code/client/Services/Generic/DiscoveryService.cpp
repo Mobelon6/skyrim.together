@@ -245,6 +245,13 @@ void DiscoveryService::VisitForms() noexcept
             {
                 visitor(pRefr);
             }
+            else if (pRefr->IsTemporary() && !pRefr->IsDeleted() && !pRefr->IsDisabled() &&
+                     pRefr->parentCell && pRefr->parentCell->IsAttached())
+            {
+                // A captured high-process actor can rebuild its mesh in place.
+                // Keep its existing registration, never discover a new one here.
+                s_previousForms.erase(pRefr->formID);
+            }
         }
     }
 

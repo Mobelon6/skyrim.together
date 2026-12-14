@@ -85,6 +85,8 @@ protected:
     void OnSubtitleRequest(const PacketEvent<SubtitleRequest>& acMessage) const noexcept;
 
     void CreateCharacter(const PacketEvent<AssignCharacterRequest>& acMessage) const noexcept;
+    struct TransientBinding { entt::entity Entity; uint32_t Cookie; };
+    mutable std::map<std::pair<uint32_t,uint32_t>,TransientBinding> m_transientActors;
     struct PendingAssignment { uint32_t ServerId{}; bool Restored{}; std::optional<Inventory> InventoryFallback; };
     mutable std::map<std::pair<uint32_t,uint32_t>,PendingAssignment> m_pendingAssignments;
     mutable std::map<std::pair<uint32_t,uint32_t>,uint32_t> m_pendingOwnershipNotices;

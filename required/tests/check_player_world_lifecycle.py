@@ -1848,3 +1848,89 @@ int main(){
     subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(focus_header.parent),str(source),"-o",tmp+"/focus"],check=True)
     subprocess.run([tmp+"/focus"],check=True)
 print("PASS focus transition and native furniture identification")
+
+# Exercise the production registration, replacement and release branches with
+# the two origins from Exports.zip. A local FF id is scoped to its creator.
+create=function(server,"void CharacterService::CreateCharacter(")
+retire=function(server,"void CharacterService::OnCharacterRemoveEvent(")
+handoff=function(server,"void CharacterService::TransferToNextOwner(")
+def segment(text,start,end):
+    a=text.index(start)
+    return text[a:text.index(end,a)]
+assert "->Delete()" not in function(character,"void CharacterService::OnConnected(")
+assert "pActor->IsTemporary() && pActor->GetExtension()->IsRemote()" in character
+code=r"""
+#include <cassert>
+#include <limits>
+#include <map>
+#include <cstdint>
+#include <type_traits>
+struct Player{unsigned id;unsigned GetId(){return id;}};
+struct OwnerComponent{Player* p; Player* GetOwner()const{return p;}};
+struct CharacterComponent{unsigned TransientRef{};};
+struct GameId{unsigned ModId,BaseId;};
+struct Request{GameId ReferenceId;bool IsMount,IsPlayerSummon;unsigned Cookie;};
+struct Packet{Player* pPlayer;};
+struct AssignCharacterResponse{unsigned Cookie;bool Owner;};
+struct CharacterRemoveEvent{unsigned ServerId;explicit CharacterRemoveEvent(unsigned id):ServerId(id){}};
+struct World{static unsigned ToInteger(unsigned id){return id;}};
+struct Sim{
+ struct TransientBinding{unsigned Entity,Cookie;};
+ std::map<std::pair<unsigned,unsigned>,TransientBinding> m_transientActors;
+ std::map<unsigned,CharacterComponent> actors;
+ std::map<unsigned,OwnerComponent> owners;
+ unsigned seq=0,replyId=0;
+ void PopulateAssignmentResponse(unsigned id,AssignCharacterResponse&){replyId=id;}
+ void SendAssignment(Player&,AssignCharacterResponse&,bool){}
+ Sim& GetDispatcher(){return *this;}
+ template<class T> T* try_get(unsigned n){
+  if constexpr(std::is_same_v<T,OwnerComponent>)return owners.count(n)?&owners.at(n):nullptr;
+  else return actors.count(n)?&actors.at(n):nullptr;
+ }
+ template<class T> T& get(unsigned n){return *try_get<T>(n);}
+ void trigger(CharacterRemoveEvent e){
+  auto& view=*this; auto it=&e.ServerId;
+  auto* character=try_get<CharacterComponent>(*it);
+  if(!character)return;
+ """+segment(retire,"if (character && character->TransientRef)","        RuntimeDiagnostics::RecordLazy")+r"""
+  }
+  owners.erase(*it);actors.erase(*it);
+ }
+ void assign(Player* p,Request message){
+  Packet acMessage{p};auto& m_world=*this;auto gameId=message.ReferenceId;
+ """+segment(create,"const auto isTemporary =","    const auto cEntity = m_world.create();")+r"""
+  const auto cEntity=++seq;owners[cEntity]={p};auto& characterComponent=actors[cEntity];
+ """+segment(create,"if (transient)\n    {\n        characterComponent.TransientRef","        RuntimeDiagnostics::RecordLazy")+r"""
+  }
+ }
+ bool transferred=false;
+ void release(unsigned aEntity){
+  auto& m_world=*this;if(!actors.count(aEntity))return;
+  auto characterComponent=actors.at(aEntity);
+ """+segment(handoff,"if (characterComponent.TransientRef)","    for (Player* pPlayer")+r"""
+  transferred=true;
+ }
+};
+int main(){
+ Sim s;Player a{2},b{3};Request deer{{~0u,0x140d},false,false,1};
+ s.assign(&a,deer);s.assign(&a,deer);assert(s.seq==1&&s.replyId==1);
+ s.assign(&b,deer);++deer.ReferenceId.BaseId;s.assign(&a,deer);
+ assert(s.actors.size()==3);--deer.ReferenceId.BaseId;
+ for(unsigned i=2;i<=2545;++i){
+  auto old=s.m_transientActors.at({2,0xff00140d}).Entity;
+  deer.Cookie=i;s.assign(&a,deer);s.release(old);
+  assert(s.actors.size()==3&&s.actors.count(2)&&s.actors.count(3)&&!s.transferred);
+ }
+ s.release(s.seq);s.release(2);s.release(3);
+ assert(!s.transferred&&s.actors.empty()&&s.m_transientActors.empty());
+ for(auto other:{Request{{0,42},false,false,1},Request{{~0u,43},true,false,1},Request{{~0u,44},false,true,1}}){
+  s.transferred=false;s.assign(&a,other);s.release(s.seq);assert(s.transferred);
+ }
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    src=Path(d)/"transient.cpp";src.write_text(code)
+    exe=Path(d)/"transient"
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-fsanitize=undefined",str(src),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print("PASS temporary actors: 2545 registrations, replay, late release, source isolation and handoff exclusions")

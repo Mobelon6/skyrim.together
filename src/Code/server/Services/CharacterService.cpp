@@ -502,6 +502,18 @@ void CharacterService::OnCharacterRemoveEvent(const CharacterRemoveEvent& acEven
         }
         m_retiredPlacedActors.insert_or_assign(form->Id.LogFormat(),std::move(retained));
     }
+    if (character && character->TransientRef)
+    {
+        auto* source=view.get<OwnerComponent>(*it).GetOwner();
+        if (source)
+        {
+            const auto binding=m_transientActors.find({source->GetId(),character->TransientRef});
+            if (binding!=m_transientActors.end() && binding->second.Entity==*it)
+                m_transientActors.erase(binding);
+        }
+        RuntimeDiagnostics::RecordLazy("temporary_retired",[&]{return fmt::format(
+            "entity={} ref={}",acEvent.ServerId,character->TransientRef);});
+    }
     GameServer::Get()->GetWorld().GetScriptService().HandleCharacterDestoy(*it);
 
     NotifyRemoveCharacter response;
@@ -1167,8 +1179,37 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     const auto gameId = message.ReferenceId;
     const auto baseId = message.FormId;
 
-    const auto cEntity = m_world.create();
     const auto isTemporary = gameId.ModId == std::numeric_limits<uint32_t>::max();
+    // An ordinary temporary actor has one native source. Rediscovery can
+    // overtake a cancelled assignment or a queued ownership release.
+    const uint32_t transient=isTemporary && !message.IsMount && !message.IsPlayerSummon
+        ? (0xff000000u | gameId.BaseId) : 0;
+    const auto key=std::make_pair(acMessage.pPlayer->GetId(),transient);
+    if (transient)
+    {
+        if (auto found=m_transientActors.find(key);found!=m_transientActors.end())
+        {
+            const auto prior=found->second;
+            const auto* actor=m_world.try_get<CharacterComponent>(prior.Entity);
+            const auto* owner=m_world.try_get<OwnerComponent>(prior.Entity);
+            if (actor && actor->TransientRef==transient && owner && owner->GetOwner()==acMessage.pPlayer)
+            {
+                if (prior.Cookie==message.Cookie)
+                {
+                    AssignCharacterResponse reply{};
+                    reply.Cookie=message.Cookie;
+                    reply.Owner=true;
+                    PopulateAssignmentResponse(prior.Entity,reply);
+                    SendAssignment(*acMessage.pPlayer,reply,false);
+                    return;
+                }
+                // A fresh cookie may indicate reuse of a local FF number.
+                // Never let a late decline for the old ID affect its successor.
+                m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(prior.Entity)));
+            }
+        }
+    }
+    const auto cEntity = m_world.create();
     const auto isPlayer = (gameId.ModId == 0 && gameId.BaseId == 0x14);
     const auto isCustom = isPlayer || isTemporary;
 
@@ -1199,6 +1240,14 @@ void CharacterService::CreateCharacter(const PacketEvent<AssignCharacterRequest>
     characterComponent.ChangeFlags = message.ChangeFlags;
     characterComponent.SaveBuffer = std::move(message.AppearanceBuffer);
     characterComponent.BaseId = FormIdComponent(message.FormId);
+    if (transient)
+    {
+        characterComponent.TransientRef=transient;
+        m_transientActors.insert_or_assign(key,TransientBinding{cEntity,message.Cookie});
+        RuntimeDiagnostics::RecordLazy("temporary_registered",[&]{return fmt::format(
+            "entity={} source={} ref={} npc={} mod={} cookie={}",World::ToInteger(cEntity),
+            key.first,transient,baseId.BaseId,baseId.ModId,message.Cookie);});
+    }
     GameId selectedPick=message.LeveledNpcPickId;
     std::optional<Inventory> retainedInventory;
     bool unresolvedSavedCorpse=false;
@@ -1545,6 +1594,14 @@ void CharacterService::TransferToNextOwner(const entt::entity aEntity, const Own
     auto& ownerComponent = view.get<OwnerComponent>(*it);
     const auto& characterComponent = view.get<CharacterComponent>(*it);
     const auto& cellIdComponent = view.get<CellIdComponent>(*it);
+
+    // Handing a temporary replica to another simulator makes it a second
+    // original when the native source reappears. Retire only its network ID.
+    if (characterComponent.TransientRef)
+    {
+        m_world.GetDispatcher().trigger(CharacterRemoveEvent(World::ToInteger(aEntity)));
+        return;
+    }
 
     for (Player* pPlayer : m_world.GetPlayerManager())
     {
