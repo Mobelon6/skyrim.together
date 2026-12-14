@@ -37,16 +37,16 @@ struct Monitor
         if (!(wall>0 && wall<1.)) {Doubled=0;return false;}
         Remaining-=wall;
         const bool valid=real>0.f && real<.1f && game>0.f && game<.2f;
-        const auto near=[](float a,float b){return std::abs(a-b)<.01f;};
-        if (valid && near(scale,1.f) && near(target,1.f) && near(game/real,1.f))
+        const auto withinTolerance=[](float a,float b){return std::abs(a-b)<.01f;};
+        if (valid && withinTolerance(scale,1.f) && withinTolerance(target,1.f) && withinTolerance(game/real,1.f))
         {
             if (Normal<8) ++Normal;
         }
         else Normal=0;
         // Never undo a slow-time effect, a transient long frame or an
         // acceleration that already existed before the focus transition.
-        if (Remaining<=0 || !valid || !near(scale,2.f) || !near(target,2.f) ||
-            !near(game/real,2.f)) {Doubled=0;return false;}
+        if (Remaining<=0 || !valid || !withinTolerance(scale,2.f) || !withinTolerance(target,2.f) ||
+            !withinTolerance(game/real,2.f)) {Doubled=0;return false;}
         if (++Doubled<8) return false;
         Remaining=0;
         Armed=false;
