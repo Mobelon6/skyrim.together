@@ -22,6 +22,7 @@ struct Movement
     // Generation of the native STR owner, not a persistent world identifier.
     uint32_t OwnershipEpoch{};
     GameId CellId{};
+    GameId Furniture{};
     GameId WorldSpaceId{};
     Vector3_NetQuantize Position{};
     Rotator2_NetQuantize Rotation{};

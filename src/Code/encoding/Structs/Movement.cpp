@@ -7,7 +7,7 @@ using TiltedPhoques::Serialization;
 
 bool Movement::operator==(const Movement& acRhs) const noexcept
 {
-    return OwnershipEpoch == acRhs.OwnershipEpoch && CombatMode == acRhs.CombatMode && BleedingOut == acRhs.BleedingOut && Drawn == acRhs.Drawn && ConfirmedDead == acRhs.ConfirmedDead && NativeBrawl == acRhs.NativeBrawl && NativeFollower == acRhs.NativeFollower && NativeGuard == acRhs.NativeGuard && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
+    return Furniture == acRhs.Furniture && OwnershipEpoch == acRhs.OwnershipEpoch && CombatMode == acRhs.CombatMode && BleedingOut == acRhs.BleedingOut && Drawn == acRhs.Drawn && ConfirmedDead == acRhs.ConfirmedDead && NativeBrawl == acRhs.NativeBrawl && NativeFollower == acRhs.NativeFollower && NativeGuard == acRhs.NativeGuard && CellId == acRhs.CellId && WorldSpaceId == acRhs.WorldSpaceId && Position == acRhs.Position && Rotation == acRhs.Rotation && Variables == acRhs.Variables && Direction == acRhs.Direction && HasLookAt == acRhs.HasLookAt && LookOffset == acRhs.LookOffset;
 }
 
 bool Movement::operator!=(const Movement& acRhs) const noexcept
@@ -20,6 +20,8 @@ void Movement::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
     Serialization::WriteVarInt(aWriter, OwnershipEpoch);
     CellId.Serialize(aWriter);
     WorldSpaceId.Serialize(aWriter);
+    Serialization::WriteBool(aWriter,static_cast<bool>(Furniture));
+    if (Furniture) Furniture.Serialize(aWriter);
     Position.Serialize(aWriter);
     Rotation.Serialize(aWriter);
     Variables.GenerateDiff(AnimationVariables{}, aWriter);
@@ -42,7 +44,10 @@ bool Movement::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
     using namespace WireRead;
     uint64_t position{};
     uint32_t rotation{},direction{};
+    bool occupied{};
+    Furniture={};
     if (!UInt32(aReader,OwnershipEpoch)||!Id(aReader,CellId)||!Id(aReader,WorldSpaceId)||
+        !Bits(aReader,occupied,1)||(occupied&&(!Id(aReader,Furniture)||!Furniture))||
         !Bits(aReader,position,64)||!Bits(aReader,rotation,32)) return false;
     Position.Unpack(position);Rotation.Unpack(rotation);
     Variables=AnimationVariables{};

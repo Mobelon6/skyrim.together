@@ -519,6 +519,7 @@ int main(){
  move.Position.value=37;move.Rotation.value=11;move.Variables=wanted;move.Direction=2.5f;
  move.CombatMode=2;move.Drawn=true;move.ConfirmedDead=true;move.BleedingOut=true;move.NativeFollower=true;move.HasLookAt=true;move.LookOffset.value=99;
  ClientReferencesMoveRequest movement;movement.Tick=123;movement.Updates[42]=move;packet(movement);
+ movement.Updates[42].Furniture={17,201};packet(movement);
  ServerReferencesMoveRequest movement2;movement2.Tick=movement.Tick;movement2.Updates=movement.Updates;packet(movement2);
  ScriptAnimationRequest script;script.FormID=42;script.Animation=String("cached");script.EventName=String("literal");packet(script);
  NotifyScriptAnimation script2;script2.FormID=script.FormID;script2.Animation=script.Animation;script2.EventName=script.EventName;packet(script2);

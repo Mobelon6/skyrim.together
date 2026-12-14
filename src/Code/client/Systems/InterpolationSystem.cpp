@@ -7,6 +7,7 @@
 #include <Misc/MiddleProcess.h>
 
 #include <Games/References.h>
+#include <Games/NativeFurniture.h>
 #include <World.h>
 
 namespace
@@ -29,7 +30,7 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
 
     auto& movements = aInterpolationComponent.TimePoints;
 
-    if (movements.size() < 2)
+    if (movements.size() < 2 || aInterpolationComponent.OutsideArea)
         return;
 
     const double cRenderTick = clock.GetRenderTick();
@@ -96,6 +97,11 @@ void InterpolationSystem::Update(Actor* apActor, InterpolationComponent& aInterp
     if (!apActor || (apActor->GetExtension()->IsRemote() && apActor->IsDead()))
         return;
 
+    // Skyrim places a seated/sleeping actor relative to the furniture marker.
+    // Reapplying world transforms on top of it adds a second offset.
+    if (second.Furniture && NativeFurniture::Occupied(apActor)==second.Furniture &&
+        glm::distance(static_cast<const glm::vec3&>(apActor->position),second.Position)<128.f)
+        return;
     apActor->ForcePosition(aInterpolationComponent.Position);
     if (applyVariables) apActor->LoadAnimationVariables(second.Variables);
 

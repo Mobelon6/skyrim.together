@@ -1,4 +1,5 @@
 #include <TiltedOnlinePCH.h>
+#include <FocusTiming.h>
 #include <algorithm>
 #include <DiagnosticSession.h>
 #include <Services/NativePersonalStorage.h>
@@ -356,7 +357,10 @@ LRESULT CALLBACK InputService::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 {
     if (!s_pOverlay||!World::Exists()) return 0;
     if (uMsg==WM_SETFOCUS || uMsg==WM_KILLFOCUS)
+    {
+        FocusTiming::Notify(uMsg==WM_SETFOCUS);
         RuntimeDiagnostics::RecordLazy("window_focus",[&]{return std::string(uMsg==WM_SETFOCUS?"active=true":"active=false");});
+    }
     if (uMsg==WM_KEYDOWN && wParam==VK_F6 && !(lParam & (1L<<30)) && !s_pOverlay->GetActive())
         NativePersonalStorage::QueueToggle();
     const auto pApp = s_pOverlay->GetOverlayApp();

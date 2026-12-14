@@ -1799,3 +1799,52 @@ print("PASS custom clone identity before discovery and GamePtr move lifetime")
 # Run the matching simulator handler on the same overlaid source in CI.
 import runpy
 runpy.run_path(str(Path(__file__).with_name("check_remote_hit.py")))
+
+# Exercise the exact focus monitor and native furniture predicate without Skyrim.
+focus_header=(Path(sys.argv[1])/"Code/client/FocusTiming.h").resolve()
+furn=(focus_header.parent/"Games/NativeFurniture.h").read_text()
+with tempfile.TemporaryDirectory() as tmp:
+    source=Path(tmp)/"focus.cpp"
+    source.write_text('#include "FocusTiming.h"\n'+r"""
+#include <cassert>
+enum class FormType{Chair=40,Actor=62};
+struct Base{FormType formType;};
+struct TESObjectREFR{
+    Base* baseForm; int* parentCell; uint32_t formID;
+    static TESObjectREFR* GetByHandle(unsigned n){
+        static Base f{FormType::Chair},a{FormType::Actor};
+        static int cell;
+        static TESObjectREFR chair{&f,&cell,44},horse{&a,&cell,55};
+        return n==1?&chair:n==2?&horse:nullptr;
+    }
+    bool IsDeleted(){return false;} bool IsDisabled(){return false;}
+};
+struct Mid{struct{struct{unsigned iBits;}handle;}occupiedFurniture;};
+struct Proc{Mid* middleProcess;};
+struct Actor{Proc* currentProcess;struct{unsigned flags1;}actorState;int* parentCell;};
+"""+furn[furn.index("namespace NativeFurniture"):]+r"""
+int main(){
+    Mid mid{};Proc proc{&mid};Actor actor{&proc,{7u<<14},TESObjectREFR::GetByHandle(1)->parentCell};
+    mid.occupiedFurniture.handle.iBits=1;
+    assert(NativeFurniture::Occupied(&actor)==44);
+    actor.actorState.flags1=3u<<14;
+    assert(NativeFurniture::Occupied(&actor)==44);
+    mid.occupiedFurniture.handle.iBits=2;
+    assert(!NativeFurniture::Occupied(&actor));
+    actor.actorState.flags1=0;mid.occupiedFurniture.handle.iBits=1;
+    assert(!NativeFurniture::Occupied(&actor));
+    using namespace FocusTiming;
+    for(int test=0;test<6;++test){
+        Monitor m;Events=0;
+        auto sample=[&](float scale,float ratio){return m.Sample(Events.load(),.016,.016f*ratio,.016f,scale,scale);};
+        for(int i=0;i<30;++i)assert(!sample(test==1?2:1,1));
+        if(test!=2){Notify(false);if(test!=5)assert(!sample(2,2));Notify(true);}
+        int fixes=0;
+        for(int i=0;i<60;++i)fixes+=sample(test==3?.5f:2.f,test==4?1.f:2.f);
+        assert(fixes==(test==0||test==5));
+    }
+}
+""")
+    subprocess.run(["g++","-std=c++20","-Wall","-Wextra","-Werror","-I",str(focus_header.parent),str(source),"-o",tmp+"/focus"],check=True)
+    subprocess.run([tmp+"/focus"],check=True)
+print("PASS focus transition and native furniture identification")

@@ -1,3 +1,6 @@
+#include <spdlog/fmt/fmt.h>
+#include <FocusTiming.h>
+#include <VersionDb.h>
 #include <DiagnosticSession.h>
 #include <cmath>
 #include <array>
@@ -37,6 +40,40 @@
 #include <Events/UpdateEvent.h>
 
 #include <ModCompat/BehaviorVar.h>  
+
+namespace
+{
+void CheckFocusTiming(bool online,double wall) noexcept
+{
+#ifdef TP_SKYRIM_1_6_1170
+    static FocusTiming::Monitor monitor;
+    static unsigned report{};
+    if (!online) {monitor={}; report=0; return;}
+    auto& db=VersionDb::Get();
+    // CommonLibSSE-NG RE::BSTimer and SSE Display Tweaks game.cpp, AE.
+    static const bool supported=db.GetLoadedVersionString()=="1.6.1170.0";
+    if (!supported) return;
+    static const auto* game=static_cast<const float*>(db.FindAddressById(410199));
+    static const auto* real=static_cast<const float*>(db.FindAddressById(410200));
+    static const auto* scale=static_cast<const float*>(db.FindAddressById(388442));
+    static const auto* target=static_cast<const float*>(db.FindAddressById(388443));
+    if (!game || !real || !scale || !target) return;
+    const auto event=FocusTiming::Events.load();
+    if (event!=monitor.Seen) report=121;
+    const bool restore=monitor.Sample(event,wall,*game,*real,*scale,*target);
+    if (restore || (report && (report==121 || report==111 || report==61 || report==1)))
+        RuntimeDiagnostics::RecordLazy("focus_timing",[&]{return fmt::format(
+            "active={} wall={} game={} real={} scale={} target={} restore={}",
+            !(event&1u),wall,*game,*real,*scale,*target,restore);});
+    if (report) --report;
+    if (!restore) return;
+    using SetMultiplier=void(void*,float,bool);
+    auto* timer=db.FindAddressById(410196);
+    auto* set=reinterpret_cast<SetMultiplier*>(db.FindAddressById(68245));
+    if (timer && set) set(timer,1.f,true);
+#endif
+}
+}
 
 namespace
 {
@@ -223,6 +260,7 @@ void World::Update() noexcept
     m_lastFrameTime = cNow;
 
     const auto cDeltaSeconds = std::chrono::duration_cast<std::chrono::duration<double>>(cDelta).count();
+    CheckFocusTiming(ready && m_transport.IsOnline() && !IsWorldResetPending(),cDeltaSeconds);
 
     // Aggregate the existing World::Update interval, not GPU frame rate.
     // No extra clock reads or per-frame events while diagnostics are off.

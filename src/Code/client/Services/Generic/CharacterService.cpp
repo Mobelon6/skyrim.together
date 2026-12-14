@@ -1,4 +1,5 @@
 #include <Games/GrabbedReference.h>
+#include <Games/NativeFurniture.h>
 #include <Services/SavedInventoryEvidence.h>
 #include <DiagnosticSession.h>
 #include <spdlog/fmt/fmt.h>
@@ -970,7 +971,8 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         }
 
         if (auto* cell=ReplicaCell(m_world,acMessage.CellId,acMessage.WorldSpaceId,acMessage.Position);
-            cell && !pActor->IsStillLoading())
+            cell && !pActor->IsStillLoading() &&
+            (pActor->GetParentCellEx()!=cell || !NativeFurniture::Occupied(pActor)))
             pActor->MoveTo(cell,acMessage.Position);
 
 
@@ -1221,10 +1223,13 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
 
     pActor->GetExtension()->SetRemote(true);
 
-    pActor->rotation.x = acMessage.Rotation.x;
-    pActor->rotation.z = acMessage.Rotation.y;
-    if (pActor->GetParentCellEx()!=spawnCell || glm::distance(static_cast<const glm::vec3&>(pActor->position),static_cast<const glm::vec3&>(acMessage.Position))>1.f)
-        pActor->MoveTo(spawnCell, acMessage.Position);
+    if (pActor->GetParentCellEx()!=spawnCell || !NativeFurniture::Occupied(pActor))
+    {
+        pActor->rotation.x = acMessage.Rotation.x;
+        pActor->rotation.z = acMessage.Rotation.y;
+        if (pActor->GetParentCellEx()!=spawnCell || glm::distance(static_cast<const glm::vec3&>(pActor->position),static_cast<const glm::vec3&>(acMessage.Position))>1.f)
+            pActor->MoveTo(spawnCell, acMessage.Position);
+    }
     pActor->GetExtension()->SetPlayer(acMessage.IsPlayer);
     // Resolve a placed actor's template before projecting any life state.
     if (acMessage.FormId != GameId{})
@@ -1323,7 +1328,8 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             continue;
         }
 
-        auto& remote = view.get<RemoteComponent>(*itor);
+        const auto replicaEntity=*itor;
+        auto& remote = view.get<RemoteComponent>(replicaEntity);
         if (!movement.OwnershipEpoch || remote.OwnershipEpoch != movement.OwnershipEpoch)
             continue;
 
@@ -1358,10 +1364,12 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
             if(priority)remote.GuardClaimEpoch=0;
             remote.NativeInteractionPriority=priority;
             remote.NativeBrawlPriority=movement.NativeBrawl;
-            TryClaimNativeGuardReaction(*itor);
+            TryClaimNativeGuardReaction(replicaEntity);
+            if (!m_world.valid(replicaEntity) || !view.contains(replicaEntity) ||
+                view.get<RemoteComponent>(replicaEntity).OwnershipEpoch!=movement.OwnershipEpoch) continue;
         }
-        auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
-        if (auto* waiting=m_world.try_get<WaitingFor3D>(*itor);
+        auto& interpolationComponent = view.get<InterpolationComponent>(replicaEntity);
+        if (auto* waiting=m_world.try_get<WaitingFor3D>(replicaEntity);
             waiting && (interpolationComponent.TimePoints.empty() || acMessage.Tick>=interpolationComponent.TimePoints.back().Tick))
         {
             waiting->SpawnRequest.CellId=movement.CellId;
@@ -1369,24 +1377,52 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         }
         // Never project an actor's coordinates into an unrelated interior.
         auto* target=ReplicaCell(m_world,movement.CellId,movement.WorldSpaceId,movement.Position);
-        if (!target) continue;
-        if (interpolationComponent.TimePoints.empty() || acMessage.Tick>interpolationComponent.TimePoints.back().Tick)
+        if (!target)
         {
-            const auto* form=m_world.try_get<FormIdComponent>(*itor);
+            if (freshLife) interpolationComponent.OutsideArea=true;
+            continue;
+        }
+        const uint32_t interior=target->worldspace?0:target->formID;
+        const uint32_t space=target->worldspace?target->worldspace->formID:0;
+        const bool changed=interpolationComponent.OutsideArea ||
+            interpolationComponent.Interior!=interior || interpolationComponent.Space!=space;
+        if (changed && !freshLife) continue;
+        if (changed)
+        {
+            RuntimeDiagnostics::RecordLazy("replica_area",[&]{return fmt::format(
+                "entity={} epoch={} cell={} world={} resumed={}",serverId,movement.OwnershipEpoch,
+                interior,space,interpolationComponent.OutsideArea);});
+            auto& reset=InterpolationSystem::Setup(m_world,replicaEntity);
+            reset.Position=movement.Position;
+            reset.Interior=interior;
+            reset.Space=space;
+        }
+        if (freshLife)
+        {
+            const auto* form=m_world.try_get<FormIdComponent>(replicaEntity);
             auto* actor=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
             const auto* current=actor?actor->GetParentCellEx():nullptr;
             // Exterior movement remains normal STR interpolation; a different
             // interior/world requires the native cell transition before playback.
-            if (actor && actor->GetNiNode() && !actor->IsStillLoading() && current && current!=target &&
+            if (actor && !actor->IsDeleted() && !actor->IsDisabled() && actor->GetExtension() &&
+                actor->GetExtension()->IsRemote() && actor->GetNiNode() && !actor->IsStillLoading() && current && current!=target &&
                 (!target->worldspace || current->worldspace!=target->worldspace))
             {
                 actor->MoveTo(target,movement.Position);
-                InterpolationSystem::Setup(m_world,*itor).Position=movement.Position;
+                if (m_world.IsWorldResetPending() || !m_world.valid(replicaEntity) ||
+                    !m_world.all_of<RemoteComponent,InterpolationComponent>(replicaEntity) ||
+                    m_world.get<RemoteComponent>(replicaEntity).Id!=serverId ||
+                    m_world.get<RemoteComponent>(replicaEntity).OwnershipEpoch!=movement.OwnershipEpoch) continue;
             }
         }
 
         InterpolationComponent::TimePoint point;
         point.Tick = acMessage.Tick;
+        if (movement.Furniture) point.Furniture=m_world.GetModSystem().GetGameId(movement.Furniture);
+        const auto& history=m_world.get<InterpolationComponent>(replicaEntity).TimePoints;
+        if (freshLife && point.Furniture!=(history.empty()?0:history.back().Furniture))
+            RuntimeDiagnostics::RecordLazy("replica_furniture",[&]{return fmt::format(
+                "entity={} epoch={} furniture={}",serverId,movement.OwnershipEpoch,point.Furniture);});
         point.Position = movement.Position;
         point.Rotation = {movement.Rotation.x, 0.f, movement.Rotation.y};
         point.Variables = movement.Variables;
@@ -1394,16 +1430,16 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         point.HasLookAt = movement.HasLookAt;
         point.LookOffset = movement.LookOffset;
 
-        InterpolationSystem::AddPoint(m_world.get<InterpolationComponent>(*itor), std::move(point), cArrivalTime);
+        InterpolationSystem::AddPoint(m_world.get<InterpolationComponent>(replicaEntity), std::move(point), cArrivalTime);
 
         // Movement already carries the owner's reference position. Use a
         // settled sample only after native death on both sides, in this cell.
         if (!freshLife || !movement.ConfirmedDead) continue;
-        auto* body=m_world.try_get<RemoteComponent>(*itor);
+        auto* body=m_world.try_get<RemoteComponent>(replicaEntity);
         if (!body || body->Id!=serverId || !body->ConfirmedDead || !body->HasLifeSample ||
             body->LastCombatTick!=acMessage.Tick || body->OwnershipEpoch!=movement.OwnershipEpoch ||
-            body->PendingDeath || body->FailedLeveledPick || m_world.any_of<WaitingFor3D,LocalComponent>(*itor)) continue;
-        const auto* form=m_world.try_get<FormIdComponent>(*itor);
+            body->PendingDeath || body->FailedLeveledPick || m_world.any_of<WaitingFor3D,LocalComponent>(replicaEntity)) continue;
+        const auto* form=m_world.try_get<FormIdComponent>(replicaEntity);
         auto* corpse=form?Cast<Actor>(TESForm::GetById(form->Id)):nullptr;
         auto* player=PlayerCharacter::Get();
         if (!corpse || !player || corpse->IsDeleted() || corpse->IsDisabled() || corpse->IsStillLoading() ||
@@ -3629,7 +3665,11 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor = Cast<Actor>(pForm);
         }
 
-        const bool ready=pActor && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsStillLoading() &&
+        const auto* cell=pActor?pActor->parentCell:nullptr;
+        const bool inArea=cell && cell->IsAttached() && !interpolationComponent.OutsideArea &&
+            (cell->worldspace ? cell->worldspace->formID==interpolationComponent.Space :
+                               cell->formID==interpolationComponent.Interior);
+        const bool ready=inArea && pActor && !pActor->IsDeleted() && !pActor->IsDisabled() && !pActor->IsStillLoading() &&
             pActor->GetNiNode() && pActor->GetExtension() && pActor->GetExtension()->IsRemote() &&
             m_pendingLeveledConforms.count(pActor->formID)==0 &&
             pActor->GetExtension()->Reconciliation==ActorExtension::ReconciliationStage::None;
@@ -3643,6 +3683,13 @@ void CharacterService::RunRemoteUpdates() noexcept
     {
         auto& replica = animatedView.get<RemoteComponent>(entity);
         auto& animationComponent = animatedView.get<RemoteAnimationComponent>(entity);
+        if (animatedView.get<InterpolationComponent>(entity).OutsideArea)
+        {
+            animationComponent.TimePoints.clear();
+            animationComponent.ReplayCount=0;
+            animationComponent.ResetAnimationGraphForReplay=false;
+            continue;
+        }
         auto& formIdComponent = animatedView.get<FormIdComponent>(entity);
 
         auto* pForm = TESForm::GetById(formIdComponent.Id);

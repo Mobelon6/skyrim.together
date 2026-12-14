@@ -6,6 +6,7 @@
 #include <Games/Animation/ActorMediator.h>
 
 #include <Games/References.h>
+#include <Games/NativeFurniture.h>
 
 #include <Forms/BGSAction.h>
 #include <AI/AIProcess.h>
@@ -155,6 +156,12 @@ void AnimationSystem::SerializeMovement(World& aWorld, Actor* apActor, Movement&
     if (const auto pWorldSpace = apActor->GetWorldSpace())
         aWorld.GetModSystem().GetServerModId(pWorldSpace->formID, aMovement.WorldSpaceId.ModId, aMovement.WorldSpaceId.BaseId);
 
+    aMovement.Furniture={};
+    if (const auto id=NativeFurniture::Occupied(apActor); id && (id>>24)!=0xff)
+    {
+        GameId furniture{};
+        if (aWorld.GetModSystem().GetServerModId(id,furniture)) aMovement.Furniture=furniture;
+    }
     aMovement.Position = apActor->position;
 
     aMovement.Rotation.x = apActor->rotation.x;

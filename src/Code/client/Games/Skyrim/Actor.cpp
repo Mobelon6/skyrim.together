@@ -14,6 +14,7 @@
 #include <Games/References.h>
 #include <Games/Skyrim/EquipManager.h>
 #include <AI/AIProcess.h>
+#include <Games/NativeFurniture.h>
 #include <Misc/MiddleProcess.h>
 #include <Misc/GameVM.h>
 #include <DefaultObjectManager.h>
@@ -971,28 +972,15 @@ void Actor::FixVampireLordModel() noexcept
 
 char TP_MAKE_THISCALL(HookSetPosition, Actor, NiPoint3& aPosition)
 {
-    const auto pExtension = apThis ? apThis->GetExtension() : nullptr;
-    const auto bIsRemote = pExtension && pExtension->IsRemote();
-
-    if (bIsRemote && !ScopedReferencesOverride::IsOverriden())
+    // This entry also runs for non-actor references. Only suppress native
+    // locomotion for a living replica controlled by network playback.
+    if (apThis && apThis->formType==Actor::Type && !ScopedReferencesOverride::IsOverriden())
     {
-        // Living replicas are interpolated. Let native physics keep the
-        // dead reference and its activation collision with the ragdoll.
-        if (!pExtension->IsPlayer() && apThis->IsDead())
-            return TiltedPhoques::ThisCall(RealSetPosition,apThis,aPosition);
-        return 1;
+        const auto* ext=apThis->GetExtension();
+        if (ext && ext->IsRemote() && (ext->IsPlayer() || !apThis->IsDead()) &&
+            !NativeFurniture::Occupied(apThis)) return 1;
     }
-
-    // Don't interfere with non actor references, or the player, or if we are calling our self
-    if (apThis->formType != Actor::Type || apThis == PlayerCharacter::Get() || ScopedReferencesOverride::IsOverriden())
-        return TiltedPhoques::ThisCall(RealSetPosition, apThis, aPosition);
-
-    ScopedReferencesOverride recursionGuard;
-
-    // It just works TM
-    apThis->SetPosition(aPosition, false);
-
-    return 1;
+    return TiltedPhoques::ThisCall(RealSetPosition,apThis,aPosition);
 }
 
 TP_THIS_FUNCTION(TForceState, void, Actor, const NiPoint3&, float, float, TESObjectCELL*, TESWorldSpace*, bool);
